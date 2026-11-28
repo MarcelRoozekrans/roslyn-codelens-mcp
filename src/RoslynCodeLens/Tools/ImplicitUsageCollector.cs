@@ -26,10 +26,7 @@ internal static class ImplicitUsageCollector
                 break;
 
             case AwaitExpressionSyntax awaitExpression:
-                var awaitInfo = model.GetAwaitExpressionInfo(awaitExpression);
-                Add(found, awaitInfo.GetAwaiterMethod);
-                Add(found, awaitInfo.IsCompletedProperty);
-                Add(found, awaitInfo.GetResultMethod);
+                AddAwait(found, model.GetAwaitExpressionInfo(awaitExpression));
                 break;
 
             // The parser always fills one of Declaration and Expression.
@@ -73,7 +70,10 @@ internal static class ImplicitUsageCollector
         }
     }
 
-    /// <summary>foreach and await foreach. For the latter the info names MoveNextAsync and DisposeAsync.</summary>
+    /// <summary>
+    /// foreach and await foreach. For the latter the info names MoveNextAsync and DisposeAsync, and
+    /// the awaiter members of what they return, which the loop awaits with no await expression.
+    /// </summary>
     private static void AddForEach(List<ISymbol> found, SemanticModel model, CommonForEachStatementSyntax forEach)
     {
         var info = model.GetForEachStatementInfo(forEach);
@@ -81,6 +81,8 @@ internal static class ImplicitUsageCollector
         Add(found, info.MoveNextMethod);
         Add(found, info.CurrentProperty);
         Add(found, info.DisposeMethod);
+        AddAwait(found, info.MoveNextAwaitableInfo);
+        AddAwait(found, info.DisposeAwaitableInfo);
 
         // foreach (var (key, value) in entries)
         if (forEach is ForEachVariableStatementSyntax deconstructing)
@@ -93,6 +95,13 @@ internal static class ImplicitUsageCollector
             found.Add(symbol);
     }
 
+    private static void AddAwait(List<ISymbol> found, AwaitExpressionInfo info)
+    {
+        Add(found, info.GetAwaiterMethod);
+        Add(found, info.IsCompletedProperty);
+        Add(found, info.GetResultMethod);
+    }
+
     private static void AddDeconstruction(List<ISymbol> found, DeconstructionInfo info)
     {
         Add(found, info.Method);
@@ -102,11 +111,12 @@ internal static class ImplicitUsageCollector
 
     /// <summary>
     /// Roslyn exposes no public API for the method a using statement or declaration disposes with:
-    /// IUsingOperation keeps it internal. It is looked up the way the compiler finds it by pattern,
-    /// an accessible parameterless Dispose, or DisposeAsync for await using, inherited ones included.
-    /// When the resource type implements IDisposable or IAsyncDisposable, that lookup finds the
-    /// implementing method too, unless it is an explicit implementation. Overloads whose parameters
-    /// are all optional also satisfy the pattern but are not matched.
+    /// IUsingOperation keeps it internal. It is found the way the compiler finds it. A resource that
+    /// converts to IDisposable, or IAsyncDisposable for await using, is disposed through that
+    /// interface, so its implementation is the method, explicit ones included. Any other resource
+    /// is disposed by pattern, through the accessible Dispose or DisposeAsync that a call with no
+    /// arguments resolves to. await using then awaits what DisposeAsync returns, with no await
+    /// expression in the source, and Roslyn keeps that awaiter internal too.
     /// </summary>
     private static void AddDispose(
         List<ISymbol> found, SemanticModel model, bool isAsync, ExpressionSyntax resource)
@@ -115,14 +125,86 @@ internal static class ImplicitUsageCollector
         if (type is null)
             return;
 
-        var name = isAsync
-            ? WellKnownMemberNames.DisposeAsyncMethodName
-            : WellKnownMemberNames.DisposeMethodName;
+        var (name, disposable) = isAsync
+            ? (WellKnownMemberNames.DisposeAsyncMethodName, model.Compilation.GetTypeByMetadataName("System.IAsyncDisposable"))
+            : (WellKnownMemberNames.DisposeMethodName, model.Compilation.GetSpecialType(SpecialType.System_IDisposable));
 
-        foreach (var method in model.LookupSymbols(resource.SpanStart, type, name).OfType<IMethodSymbol>())
+        IMethodSymbol? dispose;
+        if (disposable is not null
+            && model.Compilation.ClassifyConversion(type, disposable) is { IsImplicit: true, IsUserDefined: false }
+            && disposable.GetMembers(name) is [IMethodSymbol interfaceMember, ..])
         {
-            if (method.Parameters.IsEmpty)
-                found.Add(method);
+            found.Add(interfaceMember);
+            Add(found, type.FindImplementationForInterfaceMember(interfaceMember));
+            dispose = interfaceMember;
         }
+        else
+        {
+            dispose = ResolveCallWithoutArguments(model.LookupSymbols(resource.SpanStart, type, name));
+            Add(found, dispose);
+        }
+
+        if (isAsync && dispose is not null)
+            AddAwaitPattern(found, model, resource.SpanStart, dispose.ReturnType);
+    }
+
+    /// <summary>
+    /// The members an await of a value of <paramref name="awaitable"/> type binds: GetAwaiter, an
+    /// extension one included, then the awaiter's IsCompleted and GetResult.
+    /// </summary>
+    private static void AddAwaitPattern(List<ISymbol> found, SemanticModel model, int position, ITypeSymbol awaitable)
+    {
+        var getAwaiter = ResolveCallWithoutArguments(
+            model.LookupSymbols(position, awaitable, WellKnownMemberNames.GetAwaiter, includeReducedExtensionMethods: true));
+        if (getAwaiter is null)
+            return;
+
+        found.Add(getAwaiter);
+        var awaiter = getAwaiter.ReturnType;
+        Add(found, model.LookupSymbols(position, awaiter, WellKnownMemberNames.IsCompleted).OfType<IPropertySymbol>().FirstOrDefault());
+        Add(found, ResolveCallWithoutArguments(model.LookupSymbols(position, awaiter, WellKnownMemberNames.GetResult)));
+    }
+
+    /// <summary>
+    /// The method of a group that a call with no arguments binds to. Overload resolution prefers a
+    /// method that needs no default arguments, then one that needs no params array expanded. A
+    /// generic method cannot infer its type arguments from nothing, so it never applies. The rule
+    /// that prefers methods of a more derived type is not modelled.
+    /// </summary>
+    private static IMethodSymbol? ResolveCallWithoutArguments(IEnumerable<ISymbol> group)
+    {
+        IMethodSymbol? best = null;
+        var bestCost = int.MaxValue;
+        foreach (var method in group.OfType<IMethodSymbol>())
+        {
+            var cost = CostWithoutArguments(method);
+            if (cost < bestCost)
+            {
+                best = method;
+                bestCost = cost;
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>0 with no parameters, 1 with optional ones filled in, 2 with a params array, MaxValue when inapplicable.</summary>
+    private static int CostWithoutArguments(IMethodSymbol method)
+    {
+        if (method.IsStatic || method.IsGenericMethod)
+            return int.MaxValue;
+
+        var cost = 0;
+        foreach (var parameter in method.Parameters)
+        {
+            if (parameter.IsParams)
+                cost = 2;
+            else if (parameter.IsOptional)
+                cost = Math.Max(cost, 1);
+            else
+                return int.MaxValue;
+        }
+
+        return cost;
     }
 }
