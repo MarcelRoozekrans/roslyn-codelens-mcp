@@ -19,7 +19,7 @@ public static class GetProjectHealthTool
         "unused symbols excludes internals. " +
         "Test projects are skipped. Project filter is case-insensitive. Sort: projects ASC by " +
         "name; hotspots sorted by severity proxy per dimension (cyclomatic complexity desc, " +
-        "line count desc, severity enum desc for async/disposable).")]
+        "line count desc, errors before warnings for async/disposable).")]
     public static GetProjectHealthResult Execute(
         MultiSolutionManager manager,
         [Description("Optional: restrict to a single project by name. Default: whole solution, grouped per project.")]
