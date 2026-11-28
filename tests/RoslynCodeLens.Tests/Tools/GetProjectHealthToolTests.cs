@@ -96,7 +96,8 @@ public class GetProjectHealthToolTests
     public void Counts_DisposableMisuseMatchesUnderlyingTool()
     {
         var direct = FindDisposableMisuseLogic.Execute(_loaded, _resolver).Violations
-            .Count(v => string.Equals(v.Project, "TestLib", StringComparison.Ordinal));
+            .Count(v => string.Equals(v.Project, "TestLib", StringComparison.Ordinal)
+                        && v.Severity != DisposableMisuseSeverity.Info);
         var result = GetProjectHealthLogic.Execute(_loaded, _resolver, project: "TestLib", hotspotsPerDimension: 5);
 
         var entry = Assert.Single(result.Projects);

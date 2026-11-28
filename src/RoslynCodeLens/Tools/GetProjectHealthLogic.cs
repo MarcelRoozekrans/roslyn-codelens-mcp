@@ -18,7 +18,10 @@ public static class GetProjectHealthLogic
         var (unused, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, project, includeInternal: false);
         var reflection = FindReflectionUsageLogic.Execute(loaded, resolver, symbol: null);
         var async = FindAsyncViolationsLogic.Execute(loaded, resolver).Violations;
-        var disposable = FindDisposableMisuseLogic.Execute(loaded, resolver).Violations;
+        // An Info finding, a value handed to an owning wrapper, is not misuse: it is left out of
+        // the count, and of the hotspots where its severity would sort it ahead of the warnings.
+        var disposable = FindDisposableMisuseLogic.Execute(loaded, resolver).Violations
+            .Where(d => d.Severity != DisposableMisuseSeverity.Info);
 
         // Group each dimension's findings by project name once. Avoids O(N×M) re-filtering
         // per project below.

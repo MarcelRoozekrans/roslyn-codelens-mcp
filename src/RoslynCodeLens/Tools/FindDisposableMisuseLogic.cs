@@ -1,6 +1,8 @@
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.TestDiscovery;
@@ -106,7 +108,11 @@ public static class FindDisposableMisuseLogic
         string projectName,
         List<DisposableMisuseViolation> violations)
     {
-        // Pattern 1: local declaration not disposed
+        // Pattern 1: local declaration not disposed. Only a value the method itself creates is the
+        // local's to dispose; one read from an element, field or property, or a cast of an existing
+        // value, belongs to whoever created it. A value handed to a wrapper that is returned,
+        // stored or disposed is reported at Info, because the wrapper may have been told to leave
+        // it open.
         foreach (var localDecl in body.DescendantNodes().OfType<LocalDeclarationStatementSyntax>())
         {
             // Skip `using var x = ...;` declarations.
@@ -121,13 +127,19 @@ public static class FindDisposableMisuseLogic
                 if (!ImplementsDisposable(typeInfo.Type, idisposable, iasyncDisposable))
                     continue;
 
-                var variableName = declarator.Identifier.Text;
-                if (IsDisposalAcknowledged(body, variableName, semanticModel))
+                var value = semanticModel.GetOperation(WithoutParentheses(declarator.Initializer.Value));
+                if (!CreatesValue(value))
                     continue;
 
+                var local = (ILocalSymbol)semanticModel.GetDeclaredSymbol(declarator)!;
+                var ownership = new OwnershipAnalysis(RootOf(value), semanticModel).Classify(local);
+                if (ownership == Ownership.Released)
+                    continue;
+
+                var transferred = ownership == Ownership.Transferred;
                 violations.Add(BuildViolation(
-                    DisposableMisusePattern.DisposableNotDisposed,
-                    DisposableMisuseSeverity.Warning,
+                    transferred ? DisposableMisusePattern.OwnershipTransferred : DisposableMisusePattern.DisposableNotDisposed,
+                    transferred ? DisposableMisuseSeverity.Info : DisposableMisuseSeverity.Warning,
                     declarator.GetLocation(),
                     containingMethodName,
                     projectName,
@@ -182,21 +194,22 @@ public static class FindDisposableMisuseLogic
         return false;
     }
 
-    private static bool IsDisposalAcknowledged(SyntaxNode body, string variableName, SemanticModel semanticModel)
+    // Whether `value`, a reference to a local or a creation, sits in a returned expression or on
+    // the right of an assignment to a field, property or out parameter. Walking up from the
+    // reference the semantic model bound, instead of matching an identifier's text, is what keeps
+    // a same-named local in a lambda or local function from acknowledging this one.
+    private static bool IsDisposalAcknowledged(SyntaxNode value, SemanticModel semanticModel)
     {
-        foreach (var node in body.DescendantNodes())
+        foreach (var node in value.Ancestors())
         {
             // return x;  or  return (X)x;  or  return Wrap(x);
-            if (node is ReturnStatementSyntax returnStmt && returnStmt.Expression is not null)
-            {
-                if (ContainsIdentifier(returnStmt.Expression, variableName))
-                    return true;
-            }
+            if (node is ReturnStatementSyntax)
+                return true;
 
             if (node is AssignmentExpressionSyntax assignment &&
                 assignment.IsKind(SyntaxKind.SimpleAssignmentExpression))
             {
-                if (!ContainsIdentifier(assignment.Right, variableName))
+                if (!assignment.Right.Span.Contains(value.Span))
                     continue;
 
                 // LHS is `this.field` / `someInstance.field` — ownership transferred to instance.
@@ -223,18 +236,131 @@ public static class FindDisposableMisuseLogic
         return false;
     }
 
-    private static bool ContainsIdentifier(SyntaxNode node, string name)
+    // Whether an initializer creates the value it yields, which makes the local its owner: an
+    // object creation, target-typed `new()` included, or a method call, factory methods included,
+    // awaited or not. An element, field or property read, a cast or `as` of an existing value, a
+    // parameter, and a conditional or `??` with an operand that creates nothing are not.
+    private static bool CreatesValue([NotNullWhen(true)] IOperation? operation)
     {
-        if (node is IdentifierNameSyntax id && id.Identifier.Text == name)
-            return true;
+        while (operation is IConversionOperation conversion)
+            operation = conversion.Operand;
 
-        foreach (var descendant in node.DescendantNodes().OfType<IdentifierNameSyntax>())
+        return operation switch
         {
-            if (descendant.Identifier.Text == name)
-                return true;
+            IObjectCreationOperation or IInvocationOperation => true,
+            IAwaitOperation awaited => awaited.Operation is IInvocationOperation,
+            IConditionalOperation conditional =>
+                CreatesValue(conditional.WhenTrue) && CreatesValue(conditional.WhenFalse),
+            ICoalesceOperation coalesce => CreatesValue(coalesce.Value) && CreatesValue(coalesce.WhenNull),
+            _ => false,
+        };
+    }
+
+    // C# binds no operation to a parenthesized expression, so `(new X())` has to be unwrapped in
+    // syntax before it is bound. Parentheses further in are transparent to the operation tree.
+    private static ExpressionSyntax WithoutParentheses(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+            expression = parenthesized.Expression;
+        return expression;
+    }
+
+    private static IOperation RootOf(IOperation operation)
+    {
+        while (operation.Parent is { } parent)
+            operation = parent;
+        return operation;
+    }
+
+    // The operation that consumes `operation`, looking through the conversions wrapped around it.
+    private static IOperation? ConsumerOf(IOperation operation)
+    {
+        var consumer = operation.Parent;
+        while (consumer is IConversionOperation conversion)
+            consumer = conversion.Parent;
+        return consumer;
+    }
+
+    private enum Ownership
+    {
+        // Created here and still this method's to dispose.
+        Kept,
+
+        // Handed to a creation that is returned, stored or disposed.
+        Transferred,
+
+        // Returned, stored, or disposed with using or an explicit Dispose.
+        Released,
+    }
+
+    // Follows a local through one method body, matching its references by symbol.
+    private sealed class OwnershipAnalysis(IOperation root, SemanticModel semanticModel)
+    {
+        // Locals being classified further up the stack. Code that does not compile can feed a
+        // local into its own initializer, `Box b = new Box(b);`, which would otherwise recurse
+        // without end.
+        private readonly HashSet<ILocalSymbol> _inProgress = new(SymbolEqualityComparer.Default);
+
+        public Ownership Classify(ILocalSymbol local)
+        {
+            if (!_inProgress.Add(local))
+                return Ownership.Kept;
+
+            var ownership = Ownership.Kept;
+            foreach (var reference in root.Descendants().OfType<ILocalReferenceOperation>())
+            {
+                if (!SymbolEqualityComparer.Default.Equals(reference.Local, local))
+                    continue;
+
+                if (ConsumerOf(reference) is IArgumentOperation { Parent: IObjectCreationOperation creation }
+                    && IsOwned(creation))
+                {
+                    ownership = Ownership.Transferred;
+                }
+                else if (IsDisposed(reference) || IsDisposalAcknowledged(reference.Syntax, semanticModel))
+                {
+                    ownership = Ownership.Released;
+                    break;
+                }
+            }
+
+            _inProgress.Remove(local);
+            return ownership;
         }
 
-        return false;
+        // using (x) { }  or  x.Dispose();  or  await x.DisposeAsync();
+        private static bool IsDisposed(IOperation reference) => ConsumerOf(reference) switch
+        {
+            IUsingOperation => true,
+            IInvocationOperation invocation => invocation.TargetMethod.Name is "Dispose" or "DisposeAsync",
+            _ => false,
+        };
+
+        // Whether what a creation yields leaves this method's hands: it is returned, stored or
+        // disposed, or handed on to a creation or a local of which that holds.
+        private bool IsOwned(IObjectCreationOperation creation)
+        {
+            if (IsDisposalAcknowledged(creation.Syntax, semanticModel))
+                return true;
+
+            return ConsumerOf(creation) switch
+            {
+                IUsingOperation => true,
+                IArgumentOperation { Parent: IObjectCreationOperation outer } => IsOwned(outer),
+                IVariableInitializerOperation initializer => IsOwned(DeclaredLocal(initializer)),
+                _ => false,
+            };
+        }
+
+        // `var h = new Holder(s);` passes ownership on when `h` is a using local or when `h` is
+        // itself returned, stored, disposed or handed on.
+        private bool IsOwned(ILocalSymbol local)
+            => local.IsUsing || Classify(local) != Ownership.Kept;
+
+        // In C# a variable initializer always hangs off its declarator; only VB puts one on the
+        // declaration, see IVariableDeclarationOperation.Initializer.
+        private static ILocalSymbol DeclaredLocal(IVariableInitializerOperation initializer)
+            => ((IVariableDeclaratorOperation)initializer.Parent!).Symbol;
     }
 
     private static string Snippet(string source)
