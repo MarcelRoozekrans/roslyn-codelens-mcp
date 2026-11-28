@@ -141,10 +141,10 @@ public sealed class SharedAnalyzerAssemblyCache : IDisposable
     /// public key token, version at least the requested one. An exact version wins, otherwise the
     /// lowest higher version, so the choice does not depend on the order paths were registered in.
     /// </summary>
-    private static string? FindCompatibleDependency(
+    internal static string? FindCompatibleDependency(
         AssemblyName requested, string file, IReadOnlyList<string> dependencyPaths)
     {
-        var wanted = requested.Version ?? new Version(0, 0);
+        var wanted = VersionOf(requested);
         string? best = null;
         Version? bestVersion = null;
 
@@ -156,7 +156,7 @@ public sealed class SharedAnalyzerAssemblyCache : IDisposable
             if (identity is null || !SameIdentity(requested, identity))
                 continue;
 
-            var version = identity.Version ?? new Version(0, 0);
+            var version = VersionOf(identity);
             if (version < wanted)
                 continue;
             if (version == wanted)
@@ -167,7 +167,9 @@ public sealed class SharedAnalyzerAssemblyCache : IDisposable
         return best;
     }
 
-    private static bool SameIdentity(AssemblyName requested, AssemblyName candidate)
+    private static Version VersionOf(AssemblyName name) => name.Version ?? new Version(0, 0);
+
+    internal static bool SameIdentity(AssemblyName requested, AssemblyName candidate)
     {
         if (!string.Equals(requested.Name, candidate.Name, StringComparison.OrdinalIgnoreCase))
             return false;

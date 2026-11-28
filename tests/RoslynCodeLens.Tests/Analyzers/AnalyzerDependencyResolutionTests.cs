@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens.Analyzers;
@@ -61,6 +62,64 @@ public class AnalyzerDependencyResolutionTests : IDisposable
         var loaded = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(asm)!.Assemblies;
         Assert.DoesNotContain(loaded, a => string.Equals(a.GetName().Name, "Dep", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void FindCompatibleDependency_NoExactVersion_PicksLowestHigherVersion_SkippingNonCandidates()
+    {
+        var v1 = BuildDependency(Path.Combine(_tmp, "v1"), "1.0.0.0", "Api");
+        var v2 = BuildDependency(Path.Combine(_tmp, "v2"), "2.0.0.0", "Api");
+        var v4 = BuildDependency(Path.Combine(_tmp, "v4"), "4.0.0.0", "Api");
+        var v5 = BuildDependency(Path.Combine(_tmp, "v5"), "5.0.0.0", "Api");
+        var otherFile = Emit(Path.Combine(_tmp, "other"), "Other", "public static class Other { }", []);
+        var missing = Path.Combine(_tmp, "missing", "Dep.dll");
+        var notAnAssembly = Path.Combine(_tmp, "junk", "Dep.dll");
+        Directory.CreateDirectory(Path.GetDirectoryName(notAnAssembly)!);
+        File.WriteAllBytes(notAnAssembly, [1, 2, 3, 4]);
+        var directory = Path.Combine(_tmp, "dir", "Dep.dll");   // unreadable as a file
+        Directory.CreateDirectory(directory);
+        var renamed = Path.Combine(_tmp, "renamed", "Dep.dll");  // right file name, other assembly name
+        Directory.CreateDirectory(Path.GetDirectoryName(renamed)!);
+        File.Copy(Emit(Path.Combine(_tmp, "renamed-src"), "NotDep", "public static class X { }", []), renamed);
+
+        var found = SharedAnalyzerAssemblyCache.FindCompatibleDependency(
+            new AssemblyName("Dep, Version=1.5.0.0"), "Dep.dll",
+            [otherFile, missing, notAnAssembly, directory, renamed, v1, v4, v2, v5]);
+
+        Assert.Equal(v2, found);
+    }
+
+    [Fact]
+    public void FindCompatibleDependency_RequestWithoutVersion_AcceptsAnyVersion()
+    {
+        var v3 = BuildDependency(Path.Combine(_tmp, "v3"), "3.0.0.0", "Api");
+
+        var found = SharedAnalyzerAssemblyCache.FindCompatibleDependency(new AssemblyName("Dep"), "Dep.dll", [v3]);
+
+        Assert.Equal(v3, found);
+    }
+
+    [Theory]
+    [InlineData(null, "b77a5c561934e089", true)]           // request has no token: any candidate
+    [InlineData("", "b77a5c561934e089", true)]             // request is explicitly unsigned
+    [InlineData("b77a5c561934e089", "b77a5c561934e089", true)]
+    [InlineData("b77a5c561934e089", "31bf3856ad364e35", false)]
+    [InlineData("b77a5c561934e089", null, false)]          // signed request, unsigned candidate
+    public void SameIdentity_ComparesPublicKeyTokenOnlyWhenRequested(
+        string? requestedToken, string? candidateToken, bool expected)
+    {
+        var requested = new AssemblyName("Dep");
+        if (requestedToken is not null)
+            requested.SetPublicKeyToken(Convert.FromHexString(requestedToken));
+        var candidate = new AssemblyName("Dep");
+        if (candidateToken is not null)
+            candidate.SetPublicKeyToken(Convert.FromHexString(candidateToken));
+
+        Assert.Equal(expected, SharedAnalyzerAssemblyCache.SameIdentity(requested, candidate));
+    }
+
+    [Fact]
+    public void SameIdentity_DifferentName_IsNotAMatch() =>
+        Assert.False(SharedAnalyzerAssemblyCache.SameIdentity(new AssemblyName("Dep"), new AssemblyName("NotDep")));
 
     private (string Analyzer, string Dependency) BuildAnalyzerWithDependency(string dirName, string version, string typeName)
     {
