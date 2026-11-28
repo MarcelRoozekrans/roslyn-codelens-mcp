@@ -74,12 +74,24 @@ public class FindUnusedSymbolsToolTests
         Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, symbolName, StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("TestLib.SquareResource.Dispose")]
+    [InlineData("TestLib.SquareResourceBase.Dispose")]
+    [InlineData("TestLib.GenericSquareResourceBase<T>.Dispose")]
+    public void FindUnusedSymbols_ImplementationOfMetadataInterface_IsNotReported(string symbolName)
+    {
+        // SquareResourceBase and its generic counterpart declare Dispose, but only their derived types declare IDisposable.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, symbolName, StringComparison.Ordinal));
+    }
+
     [Fact]
-    public void FindUnusedSymbols_ImplementationOfMetadataInterface_IsNotReported()
+    public void FindUnusedSymbols_OverrideProperty_IsNotReported()
     {
         var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
 
-        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.SquareResource.Dispose", StringComparison.Ordinal));
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.DerivedSquareResource.Label", StringComparison.Ordinal));
     }
 
     [Fact]

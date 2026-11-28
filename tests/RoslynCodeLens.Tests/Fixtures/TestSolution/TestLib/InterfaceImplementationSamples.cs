@@ -9,6 +9,9 @@ public interface IShape
     double Scale(double factor);
 
     event EventHandler? Changed;
+
+    // Nothing implements a static interface member.
+    static double Unit() => 1;
 }
 
 public sealed class Square : IShape
@@ -28,15 +31,47 @@ public sealed class SquareResource : IDisposable
     public void Dispose() { }
 }
 
+// The base type declares Dispose, but only the derived type declares IDisposable.
+public class SquareResourceBase
+{
+    public void Dispose() { }
+
+    public virtual string Label => "base";
+}
+
+public sealed class DerivedSquareResource : SquareResourceBase, IDisposable
+{
+    public override string Label => "derived";
+}
+
+// The same through a generic base: the implementation is the constructed member GenericSquareResourceBase<int>.Dispose.
+public class GenericSquareResourceBase<T>
+{
+    public void Dispose() { }
+}
+
+public sealed class DerivedGenericSquareResource : GenericSquareResourceBase<int>, IDisposable
+{
+}
+
 public static class ShapeConsumer
 {
     public static double Measure(IShape shape)
     {
         shape.Changed += (_, _) => { };
-        return shape.Area + shape.Scale(2);
+        return shape.Area + shape.Scale(2) + IShape.Unit();
     }
 
     public static double MeasureSquare() => Measure(new Square());
 
     public static void Release() => new SquareResource().ToString();
+
+    // Dispose runs only through IDisposable, and Label is only read through the base type.
+    public static void ReleaseDerived()
+    {
+        using IDisposable derived = new DerivedSquareResource();
+        using IDisposable generic = new DerivedGenericSquareResource();
+    }
+
+    public static string LabelOf(SquareResourceBase resource) => resource.Label;
 }

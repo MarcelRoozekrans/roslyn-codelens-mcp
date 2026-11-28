@@ -21,6 +21,7 @@ public static class FindUnusedSymbolsLogic
     {
         var results = new List<UnusedSymbolInfo>();
         var counts = NewCounts();
+        var interfaceImplementations = CollectInterfaceImplementations(resolver);
 
         foreach (var type in resolver.AllTypes)
         {
@@ -58,19 +59,18 @@ public static class FindUnusedSymbolsLogic
                 continue;
             }
 
-            CollectUnusedMembers(type, referencedSymbols, includeInternal, projectName, resolver, results, counts);
+            CollectUnusedMembers(
+                type, referencedSymbols, interfaceImplementations, includeInternal, projectName, resolver, results, counts);
         }
 
         return (results, counts);
     }
 
     private static void CollectUnusedMembers(
-        INamedTypeSymbol type, HashSet<ISymbol> referencedSymbols, bool includeInternal,
-        string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
+        INamedTypeSymbol type, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
+        bool includeInternal, string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
         Dictionary<string, int> counts)
     {
-        var interfaceImplementations = CollectInterfaceImplementations(type, resolver.SymbolComparer);
-
         foreach (var member in type.GetMembers())
         {
             if (ShouldSkipMember(member, includeInternal, interfaceImplementations)) continue;
@@ -246,7 +246,7 @@ public static class FindUnusedSymbolsLogic
     }
 
     private static bool ShouldSkipMember(
-        ISymbol member, bool includeInternal, HashSet<ISymbol>? interfaceImplementations)
+        ISymbol member, bool includeInternal, HashSet<ISymbol> interfaceImplementations)
     {
         // Skip implicitly declared
         if (member.IsImplicitlyDeclared)
@@ -277,30 +277,41 @@ public static class FindUnusedSymbolsLogic
 
         // Skip implicit interface implementations: call sites bind to the interface member, so the
         // implementation itself is never referenced. Explicit implementations are private and skipped above.
-        if (interfaceImplementations is not null && interfaceImplementations.Contains(member))
+        if (interfaceImplementations.Contains(member))
             return true;
 
         return false;
     }
 
     /// <summary>
-    /// The members of <paramref name="type"/> that implement a member of one of its interfaces, or
-    /// <see langword="null"/> when it implements none. FindImplementationForInterfaceMember takes the
-    /// interface member, not the implementing one, so the map is built from the interface side once per type.
+    /// Every member that implements an interface member for some type declared in source.
+    /// FindImplementationForInterfaceMember takes the interface member, not the implementing one,
+    /// so the set is built from the interface side. It spans all source types, because a public
+    /// member of a base type can implement an interface that only a derived type declares, possibly
+    /// in another project.
     /// </summary>
-    private static HashSet<ISymbol>? CollectInterfaceImplementations(INamedTypeSymbol type, SymbolSignatureComparer comparer)
+    private static HashSet<ISymbol> CollectInterfaceImplementations(SymbolResolver resolver)
     {
-        if (type.AllInterfaces.IsEmpty)
-            return null;
+        var implementations = new HashSet<ISymbol>(resolver.SymbolComparer);
 
-        var implementations = new HashSet<ISymbol>(comparer);
-        foreach (var iface in type.AllInterfaces)
+        foreach (var type in resolver.AllTypes)
         {
-            foreach (var interfaceMember in iface.GetMembers())
+            // AllTypes includes referenced assemblies; their implementations are never reported.
+            if (type.DeclaringSyntaxReferences.IsEmpty)
+                continue;
+
+            foreach (var iface in type.AllInterfaces)
             {
-                var impl = type.FindImplementationForInterfaceMember(interfaceMember);
-                if (impl != null)
+                foreach (var interfaceMember in iface.GetMembers())
+                {
+                    // Null for interface members nothing implements, such as static members.
+                    if (type.FindImplementationForInterfaceMember(interfaceMember) is not { } impl)
+                        continue;
+
+                    // A base type's member seen through Derived : Base<int> is the constructed member.
                     implementations.Add(impl);
+                    implementations.Add(impl.OriginalDefinition);
+                }
             }
         }
 
