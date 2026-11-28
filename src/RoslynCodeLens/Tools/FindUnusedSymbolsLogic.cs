@@ -141,6 +141,7 @@ public static class FindUnusedSymbolsLogic
     private static HashSet<ISymbol> CollectReferencedSymbols(LoadedSolution loaded, SymbolResolver resolver)
     {
         var referencedSymbols = new HashSet<ISymbol>(resolver.SymbolComparer);
+        var implicitSymbols = new List<ISymbol>();
 
         foreach (var (_, compilation) in loaded.Compilations)
         {
@@ -160,6 +161,7 @@ public static class FindUnusedSymbolsLogic
                         ObjectCreationExpressionSyntax creation => semanticModel.GetSymbolInfo(creation).Symbol,
                         _ => null
                     };
+                    ImplicitUsageCollector.Collect(node, semanticModel, implicitSymbols);
 
                     if (symbol == null)
                         continue;
@@ -179,10 +181,37 @@ public static class FindUnusedSymbolsLogic
                             referencedSymbols.Add(symbol.ContainingType.OriginalDefinition);
                     }
                 }
+
+                foreach (var implicitSymbol in implicitSymbols)
+                    AddReference(implicitSymbol, referencedSymbols, suppressSelfReferences, treePath);
+                implicitSymbols.Clear();
             }
         }
 
         return referencedSymbols;
+    }
+
+    /// <summary>
+    /// Counts <paramref name="symbol"/> and its containing type as referenced, except a
+    /// self-reference inside a generated file (see <see cref="CollectReferencedSymbols"/>).
+    /// </summary>
+    private static void AddReference(
+        ISymbol symbol, HashSet<ISymbol> referencedSymbols, bool suppressSelfReferences, string treePath)
+    {
+        if (!(suppressSelfReferences && DeclaredInFile(symbol, treePath)))
+        {
+            referencedSymbols.Add(symbol);
+            if (symbol.OriginalDefinition != null)
+                referencedSymbols.Add(symbol.OriginalDefinition);
+        }
+
+        if (symbol.ContainingType != null
+            && !(suppressSelfReferences && DeclaredInFile(symbol.ContainingType, treePath)))
+        {
+            referencedSymbols.Add(symbol.ContainingType);
+            if (symbol.ContainingType.OriginalDefinition != null)
+                referencedSymbols.Add(symbol.ContainingType.OriginalDefinition);
+        }
     }
 
     /// <summary>True when one of the symbol's own declarations lives in <paramref name="path"/>.</summary>
