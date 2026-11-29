@@ -55,6 +55,8 @@ public class FindDisposableMisuseOwnershipTests
     [InlineData("Ownership.PassedToMethod", "s = new MemoryStream()")]
     [InlineData("Ownership.PositionAssigned", "s = new MemoryStream()")]
     [InlineData("Ownership.PassedToCreationPassedToMethod", "s = new MemoryStream()")]
+    [InlineData("Ownership.PassedToCreationReceivingOtherCall", "s = new MemoryStream()")]
+    [InlineData("Ownership.PassedToCreationPassedToDisposeNamedMethod", "s = new MemoryStream()")]
     public void CreatedAndKept_IsStillReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -91,6 +93,8 @@ public class FindDisposableMisuseOwnershipTests
     [InlineData("Ownership.HandedToWrapperUsedAsResource", "s = new MemoryStream()")]
     [InlineData("Ownership.HandedToExplicitlyDisposedWrapper", "s = new MemoryStream()")]
     [InlineData("Ownership.HandedToAsyncDisposedWrapper", "s = new MemoryStream()")]
+    [InlineData("Ownership.HandedToInlineDisposedCreation", "s = new MemoryStream()")]
+    [InlineData("Ownership.HandedToInlineAsyncDisposedCreation", "s = new MemoryStream()")]
     [InlineData("Ownership.HandedToReturnedLocal", "s = new MemoryStream()")]
     [InlineData("Ownership.HandedToStoredLocal", "s = new MemoryStream()")]
     [InlineData("Ownership.HandedThroughNestedCreation", "s = new MemoryStream()")]

@@ -328,8 +328,10 @@ public static class FindDisposableMisuseLogic
             return ownership;
         }
 
-        // using (x) { }  or  x.Dispose();  or  await x.DisposeAsync();
-        private static bool IsDisposed(IOperation reference) => ConsumerOf(reference) switch
+        // using (x) { }  or  x.Dispose();  or  await x.DisposeAsync();  for a local or a creation.
+        // An invocation consumes a value directly only as its receiver; a value passed as an
+        // argument, `Dispose(x)` included, is consumed by an IArgumentOperation instead.
+        private static bool IsDisposed(IOperation value) => ConsumerOf(value) switch
         {
             IUsingOperation => true,
             IInvocationOperation invocation => invocation.TargetMethod.Name is "Dispose" or "DisposeAsync",
@@ -340,12 +342,11 @@ public static class FindDisposableMisuseLogic
         // disposed, or handed on to a creation or a local of which that holds.
         private bool IsOwned(IObjectCreationOperation creation)
         {
-            if (IsDisposalAcknowledged(creation.Syntax, semanticModel))
+            if (IsDisposed(creation) || IsDisposalAcknowledged(creation.Syntax, semanticModel))
                 return true;
 
             return ConsumerOf(creation) switch
             {
-                IUsingOperation => true,
                 IArgumentOperation { Parent: IObjectCreationOperation outer } => IsOwned(outer),
                 IVariableInitializerOperation initializer => IsOwned(DeclaredLocal(initializer)),
                 _ => false,

@@ -106,6 +106,20 @@ public class Ownership
         ConsumeHolder(new Holder(s));
     }
 
+    // The creation is the receiver of a call that is not a disposal.
+    public void PassedToCreationReceivingOtherCall()
+    {
+        var s = new MemoryStream();
+        new Holder(s).GetHashCode();
+    }
+
+    // The creation is an argument of a method named Dispose, which is not the creation's own.
+    public void PassedToCreationPassedToDisposeNamedMethod()
+    {
+        var s = new MemoryStream();
+        Dispose(new Holder(s));
+    }
+
     // ============ HANDED TO AN OWNER: reported as OwnershipTransferred at Info ============
 
     public Holder HandedToReturnedCreation() { var s = new MemoryStream(); return new Holder(s); }
@@ -145,6 +159,18 @@ public class Ownership
         var s = new MemoryStream();
         var w = new StreamWriter(s);
         await w.DisposeAsync();
+    }
+
+    public void HandedToInlineDisposedCreation()
+    {
+        var s = new MemoryStream();
+        new Holder(s).Dispose();
+    }
+
+    public async Task HandedToInlineAsyncDisposedCreation()
+    {
+        var s = new MemoryStream();
+        await new StreamWriter(s).DisposeAsync();
     }
 
     public Holder HandedToReturnedLocal()
@@ -211,4 +237,6 @@ public class Ownership
     private static void Consume(Stream stream) => stream.GetHashCode();
 
     private static void ConsumeHolder(Holder holder) => holder.GetHashCode();
+
+    private static void Dispose(Holder holder) => holder.GetHashCode();
 }
