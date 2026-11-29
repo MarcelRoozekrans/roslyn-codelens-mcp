@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using Microsoft.CodeAnalysis;
 
 namespace RoslynCodeLens.Tools;
@@ -155,8 +154,9 @@ internal static class DeadCodeFilters
     /// attributes name. BenchmarkDotNet reads the name by reflection, from the type given by the
     /// <c>typeof</c> argument or else from the concrete benchmark type, so an attribute declared in
     /// a base class can name a member of the derived class. The attribute is recognised by its
-    /// class and read from its bound constructor arguments, so an alias, a named argument such as
-    /// <c>Priority</c>, and named constructor arguments in any order are all handled.
+    /// class or a base class, as BenchmarkDotNet also accepts a subclass, and read from its bound
+    /// constructor arguments, so an alias, a named argument such as <c>Priority</c>, and named
+    /// constructor arguments in any order are all handled.
     /// <para>
     /// The attributes a type declares are read once per type and cached, so a base type that many
     /// types share, such as a framework base class, is not decoded again for each of them.
@@ -192,10 +192,7 @@ internal static class DeadCodeFilters
             foreach (var member in definition.GetMembers())
             {
                 foreach (var attribute in member.GetAttributes())
-                {
-                    if (TryReadBenchmarkSource(attribute, out var name, out var sourceType))
-                        (sources ??= []).Add((name, sourceType));
-                }
+                    ReadBenchmarkSource(attribute, ref sources);
             }
 
             var result = sources?.ToArray() ?? [];
@@ -204,41 +201,89 @@ internal static class DeadCodeFilters
         }
     }
 
-    private static bool TryReadBenchmarkSource(
-        AttributeData attribute, [NotNullWhen(true)] out string? name, out INamedTypeSymbol? sourceType)
+    /// <summary>
+    /// Adds the member names that a source attribute gives to <paramref name="sources"/>.
+    /// BenchmarkDotNet finds <c>ArgumentsSourceAttribute</c> and <c>ParamsSourceAttribute</c> with
+    /// <c>GetCustomAttributes(typeof(T), false)</c>, which also returns a subclass, and neither class
+    /// is sealed. It reads the name from the <c>Name</c> property that the base constructor sets.
+    /// For a subclass, the attribute data holds the arguments of the subclass constructor, and
+    /// which of them it forwards to the base constructor is not recorded there. Each string
+    /// argument is therefore taken as a candidate name, so a source member is not reported unused
+    /// because of a label argument next to it. A subclass that passes a fixed name to the base
+    /// constructor, with no string argument of its own, cannot be read and names no member here.
+    /// </summary>
+    private static void ReadBenchmarkSource(
+        AttributeData attribute, ref List<(string Name, INamedTypeSymbol? Type)>? sources)
     {
-        name = null;
-        sourceType = null;
+        if (!IsBenchmarkSourceAttribute(attribute.AttributeClass))
+            return;
 
-        if (attribute.AttributeClass is not { Name: "ArgumentsSourceAttribute" or "ParamsSourceAttribute" })
-            return false;
-
+        INamedTypeSymbol? sourceType = null;
         foreach (var argument in attribute.ConstructorArguments)
         {
             if (argument.Kind == TypedConstantKind.Type)
                 sourceType = argument.Value as INamedTypeSymbol;
-            else if (argument.Value is string value)
-                name = value;
         }
-        return name != null;
+
+        foreach (var argument in attribute.ConstructorArguments)
+        {
+            if (argument.Kind != TypedConstantKind.Type && argument.Value is string name)
+                (sources ??= []).Add((name, sourceType));
+        }
     }
 
-    /// <summary>Adds the members called <paramref name="name"/> of the nearest type in the chain that has one.</summary>
+    private static bool IsBenchmarkSourceAttribute(INamedTypeSymbol? attributeClass)
+    {
+        for (var cls = attributeClass; cls != null; cls = cls.BaseType)
+        {
+            if (cls.Name is "ArgumentsSourceAttribute" or "ParamsSourceAttribute")
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Adds the member that BenchmarkDotNet reads for the source called <paramref name="name"/>.
+    /// Its <c>GetValidValuesForParamsSource</c> takes the first public method with that name in
+    /// <paramref name="target"/> or a base type, static or instance. Only when there is none does
+    /// it take the first property with that name and a public getter, searched the same way. It
+    /// never reads a field, and with neither it throws. So a public method of a base type wins
+    /// over a property, a private method or a field of the same name in a derived type.
+    /// <para>
+    /// When the nearest type with such a method has several public overloads, all of them are
+    /// added, because BenchmarkDotNet takes the first in reflection order.
+    /// </para>
+    /// </summary>
     private static void AddMemberByName(INamedTypeSymbol target, string name, HashSet<ISymbol> into)
+    {
+        if (!AddNearestProvider(target, name, into, methods: true))
+            AddNearestProvider(target, name, into, methods: false);
+    }
+
+    private static bool AddNearestProvider(INamedTypeSymbol target, string name, HashSet<ISymbol> into, bool methods)
     {
         for (var type = target; type != null; type = type.BaseType)
         {
-            var members = type.GetMembers(name);
-            if (members.IsEmpty) continue;
-
-            foreach (var member in members)
+            var found = false;
+            foreach (var member in type.GetMembers(name))
             {
+                if (methods ? !IsPublicMethod(member) : !HasPublicGetter(member))
+                    continue;
+
                 into.Add(member);
                 into.Add(member.OriginalDefinition);
+                found = true;
             }
-            return;
+            if (found) return true;
         }
+        return false;
     }
+
+    private static bool IsPublicMethod(ISymbol member)
+        => member is IMethodSymbol { DeclaredAccessibility: Accessibility.Public };
+
+    private static bool HasPublicGetter(ISymbol member)
+        => member is IPropertySymbol { GetMethod.DeclaredAccessibility: Accessibility.Public };
 
     private static bool HasAnyAttribute(ISymbol symbol, string[] names)
     {

@@ -255,6 +255,10 @@ public class FindUnusedSymbolsToolTests
     [InlineData("SourceFormBenchmarks.PriorityArgs")]
     [InlineData("InheritedSourceBenchmarks.InheritedParamValues")]
     [InlineData("InheritedSourceBenchmarks.InheritedArgs")]
+    [InlineData("SubclassSourceBenchmarks.SubclassParamValues")]
+    [InlineData("SubclassSourceBenchmarks.SubclassArgs")]
+    [InlineData("SubclassSourceBenchmarks.DeeperArgs")]
+    [InlineData("ShadowedSourceBenchmarksBase.ShadowedArgs")]
     public void BenchmarkSourceMembers_NeverFlaggedUnused(string member)
     {
         var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
@@ -280,7 +284,9 @@ public class FindUnusedSymbolsToolTests
         // SourceFormBenchmarks: the unreferenced class, 2 params members, 3 benchmark methods.
         // InheritedSourceBenchmarksBase: 1 params member, 1 benchmark method.
         // InheritedSourceBenchmarks: the unreferenced class.
-        Assert.Equal(24, counts["benchmark"]);
+        // SubclassSourceBenchmarks: the unreferenced class, 1 params member, 2 benchmark methods.
+        // ShadowedSourceBenchmarks: 1 benchmark method. Reading its own field references the class.
+        Assert.Equal(29, counts["benchmark"]);
     }
 
     private static IReadOnlyDictionary<string, int> EmptyCounts()

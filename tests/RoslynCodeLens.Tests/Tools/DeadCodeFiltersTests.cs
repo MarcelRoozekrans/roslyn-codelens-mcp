@@ -264,10 +264,82 @@ public class DeadCodeFiltersTests
     [InlineData("[ArgumentsSource(\"Data\", Priority = 1)]", "C.Data")]
     [InlineData("[ArgumentsSource(name: \"Values\", type: typeof(Other))]", "Other.Values")]
     [InlineData("[ArgumentsSource(typeof(Other), \"Values\", Priority = 1)]", "Other.Values")]
+    [InlineData("[MySource(\"Data\")]", "C.Data")]
+    [InlineData("[MySourceAttribute(\"Data\")]", "C.Data")]
+    [InlineData("[MySource(typeof(Other), \"Values\")]", "Other.Values")]
+    [InlineData("[DeeperSource(\"Data\")]", "C.Data")]
+    [InlineData("[MySource(\"Data\", Priority = 1)]", "C.Data")]
     public void AddBenchmarkSourceMembers_ResolvesTheNamedMember(string attribute, string expected)
     {
         var referenced = CollectSourceMembers(attribute);
         Assert.Equal([expected], referenced);
+    }
+
+    [Fact]
+    public void AddBenchmarkSourceMembers_SubclassWithSeveralStrings_TakesEachAsACandidateName()
+    {
+        // Which argument the subclass forwards to the base constructor is not in the attribute data.
+        var referenced = CollectSourceMembers("[LabeledSource(\"Data\", \"Inherited\")]");
+        Assert.Equal(["Base.Inherited", "C.Data"], referenced.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void AddBenchmarkSourceMembers_ParamsSourceSubclass_ResolvesTheNamedMember()
+    {
+        var src = """
+            namespace BenchmarkDotNet.Attributes
+            {
+                abstract class PriorityAttribute : System.Attribute { public int Priority { get; set; } }
+                class ParamsSourceAttribute : PriorityAttribute { public ParamsSourceAttribute(string name) {} }
+            }
+            namespace N
+            {
+                class SizesAttribute : BenchmarkDotNet.Attributes.ParamsSourceAttribute
+                {
+                    public SizesAttribute(string name) : base(name) {}
+                }
+                class C
+                {
+                    [Sizes("Values")] public int Size { get; set; }
+                    public int[] Values => new int[0];
+                }
+            }
+            """;
+        Assert.Equal(["C.Values"], CollectSourceMembersOf(src));
+    }
+
+    // BenchmarkDotNet's GetValidValuesForParamsSource takes the first public method with the name
+    // in the type and then its base types, and only then the first property with a public getter.
+    // It never reads a field. Each case declares Data in Base, in Derived, or in both.
+    [Theory]
+    [InlineData("public int[] Data() => new int[0];", "private new int[] Data = new int[0];", "Base.Data")]
+    [InlineData("public int[] Data() => new int[0];", "public new int[] Data => new int[0];", "Base.Data")]
+    [InlineData("public int[] Data => new int[0];", "private new int[] Data() => new int[0];", "Base.Data")]
+    [InlineData("public int[] Data => new int[0];", "public new int[] Data { private get => new int[0]; set {} }", "Base.Data")]
+    [InlineData("public virtual int[] Data() => new int[0];", "public override int[] Data() => new int[0];", "Derived.Data")]
+    [InlineData("", "public static int[] Data() => new int[0];", "Derived.Data")]
+    [InlineData("", "public static int[] Data => new int[0];", "Derived.Data")]
+    [InlineData("public int[] Data() => new int[0];", "", "Base.Data")]
+    [InlineData("", "public int[] Data { get => new int[0]; private set {} }", "Derived.Data")]
+    public void AddBenchmarkSourceMembers_PicksTheProviderBenchmarkDotNetPicks(string baseBody, string derivedBody, string expected)
+    {
+        Assert.Equal([expected], CollectProviders(baseBody, derivedBody));
+    }
+
+    [Theory]
+    [InlineData("public int[] Data = new int[0];")]
+    [InlineData("public static int[] Data = new int[0];")]
+    [InlineData("private int[] Data() => new int[0];")]
+    [InlineData("internal int[] Data() => new int[0];")]
+    [InlineData("protected int[] Data() => new int[0];")]
+    [InlineData("protected internal int[] Data() => new int[0];")]
+    [InlineData("private int[] Data => new int[0];")]
+    [InlineData("internal int[] Data => new int[0];")]
+    [InlineData("public int[] Data { protected get => new int[0]; set {} }")]
+    [InlineData("public int[] Data { set {} }")]
+    public void AddBenchmarkSourceMembers_NoPublicMethodOrGetter_AddsNothing(string derivedBody)
+    {
+        Assert.Empty(CollectProviders("", derivedBody));
     }
 
     [Theory]
@@ -353,6 +425,16 @@ public class DeadCodeFiltersTests
             {
                 using BenchmarkDotNet.Attributes;
                 using Source = BenchmarkDotNet.Attributes.ArgumentsSourceAttribute;
+                class MySourceAttribute : ArgumentsSourceAttribute
+                {
+                    public MySourceAttribute(string name) : base(name) {}
+                    public MySourceAttribute(System.Type type, string name) : base(type, name) {}
+                }
+                class DeeperSourceAttribute : MySourceAttribute { public DeeperSourceAttribute(string name) : base(name) {} }
+                class LabeledSourceAttribute : ArgumentsSourceAttribute
+                {
+                    public LabeledSourceAttribute(string name, string label) : base(name) {}
+                }
                 class Base { public int[] Inherited() => new int[0]; }
                 class Other { public static int[] Values() => new int[0]; }
                 class C : Base
@@ -361,6 +443,27 @@ public class DeadCodeFiltersTests
                     public static string NotConstant = "Data";
                     public int[] Data() => new int[0];
                     {{attribute}} public void M(int value) {}
+                }
+            }
+            """;
+        return CollectSourceMembersOf(src);
+    }
+
+    private static List<string> CollectProviders(string baseBody, string derivedBody)
+    {
+        var src = $$"""
+            namespace BenchmarkDotNet.Attributes
+            {
+                class ArgumentsSourceAttribute : System.Attribute { public ArgumentsSourceAttribute(string name) {} }
+            }
+            namespace N
+            {
+                using BenchmarkDotNet.Attributes;
+                class Base { {{baseBody}} }
+                class Derived : Base
+                {
+                    {{derivedBody}}
+                    [ArgumentsSource("Data")] public void Run(int value) {}
                 }
             }
             """;

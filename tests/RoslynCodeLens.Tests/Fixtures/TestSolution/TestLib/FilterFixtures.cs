@@ -240,4 +240,51 @@ namespace TestLib.FilterFixtures
 
         public IEnumerable<int> InheritedArgs() => new[] { 1 };
     }
+
+    // BenchmarkDotNet accepts a subclass of a source attribute, at any depth.
+    internal class CustomArgumentsSourceAttribute : ArgumentsSourceAttribute
+    {
+        public CustomArgumentsSourceAttribute(string name) : base(name) { }
+    }
+
+    internal class DeeperArgumentsSourceAttribute : CustomArgumentsSourceAttribute
+    {
+        public DeeperArgumentsSourceAttribute(string name) : base(name) { }
+    }
+
+    internal class CustomParamsSourceAttribute : ParamsSourceAttribute
+    {
+        public CustomParamsSourceAttribute(string name) : base(name) { }
+    }
+
+    public class SubclassSourceBenchmarks
+    {
+        [CustomParamsSource("SubclassParamValues")] public int FromSubclassParams { get; set; }
+
+        public IEnumerable<int> SubclassParamValues => new[] { 1 };
+
+        [Benchmark, CustomArgumentsSource("SubclassArgs")] public void FromSubclassArgs(int value) { }
+
+        [Benchmark, DeeperArgumentsSource("DeeperArgs")] public void FromDeeperArgs(int value) { }
+
+        public IEnumerable<int> SubclassArgs() => new[] { 1 };
+
+        public IEnumerable<int> DeeperArgs() => new[] { 1 };
+    }
+
+    // BenchmarkDotNet takes a public method of a base type before a member of the concrete type
+    // that is not a public method, so the field that hides Data is not the source.
+    public class ShadowedSourceBenchmarksBase
+    {
+        public IEnumerable<int> ShadowedArgs() => new[] { 1 };
+    }
+
+    public class ShadowedSourceBenchmarks : ShadowedSourceBenchmarksBase
+    {
+        private new readonly int[] ShadowedArgs = { 1 };
+
+        [Benchmark, ArgumentsSource("ShadowedArgs")] public void FromShadowedArgs(int value) { }
+
+        public int CountShadowed() => ShadowedArgs.Length;
+    }
 }
