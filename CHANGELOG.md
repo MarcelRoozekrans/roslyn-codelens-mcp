@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.21.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.0...v2.21.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **analyzers:** resolve analyzer dependencies from the analyzer's own directory ([746da61](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/746da61466839030e23f41b45f24981c967494bf)), closes [#630](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/630)
+* **find_unused_symbols:** count methods named by nameof as used ([37d6068](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/37d606844d157f0987f8abbfb945afe6286456a0)), closes [#623](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/623)
+* **get_project_health:** list errors before warnings in hotspots ([21dcf6e](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/21dcf6e901c1976f358178166ecf01f11fe2260c)), closes [#628](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/628)
+
 ## [2.21.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.20.4...v2.21.0) (2026-11-28)
 
 
