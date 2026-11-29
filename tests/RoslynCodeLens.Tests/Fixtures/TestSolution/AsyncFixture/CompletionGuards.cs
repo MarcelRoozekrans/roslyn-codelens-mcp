@@ -507,9 +507,585 @@ public class CompletionGuards
         return 0;
     }
 
+    // ============ CODE BETWEEN THE CHECK AND THE READ ============
+
+    // Another member can reassign a field, so for a field receiver any code that may run between
+    // the check and the read declines the guard. Each Unguarded* method below runs one such piece.
+
+    private TaskAwaiter<int> _awaiter = Task.FromResult(1).GetAwaiter();
+
+    private static Task<int> Pending() => new TaskCompletionSource<int>().Task;
+
+    private void Reset()
+    {
+        _task = Pending();
+        _awaiter = _task.GetAwaiter();
+    }
+
+    internal static void ResetShared() => s_task = Pending();
+
+    private bool Check()
+    {
+        Reset();
+        return true;
+    }
+
+    private int Peek()
+    {
+        Reset();
+        return 0;
+    }
+
+    private int Mode
+    {
+        get { Reset(); return 0; }
+        set => Reset();
+    }
+
+    private int this[int index]
+    {
+        get { Reset(); return index; }
+        set => Reset();
+    }
+
+    private event EventHandler? Changed
+    {
+        add => Reset();
+        remove => Reset();
+    }
+
+    // The maintainer's repro on the PR.
+    public int UnguardedFieldMethodCall()
+    {
+        if (_task.IsCompleted)
+        {
+            Reset();
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedStaticFieldMethodCall()
+    {
+        if (s_task.IsCompleted)
+        {
+            ResetShared();
+            return s_task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldLocalFunctionCall()
+    {
+        void Refresh() => Reset();
+        if (_task.IsCompleted)
+        {
+            Refresh();
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldDelegateInvocation(Action reset)
+    {
+        if (_task.IsCompleted)
+        {
+            reset();
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldObjectCreation()
+    {
+        if (_task.IsCompleted)
+        {
+            _ = new Hook(Reset);
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldPropertyGetter()
+    {
+        if (_task.IsCompleted)
+        {
+            var mode = Mode;
+            return _task.Result + mode;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldPropertySetter()
+    {
+        if (_task.IsCompleted)
+        {
+            Mode = 1;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldIndexerGetter()
+    {
+        if (_task.IsCompleted)
+        {
+            var slot = this[0];
+            return _task.Result + slot;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldIndexerSetter()
+    {
+        if (_task.IsCompleted)
+        {
+            this[0] = 1;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldEventAdd(EventHandler handler)
+    {
+        if (_task.IsCompleted)
+        {
+            Changed += handler;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldEventRemove(EventHandler handler)
+    {
+        if (_task.IsCompleted)
+        {
+            Changed -= handler;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldUserBinaryOperator(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            var sum = hook + hook;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldUserUnaryOperator(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            var negated = -hook;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldUserIncrement(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            hook++;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldUserCompoundAssignment(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            hook += hook;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldUserConversion(Action reset)
+    {
+        if (_task.IsCompleted)
+        {
+            Hook converted = reset;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldUserDeconstruct(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            var (first, second) = hook;
+            return _task.Result + first + second;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldPositionalPattern(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            if (hook is (0, 0)) return -1;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // Conservative: only the receiver's own framework properties are trusted, not static ones.
+    public int UnguardedFieldStaticFrameworkProperty()
+    {
+        if (_task.IsCompleted)
+        {
+            var current = Task.CurrentId;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // String concatenation and interpolation call the value's ToString.
+    public int UnguardedFieldStringConcatenation(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            var text = "value " + hook;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldInterpolationHole(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            var text = $"value {hook}";
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedStaticFieldInterpolatedStringHandler()
+    {
+        if (s_task.IsCompleted)
+        {
+            ResettingHandler message = $"value {1}";
+            return s_task.Result;
+        }
+        return 0;
+    }
+
+    // Other code runs while the method is suspended.
+    public async Task<int> UnguardedFieldAwaitOther(Task other)
+    {
+        if (_task.IsCompleted)
+        {
+            await other;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // The caller runs between the two yields.
+    public IEnumerable<int> UnguardedFieldYieldReturn()
+    {
+        if (_task.IsCompleted)
+        {
+            yield return 0;
+            yield return _task.Result;
+        }
+    }
+
+    public int UnguardedFieldForeach(IEnumerable<int> values)
+    {
+        if (_task.IsCompleted)
+        {
+            var sum = 0;
+            foreach (var value in values)
+                sum += value;
+            return _task.Result + sum;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldUsing(IDisposable resource)
+    {
+        if (_task.IsCompleted)
+        {
+            using (resource)
+            {
+            }
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldCallInCondition()
+    {
+        if (_task.IsCompleted && Check())
+            return _task.Result;
+        return 0;
+    }
+
+    public int UnguardedFieldCallInEarlyExitCondition()
+    {
+        if (!_task.IsCompleted || !Check())
+            return 0;
+        return _task.Result;
+    }
+
+    public int UnguardedFieldCallAfterEarlyExit()
+    {
+        if (!_task.IsCompleted) return 0;
+        Reset();
+        return _task.Result;
+    }
+
+    public bool UnguardedFieldCallInLogicalAnd() => _task.IsCompleted && Check() && _task.Result > 0;
+
+    public int UnguardedFieldCallInConditionalArm() => _task.IsCompleted ? Peek() + _task.Result : 0;
+
+    public int UnguardedFieldCallInElseBranch()
+    {
+        if (!_task.IsCompleted)
+            return 0;
+        else
+            return Peek() + _task.Result;
+    }
+
+    public int UnguardedAwaiterFieldMethodCall()
+    {
+        if (_awaiter.IsCompleted)
+        {
+            Reset();
+            return _awaiter.GetResult();
+        }
+        return 0;
+    }
+
+    // A ref receiver aliases storage the guard cannot follow: here t may be ref _task.
+    public int UnguardedRefParameterAlias(ref Task<int> t, Task<int> pending)
+    {
+        if (t.IsCompleted)
+        {
+            _task = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedInParameterAlias(in Task<int> t, Task<int> pending)
+    {
+        if (t.IsCompleted)
+        {
+            _task = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedRefLocalAlias(Task<int> pending)
+    {
+        ref var t = ref _task;
+        if (t.IsCompleted)
+        {
+            _task = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    // The receiver's own members and code that runs no other member keep the guard.
+    public int GuardedFieldOwnMembers()
+    {
+        if (_task.IsCompleted)
+        {
+            var done = _task.IsCompletedSuccessfully && _task.Status == TaskStatus.RanToCompletion;
+            var first = _task.ConfigureAwait(false).GetAwaiter().GetResult();
+            return done ? first + _task.Result : this._task.GetAwaiter().GetResult();
+        }
+        return 0;
+    }
+
+    public int GuardedFieldInertCode(int[] slots, string? name)
+    {
+        if (_task.IsCompleted)
+        {
+            var label = (name ?? "none") + "!";
+            (slots[0], slots[1]) = (slots[1], slots[0]);
+            for (var i = 0; i < 2; i++)
+                slots[i] += i;
+            var kind = slots[0] switch { 0 => "zero", _ => label };
+            var text = $"{label}{kind}";
+            if (kind is "zero" && text != null) return -1;
+            return _task.Result + slots[0];
+        }
+        return 0;
+    }
+
+    public async Task<int> GuardedFieldAwaitItself()
+    {
+        if (_task.IsCompleted)
+        {
+            var first = await _task;
+            var second = await _task.ConfigureAwait(false);
+            return first + second + _task.Result;
+        }
+        return 0;
+    }
+
+    public int GuardedFieldCallBeforeCheck()
+    {
+        Reset();
+        if (Check() && _task.IsCompleted)
+            return _task.Result;
+        return 0;
+    }
+
+    public int GuardedFieldCallBeforeEarlyExit()
+    {
+        Reset();
+        if (!_task.IsCompleted) return 0;
+        return _task.Result;
+    }
+
+    public int GuardedAwaiterField()
+    {
+        if (_awaiter.IsCompleted)
+            return _awaiter.GetResult();
+        return 0;
+    }
+
+    // No other member can assign a local or a by-value parameter.
+    public async Task<int> GuardedParameterCodeBetween(
+        Task<int> t, Task other, IDisposable resource, IEnumerable<int> values, Action reset, Hook hook)
+    {
+        if (t.IsCompleted)
+        {
+            Reset();
+            reset();
+            Mode = this[0];
+            Changed += null;
+            _ = new Hook(reset);
+            var text = $"{hook}" + hook + (-hook);
+            foreach (var value in values)
+            {
+            }
+            using (resource)
+            {
+            }
+            await other;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    public int GuardedLocalCodeBetween()
+    {
+        var local = Other();
+        if (local.IsCompleted && Check())
+        {
+            Reset();
+            return local.Result;
+        }
+        return 0;
+    }
+
+    public static IEnumerable<int> GuardedParameterYieldReturn(Task<int> t)
+    {
+        if (t.IsCompleted)
+        {
+            yield return 0;
+            yield return t.Result;
+        }
+    }
+
     private static void Replace(ref Task<int> t) => t = Other();
 
     private static TaskAwaiter<int> AwaiterOf(Task<int> t) => t.GetAwaiter();
+}
+
+// A primary constructor parameter that a member uses is stored in a field, which another member
+// can assign.
+public class PrimaryGuards(Task<int> task)
+{
+    private void Reset() => task = new TaskCompletionSource<int>().Task;
+
+    public int UnguardedMethodCall()
+    {
+        if (task.IsCompleted)
+        {
+            Reset();
+            return task.Result;
+        }
+        return 0;
+    }
+
+    public int GuardedNoCall()
+    {
+        if (task.IsCompleted)
+            return task.Result;
+        return 0;
+    }
+}
+
+// Runs its callback from each of its user-defined members.
+public sealed class Hook
+{
+    private readonly Action _callback;
+
+    public Hook(Action callback)
+    {
+        _callback = callback;
+        callback();
+    }
+
+    public static Hook operator +(Hook left, Hook right)
+    {
+        left._callback();
+        return right;
+    }
+
+    public static Hook operator -(Hook hook)
+    {
+        hook._callback();
+        return hook;
+    }
+
+    public static Hook operator ++(Hook hook)
+    {
+        hook._callback();
+        return hook;
+    }
+
+    public static implicit operator Hook(Action callback) => new(callback);
+
+    public void Deconstruct(out int first, out int second)
+    {
+        _callback();
+        first = 0;
+        second = 0;
+    }
+
+    public override string ToString()
+    {
+        _callback();
+        return nameof(Hook);
+    }
+}
+
+// Its constructor reassigns the shared task.
+[InterpolatedStringHandler]
+public ref struct ResettingHandler
+{
+    public ResettingHandler(int literalLength, int formattedCount) => CompletionGuards.ResetShared();
+
+    public void AppendLiteral(string value) { }
+
+    public void AppendFormatted<T>(T value) { }
 }
 
 // Claims to be complete before it has run.
@@ -548,6 +1124,17 @@ public ref struct TaskSlot
     public TaskSlot(ref Task<int> slot) => _slot = ref slot;
 
     public void Set(Task<int> value) => _slot = value;
+
+    // A ref field aliases storage the guard cannot follow: other may be the same variable.
+    public int UnguardedRefFieldAlias(ref Task<int> other, Task<int> pending)
+    {
+        if (_slot.IsCompleted)
+        {
+            other = pending;
+            return _slot.Result;
+        }
+        return 0;
+    }
 }
 
 public static class RedirectingAwaits
