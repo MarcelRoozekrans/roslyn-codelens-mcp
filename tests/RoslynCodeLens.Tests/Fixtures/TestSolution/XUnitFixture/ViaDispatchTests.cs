@@ -56,6 +56,40 @@ public class ViaDispatchTests
         store.Put(1);
     }
 
+    // Declared after PutThroughContract, so a walk that keeps the first route it finds reports the dispatched one.
+    private static void PutOnStore(DispatchStore store)
+    {
+        store.Put(1);
+    }
+
+    [Fact]
+    public void PutThroughHelperAndDirectHelper()
+    {
+        PutThroughContract(new DispatchStore());
+        PutOnStore(new DispatchStore());
+    }
+
+    // Reaches Put through a dispatched helper and a direct one, so the walk finds PutTwice by both routes.
+    private static void PutTwice(DispatchStore store)
+    {
+        PutThroughContract(store);
+        PutOnStore(store);
+    }
+
+    [Fact]
+    public void PutThroughSharedHelper()
+    {
+        PutTwice(new DispatchStore());
+    }
+
+    [Fact]
+    public void PutThroughInterfaceAndDirectHelper()
+    {
+        IDispatchStore store = new DispatchStore();
+        store.Put(1);
+        PutOnStore(new DispatchStore());
+    }
+
     [Fact]
     public void FlushThroughInterface()
     {

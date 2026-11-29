@@ -9,8 +9,9 @@ public static class FindTestsForSymbolTool
 {
     [McpServerTool(Name = "find_tests_for_symbol"),
      Description("List test methods that exercise the given production symbol. Recognises xUnit, NUnit, and MSTest. Set transitive=true to follow helper methods up to maxDepth levels (default 3, max 5). " +
-              "Calls through an interface member the symbol implements or a base member it overrides count too; such a test has viaDispatch=true, " +
-              "because it runs the symbol only when the runtime type is the symbol's type. viaDispatch=false means a call binds to the symbol directly.")]
+              "Calls through an interface member the symbol implements or a base member it overrides count too. A test has viaDispatch=true when every route found from it to the symbol " +
+              "passes through such a call, because it then runs the symbol only when the runtime type is the symbol's type. viaDispatch=false means at least one route binds directly at every call; " +
+              "in transitive mode that route may go through a helper, also for a test listed as direct, and a transitive test's callChain shows it.")]
     public static FindTestsForSymbolResult Execute(
         MultiSolutionManager manager,
         [Description("Symbol name as Type.Method (simple or fully qualified)")] string symbol,

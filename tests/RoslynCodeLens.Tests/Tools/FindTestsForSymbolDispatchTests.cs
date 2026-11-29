@@ -166,6 +166,37 @@ public class FindTestsForSymbolDispatchTests
     }
 
     [Fact]
+    public void Transitive_TestReachingTheTargetThroughADispatchedAndADirectHelper_IsNotViaDispatch()
+    {
+        var result = Find("DispatchStore.Put", transitive: true);
+
+        var test = Test(result.TransitiveTests, "PutThroughHelperAndDirectHelper");
+        Assert.False(test.ViaDispatch);
+        Assert.Equal(["PutOnStore", "Put"], test.CallChain!);
+    }
+
+    [Fact]
+    public void Transitive_HelperReachedThroughADispatchedAndADirectRoute_IsNotViaDispatch()
+    {
+        var result = Find("DispatchStore.Put", transitive: true);
+
+        var test = Test(result.TransitiveTests, "PutThroughSharedHelper");
+        Assert.False(test.ViaDispatch);
+        Assert.Equal(["PutTwice", "PutOnStore", "Put"], test.CallChain!);
+    }
+
+    [Fact]
+    public void Transitive_TestCallingThroughInterfaceWithADirectHelper_IsNotViaDispatch()
+    {
+        Assert.True(Test(Find("DispatchStore.Put").DirectTests, "PutThroughInterfaceAndDirectHelper").ViaDispatch);
+
+        var result = Find("DispatchStore.Put", transitive: true);
+
+        Assert.False(Test(result.DirectTests, "PutThroughInterfaceAndDirectHelper").ViaDispatch);
+        AssertNotFound(result.TransitiveTests, "PutThroughInterfaceAndDirectHelper");
+    }
+
+    [Fact]
     public void Transitive_DirectChain_IsNotViaDispatch()
     {
         var result = Find("Greeter.Greet", transitive: true);

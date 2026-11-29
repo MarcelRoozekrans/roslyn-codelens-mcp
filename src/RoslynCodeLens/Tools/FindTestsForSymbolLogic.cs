@@ -67,10 +67,12 @@ public static class FindTestsForSymbolLogic
         List<TestReference> directTests,
         List<TestReference> transitiveTests)
     {
-        // Report each test once, even when it exists as one instance per target framework...
-        var seenTestSymbols = new HashSet<IMethodSymbol>(source.SymbolComparer);
-        // ...but classify every instance: a test attribute may exist on one target framework only.
-        var visited = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        // Report each test once, even when it exists as one instance per target framework: the list and index of its entry.
+        var reported = new Dictionary<IMethodSymbol, (List<TestReference> List, int Index)>(source.SymbolComparer);
+        // Classify every instance, though: a test attribute may exist on one target framework only. The value is the
+        // viaDispatch of the route the instance was reached by. A dispatch-free route found later reaches it again,
+        // so viaDispatch stays true only when every route the walk finds passes through a dispatched call.
+        var visited = new Dictionary<IMethodSymbol, bool>(SymbolEqualityComparer.Default);
 
         // BFS: each entry is (methods we want callers for, chain so far ending with the target method's short name,
         // whether the chain passes through a dispatched call). The targets share one entry and so one scan, which
@@ -78,7 +80,7 @@ public static class FindTestsForSymbolLogic
         var queue = new Queue<(IReadOnlyList<IMethodSymbol> Methods, List<string> Chain, int Depth, bool ViaDispatch)>();
         queue.Enqueue((targetMethods, [targetName], 0, false));
         foreach (var t in targetMethods)
-            visited.Add(t);
+            visited[t] = false;
 
         while (queue.Count > 0)
         {
@@ -86,26 +88,18 @@ public static class FindTestsForSymbolLogic
 
             foreach (var caller in EnumerateDirectCallers(loaded, source, frontier))
             {
-                if (!visited.Add(caller.Method))
-                    continue;
-
                 var viaDispatch = chainViaDispatch || caller.ViaDispatch;
+
+                // Skip a method already reached by a route at least as direct as this one.
+                if (visited.TryGetValue(caller.Method, out var seenViaDispatch) && (viaDispatch || !seenViaDispatch))
+                    continue;
+                visited[caller.Method] = viaDispatch;
+
                 var classification = ClassifyAsTest(caller.Method, caller.ProjectName);
                 if (classification is not null)
                 {
-                    if (!seenTestSymbols.Add(caller.Method))
-                        continue;
-
-                    if (depth == 0)
-                    {
-                        // Direct hit
-                        directTests.Add(classification with { ViaDispatch = viaDispatch });
-                    }
-                    else if (transitive)
-                    {
-                        // Transitive hit — attach call chain (caller's path through helpers to target)
-                        transitiveTests.Add(classification with { CallChain = chain, ViaDispatch = viaDispatch });
-                    }
+                    // A direct hit at depth 0, else a transitive one: only transitive mode walks deeper.
+                    RecordTest(reported, depth == 0 ? directTests : transitiveTests, classification, caller.Method, chain, depth, viaDispatch);
                     // Tests are terminal — never expand past them.
                     continue;
                 }
@@ -119,6 +113,32 @@ public static class FindTestsForSymbolLogic
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Adds a test the walk reached, or, for a test already reported by another route or as another target framework's
+    /// instance, clears its viaDispatch when this route reaches the target without dispatch. A transitive entry then
+    /// shows this route's chain. A direct test, at depth 0, has no chain.
+    /// </summary>
+    private static void RecordTest(
+        Dictionary<IMethodSymbol, (List<TestReference> List, int Index)> reported,
+        List<TestReference> list,
+        TestReference classification,
+        IMethodSymbol test,
+        List<string> chain,
+        int depth,
+        bool viaDispatch)
+    {
+        if (reported.TryGetValue(test, out var entry))
+        {
+            var existing = entry.List[entry.Index];
+            if (existing.ViaDispatch && !viaDispatch)
+                entry.List[entry.Index] = existing with { ViaDispatch = false, CallChain = existing.CallChain is null ? null : chain };
+            return;
+        }
+
+        reported[test] = (list, list.Count);
+        list.Add(classification with { CallChain = depth == 0 ? null : chain, ViaDispatch = viaDispatch });
     }
 
     /// <summary>A method that calls a frontier method. ViaDispatch is set when none of its calls binds to one directly.</summary>
