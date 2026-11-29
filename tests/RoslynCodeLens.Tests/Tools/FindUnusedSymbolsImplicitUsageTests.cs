@@ -1,3 +1,6 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Tools;
 using RoslynCodeLens.Tests.Fixtures;
 
@@ -66,11 +69,25 @@ public class FindUnusedSymbolsImplicitUsageTests(TestSolutionFixture fixture)
         Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, Ns + member, StringComparison.Ordinal));
     }
 
+    // A load that drops TestLib2's reference to TestLib would pass the last assertion alone: the
+    // loop would bind nothing, CrossProjectItems would be reported as an unused type, and the
+    // members of an unused type are not listed. So the test first checks that the loop binds the
+    // GetEnumerator of TestLib, and that the type is not reported either.
     [Fact]
     public void MemberBoundOnlyFromAnotherProject_IsNotReported()
     {
+        var testLib2 = fixture.Loaded.Solution.Projects.Single(p => string.Equals(p.Name, "TestLib2", StringComparison.Ordinal));
+        var compilation = fixture.Loaded.Compilations[testLib2.Id];
+        var tree = compilation.SyntaxTrees.Single(t => t.FilePath.EndsWith("ImplicitUsageCrossProject.cs", StringComparison.Ordinal));
+        var loop = tree.GetRoot().DescendantNodes().OfType<ForEachStatementSyntax>().Single();
+        var getEnumerator = compilation.GetSemanticModel(tree).GetForEachStatementInfo(loop).GetEnumeratorMethod;
+        Assert.NotNull(getEnumerator);
+        Assert.Equal(Ns + "CrossProjectItems.GetEnumerator()", getEnumerator.ToDisplayString());
+        Assert.Equal("TestLib", getEnumerator.ContainingAssembly.Name);
+
         var (items, _) = FindUnusedSymbolsLogic.Execute(fixture.Loaded, fixture.Resolver, "TestLib", false);
 
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, Ns + "CrossProjectItems", StringComparison.Ordinal));
         Assert.DoesNotContain(items, i => string.Equals(
             i.SymbolName, Ns + "CrossProjectItems.GetEnumerator", StringComparison.Ordinal));
     }
@@ -194,6 +211,137 @@ public class FindUnusedSymbolsImplicitUsageTests(TestSolutionFixture fixture)
             .ToList();
 
         Assert.Equal([LineOf(source, "DisposeAsync() =>")], lines);
+    }
+
+    // A member of a generic type that a construct binds is the constructed member, such as
+    // Resource<int>.DisposeAsync(int). SymbolSignatureComparer ignores the containing type's type
+    // arguments and IsStatic, so that member also matched an unused static overload declared with
+    // the substituted signature, Resource<T>.DisposeAsync(int), and hid it. The overloads share a
+    // name, so they are told apart by line: only the static one, marked "UNUSED", is reported.
+    // Members without parameters cannot collide, and a sync foreach binds no instance
+    // GetEnumerator with parameters, CS1579, so for it the case is the enumerator's Dispose.
+    [Theory]
+    [InlineData(
+        "AwaitUsing",
+        """
+        public sealed class Holder<T>
+        {
+            public ValueTask DisposeAsync(T timeout = default) => default;
+            public static ValueTask DisposeAsync(int timeout) => default; // UNUSED
+        }
+        """,
+        "public static async Task Run() { await using var holder = new Holder<int>(); }",
+        "DisposeAsync")]
+    [InlineData(
+        "UsingRefStruct",
+        """
+        public ref struct Holder<T>
+        {
+            public void Dispose(T timeout = default) { }
+            public static void Dispose(int timeout) { } // UNUSED
+        }
+        """,
+        "public static void Run() { using var holder = new Holder<int>(); }",
+        "Dispose")]
+    [InlineData(
+        "ForeachDispose",
+        """
+        public sealed class Items { public Holder<int> GetEnumerator() => default; }
+        public ref struct Holder<T>
+        {
+            public int Current => 0;
+            public bool MoveNext() => false;
+            public void Dispose(T timeout = default) { }
+            public static void Dispose(int timeout) { } // UNUSED
+        }
+        """,
+        "public static void Run() { foreach (var item in new Items()) { } }",
+        "Dispose")]
+    [InlineData(
+        "AwaitForeach",
+        """
+        public sealed class Holder<T>
+        {
+            public Enumerator GetAsyncEnumerator(T start = default) => new();
+            public static Enumerator GetAsyncEnumerator(int start) => new(); // UNUSED
+        }
+        public sealed class Enumerator
+        {
+            public int Current => 0;
+            public ValueTask<bool> MoveNextAsync() => default;
+        }
+        """,
+        "public static async Task Run() { await foreach (var item in new Holder<int>()) { } }",
+        "GetAsyncEnumerator")]
+    [InlineData(
+        "Deconstruction",
+        """
+        public sealed class Holder<T>
+        {
+            public void Deconstruct(out T first, out T second) => (first, second) = (default, default);
+            public static void Deconstruct(out int first, out int second) => (first, second) = (0, 0); // UNUSED
+        }
+        """,
+        "public static void Run() { var (first, second) = new Holder<int>(); }",
+        "Deconstruct")]
+    [InlineData(
+        "PositionalPattern",
+        """
+        public sealed class Holder<T>
+        {
+            public void Deconstruct(out T first, out T second) => (first, second) = (default, default);
+            public static void Deconstruct(out int first, out int second) => (first, second) = (0, 0); // UNUSED
+        }
+        """,
+        "public static bool Run(object value) => value is Holder<int>(1, _);",
+        "Deconstruct")]
+    [InlineData(
+        "CollectionInitializer",
+        """
+        public sealed class Holder<T> : System.Collections.IEnumerable
+        {
+            public void Add(T item) { }
+            public static void Add(int item) { } // UNUSED
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => null;
+        }
+        """,
+        "public static object Run() => new Holder<int> { 1 };",
+        "Add")]
+    [InlineData(
+        "QueryWhere",
+        """
+        public sealed class Holder<T>
+        {
+            public Holder<T> Where(Func<T, bool> predicate) => this;
+            public static Holder<T> Where(Func<int, bool> predicate) => null; // UNUSED
+        }
+        """,
+        "public static object Run() => from item in new Holder<int>() where item > 0 select item;",
+        "Where")]
+    public void StaticOverloadWithTheSignatureOfAConstructedImplicitMember_IsStillReported(
+        string construct, string types, string run, string member)
+    {
+        var source = $$"""
+            using System;
+            using System.Threading.Tasks;
+            namespace Demo;
+            {{types}}
+            public static class Use
+            {
+                {{run}}
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.Create(($"/src/{construct}.cs", source));
+        Assert.Empty(loaded.Compilations.Values.Single().GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, false);
+        var lines = items
+            .Where(i => string.Equals(i.SymbolName, "Demo.Holder<T>." + member, StringComparison.Ordinal))
+            .Select(i => i.Line)
+            .ToList();
+
+        Assert.Equal([LineOf(source, "// UNUSED")], lines);
     }
 
     private static int LineOf(string source, string text)

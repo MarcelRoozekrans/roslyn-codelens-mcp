@@ -184,8 +184,13 @@ public static class FindUnusedSymbolsLogic
                     }
                 }
 
+                // A construct over a generic type binds the constructed member, such as
+                // Resource<int>.DisposeAsync(int). SymbolComparer ignores the containing type's
+                // type arguments and IsStatic, so that member would also match an unrelated static
+                // Resource<T>.DisposeAsync(int). The members checked are declarations, so the
+                // original definition alone is recorded.
                 foreach (var implicitSymbol in implicitSymbols)
-                    AddReference(implicitSymbol, referencedSymbols, suppressSelfReferences, treePath);
+                    AddReference(implicitSymbol.OriginalDefinition, referencedSymbols, suppressSelfReferences, treePath);
                 implicitSymbols.Clear();
             }
         }
