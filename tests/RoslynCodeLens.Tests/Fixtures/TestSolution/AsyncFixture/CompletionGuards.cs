@@ -1153,6 +1153,131 @@ public class CompletionGuards
         return 0;
     }
 
+    // ============ REVIEW ROUND 3: A LOOP THAT IS THE REGION, AND REFS TO A LOCAL ============
+
+    // The loop is the whole region after the exit, so Reset runs before the next read.
+    public int UnguardedFieldCallAfterReadInLoopAfterEarlyExit()
+    {
+        if (!_task.IsCompleted) return 0;
+        var sum = 0;
+        while (sum < 10)
+        {
+            sum += _task.Result;
+            Reset();
+        }
+        return sum;
+    }
+
+    public int UnguardedFieldCallAfterReadInLoopAsIfBody()
+    {
+        var sum = 0;
+        if (_task.IsCompleted)
+            while (sum < 10)
+            {
+                sum += _task.Result;
+                Reset();
+            }
+        return sum;
+    }
+
+    public int UnguardedFieldCallAfterReadInDoLoopAsIfBody()
+    {
+        var sum = 0;
+        if (_task.IsCompleted)
+            do
+            {
+                sum += _task.Result;
+                Reset();
+            }
+            while (sum < 10);
+        return sum;
+    }
+
+    public int UnguardedFieldReadInForConditionCallInBody()
+    {
+        var sum = 0;
+        if (_task.IsCompleted)
+            for (var i = 0; i < _task.Result; i++)
+                sum += Peek();
+        return sum;
+    }
+
+    public int UnguardedFieldReadInForIncrementorCallInBody()
+    {
+        var sum = 0;
+        if (_task.IsCompleted)
+            for (var i = 0; i < 10; i += _task.Result)
+                sum += Peek();
+        return sum;
+    }
+
+    public int UnguardedFieldCallInForIncrementorReadInBody()
+    {
+        var sum = 0;
+        if (_task.IsCompleted)
+            for (var i = 0; i < 10; i += Peek())
+                sum += _task.Result;
+        return sum;
+    }
+
+    // Each iteration checks again before it reads.
+    public int GuardedFieldCheckInsideLoop()
+    {
+        var sum = 0;
+        while (sum < 10)
+        {
+            if (_task.IsCompleted)
+            {
+                sum += _task.Result;
+                Reset();
+            }
+            else
+            {
+                break;
+            }
+        }
+        return sum;
+    }
+
+    // A ref to a local receiver can be written under another name.
+    public static int UnguardedLocalWrittenThroughRefLocal(Task<int> pending)
+    {
+        var t = Other();
+        ref var alias = ref t;
+        if (t.IsCompleted)
+        {
+            alias = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalWrittenThroughScopedRefLocal(Task<int> pending)
+    {
+        var t = Other();
+        scoped ref Task<int> alias = ref t;
+        if (t.IsCompleted)
+        {
+            alias = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalWrittenThroughReturnedRef(Task<int> pending)
+    {
+        var t = Other();
+        ref var alias = ref PassThrough(ref t);
+        if (t.IsCompleted)
+        {
+            alias = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    private static ref Task<int> PassThrough(ref Task<int> slot) => ref slot;
+
     // The receiver's own members and code that runs no other member keep the guard.
     public int GuardedFieldOwnMembers()
     {

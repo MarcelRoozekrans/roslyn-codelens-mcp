@@ -227,6 +227,7 @@ public class FindAsyncViolationsToolTests
     [InlineData("GuardedFieldCodeAfterRead")]
     [InlineData("GuardedFieldReadAsArgument")]
     [InlineData("GuardedFieldReadInConstructorArgument")]
+    [InlineData("GuardedFieldCheckInsideLoop")]
     public void CompletionGuard_SkipsReadOfCompletedReceiver(string methodName)
     {
         var result = FindAsyncViolationsLogic.Execute(_loaded, _resolver);
@@ -328,6 +329,15 @@ public class FindAsyncViolationsToolTests
     [InlineData("UnguardedFieldCallAfterReadWithBackwardGoto", AsyncViolationPattern.SyncOverAsyncResult)]
     [InlineData("UnguardedFieldReadInObjectInitializer", AsyncViolationPattern.SyncOverAsyncResult)]
     [InlineData("UnguardedStaticFieldReadInInterpolatedStringHandler", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldCallAfterReadInLoopAfterEarlyExit", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldCallAfterReadInLoopAsIfBody", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldCallAfterReadInDoLoopAsIfBody", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldReadInForConditionCallInBody", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldReadInForIncrementorCallInBody", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldCallInForIncrementorReadInBody", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalWrittenThroughRefLocal", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalWrittenThroughScopedRefLocal", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalWrittenThroughReturnedRef", AsyncViolationPattern.SyncOverAsyncResult)]
     public void CompletionGuard_StillReportsReadTheGuardDoesNotCover(string methodName, AsyncViolationPattern pattern)
     {
         var result = FindAsyncViolationsLogic.Execute(_loaded, _resolver);

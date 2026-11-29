@@ -476,14 +476,26 @@ internal static class AsyncCompletionGuard
 
     /// <summary>
     /// True when code after <paramref name="read"/> in the region can run before the read runs
-    /// again: the read sits in a loop inside the region, or the region holds a label or a
-    /// <c>goto</c>, which can jump back.
+    /// again: the read sits in a loop inside the region or that is the region, or the region holds
+    /// a label or a <c>goto</c>, which can jump back. A loop around the whole guard checks again
+    /// before each read, so the walk stops at the region.
     /// </summary>
-    private static bool CanRunAgainAfterRead(SyntaxNode region, SyntaxNode read) =>
-        region.DescendantNodesAndSelf().Any(node => node is LabeledStatementSyntax or GotoStatementSyntax) ||
-        read.Ancestors()
-            .TakeWhile(node => node != region)
-            .Any(node => node is WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or CommonForEachStatementSyntax);
+    private static bool CanRunAgainAfterRead(SyntaxNode region, SyntaxNode read)
+    {
+        if (region.DescendantNodesAndSelf().Any(node => node is LabeledStatementSyntax or GotoStatementSyntax))
+            return true;
+
+        foreach (var node in read.Ancestors())
+        {
+            if (node is WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or CommonForEachStatementSyntax)
+                return true;
+            if (node == region)
+                return false;
+        }
+
+        // A region that does not hold the read runs wholly before it.
+        return false;
+    }
 
     /// <summary>
     /// True when <paramref name="operation"/> can run before <paramref name="read"/> completes: it
