@@ -237,6 +237,7 @@ public class FindAsyncViolationsToolTests
     [InlineData("TaskBox.GuardedStructWriteAfterRead")]
     [InlineData("TaskBox.GuardedStructIntElementWrite")]
     [InlineData("Gen.GuardedOwnInstantiationStaticField")]
+    [InlineData("GuardedFieldAfterHatIndexOnString")]
     public void CompletionGuard_SkipsReadOfCompletedReceiver(string methodName)
     {
         var result = FindAsyncViolationsLogic.Execute(_loaded, _resolver);
@@ -361,6 +362,20 @@ public class FindAsyncViolationsToolTests
     [InlineData("UnguardedFieldWrittenThroughGenericRefParameter", AsyncViolationPattern.SyncOverAsyncResult)]
     [InlineData("UnguardedCapturedLocalRefWriteOfSameType", AsyncViolationPattern.SyncOverAsyncResult)]
     [InlineData("PrimaryBox.UnguardedArrayElementWrite", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldWrittenThroughConstructedGenericRef", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("GenTaskHolder.UnguardedGenericFieldWrittenThroughClosedRef", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldWrittenThroughRefWithOtherTupleNames", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldWrittenThroughRefDynamicTypeArgument", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("GenBox.UnguardedRefParameterOfOtherConstruction", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("GenBox.UnguardedArrayElementOfOtherConstruction", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedCapturedLocalRedeclaredByBackwardGoto", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByRefExtension", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByRefExtensionBlock", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedCapturedValueTaskReplacedByRefExtension", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldDynamicTupleElementConversion", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldNullableSourceTupleUserConversion", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldNestedNullableSourceTupleUserConversion", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("LazyInit.UnguardedOwnBeforeFieldInitStaticField", AsyncViolationPattern.SyncOverAsyncResult)]
     public void CompletionGuard_StillReportsReadTheGuardDoesNotCover(string methodName, AsyncViolationPattern pattern)
     {
         var result = FindAsyncViolationsLogic.Execute(_loaded, _resolver);

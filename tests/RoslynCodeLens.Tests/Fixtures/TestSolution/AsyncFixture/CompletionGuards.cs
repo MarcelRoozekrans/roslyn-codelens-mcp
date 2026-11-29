@@ -15,6 +15,12 @@ public class CompletionGuards
 
     private static Task<int> s_task = Task.FromResult(1);
 
+    // Not beforefieldinit: the static initializers have run before any instance or static member
+    // is used, so reading the type's own static fields runs nothing.
+    static CompletionGuards()
+    {
+    }
+
     private bool _ready = true;
 
     private static bool Ready => true;
@@ -1442,6 +1448,149 @@ public class CompletionGuards
         return 0;
     }
 
+    // ============ REVIEW ROUND 5 ============
+
+    private Task<(int A, int B)> _pairTask = Task.FromResult((1, 2));
+
+    private Task<dynamic> _dynamicTask = Task.FromResult<dynamic>(1);
+
+    // Each ref may refer to the field: identity-convertible, or the same generic type.
+    public int UnguardedFieldWrittenThroughConstructedGenericRef<T>(ref Task<T> slot, Task<T> value)
+    {
+        if (_task.IsCompleted)
+        {
+            slot = value;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldWrittenThroughRefWithOtherTupleNames(ref Task<(int, int)> slot, Task<(int, int)> value)
+    {
+        if (_pairTask.IsCompleted)
+        {
+            slot = value;
+            return _pairTask.Result.A;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldWrittenThroughRefDynamicTypeArgument(ref Task<object> slot, Task<object> value)
+    {
+        if (_dynamicTask.IsCompleted)
+        {
+            slot = value;
+            object result = _dynamicTask.Result;
+            return result is null ? 0 : 1;
+        }
+        return 0;
+    }
+
+    // The declaration runs again on each goto, in the same scope, so the lambda sees a new task.
+    public static async Task<int> UnguardedCapturedLocalRedeclaredByBackwardGoto(
+        Task<int>[] tasks, TaskCompletionSource<bool> resume)
+    {
+        Func<int>? read = null;
+        var i = 0;
+        again:
+        var t = tasks[i];
+        read ??= () =>
+        {
+            if (t.IsCompleted)
+            {
+                resume.TrySetResult(true);
+                return t.Result;
+            }
+            return 0;
+        };
+        if (++i < tasks.Length) goto again;
+        await resume.Task;
+        return read();
+    }
+
+    // A this-ref extension replaces the receiver.
+    public static int UnguardedLocalReplacedByRefExtension(ValueTask<int> first, ValueTask<int> next)
+    {
+        var vt = first;
+        if (vt.IsCompleted)
+        {
+            vt.Replace(next);
+            return vt.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalReplacedByRefExtensionBlock(ValueTask<int> first, ValueTask<int> next)
+    {
+        var vt = first;
+        if (vt.IsCompleted)
+        {
+            vt.Swap(next);
+            return vt.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedCapturedValueTaskReplacedByRefExtension(ValueTask<int> first, ValueTask<int> next)
+    {
+        var vt = first;
+        Func<int> read = () =>
+        {
+            if (vt.IsCompleted)
+            {
+                Console.WriteLine();
+                return vt.Result;
+            }
+            return 0;
+        };
+        var result = read();
+        vt.Replace(next);
+        return result;
+    }
+
+    // A dynamic element converts at run time, maybe through a user-defined conversion.
+    public int UnguardedFieldDynamicTupleElementConversion((dynamic, int) pair)
+    {
+        if (_task.IsCompleted)
+        {
+            var converted = ((Hook, int))pair;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // A nullable tuple source converts its elements too.
+    public int UnguardedFieldNullableSourceTupleUserConversion((Action, int)? pair)
+    {
+        if (_task.IsCompleted)
+        {
+            (Hook, int)? converted = pair;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldNestedNullableSourceTupleUserConversion(((Action, int)?, int) pair)
+    {
+        if (_task.IsCompleted)
+        {
+            ((Hook, int)?, int) converted = pair;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // Indexing a string from the end reads its length and an element, and runs nothing.
+    public int GuardedFieldAfterHatIndexOnString(string text)
+    {
+        if (_task.IsCompleted)
+        {
+            var last = text[^1];
+            return _task.Result + last;
+        }
+        return 0;
+    }
+
     // The receiver's own members and code that runs no other member keep the guard.
     public int GuardedFieldOwnMembers()
     {
@@ -1890,6 +2039,83 @@ public ref struct TaskSlot
         {
             other = pending;
             return _slot.Result;
+        }
+        return 0;
+    }
+}
+
+public static class ValueTaskReplacements
+{
+    public static void Replace(this ref ValueTask<int> task, ValueTask<int> next) => task = next;
+
+    extension(ref ValueTask<int> task)
+    {
+        public void Swap(ValueTask<int> next) => task = next;
+    }
+}
+
+// Its static field initializer runs on the first use of a static field, possibly after the guard.
+public sealed class LazyInit
+{
+    private static int s_seen = Compute();
+
+    private Task<int> _task = Task.FromResult(1);
+
+    private static int Compute()
+    {
+        CompletionGuards.ResetShared();
+        return 0;
+    }
+
+    public int UnguardedOwnBeforeFieldInitStaticField()
+    {
+        if (_task.IsCompleted)
+        {
+            var seen = s_seen;
+            return _task.Result + seen;
+        }
+        return 0;
+    }
+}
+
+// A field of a generic type parameter's task can be written through a closed ref.
+public sealed class GenTaskHolder<T>
+{
+    private Task<T> _task = Task.FromResult(default(T)!);
+
+    public int UnguardedGenericFieldWrittenThroughClosedRef(ref Task<int> slot, Task<int> value)
+    {
+        if (_task.IsCompleted)
+        {
+            slot = value;
+            object? result = _task.Result;
+            return result is null ? 0 : 1;
+        }
+        return 0;
+    }
+}
+
+// this may be another construction's location when T is int.
+public struct GenBox<T>
+{
+    private Task<int> _task;
+
+    public int UnguardedRefParameterOfOtherConstruction(ref GenBox<int> other, GenBox<int> value)
+    {
+        if (_task.IsCompleted)
+        {
+            other = value;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedArrayElementOfOtherConstruction(GenBox<int>[] boxes, GenBox<int> value)
+    {
+        if (_task.IsCompleted)
+        {
+            boxes[0] = value;
+            return _task.Result;
         }
         return 0;
     }
