@@ -80,14 +80,15 @@ public static class GetProjectHealthLogic
                 Naming: pNaming.Take(n).ToList(),
                 Unused: pUnused.Take(n).ToList(),
                 Reflection: pReflection.Take(n).ToList(),
+                // Most severe first: both severity enums declare Error = 0, so ascending.
                 Async: pAsync
-                    .OrderByDescending(a => (int)a.Severity)
+                    .OrderBy(a => (int)a.Severity)
                     .ThenBy(a => a.FilePath, StringComparer.Ordinal)
                     .ThenBy(a => a.Line)
                     .Take(n)
                     .ToList(),
                 Disposable: pDisposable
-                    .OrderByDescending(d => (int)d.Severity)
+                    .OrderBy(d => (int)d.Severity)
                     .ThenBy(d => d.FilePath, StringComparer.Ordinal)
                     .ThenBy(d => d.Line)
                     .Take(n)

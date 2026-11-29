@@ -161,28 +161,51 @@ public static class FindUnusedSymbolsLogic
                         _ => null
                     };
 
-                    if (symbol == null)
-                        continue;
-
-                    if (!(suppressSelfReferences && DeclaredInFile(symbol, treePath)))
+                    if (symbol != null)
                     {
-                        referencedSymbols.Add(symbol);
-                        if (symbol.OriginalDefinition != null)
-                            referencedSymbols.Add(symbol.OriginalDefinition);
+                        AddReference(symbol, referencedSymbols, suppressSelfReferences, treePath);
+                        continue;
                     }
 
-                    if (symbol.ContainingType != null
-                        && !(suppressSelfReferences && DeclaredInFile(symbol.ContainingType, treePath)))
+                    // nameof(Method) names a method group, which binds to no single symbol: the
+                    // method, or every overload, is only among the candidates. Count them all.
+                    if (node is SimpleNameSyntax name)
                     {
-                        referencedSymbols.Add(symbol.ContainingType);
-                        if (symbol.ContainingType.OriginalDefinition != null)
-                            referencedSymbols.Add(symbol.ContainingType.OriginalDefinition);
+                        var info = semanticModel.GetSymbolInfo(name);
+                        if (info.CandidateReason == CandidateReason.MemberGroup)
+                        {
+                            foreach (var candidate in info.CandidateSymbols)
+                                AddReference(candidate, referencedSymbols, suppressSelfReferences, treePath);
+                        }
                     }
                 }
             }
         }
 
         return referencedSymbols;
+    }
+
+    /// <summary>
+    /// Counts <paramref name="symbol"/> and its containing type as referenced, except a
+    /// self-reference inside a generated file (see <see cref="CollectReferencedSymbols"/>).
+    /// </summary>
+    private static void AddReference(
+        ISymbol symbol, HashSet<ISymbol> referencedSymbols, bool suppressSelfReferences, string treePath)
+    {
+        if (!(suppressSelfReferences && DeclaredInFile(symbol, treePath)))
+        {
+            referencedSymbols.Add(symbol);
+            if (symbol.OriginalDefinition != null)
+                referencedSymbols.Add(symbol.OriginalDefinition);
+        }
+
+        if (symbol.ContainingType != null
+            && !(suppressSelfReferences && DeclaredInFile(symbol.ContainingType, treePath)))
+        {
+            referencedSymbols.Add(symbol.ContainingType);
+            if (symbol.ContainingType.OriginalDefinition != null)
+                referencedSymbols.Add(symbol.ContainingType.OriginalDefinition);
+        }
     }
 
     /// <summary>True when one of the symbol's own declarations lives in <paramref name="path"/>.</summary>
