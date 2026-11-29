@@ -213,8 +213,8 @@ internal static class DeadCodeFilters
     /// them it forwards to the base constructor is not recorded there. Each string argument, an
     /// element of a string array included, is therefore a candidate name, and each candidate is
     /// looked up in the concrete benchmark type, in every <c>typeof</c> type among the arguments,
-    /// and in every type argument of the subclass and its base classes, as in
-    /// <c>SourceOf&lt;Other&gt;</c>. So a source member is not reported unused because of a label or
+    /// and in every type argument of the subclass, its base classes and the types that contain them,
+    /// as in <c>SourceOf&lt;Other&gt;</c> and <c>Sources&lt;Other&gt;.From</c>. So a source member is not reported unused because of a label or
     /// a tag type next to its name.
     /// </para>
     /// <para>
@@ -247,10 +247,14 @@ internal static class DeadCodeFilters
         }
 
         // IsBenchmarkSourceAttribute found a BenchmarkDotNet class in this chain, so the walk ends there.
+        // A nested class can use its containing types' type parameters too, as in Sources<Other>.From.
         for (var cls = attribute.AttributeClass!; !IsBenchmarkSourceClass(cls); cls = cls.BaseType!)
         {
-            foreach (var typeArgument in cls.TypeArguments)
-                types.Add(typeArgument);
+            for (var declaring = cls; declaring is not null; declaring = declaring.ContainingType)
+            {
+                foreach (var typeArgument in declaring.TypeArguments)
+                    types.Add(typeArgument);
+            }
         }
 
         foreach (var name in names)

@@ -276,6 +276,8 @@ public class DeadCodeFiltersTests
     [InlineData("[TypeTaggedSource(typeof(Other), \"Values\")]", "Other.Values")]
     [InlineData("[SourceOf<Other>(\"Values\")]", "Other.Values")]
     [InlineData("[OtherSource(\"Values\")]", "Other.Values")]
+    [InlineData("[Sources<Other>.From(\"Values\")]", "Other.Values")]
+    [InlineData("[NestedOtherSource(\"Values\")]", "Other.Values")]
     [InlineData("[SourceOf<Other>(\"Data\")]", "C.Data")]
     [InlineData("[OrderedSource(\"Data\", 1, Order.First)]", "C.Data")]
     [InlineData("[ArgumentsSource(null, \"Data\")]", "C.Data")]
@@ -519,6 +521,17 @@ public class DeadCodeFiltersTests
                 class OtherSourceAttribute : SourceOfAttribute<Other>
                 {
                     public OtherSourceAttribute(string name) : base(name) {}
+                }
+                class Sources<T>
+                {
+                    public class FromAttribute : ArgumentsSourceAttribute
+                    {
+                        public FromAttribute(string name) : base(typeof(T), name) {}
+                    }
+                }
+                class NestedOtherSourceAttribute : Sources<Other>.FromAttribute
+                {
+                    public NestedOtherSourceAttribute(string name) : base(name) {}
                 }
                 enum Order { First }
                 class OrderedSourceAttribute : ArgumentsSourceAttribute
