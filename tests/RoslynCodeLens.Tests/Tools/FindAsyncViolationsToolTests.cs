@@ -206,6 +206,12 @@ public class FindAsyncViolationsToolTests
     [InlineData("GuardedField")]
     [InlineData("GuardedLogicalAnd")]
     [InlineData("GuardedLogicalOr")]
+    [InlineData("GuardedParenthesizedAwaiter")]
+    [InlineData("GuardedParenthesizedConfigureAwait")]
+    [InlineData("GuardedParenthesizedStatus")]
+    [InlineData("GuardedSwitchSectionEarlyExit")]
+    [InlineData("GuardedWritesToOtherTargets")]
+    [InlineData("GuardedReassignedBeforeCheckInCondition")]
     public void CompletionGuard_SkipsReadOfCompletedReceiver(string methodName)
     {
         var result = FindAsyncViolationsLogic.Execute(_loaded, _resolver);
@@ -229,6 +235,27 @@ public class FindAsyncViolationsToolTests
     [InlineData("UnguardedInsideLambda", AsyncViolationPattern.SyncOverAsyncResult)]
     [InlineData("UnguardedAwaiterFromCall", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
     [InlineData("UnguardedProperty", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedOtherFlags", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedAwaiterFromQualifiedCall", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
+    [InlineData("UnguardedCustomGetAwaiter", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
+    [InlineData("UnguardedCustomConfigureAwait", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
+    [InlineData("UnguardedUserDefinedAnd", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedUserDefinedAndRightOperand", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedSwitchGuardInOtherSection", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedGotoPastEarlyExit", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedGotoBetweenExitAndRead", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedReassignedInCondition", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedReassignedInEarlyExitCondition", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedHiddenIsCompleted", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
+    [InlineData("UnguardedHiddenIsCompletedSuccessfully", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
+    [InlineData("UnguardedHiddenStatus", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
+    [InlineData("UnguardedWrittenByLocalFunction", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedWrittenByLambda", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedDeconstructionWrite", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedStaticFieldWrittenQualified", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldWrittenThroughOtherInstance", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedWrittenThroughRefLocal", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedWrittenThroughRefField", AsyncViolationPattern.SyncOverAsyncResult)]
     public void CompletionGuard_StillReportsReadTheGuardDoesNotCover(string methodName, AsyncViolationPattern pattern)
     {
         var result = FindAsyncViolationsLogic.Execute(_loaded, _resolver);
