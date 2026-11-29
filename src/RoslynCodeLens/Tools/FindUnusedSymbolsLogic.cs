@@ -331,8 +331,10 @@ public static class FindUnusedSymbolsLogic
                     if (type.FindImplementationForInterfaceMember(interfaceMember) is not { } impl)
                         continue;
 
-                    // A base type's member seen through Derived : Base<int> is the constructed member.
-                    implementations.Add(impl);
+                    // A base type's member seen through Derived : Base<int> is the constructed member. Only its
+                    // definition is added: the members checked are declarations, and SymbolComparer ignores the
+                    // containing type's type arguments and IsStatic, so the constructed Base<int>.Run(int) would
+                    // also match an unrelated static Base<T>.Run(int).
                     implementations.Add(impl.OriginalDefinition);
                 }
             }

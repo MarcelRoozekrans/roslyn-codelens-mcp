@@ -54,6 +54,24 @@ public sealed class DerivedGenericSquareResource : GenericSquareResourceBase<int
 {
 }
 
+// Through SquareSinkBase<int>, the instance Accept(T) and the static Accept(int) have the same parameter list.
+// Only the instance method implements ISquareSink<int>.Accept; nothing calls the static one.
+public interface ISquareSink<T>
+{
+    void Accept(T value);
+}
+
+public class SquareSinkBase<T>
+{
+    public void Accept(T value) { }
+
+    public static void Accept(int value) { }
+}
+
+public sealed class IntSquareSink : SquareSinkBase<int>, ISquareSink<int>
+{
+}
+
 public static class ShapeConsumer
 {
     public static double Measure(IShape shape)
@@ -71,6 +89,12 @@ public static class ShapeConsumer
     {
         using IDisposable derived = new DerivedSquareResource();
         using IDisposable generic = new DerivedGenericSquareResource();
+    }
+
+    public static void FillSink()
+    {
+        ISquareSink<int> sink = new IntSquareSink();
+        sink.Accept(1);
     }
 
     public static string LabelOf(SquareResourceBase resource) => resource.Label;

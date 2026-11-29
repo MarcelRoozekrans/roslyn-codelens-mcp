@@ -87,6 +87,17 @@ public class FindUnusedSymbolsToolTests
     }
 
     [Fact]
+    public void FindUnusedSymbols_StaticOverloadMatchingAConstructedImplementation_IsStillReported()
+    {
+        // SquareSinkBase<int>.Accept(int) implements ISquareSink<int>.Accept and has the same parameter list
+        // as the static SquareSinkBase<T>.Accept(int), which implements nothing and is never called.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        var accept = Assert.Single(items, i => string.Equals(i.SymbolName, "TestLib.SquareSinkBase<T>.Accept", StringComparison.Ordinal));
+        Assert.Contains("static", File.ReadAllLines(accept.File)[accept.Line - 1], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void FindUnusedSymbols_OverrideProperty_IsNotReported()
     {
         var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
