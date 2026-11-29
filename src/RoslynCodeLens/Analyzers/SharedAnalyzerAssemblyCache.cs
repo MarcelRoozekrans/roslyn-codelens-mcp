@@ -124,17 +124,67 @@ public sealed class SharedAnalyzerAssemblyCache : IDisposable
     {
         var file = name.Name + ".dll";
 
-        // Prefer the dependency locations Roslyn told us about, then the analyzer's own directory.
-        var candidate =
-            dependencyPaths.FirstOrDefault(p =>
-                string.Equals(Path.GetFileName(p), file, StringComparison.OrdinalIgnoreCase))
-            ?? Path.Combine(Path.GetDirectoryName(analyzerPath)!, file);
-
-        if (!File.Exists(candidate))
+        // The analyzer's own directory first, as Roslyn's loader does (#630). The dependency
+        // locations span every analyzer of the solution, so a file-name match there can be another
+        // pack's or another worktree's copy of a different version.
+        var own = Path.Combine(Path.GetDirectoryName(analyzerPath)!, file);
+        var candidate = File.Exists(own) ? own : FindCompatibleDependency(name, file, dependencyPaths);
+        if (candidate is null)
             return null;
 
         var shadow = ShadowCopy(candidate, shadowDir);
         return ctx.LoadFromAssemblyPath(shadow);
+    }
+
+    /// <summary>
+    /// The registered dependency whose identity satisfies <paramref name="requested"/>: same name and
+    /// public key token, version at least the requested one. An exact version wins, otherwise the
+    /// lowest higher version, so the choice does not depend on the order paths were registered in.
+    /// </summary>
+    internal static string? FindCompatibleDependency(
+        AssemblyName requested, string file, IReadOnlyList<string> dependencyPaths)
+    {
+        var wanted = VersionOf(requested);
+        string? best = null;
+        Version? bestVersion = null;
+
+        foreach (var path in dependencyPaths)
+        {
+            if (!string.Equals(Path.GetFileName(path), file, StringComparison.OrdinalIgnoreCase))
+                continue;
+            var identity = TryGetAssemblyName(path);
+            if (identity is null || !SameIdentity(requested, identity))
+                continue;
+
+            var version = VersionOf(identity);
+            if (version < wanted)
+                continue;
+            if (version == wanted)
+                return path;
+            if (bestVersion is null || version < bestVersion)
+                (best, bestVersion) = (path, version);
+        }
+        return best;
+    }
+
+    private static Version VersionOf(AssemblyName name) => name.Version ?? new Version(0, 0);
+
+    internal static bool SameIdentity(AssemblyName requested, AssemblyName candidate)
+    {
+        if (!string.Equals(requested.Name, candidate.Name, StringComparison.OrdinalIgnoreCase))
+            return false;
+        var token = requested.GetPublicKeyToken();
+        return token is not { Length: > 0 }
+            || MemoryExtensions.SequenceEqual<byte>(token, candidate.GetPublicKeyToken());
+    }
+
+    private static AssemblyName? TryGetAssemblyName(string path)
+    {
+        try { return AssemblyName.GetAssemblyName(path); }
+        catch (Exception ex) when (ex is IOException or BadImageFormatException or UnauthorizedAccessException)
+        {
+            return null;   // missing, unreadable or not an assembly: not a candidate
+        }
     }
 
     private static string ShadowCopy(string source, string shadowDir)
