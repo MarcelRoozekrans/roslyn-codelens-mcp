@@ -14,12 +14,15 @@ public static class FindDisposableMisuseTool
         "method call, also through ?:, ??, switch, ?. or await, where the other arms yield " +
         "null, default or throw) that aren't wrapped in using/await using/returned/assigned-" +
         "to-field-or-out-parameter, or disposed by Dispose(), DisposeAsync(), ?.Dispose() or " +
-        "using (x) on every path: in a later statement of the same block or in the finally of " +
-        "one, with no return, throw, jump, yield or reassignment before it (DisposableNotDisposed, " +
-        "warning); bare-expression-statement discards of a disposable creator/factory " +
-        "(DisposableDiscarded, error); and created values passed to a constructor whose result " +
-        "is itself returned, stored in a field, property, element or out parameter, disposed, or " +
-        "put in an array, collection or tuple of which that holds, before any reassignment " +
+        "using (x) on every path: in a later statement of the same block or switch section, or " +
+        "in the finally of one, with no return, throw, jump, yield or reassignment before it " +
+        "(DisposableNotDisposed, warning); bare-expression-statement discards of a disposable " +
+        "creator/factory (DisposableDiscarded, error); and created values passed to a " +
+        "constructor whose result " +
+        "is itself returned by the method, not by a lambda in it, stored in a field, property, " +
+        "element or out parameter of something that outlives the method, disposed, or put in an " +
+        "array, collection, tuple or initialized object of which that holds, before any " +
+        "reassignment; `x = new BufferedStream(x)` keeps the link " +
         "(OwnershipTransferred, info: the wrapper may have been told to leave it open). " +
         "A local read from a field, property, element or parameter is not reported, nor one " +
         "taken out of or stored into such a location by Interlocked.Exchange/CompareExchange. " +

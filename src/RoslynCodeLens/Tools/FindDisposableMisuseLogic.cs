@@ -268,32 +268,34 @@ public static class FindDisposableMisuseLogic
     // expression creates when every operand creates or yields no value, a null, default or throw,
     // and at least one creates. An element, field or property read, a cast or `as` of an existing
     // value, a parameter, and an Interlocked.Exchange or CompareExchange, which yields the old
-    // value of its location, are not creations.
-    private static bool CreatesValue([NotNullWhen(true)] IOperation? operation, INamedTypeSymbol? interlocked)
+    // value of its location, are not creations. What an awaited task yields is created only when
+    // a call made the task: `await new ValueTask<Stream>(_field)` yields the field's value.
+    private static bool CreatesValue(
+        [NotNullWhen(true)] IOperation? operation, INamedTypeSymbol? interlocked, bool awaited = false)
         => WithoutConversions(operation) switch
         {
-            IObjectCreationOperation or IDynamicObjectCreationOperation => true,
+            IObjectCreationOperation or IDynamicObjectCreationOperation => !awaited,
             IInvocationOperation invocation => !IsInterlockedExchange(invocation, interlocked),
-            IAwaitOperation awaited => CreatesValue(awaited.Operation, interlocked),
-            IConditionalAccessOperation access => CreatesValue(access.WhenNotNull, interlocked),
+            IAwaitOperation awaitOperation => CreatesValue(awaitOperation.Operation, interlocked, awaited: true),
+            IConditionalAccessOperation access => CreatesValue(access.WhenNotNull, interlocked, awaited),
             IConditionalOperation conditional =>
-                EachCreates([conditional.WhenTrue, conditional.WhenFalse], interlocked),
+                EachCreates([conditional.WhenTrue, conditional.WhenFalse], interlocked, awaited),
             ICoalesceOperation coalesce =>
-                CreatesValue(coalesce.Value, interlocked)
-                && (YieldsNoValue(coalesce.WhenNull) || CreatesValue(coalesce.WhenNull, interlocked)),
+                CreatesValue(coalesce.Value, interlocked, awaited)
+                && (YieldsNoValue(coalesce.WhenNull) || CreatesValue(coalesce.WhenNull, interlocked, awaited)),
             ISwitchExpressionOperation switchExpression =>
-                EachCreates(switchExpression.Arms.Select(arm => arm.Value), interlocked),
+                EachCreates(switchExpression.Arms.Select(arm => arm.Value), interlocked, awaited),
             _ => false,
         };
 
-    private static bool EachCreates(IEnumerable<IOperation?> operands, INamedTypeSymbol? interlocked)
+    private static bool EachCreates(IEnumerable<IOperation?> operands, INamedTypeSymbol? interlocked, bool awaited)
     {
         var creates = false;
         foreach (var operand in operands)
         {
             if (YieldsNoValue(operand))
                 continue;
-            if (!CreatesValue(operand, interlocked))
+            if (!CreatesValue(operand, interlocked, awaited))
                 return false;
             creates = true;
         }
@@ -375,13 +377,14 @@ public static class FindDisposableMisuseLogic
     }
 
     // As ConsumerOf, but also through the conditionals, `??` and switch arms `operation` is a
-    // result of: `flag ? new Holder(s) : null` yields the creation as much as the creation does.
+    // result of, and through an await of a task holding it: `flag ? new Holder(s) : null` and
+    // `await new ValueTask<Holder>(h)` yield the value as much as the value itself does.
     private static (IOperation Child, IOperation? Consumer) ResultConsumerOf(IOperation operation)
     {
         var child = operation;
         while (child.Parent is { } parent)
         {
-            if (parent is IConversionOperation or ICoalesceOperation
+            if (parent is IConversionOperation or ICoalesceOperation or IAwaitOperation
                 || parent is IConditionalOperation conditional && !ReferenceEquals(conditional.Condition, child))
             {
                 child = parent;
@@ -449,15 +452,23 @@ public static class FindDisposableMisuseLogic
         return null;
     }
 
-    // Whether `statement` runs on every path once the statement holding `start` has run. It must
-    // be a later statement of the same block or switch section, or a statement of the finally
-    // block of a try statement that is one, and no statement between can leave by a jump, a
-    // return, a throw or a yield. A nested if, loop, catch, lambda or local function holds only
-    // some paths, so a disposal there does not count. An exception thrown by an ordinary call is
-    // not followed.
+    // Whether `statement` runs on every path once `start`, a declarator or an assignment, has run.
+    // `start` must make up its statement, an assignment statement or a declaration whose later
+    // declarators cannot leave. `statement` must be a later statement of the same block or switch
+    // section, or a statement of the finally block of a try statement that is one, and no
+    // statement between can leave by a jump, a return, a throw or a yield. A nested if, loop,
+    // catch, lambda or local function holds only some paths, so a disposal there does not count.
+    // An exception thrown by an ordinary call is not followed.
     private static bool RunsOnEveryPathAfter(SyntaxNode start, StatementSyntax statement)
     {
-        var anchor = start.FirstAncestorOrSelf<StatementSyntax>();
+        var anchor = start.Parent switch
+        {
+            ExpressionStatementSyntax assignment => (StatementSyntax)assignment,
+            VariableDeclarationSyntax { Parent: LocalDeclarationStatementSyntax declaration } declarators
+                when !declarators.Variables.Skip(declarators.Variables.IndexOf((VariableDeclaratorSyntax)start) + 1)
+                    .Any(CanLeave) => declaration,
+            _ => null,
+        };
         var point = statement;
         if (statement.Parent is BlockSyntax
             {
@@ -469,15 +480,16 @@ public static class FindDisposableMisuseLogic
             point = tryStatement;
         }
 
-        // Two statements with the same parent are both statements of a block or a switch section;
-        // an if, a loop or a label holds only one.
-        if (anchor is null || !ReferenceEquals(anchor.Parent, point.Parent))
+        var siblings = anchor?.Parent switch
+        {
+            BlockSyntax block => block.Statements,
+            SwitchSectionSyntax section => section.Statements,
+            _ => default,
+        };
+        if (!ReferenceEquals(anchor?.Parent, point.Parent))
             return false;
 
-        var siblings = anchor.Parent is SwitchSectionSyntax section
-            ? section.Statements
-            : ((BlockSyntax)anchor.Parent!).Statements;
-        var from = siblings.IndexOf(anchor) + 1;
+        var from = siblings.IndexOf(anchor!) + 1;
         var to = siblings.IndexOf(point);
         return from <= to && !AnyCanLeave(siblings, from, to);
     }
@@ -493,10 +505,10 @@ public static class FindDisposableMisuseLogic
         return false;
     }
 
-    // Whether control can leave `statement` other than by completing it: a return, throw, goto or
-    // yield in it, or a break or continue whose loop or switch is outside it. A lambda or local
-    // function in it returns from itself, not from the method.
-    private static bool CanLeave(StatementSyntax statement)
+    // Whether control can leave `statement`, or a declarator, other than by completing it: a
+    // return, throw, goto or yield in it, or a break or continue whose loop or switch is outside
+    // it. A lambda or local function in it returns from itself, not from the method.
+    private static bool CanLeave(SyntaxNode statement)
     {
         foreach (var node in statement.DescendantNodesAndSelf(
                      n => n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)))
@@ -526,9 +538,10 @@ public static class FindDisposableMisuseLogic
                 || breaks && ancestor is SwitchStatementSyntax,
             jump is BreakStatementSyntax);
 
-    // Whether `reference` is written to: the target of an assignment, compound assignment or
-    // deconstruction, or a ref or out argument.
-    private static bool IsWrite(IOperation reference)
+    // The operation that writes to the local `reference` names: the assignment, compound
+    // assignment or deconstruction it is the target of, or the call or creation it is a ref or
+    // out argument of. Null when the reference only reads.
+    private static IOperation? WriteOf(IOperation reference)
     {
         var node = reference;
         while (node.Parent is ITupleOperation tuple)
@@ -536,11 +549,21 @@ public static class FindDisposableMisuseLogic
 
         return node.Parent switch
         {
-            IAssignmentOperation assignment => ReferenceEquals(assignment.Target, node),
-            IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } => true,
-            _ => false,
+            IAssignmentOperation assignment when ReferenceEquals(assignment.Target, node) => assignment,
+            IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } argument => argument.Parent,
+            _ => null,
         };
     }
+
+    // The lambda or local function `node` is in, or null for the method body itself.
+    private static SyntaxNode? FunctionOf(SyntaxNode node)
+        => node.FirstAncestorOrSelf<SyntaxNode>(
+            static n => n is AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax);
+
+    // A reference to a local at the point the method reaches it: a read where it starts, a write
+    // where the assignment or call making it ends, so after the right-hand side and the arguments
+    // it reads first. `x = new BufferedStream(x)` reads the old x, then writes the new one.
+    private readonly record struct LocalReference(ILocalReferenceOperation Reference, IOperation? Write, int Position);
 
     private enum Ownership
     {
@@ -555,38 +578,57 @@ public static class FindDisposableMisuseLogic
     }
 
     // Follows a local through one method body, matching its references by symbol and taking them
-    // in source order. Every step goes on from a later point in the source than the one before, so
-    // the walk ends even on code that does not compile, such as `Box b = new Box(b);`.
+    // in the order the method reaches them. Every step goes on from a later point in the source
+    // than the one before, so the walk ends even on code that does not compile, such as
+    // `Box b = new Box(b);`.
     private sealed class OwnershipAnalysis(IOperation root, SemanticModel semanticModel, INamedTypeSymbol? interlocked)
     {
+        // The lambda or local function the classified local is declared in, null for the method
+        // body: a return from there hands the value to the caller of that function.
+        private SyntaxNode? _home;
+
         // The result for a local declared at `declarator` with a value the method created. Once
         // the local is written to again, a disposal, an exchange or a hand-off through it may be of
         // the new value, so only the rule from before, returned or stored anywhere, still counts.
+        // A write that hands the old value to a creation stored back in the local,
+        // `s = new BufferedStream(s)`, keeps the link: a later release of the local releases the
+        // creation, which holds the old value.
         public Ownership Classify(ILocalSymbol local, SyntaxNode declarator)
         {
+            _home = FunctionOf(declarator);
+            var references = ReferencesOf(local);
             var ownership = Ownership.Kept;
-            var reassigned = false;
-            foreach (var reference in ReferencesAfter(local, declarator))
+            var reassigned = IsWrittenOutOfOrder(local, references);
+            var wrapped = false;
+            foreach (var (reference, write, position) in references)
             {
-                if (IsWrite(reference))
+                if (position <= declarator.Span.End)
+                    continue;
+
+                if (write is not null)
                 {
-                    reassigned = true;
+                    if (IsWrapOfItself(write, local))
+                        wrapped = true;
+                    else
+                        reassigned = true;
                     continue;
                 }
+
+                var proven = !reassigned && !IsOnBackEdgeOfWrite(reference, declarator, references);
 
                 // A value passed to a constructor goes where the wrapper goes.
                 if (ConsumerOf(reference).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation })
                 {
-                    if (!reassigned && IsOwned(creation))
+                    if (proven && IsOwned(creation))
                         ownership = Ownership.Transferred;
                     continue;
                 }
 
-                if (!reassigned
+                if (proven
                     && (IsDisposedOnEveryPath(reference, declarator)
                         || IsStoredByExchange(ConsumerOf(reference).Consumer, interlocked)))
                 {
-                    return Ownership.Released;
+                    return wrapped ? Ownership.Transferred : Ownership.Released;
                 }
 
                 if (IsDisposalAcknowledged(reference.Syntax, semanticModel))
@@ -599,14 +641,15 @@ public static class FindDisposableMisuseLogic
         // Whether what `value` yields leaves the method's hands: it is itself returned, stored
         // outside the method or disposed, or handed on to a creation, a local, an array, a
         // collection or a tuple of which that holds. Being somewhere inside a returned or stored
-        // expression, as a receiver, is not enough. A local's own disposal counts only on every
-        // path, see IsOwned(ILocalSymbol).
+        // expression, as a receiver, is not enough, and neither is a return from a lambda or a
+        // local function, which may never run. A local's own disposal counts only on every path,
+        // see IsOwned(ILocalSymbol).
         private bool IsOwned(IOperation value)
         {
             var (child, consumer) = ResultConsumerOf(value);
             return consumer switch
             {
-                IReturnOperation => true,
+                IReturnOperation returned => IsReturnFromHome(returned),
                 IArgumentOperation { Parent: IObjectCreationOperation outer } => IsOwned(outer),
                 IArgumentOperation { Parent: IInvocationOperation call } argument =>
                     IsStoredByExchange(argument, interlocked)
@@ -618,42 +661,62 @@ public static class FindDisposableMisuseLogic
                 IAssignmentOperation assignment when IsStoreOf(assignment, child) =>
                     assignment.Target is ILocalReferenceOperation target
                         ? IsOwned(target.Local, assignment.Syntax)
-                        : IsStoredOutside(assignment.Target),
+                        : IsStoredOutside(assignment.Target, assignment.Syntax),
                 _ => value is not ILocalReferenceOperation && DisposalOf(child, consumer) is not null,
             };
         }
 
         // `return Wrap(x);`, `return await Wrap(x);` or `_field = Wrap(x);`: a value passed to a
         // method whose result is returned or stored, which the method may have handed on, as the
-        // rule for a local's own references has it.
+        // rule for a local's own references has it. A result that cannot hold the value, void or
+        // a value type such as bool, hands nothing on.
         private bool IsReturnedOrStored(IInvocationOperation call)
         {
-            var (child, consumer) = ResultConsumerOf(call);
-            if (consumer is IAwaitOperation awaited)
-                (child, consumer) = ResultConsumerOf(awaited);
+            if (call.Type is not { SpecialType: not SpecialType.System_Void } type
+                || type is INamedTypeSymbol { IsValueType: true, IsGenericType: false })
+            {
+                return false;
+            }
 
+            var (child, consumer) = ResultConsumerOf(call);
             return consumer switch
             {
-                IReturnOperation => true,
+                IReturnOperation returned => IsReturnFromHome(returned),
                 IArgumentOperation { Parent: IInvocationOperation outer } => IsReturnedOrStored(outer),
                 IAssignmentOperation assignment when IsStoreOf(assignment, child) =>
-                    IsStoredOutside(assignment.Target),
+                    IsStoredOutside(assignment.Target, assignment.Syntax),
                 _ => false,
             };
         }
 
+        private bool IsReturnFromHome(IReturnOperation returned)
+            => ReferenceEquals(FunctionOf(returned.Syntax), _home);
+
         // Whether the value a local holds from `start` on leaves the method: the local is a using
         // local, or, before anything is written to it again, it is disposed on every path, or its
-        // value is returned, stored or handed on.
+        // value is returned, stored or handed on. A write that wraps the value in itself keeps it.
         private bool IsOwned(ILocalSymbol local, SyntaxNode start)
         {
             if (local.IsUsing)
                 return true;
 
-            foreach (var reference in ReferencesAfter(local, start))
+            var references = ReferencesOf(local);
+            if (IsWrittenOutOfOrder(local, references))
+                return false;
+
+            foreach (var (reference, write, position) in references)
             {
-                if (IsWrite(reference))
+                if (position <= start.Span.End)
+                    continue;
+                if (write is not null)
+                {
+                    if (IsWrapOfItself(write, local))
+                        continue;
                     return false;
+                }
+
+                if (IsOnBackEdgeOfWrite(reference, start, references))
+                    continue;
                 if (IsDisposedOnEveryPath(reference, start) || IsOwned(reference))
                     return true;
             }
@@ -662,27 +725,56 @@ public static class FindDisposableMisuseLogic
         }
 
         // A field, property, indexer or array element, or a ref or out parameter, holds the value
-        // past the method. A member set in an object initializer holds it in the object created.
-        private bool IsStoredOutside(IOperation target) => target switch
+        // past the method, unless what holds the member or element is a local that does not leave
+        // the method itself, or a struct copied into a local or a by-value parameter. A member set
+        // in an object initializer holds the value in the object created.
+        private bool IsStoredOutside(IOperation target, SyntaxNode start) => target switch
         {
             IMemberReferenceOperation member when IsImplicitReceiver(member.Instance) =>
-                ObjectInitializedBy(member.Parent) is { } creation && IsOwned(creation),
-            IFieldReferenceOperation or IPropertyReferenceOperation or IArrayElementReferenceOperation => true,
+                ObjectInitializedBy(member.Parent) is { } created && IsOwned(created),
+            IFieldReferenceOperation or IPropertyReferenceOperation or IArrayElementReferenceOperation =>
+                IsHeldOutside(HolderOf(target), start),
             IParameterReferenceOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } => true,
             _ => false,
         };
 
+        private bool IsHeldOutside(IOperation? holder, SyntaxNode start)
+        {
+            holder = WithoutConversions(holder);
+            return holder switch
+            {
+                ILocalReferenceOperation local => !local.Local.Type.IsValueType && IsOwned(local.Local, start),
+                IParameterReferenceOperation { Parameter: { RefKind: RefKind.None, Type.IsValueType: true } } => false,
+                IFieldReferenceOperation or IPropertyReferenceOperation or IArrayElementReferenceOperation =>
+                    IsHeldOutside(HolderOf(holder), start),
+                _ => true,
+            };
+        }
+
+        // The instance a field or property belongs to, or the array an element is in. Null for a
+        // static member.
+        private static IOperation? HolderOf(IOperation location)
+            => location is IArrayElementReferenceOperation element
+                ? element.ArrayReference
+                : ((IMemberReferenceOperation)location).Instance;
+
         // `new List<Holder> { value }`: the Add call of a collection initializer puts the value in
         // the collection being created.
-        private static IObjectCreationOperation? CollectionInitialized(IInvocationOperation call)
+        private static IOperation? CollectionInitialized(IInvocationOperation call)
             => IsImplicitReceiver(call.Instance) ? ObjectInitializedBy(call) : null;
 
-        // The object being created by the object or collection initializer `element`, a member
-        // assignment or an Add call, is a part of.
-        private static IObjectCreationOperation? ObjectInitializedBy(IOperation? element)
-            => element?.Parent is IObjectOrCollectionInitializerOperation { Parent: IObjectCreationOperation creation }
-                ? creation
-                : null;
+        // The object `element`, a member assignment or an Add call on the implicit receiver of an
+        // initializer, puts its value in: the object created, `new T { }` and dynamic arguments
+        // included, the result of a `with` expression, an anonymous object, or, for a nested
+        // initializer such as `Child = { Inner = value }`, the object the outer initializer is for.
+        // Only an initializer or an anonymous object has an implicit receiver.
+        private static IOperation? ObjectInitializedBy(IOperation? element)
+        {
+            var parent = element?.Parent;
+            if (parent is IObjectOrCollectionInitializerOperation { Parent: IMemberInitializerOperation member })
+                return ObjectInitializedBy(member);
+            return parent is IObjectOrCollectionInitializerOperation initializer ? initializer.Parent : parent;
+        }
 
         private static bool IsImplicitReceiver(IOperation? instance)
             => instance is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ImplicitReceiver };
@@ -703,12 +795,101 @@ public static class FindDisposableMisuseLogic
             => assignment is ISimpleAssignmentOperation or ICoalesceAssignmentOperation
                && ReferenceEquals(assignment.Value, value);
 
-        private IEnumerable<ILocalReferenceOperation> ReferencesAfter(ILocalSymbol local, SyntaxNode start)
-            => root.Descendants()
-                .OfType<ILocalReferenceOperation>()
-                .Where(r => SymbolEqualityComparer.Default.Equals(r.Local, local)
-                            && r.Syntax.SpanStart >= start.Span.End)
-                .OrderBy(r => r.Syntax.SpanStart);
+        // `x = new BufferedStream(x)`: the write hands the local's old value to a creation, or a
+        // chain of them, whose result it stores back in the local.
+        private static bool IsWrapOfItself(IOperation write, ILocalSymbol local)
+        {
+            if (write is not ISimpleAssignmentOperation assignment)
+                return false;
+
+            foreach (var reference in assignment.Value.DescendantsAndSelf().OfType<ILocalReferenceOperation>())
+            {
+                if (SymbolEqualityComparer.Default.Equals(reference.Local, local)
+                    && ConsumerOf(reference).Consumer is IArgumentOperation
+                    {
+                        Parent: IObjectCreationOperation creation,
+                    }
+                    && IsStoredBy(creation, assignment))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsStoredBy(IOperation creation, IOperation assignment)
+        {
+            var consumer = ResultConsumerOf(creation).Consumer;
+            return consumer is IArgumentOperation { Parent: IObjectCreationOperation outer }
+                ? IsStoredBy(outer, assignment)
+                : ReferenceEquals(consumer, assignment);
+        }
+
+        // A write the source order cannot place: one in a lambda or local function, which may run
+        // at any call, or one through a ref alias of the local, `ref var r = ref s;`.
+        private static bool IsWrittenOutOfOrder(ILocalSymbol local, List<LocalReference> references)
+        {
+            var home = local.DeclaringSyntaxReferences.Length == 0
+                ? null
+                : FunctionOf(local.DeclaringSyntaxReferences[0].GetSyntax());
+            foreach (var (reference, write, _) in references)
+            {
+                if (reference.Syntax.Parent is RefExpressionSyntax
+                    || write is not null && !ReferenceEquals(FunctionOf(reference.Syntax), home))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Whether a loop holding `reference` but not `start` writes to the local too: from the
+        // second pass on, the reference reads the value written.
+        private static bool IsOnBackEdgeOfWrite(IOperation reference, SyntaxNode start, List<LocalReference> references)
+        {
+            for (var ancestor = reference.Syntax.Parent;
+                 ancestor is not null && !ancestor.Span.Contains(start.Span);
+                 ancestor = ancestor.Parent)
+            {
+                if (ancestor is WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax
+                        or CommonForEachStatementSyntax
+                    && AnyWriteWithin(ancestor, references))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool AnyWriteWithin(SyntaxNode node, List<LocalReference> references)
+        {
+            foreach (var (reference, write, _) in references)
+            {
+                if (write is not null && node.Span.Contains(reference.Syntax.Span))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private List<LocalReference> ReferencesOf(ILocalSymbol local)
+        {
+            var references = new List<LocalReference>();
+            foreach (var reference in root.Descendants().OfType<ILocalReferenceOperation>())
+            {
+                if (!SymbolEqualityComparer.Default.Equals(reference.Local, local))
+                    continue;
+                var write = WriteOf(reference);
+                var position = write?.Syntax.Span.End ?? reference.Syntax.SpanStart;
+                references.Add(new LocalReference(reference, write, position));
+            }
+
+            references.Sort(static (a, b) => a.Position.CompareTo(b.Position));
+            return references;
+        }
 
         // In C# a variable initializer always hangs off its declarator; only VB puts one on the
         // declaration, see IVariableDeclarationOperation.Initializer.

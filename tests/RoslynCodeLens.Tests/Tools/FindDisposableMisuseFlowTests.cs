@@ -18,6 +18,8 @@ public class FindDisposableMisuseFlowTests
         using System;
         using System.Collections.Generic;
         using System.IO;
+        using System.IO.Compression;
+        using System.Threading;
         using System.Threading.Tasks;
 
         namespace Flow;
@@ -41,6 +43,35 @@ public class FindDisposableMisuseFlowTests
             public Holder? Inner { get; set; }
         }
 
+        public sealed class Outer3
+        {
+            public Outer Child { get; } = new();
+        }
+
+        public sealed class Bag
+        {
+            public List<Holder> Items { get; } = new();
+        }
+
+        public interface IHolderSlot
+        {
+            Holder? H { get; set; }
+        }
+
+        public struct HolderBox
+        {
+            public Holder? H;
+        }
+
+        public sealed record HolderRecord(Holder? H);
+
+        public sealed class Wrap : IDisposable
+        {
+            public Wrap(IDisposable inner) { Inner = inner; }
+            public IDisposable Inner { get; }
+            public void Dispose() => Inner.Dispose();
+        }
+
         public sealed class Factory
         {
             public MemoryStream Create() => new MemoryStream();
@@ -60,6 +91,7 @@ public class FindDisposableMisuseFlowTests
             private readonly Stream _field = Stream.Null;
             private Holder? _holderField;
             private List<Holder>? _list;
+            private MemoryStream? _cached;
             private int _count;
 
             // ============ 1a. NULL-CONDITIONAL DISPOSAL ============
@@ -544,6 +576,268 @@ public class FindDisposableMisuseFlowTests
                 if (flag) h.Dispose();
             }
 
+            // ============ ROUND 4: F1. STORE INTO A LOCAL ============
+
+            public void StoredInLocalArrayElement()
+            {
+                var s = new MemoryStream();
+                var arr = new Holder[1];
+                arr[0] = new Holder(s);
+                arr.GetHashCode();
+            }
+
+            public void StoredInLocalDictionaryIndexer()
+            {
+                var s = new MemoryStream();
+                var map = new Dictionary<string, Holder>();
+                map["a"] = new Holder(s);
+                map.GetHashCode();
+            }
+
+            public void StoredInLocalObjectProperty()
+            {
+                var s = new MemoryStream();
+                var o = new Outer();
+                o.Inner = new Holder(s);
+                o.GetHashCode();
+            }
+
+            public void StoredInMemberOfLocalObject()
+            {
+                var s = new MemoryStream();
+                var o = new Outer3();
+                o.Child.Inner = new Holder(s);
+                o.GetHashCode();
+            }
+
+            public HolderBox StoredInStructLocalField()
+            {
+                var s = new MemoryStream();
+                var box = new HolderBox();
+                box.H = new Holder(s);
+                return box;
+            }
+
+            public void StoredInStructParameterField(HolderBox box) { var s = new MemoryStream(); box.H = new Holder(s); box.GetHashCode(); }
+
+            public Holder[] StoredInLocalArrayElementReturned()
+            {
+                var s = new MemoryStream();
+                var arr = new Holder[1];
+                arr[0] = new Holder(s);
+                return arr;
+            }
+
+            public Dictionary<string, Holder> StoredInLocalDictionaryIndexerReturned()
+            {
+                var s = new MemoryStream();
+                var map = new Dictionary<string, Holder>();
+                map["a"] = new Holder(s);
+                return map;
+            }
+
+            public Outer StoredInLocalObjectPropertyReturned()
+            {
+                var s = new MemoryStream();
+                var o = new Outer();
+                o.Inner = new Holder(s);
+                return o;
+            }
+
+            public void StoredInArrayParameterElement(Holder[] items) { var s = new MemoryStream(); items[0] = new Holder(s); }
+
+            // ============ ROUND 4: F2. RETURNED BY A LAMBDA OR LOCAL FUNCTION ============
+
+            public void HandedToCreationReturnedByItsOwnLambda()
+            {
+                Func<Holder> open = () =>
+                {
+                    var s = new MemoryStream();
+                    return new Holder(s);
+                };
+                open.GetHashCode();
+            }
+
+            public void ReturnedByExpressionLambda() { var s = new MemoryStream(); Func<Holder> open = () => new Holder(s); open.GetHashCode(); }
+
+            public void ReturnedByBlockLambda() { var s = new MemoryStream(); Func<Holder> open = () => { return new Holder(s); }; open.GetHashCode(); }
+
+            public void ReturnedByLocalFunction()
+            {
+                var s = new MemoryStream();
+                Open().GetHashCode();
+                Holder Open() => new Holder(s);
+            }
+
+            public void PassedToCallReturnedByLambda() { var s = new MemoryStream(); Func<Holder> open = () => Keep(new Holder(s)); open.GetHashCode(); }
+
+            public void WrapperReturnedByLambda()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                Func<Holder> get = () => h;
+                get.GetHashCode();
+            }
+
+            // ============ ROUND 4: F3. THE REST OF THE STATEMENT THAT HANDS OFF ============
+
+            public void AssignedInConditionThenDisposed()
+            {
+                var s = new MemoryStream();
+                Holder h;
+                if ((h = new Holder(s)).S.Length == 0) return;
+                h.Dispose();
+            }
+
+            public Stream DisposedAfterLaterDeclaratorThrows()
+            {
+                MemoryStream s = new(), t = Make() ?? throw new InvalidOperationException();
+                s.Dispose();
+                return t;
+            }
+
+            public void DisposedAfterLaterDeclarator()
+            {
+                MemoryStream s = new(), t = new();
+                s.Dispose();
+                t.Dispose();
+            }
+
+            public void AssignedInStatementThenDisposed()
+            {
+                var s = new MemoryStream();
+                Holder h;
+                h = new Holder(s);
+                h.Dispose();
+            }
+
+            // ============ ROUND 4: F6. A WRITE COMES AFTER ITS RIGHT-HAND SIDE ============
+
+            public void ConditionallyWrappedInItselfThenUsing(bool gz)
+            {
+                Stream s = new MemoryStream();
+                if (gz) s = new GZipStream(s, CompressionMode.Compress);
+                using (s) { s.WriteByte(1); }
+            }
+
+            public void WrappedInItselfThenDisposed()
+            {
+                Stream s = new MemoryStream();
+                s = new BufferedStream(s);
+                s.Dispose();
+            }
+
+            public void WrappedInItselfThenDropped()
+            {
+                Stream s = new MemoryStream();
+                s = new BufferedStream(s);
+                s.WriteByte(1);
+            }
+
+            public void ExchangedIntoFieldThenDisposed()
+            {
+                var next = new MemoryStream();
+                next = Interlocked.Exchange(ref _cached, next);
+                next?.Dispose();
+            }
+
+            public void WrapperWrappedInItselfThenDisposed()
+            {
+                var s = new MemoryStream();
+                IDisposable h = new Holder(s);
+                h = new Wrap(h);
+                h.Dispose();
+            }
+
+            public void WrapperConditionallyWrappedInItselfThenUsing(bool flag)
+            {
+                var s = new MemoryStream();
+                IDisposable h = new Holder(s);
+                if (flag) h = new Wrap(h);
+                using (h) { }
+            }
+
+            // ============ ROUND 4: F7. OTHER INITIALIZERS ============
+
+            public object HandedToAnonymousObjectReturned() { var s = new MemoryStream(); return new { H = new Holder(s) }; }
+
+            public HolderRecord HandedToWithExpressionReturned(HolderRecord b) { var s = new MemoryStream(); return b with { H = new Holder(s) }; }
+
+            public Outer3 HandedToNestedMemberInitializerReturned() { var s = new MemoryStream(); return new Outer3 { Child = { Inner = new Holder(s) } }; }
+
+            public Bag HandedToNestedCollectionInitializerReturned() { var s = new MemoryStream(); return new Bag { Items = { new Holder(s) } }; }
+
+            public T HandedToTypeParameterInitializerReturned<T>() where T : IHolderSlot, new()
+            {
+                var s = new MemoryStream();
+                return new T { H = new Holder(s) };
+            }
+
+            public void HandedToNestedMemberInitializerDropped()
+            {
+                var s = new MemoryStream();
+                var o = new Outer3 { Child = { Inner = new Holder(s) } };
+                o.GetHashCode();
+            }
+
+            // ============ ROUND 4: F8. AWAITED CONSTRUCTED TASKS ============
+
+            public async Task AwaitedConstructedTask() { var s = await new ValueTask<Stream>(_field); s.WriteByte(1); }
+
+            public async Task<Holder> HandedToAwaitedConstructedTaskReturned() { var s = new MemoryStream(); return await new ValueTask<Holder>(new Holder(s)); }
+
+            // ============ ROUND 4: WRITES OUT OF SOURCE ORDER ============
+
+            public void WrapperReassignedInLocalFunction()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                Swap();
+                h.Dispose();
+                void Swap() { h = new Holder(Stream.Null); }
+            }
+
+            public void LocalReassignedInLambda()
+            {
+                var s = new MemoryStream();
+                Action swap = () => s = new MemoryStream();
+                swap();
+                s.Dispose();
+            }
+
+            public void WrapperReassignedOnLoopBackEdge()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                for (var i = 0; i < 2; i++)
+                {
+                    if (i > 0) _holderField = h;
+                    h = new Holder(Stream.Null);
+                }
+            }
+
+            public void LocalReassignedOnLoopBackEdge()
+            {
+                var s = new MemoryStream();
+                for (var i = 0; i < 2; i++)
+                {
+                    if (i > 0) Interlocked.Exchange(ref _cached, s);
+                    s = new MemoryStream();
+                }
+            }
+
+            public void LocalReassignedThroughRefAlias()
+            {
+                var s = new MemoryStream();
+                ref var r = ref s;
+                r = new MemoryStream();
+                s.Dispose();
+            }
+
+            // ============ ROUND 4: CALLS THAT CANNOT RETURN THE ARGUMENT ============
+
+            public bool PassedToBoolReturningCallReturned() { var s = new MemoryStream(); return Validate(new Holder(s)); }
+
             private static MemoryStream? Make() => new MemoryStream();
 
             private static Task<MemoryStream> MakeAsync() => Task.FromResult(new MemoryStream());
@@ -555,15 +849,26 @@ public class FindDisposableMisuseFlowTests
             private static void Reopen(out Holder holder) => holder = new Holder(Stream.Null);
 
             private static void Run(Action action) => action();
+
+            private static bool Validate(Holder holder) => holder.S.CanRead;
         }
         """;
 
     private static readonly Lazy<(LoadedSolution Loaded, FindDisposableMisuseResult Result)> Analysis = new(() =>
     {
-        var loaded = WithoutTestFrameworks(RenameTestWorkspace.Create(
-            RenameTestWorkspaceOptions.FrameworkReferences, ("Flow.cs", Source)).Loaded);
+        var loaded = Load(Source);
         return (loaded, FindDisposableMisuseLogic.Execute(loaded, new SymbolResolver(loaded)));
     });
+
+    private static LoadedSolution Load(string source)
+        => WithoutTestFrameworks(RenameTestWorkspace.Create(
+            RenameTestWorkspaceOptions.FrameworkReferences, ("Flow.cs", source)).Loaded);
+
+    private static FindDisposableMisuseResult Analyze(string source)
+    {
+        var loaded = Load(source);
+        return FindDisposableMisuseLogic.Execute(loaded, new SymbolResolver(loaded));
+    }
 
     // The framework closure of the test host holds xunit, which would make the project a test
     // project, and the tool skips those. Only the BCL is kept.
@@ -585,14 +890,16 @@ public class FindDisposableMisuseFlowTests
     [Fact]
     public void SourceCompiles()
     {
-        var errors = Analysis.Value.Loaded.Compilations.Values
+        Assert.Empty(Errors(Analysis.Value.Loaded));
+        Assert.Empty(Errors(Load(NonBlockParentSource)));
+    }
+
+    private static List<string> Errors(LoadedSolution loaded)
+        => loaded.Compilations.Values
             .SelectMany(c => c.GetDiagnostics())
             .Where(d => d.Severity == DiagnosticSeverity.Error)
             .Select(d => d.ToString())
             .ToList();
-
-        Assert.Empty(errors);
-    }
 
     [Theory]
     // 1a: `x?.Dispose()` is a disposal of x.
@@ -617,6 +924,9 @@ public class FindDisposableMisuseFlowTests
     [InlineData("ConditionalNullOrExisting")]
     [InlineData("CoalesceExistingWithThrow")]
     [InlineData("ConditionalAccessProperty")]
+    [InlineData("DisposedAfterLaterDeclarator")]
+    [InlineData("ExchangedIntoFieldThenDisposed")]
+    [InlineData("AwaitedConstructedTask")]
     public void Released_IsNotReported(string method)
     {
         Assert.Empty(HitsIn(method));
@@ -672,6 +982,25 @@ public class FindDisposableMisuseFlowTests
     // The wrapper is assigned to a local that is dropped.
     [InlineData("HandedToCreationAssignedToLocalThenDropped", "s = new MemoryStream()")]
     [InlineData("HandedToInitializerWrapperDropped", "s = new MemoryStream()")]
+    [InlineData("StoredInLocalArrayElement", "s = new MemoryStream()")]
+    [InlineData("StoredInLocalDictionaryIndexer", "s = new MemoryStream()")]
+    [InlineData("StoredInLocalObjectProperty", "s = new MemoryStream()")]
+    [InlineData("StoredInMemberOfLocalObject", "s = new MemoryStream()")]
+    [InlineData("StoredInStructLocalField", "s = new MemoryStream()")]
+    [InlineData("StoredInStructParameterField", "s = new MemoryStream()")]
+    [InlineData("ReturnedByExpressionLambda", "s = new MemoryStream()")]
+    [InlineData("ReturnedByBlockLambda", "s = new MemoryStream()")]
+    [InlineData("ReturnedByLocalFunction", "s = new MemoryStream()")]
+    [InlineData("PassedToCallReturnedByLambda", "s = new MemoryStream()")]
+    [InlineData("AssignedInConditionThenDisposed", "s = new MemoryStream()")]
+    [InlineData("DisposedAfterLaterDeclaratorThrows", "s = new()")]
+    [InlineData("WrappedInItselfThenDropped", "s = new MemoryStream()")]
+    [InlineData("HandedToNestedMemberInitializerDropped", "s = new MemoryStream()")]
+    [InlineData("WrapperReassignedOnLoopBackEdge", "s = new MemoryStream()")]
+    [InlineData("LocalReassignedOnLoopBackEdge", "s = new MemoryStream()")]
+    [InlineData("LocalReassignedInLambda", "s = new MemoryStream()")]
+    [InlineData("LocalReassignedThroughRefAlias", "s = new MemoryStream()")]
+    [InlineData("PassedToBoolReturningCallReturned", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -691,6 +1020,8 @@ public class FindDisposableMisuseFlowTests
     [InlineData("WrapperReassignedThenDisposed")]
     [InlineData("WrapperReassignedByDeconstruction")]
     [InlineData("WrapperReassignedByOutArgument")]
+    [InlineData("WrapperReturnedByLambda")]
+    [InlineData("WrapperReassignedInLocalFunction")]
     public void WrapperKept_ReportsBothLocals(string method)
     {
         var hits = HitsIn(method);
@@ -734,6 +1065,20 @@ public class FindDisposableMisuseFlowTests
     [InlineData("HandedToCreationInReturnedCollectionExpression")]
     [InlineData("HandedToCreationInReturnedTuple")]
     [InlineData("HandedToWrapperDisposedInFinally")]
+    [InlineData("StoredInLocalArrayElementReturned")]
+    [InlineData("StoredInLocalDictionaryIndexerReturned")]
+    [InlineData("StoredInLocalObjectPropertyReturned")]
+    [InlineData("StoredInArrayParameterElement")]
+    [InlineData("AssignedInStatementThenDisposed")]
+    [InlineData("ConditionallyWrappedInItselfThenUsing")]
+    [InlineData("WrappedInItselfThenDisposed")]
+    [InlineData("HandedToAnonymousObjectReturned")]
+    [InlineData("HandedToWithExpressionReturned")]
+    [InlineData("HandedToNestedMemberInitializerReturned")]
+    [InlineData("HandedToNestedCollectionInitializerReturned")]
+    [InlineData("HandedToAwaitedConstructedTaskReturned")]
+    [InlineData("HandedToCreationReturnedByItsOwnLambda")]
+    [InlineData("HandedToTypeParameterInitializerReturned")]
     public void HandedToAnOwner_IsReportedAsTransferredAtInfo(string method)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -757,6 +1102,108 @@ public class FindDisposableMisuseFlowTests
         var h = Assert.Single(hits, h => string.Equals(h.Snippet, "h = new Holder(s)", StringComparison.Ordinal));
         Assert.Equal(DisposableMisuseSeverity.Warning, h.Severity);
     }
+
+    [Theory]
+    [InlineData("WrapperWrappedInItselfThenDisposed")]
+    [InlineData("WrapperConditionallyWrappedInItselfThenUsing")]
+    public void WrapperWrappedInItself_BothAreTransferred(string method)
+    {
+        // `h = new Wrap(h)` hands the first wrapper to the second, and whichever h holds is
+        // disposed, so `s` is handed on, and so is the first value of `h`.
+        var hits = HitsIn(method);
+
+        Assert.Equal(2, hits.Count);
+        Assert.All(hits, h => Assert.Equal(DisposableMisusePattern.OwnershipTransferred, h.Pattern));
+        Assert.Contains(hits, h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("InIf")]
+    [InlineData("InElse")]
+    [InlineData("InWhile")]
+    [InlineData("InLock")]
+    [InlineData("UnderLabel")]
+    public void DisposalBesideAHandOffInOneStatement_DoesNotThrow(string method)
+    {
+        // The hand-off is in a catch filter and the disposal in the finally of the same try
+        // statement, which is the only statement of an if, else, while, lock or label.
+        var hit = Assert.Single(Analyze(NonBlockParentSource).Violations,
+            v => string.Equals(v.ContainingMethod, $"Cases.{method}", StringComparison.Ordinal));
+
+        Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
+        Assert.Equal("s = new MemoryStream()", hit.Snippet);
+    }
+
+    private const string NonBlockParentSource = """
+        using System;
+        using System.IO;
+
+        namespace Flow;
+
+        public sealed class Holder : IDisposable
+        {
+            public Holder(Stream s) { S = s; }
+            public Stream S { get; }
+            public void Dispose() => S.Dispose();
+        }
+
+        public class Cases
+        {
+            private readonly object _gate = new();
+
+            public void InIf(bool x)
+            {
+                var s = new MemoryStream();
+                Holder? h = null;
+                if (x)
+                    try { s.WriteByte(1); }
+                    catch (IOException) when ((h = new Holder(s)) != null) { }
+                    finally { h?.Dispose(); }
+            }
+
+            public void InElse(bool x)
+            {
+                var s = new MemoryStream();
+                Holder? h = null;
+                if (x) { }
+                else
+                    try { s.WriteByte(1); }
+                    catch (IOException) when ((h = new Holder(s)) != null) { }
+                    finally { h?.Dispose(); }
+            }
+
+            public void InWhile(bool x)
+            {
+                var s = new MemoryStream();
+                Holder? h = null;
+                while (x)
+                    try { s.WriteByte(1); x = false; }
+                    catch (IOException) when ((h = new Holder(s)) != null) { }
+                    finally { h?.Dispose(); }
+            }
+
+            public void InLock()
+            {
+                var s = new MemoryStream();
+                Holder? h = null;
+                lock (_gate)
+                    try { s.WriteByte(1); }
+                    catch (IOException) when ((h = new Holder(s)) != null) { }
+                    finally { h?.Dispose(); }
+            }
+
+            public void UnderLabel()
+            {
+                var s = new MemoryStream();
+                Holder? h = null;
+                done:
+                try { s.WriteByte(1); }
+                catch (IOException) when ((h = new Holder(s)) != null) { }
+                finally { h?.Dispose(); }
+                if (s.Length == 0) goto done;
+            }
+        }
+        """;
 
     private static List<DisposableMisuseViolation> HitsIn(string method)
         => Analysis.Value.Result.Violations
