@@ -10,7 +10,8 @@ public static class FindAsyncViolationsTool
     [McpServerTool(Name = "find_async_violations")]
     [Description(
         "Detect six classes of async/await misuse across all production projects: " +
-        "sync-over-async (.Result, .Wait*, GetAwaiter().GetResult()), async void " +
+        "sync-over-async (.Result, .Wait*, GetAwaiter().GetResult(), except on the " +
+        "completed antecedent a ContinueWith continuation receives), async void " +
         "outside event handlers, missing await in async methods, and fire-and-forget " +
         "tasks. Returns a summary plus a per-violation list (severity error/warning, " +
         "location, containing method, snippet). Skips test projects and generated " +
