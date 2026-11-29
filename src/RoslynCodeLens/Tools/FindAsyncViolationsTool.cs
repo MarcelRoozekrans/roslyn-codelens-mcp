@@ -14,7 +14,11 @@ public static class FindAsyncViolationsTool
         "outside event handlers, missing await in async methods, and fire-and-forget " +
         "tasks. Returns a summary plus a per-violation list (severity error/warning, " +
         "location, containing method, snippet). Skips test projects and generated " +
-        "code. Static analysis only — no fix suggestions.")]
+        "code. Static analysis only — no fix suggestions. A .Result or GetResult() " +
+        "read that runs only after a completion check on the same local, parameter or " +
+        "field (IsCompleted, IsCompletedSuccessfully, Status == RanToCompletion) is not " +
+        "reported; for a field, only while no other code can run between the check and " +
+        "the read.")]
     public static FindAsyncViolationsResult Execute(
         MultiSolutionManager manager,
         [Description(SolutionArgument.Description)] string? solution = null)
