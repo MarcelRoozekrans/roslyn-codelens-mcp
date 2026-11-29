@@ -9,4 +9,5 @@ public record TestReference(
     string FilePath,
     int Line,
     string Project,
-    IReadOnlyList<string>? CallChain = null);
+    IReadOnlyList<string>? CallChain = null,
+    bool ViaDispatch = false);
