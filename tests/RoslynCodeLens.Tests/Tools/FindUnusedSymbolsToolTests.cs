@@ -197,6 +197,13 @@ public class FindUnusedSymbolsToolTests
     [InlineData("SyntheticBenchmarks.NameofArgs")]
     [InlineData("SyntheticBenchmarks.StringArgs")]
     [InlineData("ExternalBenchmarkArgs.Values")]
+    [InlineData("ExternalBenchmarkArgs.ReorderedValues")]
+    [InlineData("SourceFormBenchmarks.AliasParamValues")]
+    [InlineData("SourceFormBenchmarks.PriorityParamValues")]
+    [InlineData("SourceFormBenchmarks.AliasArgs")]
+    [InlineData("SourceFormBenchmarks.PriorityArgs")]
+    [InlineData("InheritedSourceBenchmarks.InheritedParamValues")]
+    [InlineData("InheritedSourceBenchmarks.InheritedArgs")]
     public void BenchmarkSourceMembers_NeverFlaggedUnused(string member)
     {
         var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
@@ -219,7 +226,10 @@ public class FindUnusedSymbolsToolTests
 
         // SyntheticBenchmarks: 4 params members, 4 setup/cleanup methods, 5 benchmark methods.
         // DiscoveredBenchmarks: the unreferenced class and its benchmark method.
-        Assert.Equal(15, counts["benchmark"]);
+        // SourceFormBenchmarks: the unreferenced class, 2 params members, 3 benchmark methods.
+        // InheritedSourceBenchmarksBase: 1 params member, 1 benchmark method.
+        // InheritedSourceBenchmarks: the unreferenced class.
+        Assert.Equal(24, counts["benchmark"]);
     }
 
     private static IReadOnlyDictionary<string, int> EmptyCounts()

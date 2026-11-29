@@ -51,8 +51,13 @@ namespace BenchmarkDotNet.Attributes
         public ParamsAttribute(params object[] values) { }
     }
 
+    internal abstract class PriorityAttribute : Attribute
+    {
+        public int Priority { get; set; }
+    }
+
     [AttributeUsage(AttributeTargets.Property | AttributeTargets.Field)]
-    internal class ParamsSourceAttribute : Attribute
+    internal class ParamsSourceAttribute : PriorityAttribute
     {
         public ParamsSourceAttribute(string name) { }
     }
@@ -67,7 +72,7 @@ namespace BenchmarkDotNet.Attributes
     }
 
     [AttributeUsage(AttributeTargets.Method)]
-    internal class ArgumentsSourceAttribute : Attribute
+    internal class ArgumentsSourceAttribute : PriorityAttribute
     {
         public ArgumentsSourceAttribute(string name) { }
         public ArgumentsSourceAttribute(Type type, string name) { }
@@ -86,6 +91,8 @@ namespace TestLib.FilterFixtures
     using System.ComponentModel.Composition;
     using BenchmarkDotNet.Attributes;
     using ModelContextProtocol.Server;
+    using ArgumentsFrom = BenchmarkDotNet.Attributes.ArgumentsSourceAttribute;
+    using ParamsFrom = BenchmarkDotNet.Attributes.ParamsSourceAttribute;
 
     // --- Generated-code filter targets ---
 
@@ -191,5 +198,46 @@ namespace TestLib.FilterFixtures
     public class ExternalBenchmarkArgs
     {
         public static IEnumerable<int> Values() => new[] { 1 };
+
+        public static IEnumerable<int> ReorderedValues() => new[] { 1 };
+    }
+
+    // Source attributes through an alias, with the Priority named argument, and with
+    // reordered named constructor arguments. The names are strings, not nameof.
+    public class SourceFormBenchmarks
+    {
+        [ParamsFrom("AliasParamValues")] public int FromAliasParams { get; set; }
+
+        [ParamsSource("PriorityParamValues", Priority = 1)] public int FromPriorityParams { get; set; }
+
+        public IEnumerable<int> AliasParamValues => new[] { 1 };
+
+        public IEnumerable<int> PriorityParamValues => new[] { 1 };
+
+        [Benchmark, ArgumentsFrom("AliasArgs")] public void FromAliasArgs(int value) { }
+
+        [Benchmark, ArgumentsSource("PriorityArgs", Priority = 1)] public void FromPriorityArgs(int value) { }
+
+        [Benchmark, ArgumentsSource(name: "ReorderedValues", type: typeof(ExternalBenchmarkArgs))]
+        public void FromReorderedArgs(int value) { }
+
+        public IEnumerable<int> AliasArgs() => new[] { 1 };
+
+        public IEnumerable<int> PriorityArgs() => new[] { 1 };
+    }
+
+    // BenchmarkDotNet resolves an inherited source attribute in the concrete benchmark type.
+    public abstract class InheritedSourceBenchmarksBase
+    {
+        [ParamsSource("InheritedParamValues")] public int FromInheritedParams { get; set; }
+
+        [Benchmark, ArgumentsSource("InheritedArgs")] public void RunInherited(int value) { }
+    }
+
+    public class InheritedSourceBenchmarks : InheritedSourceBenchmarksBase
+    {
+        public IEnumerable<int> InheritedParamValues => new[] { 1 };
+
+        public IEnumerable<int> InheritedArgs() => new[] { 1 };
     }
 }

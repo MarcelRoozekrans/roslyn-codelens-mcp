@@ -260,6 +260,10 @@ public class DeadCodeFiltersTests
     [InlineData("[ArgumentsSource(DataName)]", "C.Data")]
     [InlineData("[ArgumentsSource(\"Inherited\")]", "Base.Inherited")]
     [InlineData("[ArgumentsSource(typeof(Other), \"Values\")]", "Other.Values")]
+    [InlineData("[Source(\"Data\")]", "C.Data")]
+    [InlineData("[ArgumentsSource(\"Data\", Priority = 1)]", "C.Data")]
+    [InlineData("[ArgumentsSource(name: \"Values\", type: typeof(Other))]", "Other.Values")]
+    [InlineData("[ArgumentsSource(typeof(Other), \"Values\", Priority = 1)]", "Other.Values")]
     public void AddBenchmarkSourceMembers_ResolvesTheNamedMember(string attribute, string expected)
     {
         var referenced = CollectSourceMembers(attribute);
@@ -276,6 +280,37 @@ public class DeadCodeFiltersTests
         Assert.Empty(CollectSourceMembers(attribute));
     }
 
+    [Fact]
+    public void AddBenchmarkSourceMembers_InheritedSource_ResolvesInTheConcreteType()
+    {
+        var src = """
+            namespace BenchmarkDotNet.Attributes
+            {
+                abstract class PriorityAttribute : System.Attribute { public int Priority { get; set; } }
+                class ArgumentsSourceAttribute : PriorityAttribute { public ArgumentsSourceAttribute(string name) {} }
+                class ParamsSourceAttribute : PriorityAttribute { public ParamsSourceAttribute(string name) {} }
+            }
+            namespace N
+            {
+                using BenchmarkDotNet.Attributes;
+                abstract class Base
+                {
+                    [ParamsSource("Sizes")] public int Size { get; set; }
+                    [ArgumentsSource("Data")] public void Run(int value) {}
+                }
+                class Derived : Base
+                {
+                    public int[] Sizes => new int[0];
+                    public int[] Data() => new int[0];
+                }
+            }
+            """;
+        Assert.Equal(
+            ["Derived.Data", "Derived.Sizes"],
+            CollectSourceMembersOf(src).Order(StringComparer.Ordinal),
+            StringComparer.Ordinal);
+    }
+
     // --- Helpers ---
 
     private static List<string> CollectSourceMembers(string attribute)
@@ -283,7 +318,8 @@ public class DeadCodeFiltersTests
         var src = $$"""
             namespace BenchmarkDotNet.Attributes
             {
-                class ArgumentsSourceAttribute : System.Attribute
+                abstract class PriorityAttribute : System.Attribute { public int Priority { get; set; } }
+                class ArgumentsSourceAttribute : PriorityAttribute
                 {
                     public ArgumentsSourceAttribute() {}
                     public ArgumentsSourceAttribute(string name) {}
@@ -294,6 +330,7 @@ public class DeadCodeFiltersTests
             namespace N
             {
                 using BenchmarkDotNet.Attributes;
+                using Source = BenchmarkDotNet.Attributes.ArgumentsSourceAttribute;
                 class Base { public int[] Inherited() => new int[0]; }
                 class Other { public static int[] Values() => new int[0]; }
                 class C : Base
@@ -305,13 +342,16 @@ public class DeadCodeFiltersTests
                 }
             }
             """;
+        return CollectSourceMembersOf(src);
+    }
+
+    private static List<string> CollectSourceMembersOf(string src)
+    {
         var compilation = Compile(src);
-        var tree = compilation.SyntaxTrees.Single();
-        var model = compilation.GetSemanticModel(tree);
         var into = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
 
-        foreach (var node in tree.GetRoot().DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.AttributeSyntax>())
-            DeadCodeFilters.AddBenchmarkSourceMembers(node, model, into);
+        foreach (var type in SymbolResolver.GetAllTypes(compilation.Assembly.GlobalNamespace))
+            DeadCodeFilters.AddBenchmarkSourceMembers(type, into);
 
         return into
             .Select(s => $"{s.ContainingType.Name}.{s.Name}")

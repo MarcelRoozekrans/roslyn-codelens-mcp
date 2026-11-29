@@ -1,5 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace RoslynCodeLens.Tools;
 
@@ -55,11 +55,6 @@ internal static class DeadCodeFilters
     private static readonly string[] BenchmarkMethodAttributes =
     [
         "Benchmark",
-    ];
-
-    private static readonly string[] BenchmarkSourceAttributeNames =
-    [
-        "ArgumentsSource", "ArgumentsSourceAttribute", "ParamsSource", "ParamsSourceAttribute",
     ];
 
     private static readonly string[] GeneratedAttributes =
@@ -156,25 +151,51 @@ internal static class DeadCodeFilters
     }
 
     /// <summary>
-    /// Adds the members an <c>[ArgumentsSource]</c> or <c>[ParamsSource]</c> attribute names to
-    /// <paramref name="into"/>. BenchmarkDotNet reads them by name, from the attributed member's
-    /// type or from the type given by a leading <c>typeof</c> argument. The name is a constant,
-    /// so a string literal and a <c>nameof</c> both resolve. This is needed for <c>nameof</c>
-    /// too: <c>nameof</c> of a method names a method group, which binds to no single symbol.
+    /// Adds the members that the <c>[ArgumentsSource]</c> and <c>[ParamsSource]</c> attributes of
+    /// <paramref name="type"/> name to <paramref name="into"/>, including the attributes it inherits.
+    /// BenchmarkDotNet reads the name by reflection, from the type given by the <c>typeof</c>
+    /// argument or else from the concrete benchmark type, so an attribute declared in a base class
+    /// can name a member of the derived class. The attribute is recognised by its class and read
+    /// from its bound constructor arguments, so an alias, a named argument such as
+    /// <c>Priority</c>, and named constructor arguments in any order are all handled.
     /// </summary>
-    public static void AddBenchmarkSourceMembers(
-        AttributeSyntax attribute, SemanticModel model, HashSet<ISymbol> into)
+    public static void AddBenchmarkSourceMembers(INamedTypeSymbol type, HashSet<ISymbol> into)
     {
-        if (!IsBenchmarkSourceAttributeName(attribute.Name)) return;
+        for (var declaring = type; declaring != null; declaring = declaring.BaseType)
+        {
+            foreach (var member in declaring.GetMembers())
+            {
+                foreach (var attribute in member.GetAttributes())
+                {
+                    if (TryReadBenchmarkSource(attribute, out var name, out var sourceType))
+                        AddMemberByName(sourceType ?? type, name, into);
+                }
+            }
+        }
+    }
 
-        if (attribute.ArgumentList is not { Arguments: { Count: > 0 } args }) return;
+    private static bool TryReadBenchmarkSource(
+        AttributeData attribute, [NotNullWhen(true)] out string? name, out INamedTypeSymbol? sourceType)
+    {
+        name = null;
+        sourceType = null;
 
-        if (model.GetConstantValue(args[args.Count - 1].Expression).Value is not string name) return;
+        if (attribute.AttributeClass is not { Name: "ArgumentsSourceAttribute" or "ParamsSourceAttribute" })
+            return false;
 
-        var target = args[0].Expression is TypeOfExpressionSyntax typeOf
-            ? model.GetTypeInfo(typeOf.Type).Type as INamedTypeSymbol
-            : FindContainingType(attribute, model);
+        foreach (var argument in attribute.ConstructorArguments)
+        {
+            if (argument.Kind == TypedConstantKind.Type)
+                sourceType = argument.Value as INamedTypeSymbol;
+            else if (argument.Value is string value)
+                name = value;
+        }
+        return name != null;
+    }
 
+    /// <summary>Adds the members called <paramref name="name"/> of the nearest type in the chain that has one.</summary>
+    private static void AddMemberByName(INamedTypeSymbol target, string name, HashSet<ISymbol> into)
+    {
         for (var type = target; type != null; type = type.BaseType)
         {
             var members = type.GetMembers(name);
@@ -187,24 +208,6 @@ internal static class DeadCodeFilters
             }
             return;
         }
-    }
-
-    private static bool IsBenchmarkSourceAttributeName(NameSyntax name)
-    {
-        var simple = name switch
-        {
-            QualifiedNameSyntax q => q.Right.Identifier.ValueText,
-            AliasQualifiedNameSyntax a => a.Name.Identifier.ValueText,
-            SimpleNameSyntax s => s.Identifier.ValueText,
-            _ => null,
-        };
-        return simple != null && Array.IndexOf(BenchmarkSourceAttributeNames, simple) >= 0;
-    }
-
-    private static INamedTypeSymbol? FindContainingType(AttributeSyntax attribute, SemanticModel model)
-    {
-        var declaration = attribute.FirstAncestorOrSelf<BaseTypeDeclarationSyntax>();
-        return declaration == null ? null : model.GetDeclaredSymbol(declaration) as INamedTypeSymbol;
     }
 
     private static bool HasAnyAttribute(ISymbol symbol, string[] names)

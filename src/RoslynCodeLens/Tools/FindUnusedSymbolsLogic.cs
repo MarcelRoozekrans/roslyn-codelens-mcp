@@ -164,12 +164,6 @@ public static class FindUnusedSymbolsLogic
 
                 foreach (var node in root.DescendantNodes())
                 {
-                    if (node is AttributeSyntax attribute)
-                    {
-                        DeadCodeFilters.AddBenchmarkSourceMembers(attribute, semanticModel, referencedSymbols);
-                        continue;
-                    }
-
                     ISymbol? symbol = node switch
                     {
                         IdentifierNameSyntax identifier => semanticModel.GetSymbolInfo(identifier).Symbol,
@@ -197,6 +191,11 @@ public static class FindUnusedSymbolsLogic
                     }
                 }
             }
+
+            // BenchmarkDotNet reads the members that [ArgumentsSource] and [ParamsSource] name by
+            // reflection, in the concrete benchmark type, so they count as referenced.
+            foreach (var type in SymbolResolver.GetAllTypes(compilation.Assembly.GlobalNamespace))
+                DeadCodeFilters.AddBenchmarkSourceMembers(type, referencedSymbols);
         }
 
         return referencedSymbols;
