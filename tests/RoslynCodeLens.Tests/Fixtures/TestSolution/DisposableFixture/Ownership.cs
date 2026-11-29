@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace DisposableFixture;
@@ -23,6 +24,114 @@ public sealed class Registry
     public Holder Peek() { Holder h = current!; return h; }
     public void Swap(Registry other) { Holder x = other.current!; current = x; }
     public Holder Open(string path) { var s = File.OpenRead(path); return new Holder(s); }
+}
+
+// Interlocked.Exchange and CompareExchange on a field, element or ref parameter read the old value
+// out of that location and store the new one in it. Neither is a creation.
+public sealed class ExchangeCache
+{
+    private static MemoryStream? _shared;
+    private static readonly Task<MemoryStream> Ready = Task.FromResult(new MemoryStream());
+    private readonly MemoryStream?[] _slots = new MemoryStream?[1];
+    private MemoryStream? _cached = new MemoryStream();
+    private Stream? _stream;
+    private object? _boxed;
+    private Holder? _held;
+    private Task<MemoryStream> _pending = Ready;
+
+    // ============ THE OLD VALUE IS READ, NOT CREATED: not reported ============
+
+    // The repro: claim the cached instance and give it back after use.
+    public void ClaimAndReturn()
+    {
+        var s = Interlocked.Exchange(ref _cached, null);
+        if (s == null) s = new MemoryStream();
+        try { s.WriteByte(1); }
+        finally { Interlocked.Exchange(ref _cached, s); }
+    }
+
+    public void ClaimWithCompareExchange(MemoryStream expected)
+    {
+        var s = Interlocked.CompareExchange(ref _cached, null, expected);
+        s?.WriteByte(1);
+    }
+
+    public void ClaimAsInterface() { IDisposable? d = Interlocked.Exchange(ref _cached, null); d?.GetHashCode(); }
+
+    public void ClaimFromObjectOverload() { var d = (IDisposable?)Interlocked.Exchange(ref _boxed, null); d?.GetHashCode(); }
+
+    public async Task ClaimAwaited() { var s = await Interlocked.Exchange(ref _pending, Ready); s.WriteByte(1); }
+
+    // ============ THE LOCAL IS STORED IN THE LOCATION: not reported ============
+
+    public void StoresInField() { var s = new MemoryStream(); Interlocked.Exchange(ref _cached, s); }
+
+    public void StoresInStaticField() { var s = new MemoryStream(); Interlocked.Exchange(ref _shared, s); }
+
+    public void StoresInArrayElement() { var s = new MemoryStream(); Interlocked.Exchange(ref _slots[0], s); }
+
+    public static void StoresInRefParameter(ref MemoryStream? target) { var s = new MemoryStream(); Interlocked.Exchange(ref target, s); }
+
+    public static void StoresInOutParameter(out MemoryStream? target)
+    {
+        target = null;
+        var s = new MemoryStream();
+        Interlocked.Exchange(ref target, s);
+    }
+
+    public void StoresWithCompareExchange() { var s = new MemoryStream(); Interlocked.CompareExchange(ref _cached, s, null); }
+
+    public void StoresAsBaseType() { var s = new MemoryStream(); Interlocked.Exchange(ref _stream, s); }
+
+    public void StoresInObjectOverload() { var s = new MemoryStream(); Interlocked.Exchange(ref _boxed, s); }
+
+    public void StoresByNamedArguments() { var s = new MemoryStream(); Interlocked.Exchange(value: s, location1: ref _cached); }
+
+    // ============ HANDED TO A CREATION THE EXCHANGE STORES: OwnershipTransferred at Info ============
+
+    public void HandedToCreationStoredByExchange() { var s = new MemoryStream(); Interlocked.Exchange(ref _held, new Holder(s)); }
+
+    // ============ CONTROLS: still reported ============
+
+    // Only the value argument is stored; the comparand is not.
+    public void PassedAsComparand() { var s = new MemoryStream(); Interlocked.CompareExchange(ref _cached, null, s); }
+
+    // A local location does not leave the method.
+    public void StoresInLocal()
+    {
+        MemoryStream? local = null;
+        var s = new MemoryStream();
+        Interlocked.Exchange(ref local, s);
+        local?.WriteByte(1);
+    }
+
+    // The second argument of a creation is not the value of an exchange.
+    public void PassedSecondToCreation()
+    {
+        var s = new MemoryStream();
+        var pair = new KeyValuePair<string, Stream>("k", s);
+        pair.GetHashCode();
+    }
+
+    // A method named Exchange on another type is a call like any other.
+    public void LookAlikeExchange() { var s = Swapper.Exchange(ref _cached, null); s.WriteByte(1); }
+
+    public void LookAlikeExchangeDiscarded() { Swapper.Exchange(ref _cached, null); }
+
+    public void DiscardsCreationBesideExchange()
+    {
+        Interlocked.Exchange(ref _cached, null);
+        new MemoryStream();
+    }
+}
+
+public static class Swapper
+{
+    public static MemoryStream Exchange(ref MemoryStream? location, MemoryStream? value)
+    {
+        location = value;
+        return new MemoryStream();
+    }
 }
 
 public class Ownership

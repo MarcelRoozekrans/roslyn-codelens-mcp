@@ -53,6 +53,7 @@ public static class FindDisposableMisuseLogic
             // handles per-interface.
             var idisposable = scan.Compilation.GetTypeByMetadataName("System.IDisposable");
             var iasyncDisposable = scan.Compilation.GetTypeByMetadataName("System.IAsyncDisposable");
+            var interlocked = scan.Compilation.GetTypeByMetadataName("System.Threading.Interlocked");
 
             // The model must come from the tree's OWN compilation, which is what the scan hands
             // back; binding a tree against any other would resolve nothing.
@@ -70,7 +71,7 @@ public static class FindDisposableMisuseLogic
                 var body = (SyntaxNode?)methodDecl.Body ?? methodDecl.ExpressionBody;
                 if (body is null) continue;
 
-                AnalyzeBody(body, semanticModel, idisposable, iasyncDisposable,
+                AnalyzeBody(body, semanticModel, idisposable, iasyncDisposable, interlocked,
                     containingMethodName, projectName, violations);
             }
         }
@@ -104,6 +105,7 @@ public static class FindDisposableMisuseLogic
         SemanticModel semanticModel,
         INamedTypeSymbol? idisposable,
         INamedTypeSymbol? iasyncDisposable,
+        INamedTypeSymbol? interlocked,
         string containingMethodName,
         string projectName,
         List<DisposableMisuseViolation> violations)
@@ -128,11 +130,11 @@ public static class FindDisposableMisuseLogic
                     continue;
 
                 var value = semanticModel.GetOperation(WithoutParentheses(declarator.Initializer.Value));
-                if (!CreatesValue(value))
+                if (!CreatesValue(value, interlocked))
                     continue;
 
                 var local = (ILocalSymbol)semanticModel.GetDeclaredSymbol(declarator)!;
-                var ownership = new OwnershipAnalysis(RootOf(value), semanticModel).Classify(local);
+                var ownership = new OwnershipAnalysis(RootOf(value), semanticModel, interlocked).Classify(local);
                 if (ownership == Ownership.Released)
                     continue;
 
@@ -147,7 +149,22 @@ public static class FindDisposableMisuseLogic
             }
         }
 
-        // Pattern 2: bare-expression-statement discard
+        AnalyzeDiscards(body, semanticModel, idisposable, iasyncDisposable, interlocked,
+            containingMethodName, projectName, violations);
+    }
+
+    // Pattern 2: bare-expression-statement discard. A discarded Interlocked.Exchange or
+    // CompareExchange drops the old value of its location, not a value the method created.
+    private static void AnalyzeDiscards(
+        SyntaxNode body,
+        SemanticModel semanticModel,
+        INamedTypeSymbol? idisposable,
+        INamedTypeSymbol? iasyncDisposable,
+        INamedTypeSymbol? interlocked,
+        string containingMethodName,
+        string projectName,
+        List<DisposableMisuseViolation> violations)
+    {
         foreach (var stmt in body.DescendantNodes().OfType<ExpressionStatementSyntax>())
         {
             if (stmt.Expression is not (ObjectCreationExpressionSyntax or InvocationExpressionSyntax)) continue;
@@ -155,6 +172,12 @@ public static class FindDisposableMisuseLogic
             var typeInfo = semanticModel.GetTypeInfo(stmt.Expression);
             if (!ImplementsDisposable(typeInfo.Type, idisposable, iasyncDisposable))
                 continue;
+
+            if (semanticModel.GetOperation(stmt.Expression) is IInvocationOperation invocation
+                && IsInterlockedExchange(invocation, interlocked))
+            {
+                continue;
+            }
 
             violations.Add(BuildViolation(
                 DisposableMisusePattern.DisposableDiscarded,
@@ -239,21 +262,47 @@ public static class FindDisposableMisuseLogic
     // Whether an initializer creates the value it yields, which makes the local its owner: an
     // object creation, target-typed `new()` included, or a method call, factory methods included,
     // awaited or not. An element, field or property read, a cast or `as` of an existing value, a
-    // parameter, and a conditional or `??` with an operand that creates nothing are not.
-    private static bool CreatesValue([NotNullWhen(true)] IOperation? operation)
+    // parameter, an Interlocked.Exchange or CompareExchange, which yields the old value of its
+    // location, and a conditional or `??` with an operand that creates nothing are not.
+    private static bool CreatesValue([NotNullWhen(true)] IOperation? operation, INamedTypeSymbol? interlocked)
     {
         while (operation is IConversionOperation conversion)
             operation = conversion.Operand;
 
         return operation switch
         {
-            IObjectCreationOperation or IInvocationOperation => true,
-            IAwaitOperation awaited => awaited.Operation is IInvocationOperation,
+            IObjectCreationOperation => true,
+            IInvocationOperation invocation => !IsInterlockedExchange(invocation, interlocked),
+            IAwaitOperation { Operation: IInvocationOperation awaited } => !IsInterlockedExchange(awaited, interlocked),
             IConditionalOperation conditional =>
-                CreatesValue(conditional.WhenTrue) && CreatesValue(conditional.WhenFalse),
-            ICoalesceOperation coalesce => CreatesValue(coalesce.Value) && CreatesValue(coalesce.WhenNull),
+                CreatesValue(conditional.WhenTrue, interlocked) && CreatesValue(conditional.WhenFalse, interlocked),
+            ICoalesceOperation coalesce =>
+                CreatesValue(coalesce.Value, interlocked) && CreatesValue(coalesce.WhenNull, interlocked),
             _ => false,
         };
+    }
+
+    // System.Threading.Interlocked.Exchange or CompareExchange, generic or typed. Both return the
+    // value the location passed by ref held before the call.
+    private static bool IsInterlockedExchange(IInvocationOperation invocation, INamedTypeSymbol? interlocked)
+        => invocation.TargetMethod.Name is "Exchange" or "CompareExchange"
+           && SymbolEqualityComparer.Default.Equals(invocation.TargetMethod.ContainingType, interlocked);
+
+    // Whether `value` is the `value` argument of an Interlocked.Exchange or CompareExchange whose
+    // location is a field, an array element or a ref or out parameter. That stores it outside the
+    // method, as an assignment to the location would. The comparand is only compared.
+    private static bool IsStoredByExchange(IOperation value, INamedTypeSymbol? interlocked)
+    {
+        if (ConsumerOf(value) is not IArgumentOperation { Parameter.Ordinal: 1, Parent: IInvocationOperation invocation }
+            || !IsInterlockedExchange(invocation, interlocked))
+        {
+            return false;
+        }
+
+        // Arguments are listed in evaluation order, so a named `location1:` need not come first.
+        var location = invocation.Arguments.First(a => a.Parameter?.Ordinal == 0).Value;
+        return location is IFieldReferenceOperation or IArrayElementReferenceOperation
+            or IParameterReferenceOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out };
     }
 
     // C# binds no operation to a parenthesized expression, so `(new X())` has to be unwrapped in
@@ -294,7 +343,7 @@ public static class FindDisposableMisuseLogic
     }
 
     // Follows a local through one method body, matching its references by symbol.
-    private sealed class OwnershipAnalysis(IOperation root, SemanticModel semanticModel)
+    private sealed class OwnershipAnalysis(IOperation root, SemanticModel semanticModel, INamedTypeSymbol? interlocked)
     {
         // Locals being classified further up the stack. Code that does not compile can feed a
         // local into its own initializer, `Box b = new Box(b);`, which would otherwise recurse
@@ -317,7 +366,9 @@ public static class FindDisposableMisuseLogic
                 {
                     ownership = Ownership.Transferred;
                 }
-                else if (IsDisposed(reference) || IsDisposalAcknowledged(reference.Syntax, semanticModel))
+                else if (IsDisposed(reference)
+                         || IsDisposalAcknowledged(reference.Syntax, semanticModel)
+                         || IsStoredByExchange(reference, interlocked))
                 {
                     ownership = Ownership.Released;
                     break;
@@ -342,8 +393,12 @@ public static class FindDisposableMisuseLogic
         // disposed, or handed on to a creation or a local of which that holds.
         private bool IsOwned(IObjectCreationOperation creation)
         {
-            if (IsDisposed(creation) || IsDisposalAcknowledged(creation.Syntax, semanticModel))
+            if (IsDisposed(creation)
+                || IsDisposalAcknowledged(creation.Syntax, semanticModel)
+                || IsStoredByExchange(creation, interlocked))
+            {
                 return true;
+            }
 
             return ConsumerOf(creation) switch
             {

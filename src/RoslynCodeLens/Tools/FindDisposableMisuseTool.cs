@@ -16,7 +16,8 @@ public static class FindDisposableMisuseTool
         "of a disposable creator/factory (DisposableDiscarded, error); and created values " +
         "passed to a constructor whose result is returned, stored or disposed " +
         "(OwnershipTransferred, info: the wrapper may have been told to leave it open). " +
-        "A local read from a field, property, element or parameter is not reported. " +
+        "A local read from a field, property, element or parameter is not reported, nor one " +
+        "taken out of or stored into such a location by Interlocked.Exchange/CompareExchange. " +
         "Returns a summary plus a per-violation list (severity error/warning/info, location, " +
         "containing method, snippet). Skips test projects and generated code. " +
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +

@@ -98,6 +98,7 @@ public class FindDisposableMisuseOwnershipTests
     [InlineData("Ownership.HandedToReturnedLocal", "s = new MemoryStream()")]
     [InlineData("Ownership.HandedToStoredLocal", "s = new MemoryStream()")]
     [InlineData("Ownership.HandedThroughNestedCreation", "s = new MemoryStream()")]
+    [InlineData("ExchangeCache.HandedToCreationStoredByExchange", "s = new MemoryStream()")]
     public void HandedToAnOwningCreation_IsReportedAsTransferredAtInfo(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -135,6 +136,60 @@ public class FindDisposableMisuseOwnershipTests
 
         Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
         Assert.Equal(FirstStreamDeclarationLine(hit.FilePath, method), hit.Line);
+    }
+
+    [Theory]
+    [InlineData("ExchangeCache.ClaimAndReturn")]
+    [InlineData("ExchangeCache.ClaimWithCompareExchange")]
+    [InlineData("ExchangeCache.ClaimAsInterface")]
+    [InlineData("ExchangeCache.ClaimFromObjectOverload")]
+    [InlineData("ExchangeCache.ClaimAwaited")]
+    public void InterlockedExchangeOfALocation_IsARead_NotACreation(string method)
+    {
+        Assert.Empty(HitsIn(method));
+    }
+
+    [Theory]
+    [InlineData("ExchangeCache.StoresInField")]
+    [InlineData("ExchangeCache.StoresInStaticField")]
+    [InlineData("ExchangeCache.StoresInArrayElement")]
+    [InlineData("ExchangeCache.StoresInRefParameter")]
+    [InlineData("ExchangeCache.StoresInOutParameter")]
+    [InlineData("ExchangeCache.StoresWithCompareExchange")]
+    [InlineData("ExchangeCache.StoresAsBaseType")]
+    [InlineData("ExchangeCache.StoresInObjectOverload")]
+    [InlineData("ExchangeCache.StoresByNamedArguments")]
+    public void LocalStoredByInterlockedExchange_LeavesTheMethod(string method)
+    {
+        // The local is released into the location, and the discarded result is the location's old
+        // value, which the method did not create.
+        Assert.Empty(HitsIn(method));
+    }
+
+    [Theory]
+    [InlineData("ExchangeCache.PassedAsComparand", "s = new MemoryStream()")]
+    [InlineData("ExchangeCache.StoresInLocal", "s = new MemoryStream()")]
+    [InlineData("ExchangeCache.PassedSecondToCreation", "s = new MemoryStream()")]
+    [InlineData("ExchangeCache.LookAlikeExchange", "s = Swapper.Exchange(ref _cached, null)")]
+    public void NotStoredByInterlocked_IsStillReportedAsNotDisposed(string method, string snippet)
+    {
+        var hit = Assert.Single(HitsIn(method));
+
+        Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
+        Assert.Equal(snippet, hit.Snippet);
+    }
+
+    [Theory]
+    [InlineData("ExchangeCache.LookAlikeExchangeDiscarded", "Swapper.Exchange(ref _cached, null)")]
+    [InlineData("ExchangeCache.DiscardsCreationBesideExchange", "new MemoryStream()")]
+    public void DiscardedCreationBesideInterlocked_IsStillReportedAsDiscarded(string method, string snippet)
+    {
+        var hit = Assert.Single(HitsIn(method));
+
+        Assert.Equal(DisposableMisusePattern.DisposableDiscarded, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Error, hit.Severity);
+        Assert.Equal(snippet, hit.Snippet);
     }
 
     [Fact]
