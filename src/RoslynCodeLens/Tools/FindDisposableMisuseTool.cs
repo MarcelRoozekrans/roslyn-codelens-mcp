@@ -15,6 +15,9 @@ public static class FindDisposableMisuseTool
         "and bare-expression-statement discards of a disposable creator/factory (error). " +
         "Returns a summary plus a per-violation list (severity error/warning, location, " +
         "containing method, snippet). Skips test projects and generated code. " +
+        "A discarded fluent call, one that returns its own receiver, is not reported; for a " +
+        "method without source that is assumed when it returns its receiver's type, so a " +
+        "compiled method that returns a new instance of that type is missed. " +
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +
         "via method/constructor argument is not detected. " +
         "Static analysis only — no fix suggestions.")]

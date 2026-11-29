@@ -144,6 +144,12 @@ public static class FindDisposableMisuseLogic
             if (!ImplementsDisposable(typeInfo.Type, idisposable, iasyncDisposable))
                 continue;
 
+            // A fluent call returns the instance it was called on, so dropping its result
+            // discards nothing.
+            if (stmt.Expression is InvocationExpressionSyntax discardedCall
+                && FluentCall.ReturnsReceiver(discardedCall, semanticModel))
+                continue;
+
             violations.Add(BuildViolation(
                 DisposableMisusePattern.DisposableDiscarded,
                 DisposableMisuseSeverity.Error,
