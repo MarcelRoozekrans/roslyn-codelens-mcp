@@ -151,26 +151,56 @@ internal static class DeadCodeFilters
     }
 
     /// <summary>
-    /// Adds the members that the <c>[ArgumentsSource]</c> and <c>[ParamsSource]</c> attributes of
-    /// <paramref name="type"/> name to <paramref name="into"/>, including the attributes it inherits.
-    /// BenchmarkDotNet reads the name by reflection, from the type given by the <c>typeof</c>
-    /// argument or else from the concrete benchmark type, so an attribute declared in a base class
-    /// can name a member of the derived class. The attribute is recognised by its class and read
-    /// from its bound constructor arguments, so an alias, a named argument such as
+    /// Finds the members that BenchmarkDotNet's <c>[ArgumentsSource]</c> and <c>[ParamsSource]</c>
+    /// attributes name. BenchmarkDotNet reads the name by reflection, from the type given by the
+    /// <c>typeof</c> argument or else from the concrete benchmark type, so an attribute declared in
+    /// a base class can name a member of the derived class. The attribute is recognised by its
+    /// class and read from its bound constructor arguments, so an alias, a named argument such as
     /// <c>Priority</c>, and named constructor arguments in any order are all handled.
+    /// <para>
+    /// The attributes a type declares are read once per type and cached, so a base type that many
+    /// types share, such as a framework base class, is not decoded again for each of them.
+    /// </para>
     /// </summary>
-    public static void AddBenchmarkSourceMembers(INamedTypeSymbol type, HashSet<ISymbol> into)
+    internal sealed class BenchmarkSources
     {
-        for (var declaring = type; declaring != null; declaring = declaring.BaseType)
+        private readonly Dictionary<INamedTypeSymbol, (string Name, INamedTypeSymbol? Type)[]> _declared =
+            new(SymbolEqualityComparer.Default);
+
+        /// <summary>
+        /// Adds the members named by the source attributes that <paramref name="type"/> declares
+        /// or inherits to <paramref name="into"/>.
+        /// </summary>
+        public void AddSourceMembers(INamedTypeSymbol type, HashSet<ISymbol> into)
         {
-            foreach (var member in declaring.GetMembers())
+            for (var declaring = type; declaring != null; declaring = declaring.BaseType)
+            {
+                foreach (var (name, sourceType) in Declared(declaring))
+                    AddMemberByName(sourceType ?? type, name, into);
+            }
+        }
+
+        private (string Name, INamedTypeSymbol? Type)[] Declared(INamedTypeSymbol type)
+        {
+            // Attributes cannot depend on type arguments, so every construction of a generic
+            // type shares the entry of its definition.
+            var definition = type.OriginalDefinition;
+            if (_declared.TryGetValue(definition, out var cached))
+                return cached;
+
+            List<(string Name, INamedTypeSymbol? Type)>? sources = null;
+            foreach (var member in definition.GetMembers())
             {
                 foreach (var attribute in member.GetAttributes())
                 {
                     if (TryReadBenchmarkSource(attribute, out var name, out var sourceType))
-                        AddMemberByName(sourceType ?? type, name, into);
+                        (sources ??= []).Add((name, sourceType));
                 }
             }
+
+            var result = sources?.ToArray() ?? [];
+            _declared[definition] = result;
+            return result;
         }
     }
 

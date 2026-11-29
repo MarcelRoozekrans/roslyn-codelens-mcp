@@ -153,6 +153,9 @@ public static class FindUnusedSymbolsLogic
     {
         var referencedSymbols = new HashSet<ISymbol>(resolver.SymbolComparer);
 
+        // Shared by every compilation, so a base type they share is read once.
+        var benchmarkSources = new DeadCodeFilters.BenchmarkSources();
+
         foreach (var (_, compilation) in loaded.Compilations)
         {
             foreach (var syntaxTree in compilation.SyntaxTrees)
@@ -195,7 +198,7 @@ public static class FindUnusedSymbolsLogic
             // BenchmarkDotNet reads the members that [ArgumentsSource] and [ParamsSource] name by
             // reflection, in the concrete benchmark type, so they count as referenced.
             foreach (var type in SymbolResolver.GetAllTypes(compilation.Assembly.GlobalNamespace))
-                DeadCodeFilters.AddBenchmarkSourceMembers(type, referencedSymbols);
+                benchmarkSources.AddSourceMembers(type, referencedSymbols);
         }
 
         return referencedSymbols;

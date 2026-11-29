@@ -311,6 +311,28 @@ public class DeadCodeFiltersTests
             StringComparer.Ordinal);
     }
 
+    [Fact]
+    public void AddBenchmarkSourceMembers_SourceInGenericBase_ResolvesInEachConcreteType()
+    {
+        var src = """
+            namespace BenchmarkDotNet.Attributes
+            {
+                class ArgumentsSourceAttribute : System.Attribute { public ArgumentsSourceAttribute(string name) {} }
+            }
+            namespace N
+            {
+                using BenchmarkDotNet.Attributes;
+                abstract class Base<T> { [ArgumentsSource("Data")] public void Run(T value) {} }
+                class IntBenchmarks : Base<int> { public int[] Data() => new int[0]; }
+                class StringBenchmarks : Base<string> { public string[] Data() => new string[0]; }
+            }
+            """;
+        Assert.Equal(
+            ["IntBenchmarks.Data", "StringBenchmarks.Data"],
+            CollectSourceMembersOf(src).Order(StringComparer.Ordinal),
+            StringComparer.Ordinal);
+    }
+
     // --- Helpers ---
 
     private static List<string> CollectSourceMembers(string attribute)
@@ -349,9 +371,10 @@ public class DeadCodeFiltersTests
     {
         var compilation = Compile(src);
         var into = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        var sources = new DeadCodeFilters.BenchmarkSources();
 
         foreach (var type in SymbolResolver.GetAllTypes(compilation.Assembly.GlobalNamespace))
-            DeadCodeFilters.AddBenchmarkSourceMembers(type, into);
+            sources.AddSourceMembers(type, into);
 
         return into
             .Select(s => $"{s.ContainingType.Name}.{s.Name}")
