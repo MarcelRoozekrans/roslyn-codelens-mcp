@@ -161,6 +161,21 @@ public static class FindDisposableMisuseLogic
     {
         if (type is null) return false;
 
+        // A type parameter's AllInterfaces is empty: the interfaces its constraints bring are not in
+        // it. So a type parameter is disposable when one of its constraint types is, and a constraint
+        // that is itself a type parameter, `where U : T`, is followed the same way. Overrides and
+        // explicit implementations report the constraints they inherit. The compiler drops the
+        // constraints that close a cycle, CS0454, so the walk ends.
+        if (type is ITypeParameterSymbol typeParameter)
+        {
+            foreach (var constraint in typeParameter.ConstraintTypes)
+            {
+                if (ImplementsDisposable(constraint, idisposable, iasyncDisposable)) return true;
+            }
+
+            return false;
+        }
+
         if (idisposable is not null)
         {
             if (SymbolEqualityComparer.Default.Equals(type, idisposable)) return true;

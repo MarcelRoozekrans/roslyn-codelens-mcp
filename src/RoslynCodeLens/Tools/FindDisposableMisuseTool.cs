@@ -15,6 +15,7 @@ public static class FindDisposableMisuseTool
         "and bare-expression-statement discards of a disposable creator/factory (error). " +
         "Returns a summary plus a per-violation list (severity error/warning, location, " +
         "containing method, snippet). Skips test projects and generated code. " +
+        "A value of a generic type parameter counts as disposable when one of its constraints does. " +
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +
         "via method/constructor argument is not detected. " +
         "Static analysis only — no fix suggestions.")]
