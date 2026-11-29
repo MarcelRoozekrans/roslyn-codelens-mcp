@@ -56,6 +56,26 @@ public class TaskLocals
         await pending;
     }
 
+    // A type parameter constrained to Task is a task too. No type-parameter local is reported
+    // today, whatever its constraint, so these also guard against a later change that reports
+    // type parameters by their constraints.
+    public void ConstrainedTaskLocal<T>(T task) where T : Task
+    {
+        var pending = task;
+        pending.Wait();
+    }
+
+    public void DiscardedConstrainedTask<T>(Func<T> start) where T : Task
+    {
+        start();
+    }
+
+    public void IndirectlyConstrainedTaskLocal<T, U>(U task) where T : Task where U : T
+    {
+        var pending = task;
+        pending.Wait();
+    }
+
     // ============ NOT A TASK: still reported ============
 
     public async Task StreamLocalBesideTask()
