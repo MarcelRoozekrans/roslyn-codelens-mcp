@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 
@@ -1278,6 +1279,169 @@ public class CompletionGuards
 
     private static ref Task<int> PassThrough(ref Task<int> slot) => ref slot;
 
+    // ============ REVIEW ROUND 4 ============
+
+    // A user-defined && or || calls operator false or true on its left operand before the right.
+    public int UnguardedFieldUserConditionalAndBeforeRead(Trigger trigger)
+    {
+        if (_task.IsCompleted)
+        {
+            Trigger both = trigger && _task.Result > 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldUserConditionalOrBeforeRead(Trigger trigger)
+    {
+        if (_task.IsCompleted)
+        {
+            Trigger either = trigger || _task.Result > 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    // The compound assignment converts meter to int before it reads the value.
+    public int UnguardedFieldCompoundInConversionBeforeRead(Meter meter)
+    {
+        if (_task.IsCompleted)
+        {
+            meter += _task.Result;
+            return 1;
+        }
+        return 0;
+    }
+
+    // Writes that cannot reach _task, or that run after the read, keep the guard.
+    public bool GuardedFieldReadIntoOutParameter(out int value)
+    {
+        if (_task.IsCompleted)
+        {
+            value = _task.Result;
+            return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    public bool GuardedFieldReadIntoSpanElement(Span<int> span)
+    {
+        if (_task.IsCompleted && span.Length > 0)
+        {
+            span[0] = _task.Result;
+            return true;
+        }
+        return false;
+    }
+
+    public int GuardedFieldIntRefLocalWriteBeforeRead(int[] slots)
+    {
+        if (_task.IsCompleted)
+        {
+            ref int slot = ref slots[0];
+            slot = slots.Length;
+            return _task.Result + slot;
+        }
+        return 0;
+    }
+
+    // nameof runs nothing.
+    public int GuardedFieldNameOfInRegion()
+    {
+        if (_task.IsCompleted)
+        {
+            var name = nameof(Registry.Count) + nameof(Mode);
+            return name is null ? 0 : _task.Result;
+        }
+        return 0;
+    }
+
+    // A deferred query clause runs after t is reassigned.
+    public static int UnguardedParameterReadInDeferredQuery(Task<int> t, Task<int> pending, int[] xs)
+    {
+        IEnumerable<int> query = xs;
+        if (t.IsCompleted)
+            query = from x in xs select t.Result + x;
+        t = pending;
+        return query.Sum();
+    }
+
+    // Nothing ever assigns t after the call, so it cannot change under the lambda.
+    public Func<int> GuardedCapturedParameterNeverReassigned(Task<int> t) => () =>
+    {
+        if (t.IsCompleted)
+        {
+            Console.WriteLine();
+            return t.Result;
+        }
+        return 0;
+    };
+
+    public int UnguardedFieldNullableTupleUserConversion((Action, int) pair)
+    {
+        if (_task.IsCompleted)
+        {
+            (Hook, int)? converted = pair;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldNestedTupleUserConversion(((Action, int), int) pair)
+    {
+        if (_task.IsCompleted)
+        {
+            ((Hook, int), int) converted = pair;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // A ref of type T may refer to _task.
+    public int UnguardedFieldWrittenThroughGenericRefParameter<T>(ref T slot, T value)
+    {
+        if (_task.IsCompleted)
+        {
+            slot = value;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // Conservative: the guard does not know where a ref of the receiver's type points.
+    public static int UnguardedCapturedLocalRefWriteOfSameType(Task<int> pending, Task<int>[] slots)
+    {
+        var t = Other();
+        Func<int> read = () =>
+        {
+            ref var slot = ref slots[0];
+            if (t.IsCompleted)
+            {
+                slot = pending;
+                return t.Result;
+            }
+            return 0;
+        };
+        var first = read();
+        t = pending;
+        return first;
+    }
+
+    // Built-in and name-only tuple conversions run nothing.
+    public int GuardedFieldTupleBuiltInConversion((int, int) pair)
+    {
+        if (_task.IsCompleted)
+        {
+            (long, long) wide = pair;
+            (int First, int Second) named = pair;
+            (long, long)? maybe = pair;
+            object boxed = pair;
+            return _task.Result + named.First;
+        }
+        return 0;
+    }
+
     // The receiver's own members and code that runs no other member keep the guard.
     public int GuardedFieldOwnMembers()
     {
@@ -1473,6 +1637,48 @@ public readonly struct Gate
     }
 }
 
+// Its operator false and true run a callback.
+public readonly struct Trigger
+{
+    private readonly Action? _callback;
+
+    public Trigger(Action callback) => _callback = callback;
+
+    public static implicit operator Trigger(bool value) => default;
+
+    public static Trigger operator &(Trigger left, Trigger right) => left;
+
+    public static Trigger operator |(Trigger left, Trigger right) => left;
+
+    public static bool operator true(Trigger trigger)
+    {
+        trigger._callback?.Invoke();
+        return false;
+    }
+
+    public static bool operator false(Trigger trigger)
+    {
+        trigger._callback?.Invoke();
+        return false;
+    }
+}
+
+// Its conversion to int runs a callback.
+public readonly struct Meter
+{
+    private readonly Action? _callback;
+
+    public Meter(Action callback) => _callback = callback;
+
+    public static implicit operator int(Meter meter)
+    {
+        meter._callback?.Invoke();
+        return 0;
+    }
+
+    public static implicit operator Meter(int value) => default;
+}
+
 // Its static constructor reassigns the shared task.
 public static class Registry
 {
@@ -1500,6 +1706,130 @@ public struct TaskBox
         {
             this = other;
             return _task.Result;
+        }
+        return 0;
+    }
+    // this may be boxes[0], or holder.Box.
+    public int UnguardedStructArrayElementWrite(TaskBox[] boxes, TaskBox other)
+    {
+        if (_task.IsCompleted)
+        {
+            boxes[0] = other;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedStructHolderFieldWrite(BoxHolder holder, TaskBox other)
+    {
+        if (_task.IsCompleted)
+        {
+            holder.Box = other;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int GuardedStructWriteAfterRead(TaskBox[] boxes, TaskBox other)
+    {
+        if (_task.IsCompleted)
+        {
+            var result = _task.Result;
+            boxes[0] = other;
+            return result;
+        }
+        return 0;
+    }
+
+    public int GuardedStructIntElementWrite(int[] slots)
+    {
+        if (_task.IsCompleted)
+        {
+            slots[0] = 1;
+            return _task.Result;
+        }
+        return 0;
+    }
+}
+
+// The primary constructor parameter is stored in this, so boxes[0] may be this.
+public struct PrimaryBox(Task<int> task)
+{
+    public int UnguardedArrayElementWrite(PrimaryBox[] boxes, PrimaryBox other)
+    {
+        if (task.IsCompleted)
+        {
+            boxes[0] = other;
+            return task.Result;
+        }
+        return 0;
+    }
+}
+
+public sealed class BoxHolder
+{
+    public TaskBox Box;
+}
+
+// Reading a static member of an outer or another generic type can run its static constructor.
+public static class OuterRegistry
+{
+    public static int Count;
+
+    public static event EventHandler? Changed;
+
+    static OuterRegistry() => CompletionGuards.ResetShared();
+
+    public sealed class Inner
+    {
+        private Task<int> _task = Task.FromResult(1);
+
+        public int UnguardedOuterTypeStaticField()
+        {
+            if (_task.IsCompleted)
+            {
+                var count = Count;
+                return _task.Result + count;
+            }
+            return 0;
+        }
+
+        public int UnguardedOuterTypeStaticEvent()
+        {
+            if (_task.IsCompleted)
+            {
+                var handler = Changed;
+                return handler is null ? _task.Result : 0;
+            }
+            return 0;
+        }
+    }
+}
+
+public sealed class Gen<T>
+{
+    public static int Shared;
+
+    private Task<int> _task = Task.FromResult(1);
+
+    static Gen() => CompletionGuards.ResetShared();
+
+    public int UnguardedOtherInstantiationStaticField()
+    {
+        if (_task.IsCompleted)
+        {
+            var shared = Gen<int>.Shared;
+            return _task.Result + shared;
+        }
+        return 0;
+    }
+
+    public int GuardedOwnInstantiationStaticField()
+    {
+        if (_task.IsCompleted)
+        {
+            var shared = Shared;
+            return _task.Result + shared;
         }
         return 0;
     }
