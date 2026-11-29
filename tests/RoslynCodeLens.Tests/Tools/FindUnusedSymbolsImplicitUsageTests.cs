@@ -164,4 +164,38 @@ public class FindUnusedSymbolsImplicitUsageTests(TestSolutionFixture fixture)
         Assert.DoesNotContain("Demo.Scope.DisposeAsync", names, StringComparer.Ordinal);
         Assert.Contains("Demo.ScopeBase.DisposeAsync", names, StringComparer.Ordinal);
     }
+
+    // OverloadResolutionPriority decides which DisposeAsync an await using calls. The overloads
+    // share a name, so they are told apart by line.
+    [Fact]
+    public void DisposeAsyncThePriorityPicks_IsNotReported_AndTheParameterlessOneIs()
+    {
+        const string source = """
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+            namespace Demo;
+            public sealed class Resource
+            {
+                public ValueTask DisposeAsync() => default;
+                [OverloadResolutionPriority(1)]
+                public ValueTask DisposeAsync(int timeout = 0) => default;
+            }
+            public static class Use
+            {
+                public static async Task Run() { await using var resource = new Resource(); }
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.Create(("/src/Priority.cs", source));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, false);
+        var lines = items
+            .Where(i => string.Equals(i.SymbolName, "Demo.Resource.DisposeAsync", StringComparison.Ordinal))
+            .Select(i => i.Line)
+            .ToList();
+
+        Assert.Equal([LineOf(source, "DisposeAsync() =>")], lines);
+    }
+
+    private static int LineOf(string source, string text)
+        => source[..source.IndexOf(text, StringComparison.Ordinal)].Count(c => c == '\n') + 1;
 }

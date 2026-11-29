@@ -615,6 +615,218 @@ public class ImplicitUsageCollectorTests
         Assert.DoesNotContain("StepAwaiter.GetResult()", found, StringComparer.Ordinal);
     }
 
+    // Overload resolution keeps only the methods of the highest OverloadResolutionPriority among
+    // those a type declares, before it ranks what is left by the arguments they need filled in.
+    [Theory]
+    [InlineData("await using (var resource = new Resource()) { }")]
+    [InlineData("await using var resource = new Resource();")]
+    public void AwaitUsing_DisposeAsyncWithAHigherPriority_IsPreferredOverAParameterlessOne(string statement)
+    {
+        var compilation = Compile($$"""
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+            public sealed class Resource
+            {
+                public ValueTask DisposeAsync() { Trace.Log += "Resource.DisposeAsync();"; return default; }
+                [OverloadResolutionPriority(1)]
+                public ValueTask DisposeAsync(int count = 0) { Trace.Log += "Resource.DisposeAsync(int);"; return default; }
+            }
+            public static class Use
+            {
+                public static async Task Run() { {{statement}} }
+                public static ValueTask Call() => new Resource().DisposeAsync();
+            }
+            """ + TraceType);
+
+        Assert.Equal("Resource.DisposeAsync(int)", BoundMethodOfTheCall(compilation));
+        Assert.Equal("Resource.DisposeAsync(int);", RunAndReadTrace(compilation));
+        var found = CollectAll(compilation);
+        Assert.Contains("Resource.DisposeAsync(int)", found, StringComparer.Ordinal);
+        Assert.DoesNotContain("Resource.DisposeAsync()", found, StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void AwaitUsing_EqualPriorities_StillPreferTheParameterlessDisposeAsync()
+    {
+        var compilation = Compile("""
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+            public sealed class Resource
+            {
+                [OverloadResolutionPriority(1)]
+                public ValueTask DisposeAsync() { Trace.Log += "Resource.DisposeAsync();"; return default; }
+                [OverloadResolutionPriority(1)]
+                public ValueTask DisposeAsync(int count = 0) { Trace.Log += "Resource.DisposeAsync(int);"; return default; }
+            }
+            public static class Use
+            {
+                public static async Task Run() { await using var resource = new Resource(); }
+                public static ValueTask Call() => new Resource().DisposeAsync();
+            }
+            """ + TraceType);
+
+        Assert.Equal("Resource.DisposeAsync()", BoundMethodOfTheCall(compilation));
+        Assert.Equal("Resource.DisposeAsync();", RunAndReadTrace(compilation));
+        var found = CollectAll(compilation);
+        Assert.Contains("Resource.DisposeAsync()", found, StringComparer.Ordinal);
+        Assert.DoesNotContain("Resource.DisposeAsync(int)", found, StringComparer.Ordinal);
+    }
+
+    // An override has the priority of the method it overrides and counts as declared in the same
+    // type, so the base type's removal takes it out before its priority could outrank the derived
+    // type's own overload.
+    [Fact]
+    public void AwaitUsing_PriorityOfAnOverriddenBaseMethod_DoesNotOutrankTheDerivedType()
+    {
+        var compilation = Compile("""
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+            public class Base
+            {
+                [OverloadResolutionPriority(1)]
+                public virtual ValueTask DisposeAsync(int count = 0) { Trace.Log += "Base.DisposeAsync;"; return default; }
+            }
+            public sealed class Resource : Base
+            {
+                public override ValueTask DisposeAsync(int count = 0) { Trace.Log += "Resource.DisposeAsync(int);"; return default; }
+                public ValueTask DisposeAsync() { Trace.Log += "Resource.DisposeAsync();"; return default; }
+            }
+            public static class Use
+            {
+                public static async Task Run() { await using var resource = new Resource(); }
+                public static ValueTask Call() => new Resource().DisposeAsync();
+            }
+            """ + TraceType);
+
+        Assert.Equal("Resource.DisposeAsync()", BoundMethodOfTheCall(compilation));
+        Assert.Equal("Resource.DisposeAsync();", RunAndReadTrace(compilation));
+        var found = CollectAll(compilation);
+        Assert.Contains("Resource.DisposeAsync()", found, StringComparer.Ordinal);
+        Assert.DoesNotContain("Resource.DisposeAsync(int)", found, StringComparer.Ordinal);
+    }
+
+    // Priority picks GetAwaiter(int), and an await accepts no GetAwaiter with parameters, so the
+    // await does not compile and Roslyn binds no awaiter at all.
+    [Fact]
+    public void AwaitUsing_PrioritizedGetAwaiterWithAnOptionalParameter_BindsNoAwaiter()
+    {
+        var compilation = Compile(CustomAwaitables + """
+            public sealed class Pending
+            {
+                public DoneAwaiter GetAwaiter() => default;
+                [OverloadResolutionPriority(1)]
+                public DoneAwaiter GetAwaiter(int timeout = 0) => default;
+            }
+            public sealed class Resource { public Pending DisposeAsync() => new(); }
+            public static class Use
+            {
+                public static async System.Threading.Tasks.Task Run() { await using var resource = new Resource(); }
+                public static async System.Threading.Tasks.Task Call() => await new Pending();
+            }
+            """, allowErrors: true);
+
+        var info = AwaitInfoOfTheCall(compilation);
+        Assert.Null(info.GetAwaiterMethod);
+        Assert.Null(info.GetResultMethod);
+        var found = CollectAll(compilation);
+        Assert.Contains("Resource.DisposeAsync()", found, StringComparer.Ordinal);
+        Assert.DoesNotContain(found, f => f.StartsWith("Pending.GetAwaiter", StringComparison.Ordinal));
+        Assert.DoesNotContain("DoneAwaiter.GetResult()", found, StringComparer.Ordinal);
+    }
+
+    // The same holds for GetResult: Roslyn keeps GetAwaiter and IsCompleted, and binds no GetResult.
+    [Fact]
+    public void AwaitUsing_PrioritizedGetResultWithAnOptionalParameter_BindsNoGetResult()
+    {
+        var compilation = Compile("""
+            using System;
+            using System.Runtime.CompilerServices;
+            public sealed class Pending { public PendingAwaiter GetAwaiter() => default; }
+            public struct PendingAwaiter : INotifyCompletion
+            {
+                public bool IsCompleted => true;
+                public void GetResult() { }
+                [OverloadResolutionPriority(1)]
+                public void GetResult(int timeout = 0) { }
+                public void OnCompleted(Action continuation) { }
+            }
+            public sealed class Resource { public Pending DisposeAsync() => new(); }
+            public static class Use
+            {
+                public static async System.Threading.Tasks.Task Run() { await using var resource = new Resource(); }
+                public static async System.Threading.Tasks.Task Call() => await new Pending();
+            }
+            """, allowErrors: true);
+
+        var info = AwaitInfoOfTheCall(compilation);
+        Assert.Equal("Pending.GetAwaiter()", info.GetAwaiterMethod?.ToDisplayString());
+        Assert.Null(info.GetResultMethod);
+        var found = CollectAll(compilation);
+        Assert.Equal(2, found.Count(f => string.Equals(f, "Pending.GetAwaiter()", StringComparison.Ordinal)));
+        Assert.Equal(2, found.Count(f => string.Equals(f, "PendingAwaiter.IsCompleted", StringComparison.Ordinal)));
+        Assert.DoesNotContain(found, f => f.StartsWith("PendingAwaiter.GetResult", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AwaitUsing_AwaiterWithoutGetResult_CollectsGetAwaiterAndIsCompleted()
+    {
+        var found = CollectAll("""
+            using System;
+            using System.Runtime.CompilerServices;
+            public sealed class Pending { public PendingAwaiter GetAwaiter() => default; }
+            public struct PendingAwaiter : INotifyCompletion
+            {
+                public bool IsCompleted => true;
+                public void OnCompleted(Action continuation) { }
+            }
+            public sealed class Resource { public Pending DisposeAsync() => new(); }
+            public static class Use
+            {
+                public static async System.Threading.Tasks.Task Run() { await using var resource = new Resource(); }
+            }
+            """, allowErrors: true);
+
+        Assert.Equal(["Pending.Pending()", "Resource.DisposeAsync()", "Pending.GetAwaiter()", "PendingAwaiter.IsCompleted"], found);
+    }
+
+    // Without the priority the GetAwaiter for Pending is the better match. With it, the one for
+    // object is the only candidate left in its static class.
+    [Fact]
+    public void AwaitUsing_ExtensionGetAwaiterWithAHigherPriority_IsPreferredOverABetterMatch()
+    {
+        var compilation = Compile(CustomAwaitables + """
+            public sealed class Pending;
+            public static class PendingExtensions
+            {
+                public static StepAwaiter GetAwaiter(this Pending pending) => default;
+                [OverloadResolutionPriority(1)]
+                public static DoneAwaiter GetAwaiter(this object value) => default;
+            }
+            public sealed class Resource { public Pending DisposeAsync() => new(); }
+            public static class Use
+            {
+                public static async System.Threading.Tasks.Task Run() { await using var resource = new Resource(); }
+                public static async System.Threading.Tasks.Task Call() => await new Pending();
+            }
+            """);
+
+        Assert.Equal("PendingExtensions.GetAwaiter(object)", AwaitInfoOfTheCall(compilation).GetAwaiterMethod?.ToDisplayString());
+        // The await expression names the static method, and the await using the reduced one.
+        var found = CollectAll(compilation);
+        Assert.Contains("PendingExtensions.GetAwaiter(object)", found, StringComparer.Ordinal);
+        Assert.Contains("object.GetAwaiter()", found, StringComparer.Ordinal);
+        Assert.DoesNotContain("Pending.GetAwaiter()", found, StringComparer.Ordinal);
+        Assert.Equal(2, found.Count(f => string.Equals(f, "DoneAwaiter.GetResult()", StringComparison.Ordinal)));
+        Assert.DoesNotContain("StepAwaiter.GetResult()", found, StringComparer.Ordinal);
+    }
+
+    private static AwaitExpressionInfo AwaitInfoOfTheCall(Compilation compilation)
+    {
+        var tree = compilation.SyntaxTrees.Single();
+        var awaitExpression = tree.GetRoot().DescendantNodes().OfType<AwaitExpressionSyntax>().Single();
+        return compilation.GetSemanticModel(tree).GetAwaitExpressionInfo(awaitExpression);
+    }
+
     private static string? BoundMethodOfTheCall(Compilation compilation)
     {
         var tree = compilation.SyntaxTrees.Single();

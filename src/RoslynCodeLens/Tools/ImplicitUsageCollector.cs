@@ -159,73 +159,133 @@ internal static class ImplicitUsageCollector
 
     /// <summary>
     /// The members an await of a value of <paramref name="awaitable"/> type binds: GetAwaiter, an
-    /// extension one included, then the awaiter's IsCompleted and GetResult.
+    /// extension one included, then the awaiter's IsCompleted and GetResult. The compiler binds
+    /// GetAwaiter and GetResult as calls with no arguments and then rejects the method it found if
+    /// that has optional parameters or a params array. The await is then an error and Roslyn names
+    /// no such method, so none is added here either.
     /// </summary>
     private static void AddAwaitPattern(List<ISymbol> found, SemanticModel model, int position, ITypeSymbol awaitable)
     {
         var getAwaiter = ResolveCallWithoutArguments(
             model.LookupSymbols(position, awaitable, WellKnownMemberNames.GetAwaiter, includeReducedExtensionMethods: true));
-        if (getAwaiter is null)
+        if (getAwaiter is not { Parameters.IsEmpty: true })
             return;
 
         found.Add(getAwaiter);
         var awaiter = getAwaiter.ReturnType;
         Add(found, model.LookupSymbols(position, awaiter, WellKnownMemberNames.IsCompleted).OfType<IPropertySymbol>().FirstOrDefault());
-        Add(found, ResolveCallWithoutArguments(model.LookupSymbols(position, awaiter, WellKnownMemberNames.GetResult)));
+        if (ResolveCallWithoutArguments(model.LookupSymbols(position, awaiter, WellKnownMemberNames.GetResult)) is { Parameters.IsEmpty: true } getResult)
+            found.Add(getResult);
     }
 
     /// <summary>
-    /// The method of a group that a call with no arguments binds to. A generic method cannot infer
-    /// its type arguments from nothing, so it never applies, and with an instance receiver a static
-    /// one does not either. Of the methods that apply, overload resolution first drops those of a
-    /// base type when a more derived type declares one too, and an override counts as declared
-    /// where the method it overrides is. Of the rest it prefers a method that needs no default
-    /// arguments, then one that needs no params array expanded.
+    /// The method of a group that a call with no arguments binds to, found in the order overload
+    /// resolution uses:
+    /// <list type="number">
+    /// <item>A generic method cannot infer its type arguments from nothing, so it never applies,
+    /// and with an instance receiver a static one does not either.</item>
+    /// <item>Extension methods are candidates only when no instance method applies.</item>
+    /// <item>The methods of a base type are dropped when a more derived type declares one that
+    /// applies. An override counts as declared where the method it overrides is.</item>
+    /// <item>Of the methods each type declares, only those with the highest
+    /// OverloadResolutionPriority are kept. An override has the priority of the method it
+    /// overrides, so it is grouped and ranked with that method. This step keeps at least one method
+    /// of every type, so it gives the same result before or after the previous one.</item>
+    /// <item>Of the rest, a method that needs no default arguments is preferred, then one that
+    /// needs no params array expanded.</item>
+    /// </list>
+    /// Roslyn does not expose the priority it uses, so it is read from the attribute.
     /// </summary>
     private static IMethodSymbol? ResolveCallWithoutArguments(IEnumerable<ISymbol> group)
     {
-        var applicable = new List<(IMethodSymbol Method, int Cost)>();
+        var applicable = new List<Candidate>();
+        var anyInstance = false;
         foreach (var method in group.OfType<IMethodSymbol>())
         {
             var cost = CostWithoutArguments(method);
-            if (cost != int.MaxValue)
-                applicable.Add((method, cost));
+            if (cost == int.MaxValue)
+                continue;
+
+            applicable.Add(new Candidate(method, DeclaringType(method), cost, Priority(method)));
+            anyInstance |= method.MethodKind != MethodKind.ReducedExtension;
         }
 
-        IMethodSymbol? best = null;
-        var bestCost = int.MaxValue;
-        foreach (var (method, cost) in applicable)
+        if (anyInstance)
+            applicable.RemoveAll(c => c.Method.MethodKind == MethodKind.ReducedExtension);
+
+        var mostDerived = applicable.FindAll(c => !IsInABaseOfAnother(c, applicable));
+
+        Candidate? best = null;
+        foreach (var candidate in mostDerived)
         {
-            if (cost < bestCost && !IsInABaseOfAnother(method, applicable))
-            {
-                best = method;
-                bestCost = cost;
-            }
+            if (!IsOutrankedInItsType(candidate, mostDerived) && (best is null || candidate.Cost < best.Cost))
+                best = candidate;
         }
 
-        return best;
+        return best?.Method;
     }
+
+    /// <param name="DeclaringType">Where the method counts as declared: see <see cref="DeclaringType(IMethodSymbol)"/>.</param>
+    /// <param name="Cost">See <see cref="CostWithoutArguments"/>.</param>
+    private sealed record Candidate(IMethodSymbol Method, INamedTypeSymbol DeclaringType, int Cost, int Priority);
 
     /// <summary>
     /// Whether another applicable instance method is declared in a type derived from the one
-    /// <paramref name="method"/> is declared in. An extension method belongs to no such type.
+    /// <paramref name="candidate"/> is declared in. An extension method belongs to no such type.
     /// </summary>
-    private static bool IsInABaseOfAnother(IMethodSymbol method, List<(IMethodSymbol Method, int Cost)> applicable)
+    private static bool IsInABaseOfAnother(Candidate candidate, List<Candidate> applicable)
     {
-        var declaringType = DeclaringType(method);
-        foreach (var (other, _) in applicable)
+        foreach (var other in applicable)
         {
-            if (other.MethodKind == MethodKind.ReducedExtension)
+            if (other.Method.MethodKind == MethodKind.ReducedExtension)
                 continue;
 
-            for (var baseType = DeclaringType(other).BaseType; baseType is not null; baseType = baseType.BaseType)
+            for (var baseType = other.DeclaringType.BaseType; baseType is not null; baseType = baseType.BaseType)
             {
-                if (SymbolEqualityComparer.Default.Equals(baseType, declaringType))
+                if (SymbolEqualityComparer.Default.Equals(baseType, candidate.DeclaringType))
                     return true;
             }
         }
 
         return false;
+    }
+
+    /// <summary>Whether a method declared in the same type as <paramref name="candidate"/> has a higher priority.</summary>
+    private static bool IsOutrankedInItsType(Candidate candidate, List<Candidate> candidates)
+    {
+        foreach (var other in candidates)
+        {
+            if (other.Priority > candidate.Priority
+                && SymbolEqualityComparer.Default.Equals(other.DeclaringType, candidate.DeclaringType))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The OverloadResolutionPriority of the method that first declared <paramref name="method"/>,
+    /// or of the static method an extension method was reduced from. The compiler ignores the
+    /// attribute on an override, and matches it by name.
+    /// </summary>
+    private static int Priority(IMethodSymbol method)
+    {
+        var declared = method.ReducedFrom ?? method;
+        while (declared.OverriddenMethod is { } overridden)
+            declared = overridden;
+
+        foreach (var attribute in declared.OriginalDefinition.GetAttributes())
+        {
+            if (attribute is
+                {
+                    AttributeClass: { Name: "OverloadResolutionPriorityAttribute" } attributeClass,
+                    ConstructorArguments: [{ Value: int priority }],
+                }
+                && string.Equals(attributeClass.ContainingNamespace.ToDisplayString(), "System.Runtime.CompilerServices", StringComparison.Ordinal))
+                return priority;
+        }
+
+        return 0;
     }
 
     /// <summary>The type that declares the method an override overrides, at the start of the chain.</summary>
