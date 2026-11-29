@@ -1,4 +1,7 @@
+using System.Runtime.Loader;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Tools;
 using RoslynCodeLens.Tests.Fixtures;
 
@@ -7,16 +10,25 @@ namespace RoslynCodeLens.Tests.Tools;
 public class ImplicitUsageCollectorTests
 {
     private static List<string> CollectAll(string source, bool allowErrors = false)
+        => CollectAll(Compile(source, allowErrors));
+
+    private static Compilation Compile(string source, bool allowErrors = false)
     {
         var (loaded, _) = RenameTestWorkspace.Create(("/src/Sample.cs", source));
         var compilation = loaded.Compilations.Values.Single();
-        var tree = compilation.SyntaxTrees.Single();
-        var model = compilation.GetSemanticModel(tree);
 
         // A sample is code the compiler accepts, so what it binds is what C# binds, unless the test
         // is about code being edited, which the collector meets too and must not fail on.
         if (!allowErrors)
             Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+
+        return compilation;
+    }
+
+    private static List<string> CollectAll(Compilation compilation)
+    {
+        var tree = compilation.SyntaxTrees.Single();
+        var model = compilation.GetSemanticModel(tree);
 
         var found = new List<ISymbol>();
         foreach (var node in tree.GetRoot().DescendantNodes())
@@ -24,6 +36,32 @@ public class ImplicitUsageCollectorTests
 
         return found.ConvertAll(s => s.ToDisplayString());
     }
+
+    /// <summary>
+    /// Emits the sample, runs its static Use.Run and returns Trace.Log. The members a sample
+    /// calls append their names to it, so the log shows which method the compiled code called.
+    /// </summary>
+    private static string RunAndReadTrace(Compilation compilation)
+    {
+        using var image = new MemoryStream();
+        Assert.True(compilation.Emit(image).Success);
+        image.Position = 0;
+
+        var context = new AssemblyLoadContext(name: null, isCollectible: true);
+        try
+        {
+            var assembly = context.LoadFromStream(image);
+            if (assembly.GetType("Use")!.GetMethod("Run")!.Invoke(null, null) is Task task)
+                task.GetAwaiter().GetResult();
+            return (string)assembly.GetType("Trace")!.GetField("Log")!.GetValue(null)!;
+        }
+        finally
+        {
+            context.Unload();
+        }
+    }
+
+    private const string TraceType = "\npublic static class Trace { public static string Log = \"\"; }\n";
 
     [Fact]
     public void Using_MatchesOnlyTheParameterlessDispose()
@@ -80,7 +118,7 @@ public class ImplicitUsageCollectorTests
             }
             """);
 
-        Assert.Equal([expected], found.Where(f => f.StartsWith("Buffer.Dispose", StringComparison.Ordinal)));
+        Assert.Equal([expected], found.Where(f => f.StartsWith("Buffer.Dispose", StringComparison.Ordinal)), StringComparer.Ordinal);
     }
 
     [Fact]
@@ -99,7 +137,7 @@ public class ImplicitUsageCollectorTests
             }
             """);
 
-        Assert.Equal(["Buffer.Dispose()"], found.Where(f => f.StartsWith("Buffer.Dispose", StringComparison.Ordinal)));
+        Assert.Equal(["Buffer.Dispose()"], found.Where(f => f.StartsWith("Buffer.Dispose", StringComparison.Ordinal)), StringComparer.Ordinal);
     }
 
     [Fact]
@@ -117,7 +155,7 @@ public class ImplicitUsageCollectorTests
             }
             """);
 
-        Assert.Equal(["Buffer.Dispose(int)"], found.Where(f => f.StartsWith("Buffer.Dispose", StringComparison.Ordinal)));
+        Assert.Equal(["Buffer.Dispose(int)"], found.Where(f => f.StartsWith("Buffer.Dispose", StringComparison.Ordinal)), StringComparer.Ordinal);
     }
 
     [Fact]
@@ -136,7 +174,7 @@ public class ImplicitUsageCollectorTests
             }
             """);
 
-        Assert.Equal(["Buffer.Dispose(int)"], found.Where(f => f.StartsWith("Buffer.Dispose", StringComparison.Ordinal)));
+        Assert.Equal(["Buffer.Dispose(int)"], found.Where(f => f.StartsWith("Buffer.Dispose", StringComparison.Ordinal)), StringComparer.Ordinal);
     }
 
     [Fact]
@@ -348,5 +386,239 @@ public class ImplicitUsageCollectorTests
             """);
 
         Assert.Empty(found);
+    }
+
+    // A foreach disposes an enumerator that implements IDisposable through the interface, and
+    // Roslyn names the interface member, so the method the loop calls is its implementation.
+    [Theory]
+    [InlineData("public struct Enumerator : System.IDisposable", "public void Dispose()", "Feed.Enumerator.Dispose()")]
+    [InlineData("public sealed class Enumerator : System.IDisposable", "public void Dispose()", "Feed.Enumerator.Dispose()")]
+    [InlineData("public struct Enumerator : System.IDisposable", "void System.IDisposable.Dispose()", "Feed.Enumerator.System.IDisposable.Dispose()")]
+    public void Foreach_EnumeratorImplementingIDisposable_CollectsTheImplementingDispose(
+        string declaration, string dispose, string expected)
+    {
+        var compilation = Compile($$"""
+            public sealed class Feed
+            {
+                public Enumerator GetEnumerator() => new();
+                {{declaration}}
+                {
+                    public int Current => 0;
+                    public bool MoveNext() => false;
+                    {{dispose}} => Trace.Log += "Enumerator.Dispose;";
+                }
+            }
+            public static class Use
+            {
+                public static void Run() { foreach (var item in new Feed()) { } }
+            }
+            """ + TraceType);
+
+        Assert.Equal("System.IDisposable.Dispose()", DisposeMethodOfTheForeach(compilation));
+        Assert.Equal("Enumerator.Dispose;", RunAndReadTrace(compilation));
+        Assert.Contains(expected, CollectAll(compilation), StringComparer.Ordinal);
+    }
+
+    // await foreach disposes the same way, and Roslyn names the method the loop calls, unless the
+    // enumerator implements IAsyncDisposable explicitly.
+    [Theory]
+    [InlineData("public ValueTask DisposeAsync()", "Feed.Enumerator.DisposeAsync()", "Feed.Enumerator.DisposeAsync()")]
+    [InlineData("ValueTask System.IAsyncDisposable.DisposeAsync()", "System.IAsyncDisposable.DisposeAsync()",
+        "Feed.Enumerator.System.IAsyncDisposable.DisposeAsync()")]
+    public void AwaitForeach_EnumeratorImplementingIAsyncDisposable_CollectsTheImplementingDisposeAsync(
+        string dispose, string roslynNames, string expected)
+    {
+        var compilation = Compile($$"""
+            using System.Threading.Tasks;
+            public sealed class Feed
+            {
+                public Enumerator GetAsyncEnumerator() => new();
+                public struct Enumerator : System.IAsyncDisposable
+                {
+                    public int Current => 0;
+                    public ValueTask<bool> MoveNextAsync() => default;
+                    {{dispose}} { Trace.Log += "Enumerator.DisposeAsync;"; return default; }
+                }
+            }
+            public static class Use
+            {
+                public static async Task Run() { await foreach (var item in new Feed()) { } }
+            }
+            """ + TraceType);
+
+        Assert.Equal(roslynNames, DisposeMethodOfTheForeach(compilation));
+        Assert.Equal("Enumerator.DisposeAsync;", RunAndReadTrace(compilation));
+        Assert.Contains(expected, CollectAll(compilation), StringComparer.Ordinal);
+    }
+
+    private static string? DisposeMethodOfTheForeach(Compilation compilation)
+    {
+        var tree = compilation.SyntaxTrees.Single();
+        var forEach = tree.GetRoot().DescendantNodes().OfType<ForEachStatementSyntax>().Single();
+        return compilation.GetSemanticModel(tree).GetForEachStatementInfo(forEach).DisposeMethod?.ToDisplayString();
+    }
+
+    // A using of a Resource? disposes the underlying Resource through the interface. Nullable<T>
+    // itself implements no interface, so the implementation is looked up on Resource.
+    [Theory]
+    [InlineData(false, "using (Resource? resource = new Resource()) { }")]
+    [InlineData(false, "using Resource? resource = new Resource();")]
+    [InlineData(false, "using (Make()) { }")]
+    [InlineData(true, "await using (Resource? resource = new Resource()) { }")]
+    [InlineData(true, "await using Resource? resource = new Resource();")]
+    public void Using_NullableResource_CollectsTheDisposeOfTheUnderlyingType(bool isAsync, string statement)
+    {
+        var (resource, run) = isAsync
+            ? ("""
+               public struct Resource : System.IAsyncDisposable
+               {
+                   public System.Threading.Tasks.ValueTask DisposeAsync() { Trace.Log += "Resource.DisposeAsync;"; return default; }
+               }
+               """,
+               "public static async System.Threading.Tasks.Task Run()")
+            : ("""
+               public struct Resource : System.IDisposable
+               {
+                   public void Dispose() => Trace.Log += "Resource.Dispose;";
+               }
+               """,
+               "public static void Run()");
+        var compilation = Compile(resource + $$"""
+
+            public static class Use
+            {
+                private static Resource? Make() => new Resource();
+                {{run}} { {{statement}} }
+            }
+            """ + TraceType);
+        var (disposable, name) = isAsync
+            ? (compilation.GetTypeByMetadataName("System.IAsyncDisposable")!, "DisposeAsync")
+            : (compilation.GetSpecialType(SpecialType.System_IDisposable), "Dispose");
+        var nullableResource = compilation.GetSpecialType(SpecialType.System_Nullable_T)
+            .Construct(compilation.GetTypeByMetadataName("Resource")!);
+
+        Assert.Null(nullableResource.FindImplementationForInterfaceMember(disposable.GetMembers(name).Single()));
+        Assert.Equal($"Resource.{name};", RunAndReadTrace(compilation));
+        Assert.Contains($"Resource.{name}()", CollectAll(compilation), StringComparer.Ordinal);
+    }
+
+    // Overload resolution removes the methods of a base type when a method of a more derived type
+    // applies, before it ranks what is left by the arguments they need filled in.
+    [Theory]
+    [InlineData("await using (var resource = new Resource()) { }")]
+    [InlineData("await using var resource = new Resource();")]
+    public void AwaitUsing_DisposeAsyncOfTheDerivedType_IsPreferredOverAParameterlessOneOfTheBase(string statement)
+    {
+        var compilation = Compile($$"""
+            using System.Threading.Tasks;
+            public class Base
+            {
+                public ValueTask DisposeAsync() { Trace.Log += "Base.DisposeAsync;"; return default; }
+            }
+            public sealed class Resource : Base
+            {
+                public ValueTask DisposeAsync(int count = 0) { Trace.Log += "Resource.DisposeAsync;"; return default; }
+            }
+            public static class Use
+            {
+                public static async Task Run() { {{statement}} }
+                public static ValueTask Call() => new Resource().DisposeAsync();
+            }
+            """ + TraceType);
+
+        Assert.Equal("Resource.DisposeAsync(int)", BoundMethodOfTheCall(compilation));
+        Assert.Equal("Resource.DisposeAsync;", RunAndReadTrace(compilation));
+        var found = CollectAll(compilation);
+        Assert.Contains("Resource.DisposeAsync(int)", found, StringComparer.Ordinal);
+        Assert.DoesNotContain("Base.DisposeAsync()", found, StringComparer.Ordinal);
+    }
+
+    // An override counts as declared where the method it overrides is, so the derived type's own
+    // overload still removes it.
+    [Fact]
+    public void AwaitUsing_OverrideCountsAsAMethodOfTheBase()
+    {
+        var compilation = Compile("""
+            using System.Threading.Tasks;
+            public class Base
+            {
+                public virtual ValueTask DisposeAsync() { Trace.Log += "Base.DisposeAsync;"; return default; }
+            }
+            public sealed class Resource : Base
+            {
+                public override ValueTask DisposeAsync() { Trace.Log += "Resource.DisposeAsync();"; return default; }
+                public ValueTask DisposeAsync(int count = 0) { Trace.Log += "Resource.DisposeAsync(int);"; return default; }
+            }
+            public static class Use
+            {
+                public static async Task Run() { await using var resource = new Resource(); }
+                public static ValueTask Call() => new Resource().DisposeAsync();
+            }
+            """ + TraceType);
+
+        Assert.Equal("Resource.DisposeAsync(int)", BoundMethodOfTheCall(compilation));
+        Assert.Equal("Resource.DisposeAsync(int);", RunAndReadTrace(compilation));
+        var found = CollectAll(compilation);
+        Assert.Contains("Resource.DisposeAsync(int)", found, StringComparer.Ordinal);
+        Assert.DoesNotContain("Resource.DisposeAsync()", found, StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void AwaitUsing_DerivedDisposeAsyncThatNeedsArguments_LeavesTheBaseOne()
+    {
+        var compilation = Compile("""
+            using System.Threading.Tasks;
+            public class Base
+            {
+                public ValueTask DisposeAsync() { Trace.Log += "Base.DisposeAsync;"; return default; }
+            }
+            public sealed class Resource : Base
+            {
+                public ValueTask DisposeAsync(int count) { Trace.Log += "Resource.DisposeAsync;"; return default; }
+            }
+            public static class Use
+            {
+                public static async Task Run() { await using var resource = new Resource(); }
+                public static ValueTask Call() => new Resource().DisposeAsync();
+            }
+            """ + TraceType);
+
+        Assert.Equal("Base.DisposeAsync()", BoundMethodOfTheCall(compilation));
+        Assert.Equal("Base.DisposeAsync;", RunAndReadTrace(compilation));
+        var found = CollectAll(compilation);
+        Assert.Contains("Base.DisposeAsync()", found, StringComparer.Ordinal);
+        Assert.DoesNotContain("Resource.DisposeAsync(int)", found, StringComparer.Ordinal);
+    }
+
+    // An extension method is a candidate only when no instance method applies.
+    [Fact]
+    public void AwaitUsing_InstanceGetAwaiter_IsPreferredOverAnExtensionOne()
+    {
+        var compilation = Compile(CustomAwaitables + """
+            public sealed class Pending { public DoneAwaiter GetAwaiter() => default; }
+            public static class PendingExtensions { public static StepAwaiter GetAwaiter(this Pending pending) => default; }
+            public sealed class Resource { public Pending DisposeAsync() => new(); }
+            public static class Use
+            {
+                public static async System.Threading.Tasks.Task Run() { await using var resource = new Resource(); }
+                public static async System.Threading.Tasks.Task Call() => await new Pending();
+            }
+            """);
+
+        var tree = compilation.SyntaxTrees.Single();
+        var awaitExpression = tree.GetRoot().DescendantNodes().OfType<AwaitExpressionSyntax>().Single();
+        Assert.Equal("Pending.GetAwaiter()",
+            compilation.GetSemanticModel(tree).GetAwaitExpressionInfo(awaitExpression).GetAwaiterMethod?.ToDisplayString());
+        var found = CollectAll(compilation);
+        Assert.Equal(2, found.Count(f => string.Equals(f, "Pending.GetAwaiter()", StringComparison.Ordinal)));
+        Assert.Equal(2, found.Count(f => string.Equals(f, "DoneAwaiter.GetResult()", StringComparison.Ordinal)));
+        Assert.DoesNotContain("StepAwaiter.GetResult()", found, StringComparer.Ordinal);
+    }
+
+    private static string? BoundMethodOfTheCall(Compilation compilation)
+    {
+        var tree = compilation.SyntaxTrees.Single();
+        var call = tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>().Single();
+        return compilation.GetSemanticModel(tree).GetSymbolInfo(call).Symbol?.ToDisplayString();
     }
 }

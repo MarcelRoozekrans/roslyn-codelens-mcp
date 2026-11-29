@@ -73,6 +73,9 @@ internal static class ImplicitUsageCollector
     /// <summary>
     /// foreach and await foreach. For the latter the info names MoveNextAsync and DisposeAsync, and
     /// the awaiter members of what they return, which the loop awaits with no await expression.
+    /// An enumerator that implements IDisposable, or IAsyncDisposable for await foreach, can be
+    /// disposed through the interface, and then the info names the interface member, so its
+    /// implementation on the enumerator is added too.
     /// </summary>
     private static void AddForEach(List<ISymbol> found, SemanticModel model, CommonForEachStatementSyntax forEach)
     {
@@ -81,6 +84,8 @@ internal static class ImplicitUsageCollector
         Add(found, info.MoveNextMethod);
         Add(found, info.CurrentProperty);
         Add(found, info.DisposeMethod);
+        if (info.DisposeMethod is { ContainingType.TypeKind: TypeKind.Interface } interfaceDispose)
+            Add(found, info.GetEnumeratorMethod?.ReturnType.FindImplementationForInterfaceMember(interfaceDispose));
         AddAwait(found, info.MoveNextAwaitableInfo);
         AddAwait(found, info.DisposeAwaitableInfo);
 
@@ -113,10 +118,11 @@ internal static class ImplicitUsageCollector
     /// Roslyn exposes no public API for the method a using statement or declaration disposes with:
     /// IUsingOperation keeps it internal. It is found the way the compiler finds it. A resource that
     /// converts to IDisposable, or IAsyncDisposable for await using, is disposed through that
-    /// interface, so its implementation is the method, explicit ones included. Any other resource
-    /// is disposed by pattern, through the accessible Dispose or DisposeAsync that a call with no
-    /// arguments resolves to. await using then awaits what DisposeAsync returns, with no await
-    /// expression in the source, and Roslyn keeps that awaiter internal too.
+    /// interface, so its implementation is the method, explicit ones included. For a Resource?
+    /// it is the implementation on Resource, because Nullable itself implements no interface. Any
+    /// other resource is disposed by pattern, through the accessible Dispose or DisposeAsync that
+    /// a call with no arguments resolves to. await using then awaits what DisposeAsync returns,
+    /// with no await expression in the source, and Roslyn keeps that awaiter internal too.
     /// </summary>
     private static void AddDispose(
         List<ISymbol> found, SemanticModel model, bool isAsync, ExpressionSyntax resource)
@@ -135,7 +141,10 @@ internal static class ImplicitUsageCollector
             && disposable.GetMembers(name) is [IMethodSymbol interfaceMember, ..])
         {
             found.Add(interfaceMember);
-            Add(found, type.FindImplementationForInterfaceMember(interfaceMember));
+            var implementing = type.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
+                ? ((INamedTypeSymbol)type).TypeArguments[0]
+                : type;
+            Add(found, implementing.FindImplementationForInterfaceMember(interfaceMember));
             dispose = interfaceMember;
         }
         else
@@ -166,19 +175,28 @@ internal static class ImplicitUsageCollector
     }
 
     /// <summary>
-    /// The method of a group that a call with no arguments binds to. Overload resolution prefers a
-    /// method that needs no default arguments, then one that needs no params array expanded. A
-    /// generic method cannot infer its type arguments from nothing, so it never applies. The rule
-    /// that prefers methods of a more derived type is not modelled.
+    /// The method of a group that a call with no arguments binds to. A generic method cannot infer
+    /// its type arguments from nothing, so it never applies, and with an instance receiver a static
+    /// one does not either. Of the methods that apply, overload resolution first drops those of a
+    /// base type when a more derived type declares one too, and an override counts as declared
+    /// where the method it overrides is. Of the rest it prefers a method that needs no default
+    /// arguments, then one that needs no params array expanded.
     /// </summary>
     private static IMethodSymbol? ResolveCallWithoutArguments(IEnumerable<ISymbol> group)
     {
-        IMethodSymbol? best = null;
-        var bestCost = int.MaxValue;
+        var applicable = new List<(IMethodSymbol Method, int Cost)>();
         foreach (var method in group.OfType<IMethodSymbol>())
         {
             var cost = CostWithoutArguments(method);
-            if (cost < bestCost)
+            if (cost != int.MaxValue)
+                applicable.Add((method, cost));
+        }
+
+        IMethodSymbol? best = null;
+        var bestCost = int.MaxValue;
+        foreach (var (method, cost) in applicable)
+        {
+            if (cost < bestCost && !IsInABaseOfAnother(method, applicable))
             {
                 best = method;
                 bestCost = cost;
@@ -186,6 +204,36 @@ internal static class ImplicitUsageCollector
         }
 
         return best;
+    }
+
+    /// <summary>
+    /// Whether another applicable instance method is declared in a type derived from the one
+    /// <paramref name="method"/> is declared in. An extension method belongs to no such type.
+    /// </summary>
+    private static bool IsInABaseOfAnother(IMethodSymbol method, List<(IMethodSymbol Method, int Cost)> applicable)
+    {
+        var declaringType = DeclaringType(method);
+        foreach (var (other, _) in applicable)
+        {
+            if (other.MethodKind == MethodKind.ReducedExtension)
+                continue;
+
+            for (var baseType = DeclaringType(other).BaseType; baseType is not null; baseType = baseType.BaseType)
+            {
+                if (SymbolEqualityComparer.Default.Equals(baseType, declaringType))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The type that declares the method an override overrides, at the start of the chain.</summary>
+    private static INamedTypeSymbol DeclaringType(IMethodSymbol method)
+    {
+        while (method.OverriddenMethod is { } overridden)
+            method = overridden;
+        return method.ContainingType;
     }
 
     /// <summary>0 with no parameters, 1 with optional ones filled in, 2 with a params array, MaxValue when inapplicable.</summary>

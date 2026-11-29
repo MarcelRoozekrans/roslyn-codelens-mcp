@@ -121,4 +121,47 @@ public class FindUnusedSymbolsImplicitUsageTests(TestSolutionFixture fixture)
         Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "Demo.HandWrittenItems.GetEnumerator", StringComparison.Ordinal));
         Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "Demo.Enumerator.Current", StringComparison.Ordinal));
     }
+
+    // The disposal members Roslyn names by interface, or not at all: an enumerator that implements
+    // IDisposable, a Resource? resource, and a DisposeAsync of a derived type that overload
+    // resolution prefers to the base type's parameterless one.
+    [Fact]
+    public void DisposalMethodTheCompilerResolves_IsNotReported_AndTheOneItPassesOverIs()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("/src/Disposal.cs", """
+            using System;
+            using System.Threading.Tasks;
+            namespace Demo;
+            public sealed class Feed
+            {
+                public Enumerator GetEnumerator() => new();
+                public struct Enumerator : IDisposable
+                {
+                    public int Current => 0;
+                    public bool MoveNext() => false;
+                    public void Dispose() { }
+                }
+            }
+            public struct Handle : IDisposable { public void Dispose() { } }
+            public class ScopeBase { public ValueTask DisposeAsync() => default; }
+            public sealed class Scope : ScopeBase { public ValueTask DisposeAsync(int timeout = 0) => default; }
+            public static class Use
+            {
+                public static async Task Run()
+                {
+                    foreach (var item in new Feed()) { }
+                    using (Handle? handle = new Handle()) { }
+                    await using var scope = new Scope();
+                }
+            }
+            """));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, false);
+        var names = items.Select(i => i.SymbolName).ToList();
+
+        Assert.DoesNotContain("Demo.Feed.Enumerator.Dispose", names, StringComparer.Ordinal);
+        Assert.DoesNotContain("Demo.Handle.Dispose", names, StringComparer.Ordinal);
+        Assert.DoesNotContain("Demo.Scope.DisposeAsync", names, StringComparer.Ordinal);
+        Assert.Contains("Demo.ScopeBase.DisposeAsync", names, StringComparer.Ordinal);
+    }
 }
