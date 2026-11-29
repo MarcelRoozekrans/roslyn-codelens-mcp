@@ -898,6 +898,261 @@ public class CompletionGuards
         return 0;
     }
 
+    // ============ REVIEW ROUND: MORE WAYS OTHER CODE RUNS ============
+
+    private RedirectingTask _redirecting = new(() => 1);
+
+    private static bool Validate(int value) => value > 0;
+
+    private static int Combine(int first, int second) => first + second;
+
+    private static ref Task<int> SlotOf(CompletionGuards guards) => ref guards._task;
+
+    // An implicit conversion to bool runs user code inside the condition.
+    public int UnguardedFieldUserConversionInCondition(Gate gate)
+    {
+        if (_task.IsCompleted && gate)
+            return _task.Result;
+        return 0;
+    }
+
+    public int UnguardedFieldUserConversionInEarlyExitCondition(Gate gate)
+    {
+        if (!_task.IsCompleted || gate)
+            return 0;
+        return _task.Result;
+    }
+
+    // The tuple conversion converts its first element with a user-defined operator.
+    public int UnguardedFieldTupleUserConversion((Action, int) pair)
+    {
+        if (_task.IsCompleted)
+        {
+            (Hook, int) converted = pair;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldDynamicOperator(dynamic hook)
+    {
+        if (_task.IsCompleted)
+        {
+            var sum = hook + hook;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldDynamicConversion(dynamic hook)
+    {
+        if (_task.IsCompleted)
+        {
+            int converted = hook;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldDynamicConcatenation(dynamic hook)
+    {
+        if (_task.IsCompleted)
+        {
+            var text = "value " + hook;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // The first read of Registry runs its static constructor.
+    public static int UnguardedStaticFieldTypeInitializer()
+    {
+        if (s_task.IsCompleted)
+        {
+            var count = Registry.Count;
+            return s_task.Result + count;
+        }
+        return 0;
+    }
+
+    // The awaits bind a GetAwaiter that is not the framework's.
+    public async Task<int> UnguardedFieldAwaitHiddenGetAwaiter()
+    {
+        if (_redirecting.IsCompleted)
+        {
+            var first = await _redirecting;
+            return first + _redirecting.ConfigureAwait(false).GetAwaiter().GetResult();
+        }
+        return 0;
+    }
+
+    public async Task<int> UnguardedAwaiterFieldAwaitExtension()
+    {
+        if (_awaiter.IsCompleted)
+        {
+            var first = await _awaiter;
+            return first + _awaiter.GetResult();
+        }
+        return 0;
+    }
+
+    // Each target may be another name for _task, or for this whole instance.
+    public int UnguardedFieldWrittenThroughRefParameter(ref Task<int> slot, Task<int> pending)
+    {
+        if (_task.IsCompleted)
+        {
+            slot = pending;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldWrittenThroughOutParameter(out Task<int> slot, Task<int> pending)
+    {
+        if (_task.IsCompleted)
+        {
+            slot = pending;
+            return _task.Result;
+        }
+        slot = pending;
+        return 0;
+    }
+
+    public int UnguardedFieldWrittenThroughRefLocal(Task<int> pending)
+    {
+        ref var slot = ref SlotOf(this);
+        if (_task.IsCompleted)
+        {
+            slot = pending;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // The lambda's read can run inside an await of the method, which resumes inline in SetResult
+    // and assigns t.
+    public async Task<int> UnguardedCapturedLocalWrittenByResumedMethod(
+        Task<int> t, Task<int> pending, TaskCompletionSource<bool> gate)
+    {
+        Func<int> read = () =>
+        {
+            if (t.IsCompleted)
+            {
+                gate.SetResult(true);
+                return t.Result;
+            }
+            return 0;
+        };
+        var first = read();
+        await gate.Task;
+        t = pending;
+        return first;
+    }
+
+    public int GuardedLambdaLocalCodeBetween()
+    {
+        Func<int> read = () =>
+        {
+            var local = Other();
+            if (local.IsCompleted)
+            {
+                Reset();
+                return local.Result;
+            }
+            return 0;
+        };
+        return read();
+    }
+
+    public int GuardedFieldOwnAndMetadataStaticFields()
+    {
+        if (_task.IsCompleted)
+        {
+            var empty = string.Empty;
+            var shared = s_task;
+            return shared == null || empty is null ? 0 : _task.Result;
+        }
+        return 0;
+    }
+
+    // Code that runs only after the read cannot change what the read returns.
+    public int GuardedFieldCodeAfterRead()
+    {
+        if (_task.IsCompleted)
+        {
+            var result = _task.Result;
+            Console.WriteLine(result);
+            return result;
+        }
+        return 0;
+    }
+
+    public bool GuardedFieldReadAsArgument() => _task.IsCompleted && Validate(_task.Result);
+
+    public ValueTask<int> GuardedFieldReadInConstructorArgument()
+    {
+        if (_task.IsCompleted)
+            return new ValueTask<int>(_task.Result);
+        return new ValueTask<int>(_task);
+    }
+
+    public int UnguardedFieldCallBeforeReadInSameStatement()
+    {
+        if (_task.IsCompleted)
+            return Combine(Peek(), _task.Result);
+        return 0;
+    }
+
+    public int UnguardedFieldCallAfterReadInLoop()
+    {
+        if (_task.IsCompleted)
+        {
+            var sum = 0;
+            while (sum < 10)
+            {
+                sum += _task.Result;
+                Reset();
+            }
+            return sum;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldCallAfterReadWithBackwardGoto()
+    {
+        if (_task.IsCompleted)
+        {
+            var count = 0;
+            Again:
+            count += _task.Result;
+            Reset();
+            if (count < 10) goto Again;
+            return count;
+        }
+        return 0;
+    }
+
+    // The constructor runs before the initializer that holds the read.
+    public int UnguardedFieldReadInObjectInitializer()
+    {
+        if (_task.IsCompleted)
+        {
+            var box = new Hook(Reset) { Value = _task.Result };
+            return box.Value;
+        }
+        return 0;
+    }
+
+    // The handler's constructor runs before its holes.
+    public static int UnguardedStaticFieldReadInInterpolatedStringHandler()
+    {
+        if (s_task.IsCompleted)
+        {
+            ResettingHandler message = $"{s_task.Result} is the value";
+        }
+        return 0;
+    }
+
     // The receiver's own members and code that runs no other member keep the guard.
     public int GuardedFieldOwnMembers()
     {
@@ -1037,6 +1292,8 @@ public sealed class Hook
 {
     private readonly Action _callback;
 
+    public int Value;
+
     public Hook(Action callback)
     {
         _callback = callback;
@@ -1074,6 +1331,52 @@ public sealed class Hook
     {
         _callback();
         return nameof(Hook);
+    }
+}
+
+// Its conversion to bool runs a callback.
+public readonly struct Gate
+{
+    private readonly Action _callback;
+
+    public Gate(Action callback) => _callback = callback;
+
+    public static implicit operator bool(Gate gate)
+    {
+        gate._callback();
+        return false;
+    }
+}
+
+// Its static constructor reassigns the shared task.
+public static class Registry
+{
+    public static int Count;
+
+    static Registry() => CompletionGuards.ResetShared();
+}
+
+// Hides GetAwaiter with one that hands back another task's awaiter.
+public sealed class RedirectingTask : Task<int>
+{
+    public RedirectingTask(Func<int> work) : base(work) { }
+
+    public new TaskAwaiter<int> GetAwaiter() => Task.FromResult(0).GetAwaiter();
+}
+
+// Assigning this replaces every field at once.
+public struct TaskBox
+{
+    private Task<int> _task;
+
+    public int UnguardedStructThisAssignment(TaskBox other)
+    {
+        if (_task.IsCompleted)
+        {
+            this = other;
+            return _task.Result;
+        }
+        return 0;
     }
 }
 
@@ -1143,4 +1446,7 @@ public static class RedirectingAwaits
 
     public static ConfiguredTaskAwaitable<int> ConfigureAwait(this Task<int> task, Task<int> other) =>
         other.ConfigureAwait(false);
+
+    // Makes a TaskAwaiter awaitable, through another task.
+    public static TaskAwaiter<int> GetAwaiter(this TaskAwaiter<int> awaiter) => Task.FromResult(0).GetAwaiter();
 }

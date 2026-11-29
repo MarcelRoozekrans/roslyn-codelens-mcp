@@ -17,8 +17,8 @@ public static class FindAsyncViolationsTool
         "code. Static analysis only — no fix suggestions. A .Result or GetResult() " +
         "read that runs only after a completion check on the same local, parameter or " +
         "field (IsCompleted, IsCompletedSuccessfully, Status == RanToCompletion) is not " +
-        "reported; for a field, only while no other code can run between the check and " +
-        "the read.")]
+        "reported; for a field or a captured variable, only while no other code can run " +
+        "between the check and the read.")]
     public static FindAsyncViolationsResult Execute(
         MultiSolutionManager manager,
         [Description(SolutionArgument.Description)] string? solution = null)
