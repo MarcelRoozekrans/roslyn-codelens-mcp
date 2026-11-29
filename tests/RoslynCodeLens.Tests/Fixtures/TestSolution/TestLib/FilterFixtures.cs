@@ -158,6 +158,22 @@ namespace TestLib.FilterFixtures
         public void UnusedBenchmarkHelper() { }
     }
 
+    public interface IBenchmarkWorkload
+    {
+        void Execute();
+    }
+
+    // Nothing references this class, so its members are walked through the benchmark-type path.
+    // Execute implements IBenchmarkWorkload.Execute and is not reported; the helper still is.
+    public class WorkloadBenchmarks : IBenchmarkWorkload
+    {
+        [Benchmark] public void Run() { }
+
+        public void Execute() { }
+
+        public void UnusedWorkloadHelper() { }
+    }
+
     public class SyntheticBenchmarks
     {
         [Params(1, 2)] public int Size { get; set; }

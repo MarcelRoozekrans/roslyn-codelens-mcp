@@ -275,6 +275,16 @@ public class FindUnusedSymbolsToolTests
     }
 
     [Fact]
+    public void BenchmarkClassNothingReferences_SkipsItsInterfaceImplementations()
+    {
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures.WorkloadBenchmarks", StringComparison.Ordinal));
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures.WorkloadBenchmarks.Execute", StringComparison.Ordinal));
+        Assert.Contains(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures.WorkloadBenchmarks.UnusedWorkloadHelper", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void FilteredOut_FixtureProject_CountsBenchmarkMembers()
     {
         var (_, counts) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
@@ -286,7 +296,8 @@ public class FindUnusedSymbolsToolTests
         // InheritedSourceBenchmarks: the unreferenced class.
         // SubclassSourceBenchmarks: the unreferenced class, 1 params member, 2 benchmark methods.
         // ShadowedSourceBenchmarks: 1 benchmark method. Reading its own field references the class.
-        Assert.Equal(29, counts["benchmark"]);
+        // WorkloadBenchmarks: the unreferenced class and its benchmark method.
+        Assert.Equal(31, counts["benchmark"]);
     }
 
     private static IReadOnlyDictionary<string, int> EmptyCounts()
