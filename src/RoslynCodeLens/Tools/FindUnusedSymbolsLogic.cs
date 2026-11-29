@@ -57,7 +57,7 @@ public static class FindUnusedSymbolsLogic
                 if (DeadCodeFilters.IsBenchmarkType(type))
                 {
                     counts[KeyFor(DeadCodeFilters.Reason.Benchmark)]++;
-                    CollectUnusedMembers(type, referencedSymbols, includeInternal, projectName, resolver, results, counts);
+                    CollectUnusedMembers(type, referencedSymbols, interfaceImplementations, includeInternal, projectName, resolver, results, counts);
                     continue;
                 }
 
