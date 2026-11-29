@@ -269,6 +269,16 @@ public class DeadCodeFiltersTests
     [InlineData("[MySource(typeof(Other), \"Values\")]", "Other.Values")]
     [InlineData("[DeeperSource(\"Data\")]", "C.Data")]
     [InlineData("[MySource(\"Data\", Priority = 1)]", "C.Data")]
+    [InlineData("[TaggedSource(\"Data\", \"tag\")]", "C.Data")]
+    [InlineData("[TaggedSource(\"Data\")]", "C.Data")]
+    [InlineData("[TaggedSource(\"Data\", null)]", "C.Data")]
+    [InlineData("[TypeTaggedSource(typeof(Other), \"Data\")]", "C.Data")]
+    [InlineData("[TypeTaggedSource(typeof(Other), \"Values\")]", "Other.Values")]
+    [InlineData("[SourceOf<Other>(\"Values\")]", "Other.Values")]
+    [InlineData("[OtherSource(\"Values\")]", "Other.Values")]
+    [InlineData("[SourceOf<Other>(\"Data\")]", "C.Data")]
+    [InlineData("[OrderedSource(\"Data\", 1, Order.First)]", "C.Data")]
+    [InlineData("[ArgumentsSource(null, \"Data\")]", "C.Data")]
     public void AddBenchmarkSourceMembers_ResolvesTheNamedMember(string attribute, string expected)
     {
         var referenced = CollectSourceMembers(attribute);
@@ -281,6 +291,65 @@ public class DeadCodeFiltersTests
         // Which argument the subclass forwards to the base constructor is not in the attribute data.
         var referenced = CollectSourceMembers("[LabeledSource(\"Data\", \"Inherited\")]");
         Assert.Equal(["Base.Inherited", "C.Data"], referenced.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void AddBenchmarkSourceMembers_SubclassStringArray_TakesEachElementAsACandidateName()
+    {
+        // A params array is read element by element: reading an array constant's Value throws.
+        var referenced = CollectSourceMembers("[TaggedSource(\"Data\", \"Inherited\", \"tag\")]");
+        Assert.Equal(["Base.Inherited", "C.Data"], referenced.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void AddBenchmarkSourceMembers_DirectAttributeWithType_LooksOnlyInThatType()
+    {
+        // BenchmarkDotNet's own constructor stores the typeof type, so C.Data is not the source here.
+        Assert.Empty(CollectSourceMembers("[ArgumentsSource(typeof(Other), \"Data\")]"));
+    }
+
+    [Fact]
+    public void AddBenchmarkSourceMembers_DirectAttributeWithArrayType_NamesNoMember()
+    {
+        // BenchmarkDotNet looks in int[] and finds no Data there, so C.Data is not the source.
+        Assert.Empty(CollectSourceMembers("[ArgumentsSource(typeof(int[]), \"Data\")]"));
+    }
+
+    [Fact]
+    public void AddBenchmarkSourceMembers_UnresolvedAttribute_NamesNoMember()
+    {
+        var src = """
+            class C
+            {
+                [Missing("Data")] public void M(int value) {}
+                public int[] Data() => new int[0];
+            }
+            """;
+        Assert.Empty(CollectSourceMembersOf(src));
+    }
+
+    [Fact]
+    public void AddBenchmarkSourceMembers_SameNamedAttributeOutsideBenchmarkDotNet_NamesNoMember()
+    {
+        var src = """
+            namespace Other.Attributes
+            {
+                class ArgumentsSourceAttribute : System.Attribute { public ArgumentsSourceAttribute(string name) {} }
+                class ParamsSourceAttribute : System.Attribute { public ParamsSourceAttribute(string name) {} }
+            }
+            namespace N
+            {
+                using Other.Attributes;
+                class C
+                {
+                    [ParamsSource("Values")] public int Size { get; set; }
+                    public int[] Values => new int[0];
+                    [ArgumentsSource("Data")] public void M(int value) {}
+                    public int[] Data() => new int[0];
+                }
+            }
+            """;
+        Assert.Empty(CollectSourceMembersOf(src));
     }
 
     [Fact]
@@ -434,6 +503,27 @@ public class DeadCodeFiltersTests
                 class LabeledSourceAttribute : ArgumentsSourceAttribute
                 {
                     public LabeledSourceAttribute(string name, string label) : base(name) {}
+                }
+                class TaggedSourceAttribute : ArgumentsSourceAttribute
+                {
+                    public TaggedSourceAttribute(string name, params string[] tags) : base(name) {}
+                }
+                class TypeTaggedSourceAttribute : ArgumentsSourceAttribute
+                {
+                    public TypeTaggedSourceAttribute(System.Type tag, string name) : base(name) {}
+                }
+                class SourceOfAttribute<T> : ArgumentsSourceAttribute
+                {
+                    public SourceOfAttribute(string name) : base(typeof(T), name) {}
+                }
+                class OtherSourceAttribute : SourceOfAttribute<Other>
+                {
+                    public OtherSourceAttribute(string name) : base(name) {}
+                }
+                enum Order { First }
+                class OrderedSourceAttribute : ArgumentsSourceAttribute
+                {
+                    public OrderedSourceAttribute(string name, int rank, Order order) : base(name) {}
                 }
                 class Base { public int[] Inherited() => new int[0]; }
                 class Other { public static int[] Values() => new int[0]; }

@@ -205,12 +205,23 @@ internal static class DeadCodeFilters
     /// Adds the member names that a source attribute gives to <paramref name="sources"/>.
     /// BenchmarkDotNet finds <c>ArgumentsSourceAttribute</c> and <c>ParamsSourceAttribute</c> with
     /// <c>GetCustomAttributes(typeof(T), false)</c>, which also returns a subclass, and neither class
-    /// is sealed. It reads the name from the <c>Name</c> property that the base constructor sets.
-    /// For a subclass, the attribute data holds the arguments of the subclass constructor, and
-    /// which of them it forwards to the base constructor is not recorded there. Each string
-    /// argument is therefore taken as a candidate name, so a source member is not reported unused
-    /// because of a label argument next to it. A subclass that passes a fixed name to the base
-    /// constructor, with no string argument of its own, cannot be read and names no member here.
+    /// is sealed. It reads the name and the type from the <c>Name</c> and <c>Type</c> properties
+    /// that the base constructor sets, and with no type it uses the concrete benchmark type.
+    /// <para>
+    /// On the attribute itself, the constructor's own arguments are the name and the type. For a
+    /// subclass, the attribute data holds the arguments of the subclass constructor, and which of
+    /// them it forwards to the base constructor is not recorded there. Each string argument, an
+    /// element of a string array included, is therefore a candidate name, and each candidate is
+    /// looked up in the concrete benchmark type, in every <c>typeof</c> type among the arguments,
+    /// and in every type argument of the subclass and its base classes, as in
+    /// <c>SourceOf&lt;Other&gt;</c>. So a source member is not reported unused because of a label or
+    /// a tag type next to its name.
+    /// </para>
+    /// <para>
+    /// What a subclass constructor passes to the base constructor on its own is not in the
+    /// attribute data and is not read: a fixed name, with no string argument at the use site,
+    /// names no member, and a fixed <c>typeof</c> type is not looked in.
+    /// </para>
     /// </summary>
     private static void ReadBenchmarkSource(
         AttributeData attribute, ref List<(string Name, INamedTypeSymbol? Type)>? sources)
@@ -218,17 +229,60 @@ internal static class DeadCodeFilters
         if (!IsBenchmarkSourceAttribute(attribute.AttributeClass))
             return;
 
-        INamedTypeSymbol? sourceType = null;
+        var names = new List<string>();
+        var types = new List<ITypeSymbol>();
         foreach (var argument in attribute.ConstructorArguments)
+            CollectArgument(argument, names, types);
+
+        if (IsBenchmarkSourceClass(attribute.AttributeClass))
         {
-            if (argument.Kind == TypedConstantKind.Type)
-                sourceType = argument.Value as INamedTypeSymbol;
+            // BenchmarkDotNet's own constructor: the typeof argument is the source type. Any type
+            // but a class or struct, such as an array, has no member of that name.
+            INamedTypeSymbol? sourceType = null;
+            if (types.Count > 0 && (sourceType = types[0] as INamedTypeSymbol) is null)
+                return;
+            foreach (var name in names)
+                (sources ??= []).Add((name, sourceType));
+            return;
         }
 
-        foreach (var argument in attribute.ConstructorArguments)
+        // IsBenchmarkSourceAttribute found a BenchmarkDotNet class in this chain, so the walk ends there.
+        for (var cls = attribute.AttributeClass!; !IsBenchmarkSourceClass(cls); cls = cls.BaseType!)
         {
-            if (argument.Kind != TypedConstantKind.Type && argument.Value is string name)
-                (sources ??= []).Add((name, sourceType));
+            foreach (var typeArgument in cls.TypeArguments)
+                types.Add(typeArgument);
+        }
+
+        foreach (var name in names)
+        {
+            (sources ??= []).Add((name, null));
+            foreach (var type in types)
+            {
+                if (type is INamedTypeSymbol named)
+                    sources.Add((name, named));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds a constructor argument's strings to <paramref name="names"/> and its types to
+    /// <paramref name="types"/>, reading an array element by element. An array constant's
+    /// <c>Value</c> throws, and a null array has no elements.
+    /// </summary>
+    private static void CollectArgument(TypedConstant argument, List<string> names, List<ITypeSymbol> types)
+    {
+        switch (argument.Kind)
+        {
+            case TypedConstantKind.Array when !argument.IsNull:
+                foreach (var element in argument.Values)
+                    CollectArgument(element, names, types);
+                break;
+            case TypedConstantKind.Primitive when argument.Value is string name:
+                names.Add(name);
+                break;
+            case TypedConstantKind.Type when argument.Value is ITypeSymbol type:
+                types.Add(type);
+                break;
         }
     }
 
@@ -236,11 +290,15 @@ internal static class DeadCodeFilters
     {
         for (var cls = attributeClass; cls != null; cls = cls.BaseType)
         {
-            if (cls.Name is "ArgumentsSourceAttribute" or "ParamsSourceAttribute")
+            if (IsBenchmarkSourceClass(cls))
                 return true;
         }
         return false;
     }
+
+    private static bool IsBenchmarkSourceClass(INamedTypeSymbol? cls)
+        => cls is { Name: "ArgumentsSourceAttribute" or "ParamsSourceAttribute" } &&
+           string.Equals(cls.ContainingNamespace.ToDisplayString(), "BenchmarkDotNet.Attributes", StringComparison.Ordinal);
 
     /// <summary>
     /// Adds the member that BenchmarkDotNet reads for the source called <paramref name="name"/>.
