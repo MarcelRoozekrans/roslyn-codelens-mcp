@@ -19,8 +19,10 @@ public static class FindDisposableMisuseTool
         "(DisposableNotDisposed, warning); bare-expression-statement discards of a disposable " +
         "creator/factory (DisposableDiscarded, error); and created values passed to a " +
         "constructor whose result " +
-        "is itself returned by the method, not by a lambda in it, stored in a field, property, " +
-        "element or out parameter of something that outlives the method, disposed, or put in an " +
+        "is itself returned by the method, not by a lambda or query clause in it, stored in a " +
+        "field, property, element or out parameter of something that outlives the method (a " +
+        "local does when it may hold an object the method did not create, or holds one that " +
+        "itself outlives the method; a field of a struct copy never does), disposed, or put in an " +
         "array, collection, tuple or initialized object of which that holds, before any " +
         "reassignment; `x = new BufferedStream(x)` keeps the link " +
         "(OwnershipTransferred, info: the wrapper may have been told to leave it open). " +
@@ -29,8 +31,9 @@ public static class FindDisposableMisuseTool
         "Returns a summary plus a per-violation list (severity error/warning/info, location, " +
         "containing method, snippet). Skips test projects and generated code. " +
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +
-        "via a method argument is not detected, except to a call whose result is returned or " +
-        "stored; a hand-off to a wrapper on only some paths still counts. " +
+        "via a method argument is not detected, except to a call whose result, or awaited " +
+        "result, can hold it and is returned or stored; a hand-off to a wrapper on only some " +
+        "paths still counts. " +
         "Static analysis only — no fix suggestions.")]
     public static FindDisposableMisuseResult Execute(
         MultiSolutionManager manager,

@@ -19,6 +19,7 @@ public class FindDisposableMisuseFlowTests
         using System.Collections.Generic;
         using System.IO;
         using System.IO.Compression;
+        using System.Linq;
         using System.Threading;
         using System.Threading.Tasks;
 
@@ -65,11 +66,41 @@ public class FindDisposableMisuseFlowTests
 
         public sealed record HolderRecord(Holder? H);
 
+        public sealed class Pair
+        {
+            public Pair? Other { get; set; }
+            public Holder? H { get; set; }
+        }
+
         public sealed class Wrap : IDisposable
         {
             public Wrap(IDisposable inner) { Inner = inner; }
             public IDisposable Inner { get; }
             public void Dispose() => Inner.Dispose();
+        }
+
+        public sealed class ArrBox
+        {
+            public Holder?[] Arr { get; } = new Holder?[1];
+        }
+
+        public sealed class HolderTask
+        {
+            public HolderTask(Holder holder) { H = holder; }
+            public Holder H { get; }
+            public Holder ConfigureAwait(bool continueOnCapturedContext) => H;
+        }
+
+        public sealed class Slot : IDisposable
+        {
+            public Holder? H { get; set; }
+            public void Dispose() => H?.Dispose();
+        }
+
+        public sealed class Swapper
+        {
+            public Swapper(ref MemoryStream s, object o) { s = new MemoryStream(); }
+            public Swapper(MemoryStream s, object o) { }
         }
 
         public sealed class Factory
@@ -93,6 +124,11 @@ public class FindDisposableMisuseFlowTests
             private List<Holder>? _list;
             private MemoryStream? _cached;
             private int _count;
+            private readonly List<Outer> _outers = new();
+            private readonly Outer[] _outerArray = { new Outer() };
+            private readonly HolderBox[] _boxes = new HolderBox[1];
+            private Outer? _current;
+            private Stream? _stream;
 
             // ============ 1a. NULL-CONDITIONAL DISPOSAL ============
 
@@ -838,6 +874,446 @@ public class FindDisposableMisuseFlowTests
 
             public bool PassedToBoolReturningCallReturned() { var s = new MemoryStream(); return Validate(new Holder(s)); }
 
+            // ============ ROUND 5: R1. A STORE THROUGH A LOCAL THAT POINTS AT AN EXISTING OBJECT ============
+
+            public void StoredInElementOfLocalAliasingField()
+            {
+                var s = new MemoryStream();
+                var map = _byKey;
+                map["k"] = new Holder(s);
+            }
+
+            public void StoredInMemberOfForeachVariable()
+            {
+                var s = new MemoryStream();
+                foreach (var o in _outers) o.Inner = new Holder(s);
+            }
+
+            public void StoredInMemberOfCallResultLocal()
+            {
+                var s = new MemoryStream();
+                var o = GetOuter();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInMemberOfLocalStoredBefore()
+            {
+                var s = new MemoryStream();
+                var o = new Outer();
+                _current = o;
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInMemberOfRefLocal()
+            {
+                var s = new MemoryStream();
+                ref Outer o = ref _outerArray[0];
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInMemberOfLocalReassignedFresh()
+            {
+                var s = new MemoryStream();
+                var o = new Outer();
+                _current = o;
+                o = new Outer();
+                o.Inner = new Holder(s);
+                o.GetHashCode();
+            }
+
+            public void StoredInMembersOfLocalsHoldingEachOther()
+            {
+                var s = new MemoryStream();
+                var a = new Pair();
+                var b = new Pair();
+                a.Other = b;
+                b.Other = a;
+                a.H = new Holder(s);
+            }
+
+            public void StoredInMemberOfLocalReassignedExisting()
+            {
+                var s = new MemoryStream();
+                var o = new Outer();
+                o = GetOuter();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInMemberOfLocalWrittenThroughRefAlias()
+            {
+                var s = new MemoryStream();
+                var o = new Outer();
+                ref var r = ref o;
+                r = GetOuter();
+                o.Inner = new Holder(s);
+            }
+
+            // ============ ROUND 5: R2. A STRUCT THAT WRITES THROUGH TO OTHER STORAGE ============
+
+            public void StoredInSpanParameterElement(Span<Holder> slots) { var s = new MemoryStream(); slots[0] = new Holder(s); }
+
+            public void StoredInArraySegmentParameterElement(ArraySegment<Holder> slots) { var s = new MemoryStream(); slots[0] = new Holder(s); }
+
+            public void StoredInSpanLocalOverField()
+            {
+                var s = new MemoryStream();
+                Span<Holder?> span = _items;
+                span[0] = new Holder(s);
+            }
+
+            public void StoredInFieldOfStructRefLocal()
+            {
+                var s = new MemoryStream();
+                ref HolderBox box = ref _boxes[0];
+                box.H = new Holder(s);
+            }
+
+            public void StoredInSpanLocalOverDroppedArray()
+            {
+                var s = new MemoryStream();
+                Span<Holder?> span = new Holder?[1];
+                span[0] = new Holder(s);
+            }
+
+            // ============ ROUND 5: C1. WRAPPED IN ITSELF, THEN RETURNED OR STORED ============
+
+            public Stream WrappedInItselfThenReturned()
+            {
+                Stream s = new MemoryStream();
+                s = new BufferedStream(s);
+                return s;
+            }
+
+            public void WrappedInItselfThenStored()
+            {
+                Stream s = new MemoryStream();
+                s = new BufferedStream(s);
+                _stream = s;
+            }
+
+            // ============ ROUND 5: C2. A HOLDER THAT DOES NOT OUTLIVE THE METHOD ============
+
+            public void StoredInMemberOfNullConditionalLocal()
+            {
+                var s = new MemoryStream();
+                var o = new Outer();
+                o?.Inner = new Holder(s);
+            }
+
+            public void StoredInMemberOfDroppedCreation() { var s = new MemoryStream(); new Outer().Inner = new Holder(s); }
+
+            public void StoredInMemberOfConditionalOfDroppedLocals(bool flag)
+            {
+                var s = new MemoryStream();
+                var a = new Outer();
+                var b = new Outer();
+                (flag ? a : b).Inner = new Holder(s);
+            }
+
+            public void StoredInMemberOfCoalesceOfDroppedLocals()
+            {
+                var s = new MemoryStream();
+                Outer? a = new Outer();
+                var b = new Outer();
+                (a ?? b).Inner = new Holder(s);
+            }
+
+            // ============ ROUND 5: C3. QUERY CLAUSES ARE LAMBDAS ============
+
+            public void ReturnedByQuerySelect(int[] xs)
+            {
+                var s = new MemoryStream();
+                var q = from i in xs select new Holder(s);
+                q.GetHashCode();
+            }
+
+            public void ReassignedInQueryClauseAfterDispose(int[] xs)
+            {
+                var s = new MemoryStream();
+                s.Dispose();
+                var q = from i in xs select (s = new MemoryStream());
+                q.Count();
+            }
+
+            // ============ ROUND 5: C4 AND C5. AWAITED CALLS ============
+
+            public async Task<bool> PassedToAwaitedBoolTaskReturned() { var s = new MemoryStream(); return await ValidateAsync(new Holder(s)); }
+
+            public async Task<Holder> PassedToCallReturnedThroughConfigureAwait() { var s = new MemoryStream(); return await KeepAsync(new Holder(s)).ConfigureAwait(false); }
+
+            public Holder PassedToCallReturnedThroughOtherConfigureAwait() { var s = new MemoryStream(); return Defer(new Holder(s)).ConfigureAwait(false); }
+
+            // ============ ROUND 5: LOW ============
+
+            public async Task AwaitedConstructedTaskOfCreation() { var s = await new ValueTask<Stream>(new MemoryStream()); s.WriteByte(1); }
+
+            public async Task AwaitedFromResultOfField() { var s = await ValueTask.FromResult(_field); s.WriteByte(1); }
+
+            public void HandedToNestedArrayIndexInitializerDropped()
+            {
+                var s = new MemoryStream();
+                var box = new ArrBox { Arr = { [0] = new Holder(s) } };
+                box.GetHashCode();
+            }
+
+            public void ReassignedByDynamicRefArgument(dynamic dyn)
+            {
+                var s = new MemoryStream();
+                dyn.Swap(ref s);
+                s.Dispose();
+            }
+
+            // ============ ROUND 6: A DYNAMIC LOCAL INVOKED, AND A DYNAMIC CONSTRUCTOR'S REF ARGUMENT ============
+
+            public void InvokedDynamicLocal()
+            {
+                var s = new MemoryStream();
+                dynamic d = new Holder(s);
+                d();
+            }
+
+            public void InvokedDynamicLocalPassedToItself()
+            {
+                var s = new MemoryStream();
+                dynamic d = new Holder(s);
+                d(d);
+            }
+
+            public void ReassignedByDynamicConstructorRefArgument(dynamic dyn)
+            {
+                var s = new MemoryStream();
+                new Swapper(ref s, dyn);
+                s.Dispose();
+            }
+
+            public void HandedToDroppedDynamicCreation(dynamic dyn)
+            {
+                var s = new MemoryStream();
+                new Swapper(s, dyn);
+            }
+
+            // ============ ROUND 6: A HOLDER LOCAL THAT IS GIVEN NULL OR DEFAULT ============
+
+            public void StoredInLocalDeclaredWithoutInitializer()
+            {
+                var s = new MemoryStream();
+                Outer o;
+                o = new Outer();
+                o.Inner = new Holder(s);
+                o.GetHashCode();
+            }
+
+            public void StoredInNullInitializedLocal()
+            {
+                var s = new MemoryStream();
+                Outer? o = null;
+                o = new Outer();
+                o.Inner = new Holder(s);
+                o.GetHashCode();
+            }
+
+            public void StoredInDefaultInitializedLocal()
+            {
+                var s = new MemoryStream();
+                Outer? o = default;
+                o = new Outer();
+                o.Inner = new Holder(s);
+                o.GetHashCode();
+            }
+
+            public void StoredInLocalClearedAfterTheStore()
+            {
+                var s = new MemoryStream();
+                Outer? o = new Outer();
+                o.Inner = new Holder(s);
+                o = null;
+                o.GetHashCode();
+            }
+
+            public void StoredInMemberOfNullLocalConditionally()
+            {
+                var s = new MemoryStream();
+                Outer? o = null;
+                o?.Inner = new Holder(s);
+            }
+
+            public void StoredInNullInitializedLocalGivenExisting()
+            {
+                var s = new MemoryStream();
+                Outer? o = null;
+                o = GetOuter();
+                o.Inner = new Holder(s);
+            }
+
+            // ============ ROUND 6: A HOLDER DISPOSED AFTER THE STORE, PAST A GUARD ============
+
+            public void StoredInSlotDisposedAfterGuard(bool flag)
+            {
+                var slot = new Slot();
+                if (flag) return;
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+                slot.Dispose();
+            }
+
+            public void StoredInSlotDisposedAfterThrowGuard(bool flag)
+            {
+                var slot = new Slot();
+                if (flag) throw new InvalidOperationException();
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+                slot.Dispose();
+            }
+
+            public void StoredInSlotDisposedOnOnePathAfterTheStore(bool flag)
+            {
+                var slot = new Slot();
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+                if (flag) return;
+                slot.Dispose();
+            }
+
+            public void StoredInSlotDisposedBeforeTheStore()
+            {
+                var slot = new Slot();
+                slot.Dispose();
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+            }
+
+            // ============ ROUND 7: A HAND-OFF BEFORE THE STORE ============
+
+            public void InvokedDynamicLocalWithRefArgument()
+            {
+                var s = new MemoryStream();
+                dynamic d = new Holder(s);
+                MemoryStream? t = null;
+                d(ref t);
+            }
+
+            public void StoredInSlotDisposedThroughWrapperBeforeTheStore()
+            {
+                var slot = new Slot();
+                new Wrap(slot).Dispose();
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+            }
+
+            public void StoredInSlotDisposedThroughAliasBeforeTheStore()
+            {
+                var slot = new Slot();
+                var alias = slot;
+                alias.Dispose();
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+            }
+
+            public void StoredInSlotUsedInUsingBeforeTheStore()
+            {
+                var slot = new Slot();
+                using (var alias = slot) { }
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+            }
+
+            public Outer? StoredInLocalReturnedEarlyBeforeTheStore(bool flag)
+            {
+                var o = new Outer();
+                if (flag) return o;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+                return null;
+            }
+
+            public Outer? StoredInLocalReturnedEarlyThroughAliasBeforeTheStore(bool flag)
+            {
+                var o = new Outer();
+                var alias = o;
+                if (flag) return alias;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+                return null;
+            }
+
+            public void StoredInHolderCreatedOnOneBranchStoredOnTheOther(bool flag)
+            {
+                Outer o;
+                if (flag) o = new Outer();
+                else { o = new Outer(); _current = o; }
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInHolderStoredBeforeALoopThatReplacesIt(bool flag)
+            {
+                var o = new Outer();
+                _current = o;
+                while (flag)
+                {
+                    var s = new MemoryStream();
+                    o.Inner = new Holder(s);
+                    o = new Outer();
+                }
+            }
+
+            public void StoredInLocalStoredBeforeOnOnePath(bool flag)
+            {
+                var o = new Outer();
+                if (flag) _current = o;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInLocalStoredBeforeOnlyInALambda()
+            {
+                var o = new Outer();
+                Run(() => _current = o);
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInLocalStoredBeforeAsAConditionalOperand(bool flag)
+            {
+                var o = new Outer();
+                _current = flag ? o : null;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public IEnumerable<Outer> StoredInMemberOfLocalYieldedBefore()
+            {
+                var o = new Outer();
+                yield return o;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInMemberOfLocalStoredBeforeInALoop(bool flag)
+            {
+                while (flag)
+                {
+                    var o = new Outer();
+                    _current = o;
+                    var s = new MemoryStream();
+                    o.Inner = new Holder(s);
+                }
+            }
+
+            public void StoredInMemberOfLocalStoredBeforeInAnIf(bool flag)
+            {
+                var o = new Outer();
+                if (flag)
+                {
+                    _current = o;
+                    return;
+                }
+
+                _current = o;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
             private static MemoryStream? Make() => new MemoryStream();
 
             private static Task<MemoryStream> MakeAsync() => Task.FromResult(new MemoryStream());
@@ -851,6 +1327,14 @@ public class FindDisposableMisuseFlowTests
             private static void Run(Action action) => action();
 
             private static bool Validate(Holder holder) => holder.S.CanRead;
+
+            private static Task<bool> ValidateAsync(Holder holder) => Task.FromResult(holder.S.CanRead);
+
+            private static Task<Holder> KeepAsync(Holder holder) => Task.FromResult(holder);
+
+            private Outer GetOuter() => _outerArray[0];
+
+            private static HolderTask Defer(Holder holder) => new HolderTask(holder);
         }
         """;
 
@@ -917,8 +1401,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("UsingStatementStraightLine")]
     // A write after the disposal does not undo it.
     [InlineData("LocalDisposedThenCleared")]
-    // Returned on one path, handed to a wrapper that is returned on the other.
-    [InlineData("ReassignedToWrapperOfItselfThenReturned")]
     // Initializers that create nothing.
     [InlineData("SwitchExpressionWithExistingArm")]
     [InlineData("ConditionalNullOrExisting")]
@@ -927,6 +1409,7 @@ public class FindDisposableMisuseFlowTests
     [InlineData("DisposedAfterLaterDeclarator")]
     [InlineData("ExchangedIntoFieldThenDisposed")]
     [InlineData("AwaitedConstructedTask")]
+    [InlineData("AwaitedFromResultOfField")]
     public void Released_IsNotReported(string method)
     {
         Assert.Empty(HitsIn(method));
@@ -1001,6 +1484,37 @@ public class FindDisposableMisuseFlowTests
     [InlineData("LocalReassignedInLambda", "s = new MemoryStream()")]
     [InlineData("LocalReassignedThroughRefAlias", "s = new MemoryStream()")]
     [InlineData("PassedToBoolReturningCallReturned", "s = new MemoryStream()")]
+    // Round 5: the object a member is stored in does not outlive the method.
+    [InlineData("StoredInMemberOfLocalReassignedFresh", "s = new MemoryStream()")]
+    [InlineData("StoredInMembersOfLocalsHoldingEachOther", "s = new MemoryStream()")]
+    [InlineData("StoredInSpanLocalOverDroppedArray", "s = new MemoryStream()")]
+    [InlineData("StoredInMemberOfNullConditionalLocal", "s = new MemoryStream()")]
+    [InlineData("StoredInMemberOfDroppedCreation", "s = new MemoryStream()")]
+    [InlineData("StoredInMemberOfConditionalOfDroppedLocals", "s = new MemoryStream()")]
+    [InlineData("StoredInMemberOfCoalesceOfDroppedLocals", "s = new MemoryStream()")]
+    [InlineData("HandedToNestedArrayIndexInitializerDropped", "s = new MemoryStream()")]
+    // Round 5: a query clause is a lambda.
+    [InlineData("ReturnedByQuerySelect", "s = new MemoryStream()")]
+    [InlineData("ReassignedInQueryClauseAfterDispose", "s = new MemoryStream()")]
+    // Round 5: an awaited result that cannot hold the value.
+    [InlineData("PassedToAwaitedBoolTaskReturned", "s = new MemoryStream()")]
+    // Round 5: an awaited task made from a created value yields it.
+    [InlineData("AwaitedConstructedTaskOfCreation", "s = await new ValueTask<Stream>(new MemoryStream())")]
+    // Round 5: a ref argument of a dynamic call writes the local.
+    [InlineData("ReassignedByDynamicRefArgument", "s = new MemoryStream()")]
+    // Round 5 control: a ConfigureAwait of another type is an ordinary call.
+    [InlineData("PassedToCallReturnedThroughOtherConfigureAwait", "s = new MemoryStream()")]
+    // Round 6: a ref argument of a dynamic constructor writes the local.
+    [InlineData("ReassignedByDynamicConstructorRefArgument", "s = new MemoryStream()")]
+    [InlineData("HandedToDroppedDynamicCreation", "s = new MemoryStream()")]
+    // Round 6: null or default gives a local no object that outlives the method.
+    [InlineData("StoredInLocalDeclaredWithoutInitializer", "s = new MemoryStream()")]
+    [InlineData("StoredInNullInitializedLocal", "s = new MemoryStream()")]
+    [InlineData("StoredInDefaultInitializedLocal", "s = new MemoryStream()")]
+    [InlineData("StoredInLocalClearedAfterTheStore", "s = new MemoryStream()")]
+    [InlineData("StoredInMemberOfNullLocalConditionally", "s = new MemoryStream()")]
+    // Round 6: a disposal before the store does not dispose what is stored after it.
+    [InlineData("StoredInSlotDisposedBeforeTheStore", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -1022,6 +1536,12 @@ public class FindDisposableMisuseFlowTests
     [InlineData("WrapperReassignedByOutArgument")]
     [InlineData("WrapperReturnedByLambda")]
     [InlineData("WrapperReassignedInLocalFunction")]
+    // Round 6: a dynamic local that is invoked, or passed to its own invocation, is only read.
+    [InlineData("InvokedDynamicLocal")]
+    [InlineData("InvokedDynamicLocalPassedToItself")]
+    [InlineData("InvokedDynamicLocalWithRefArgument")]
+    // Round 6 control: the slot is disposed on one path from the store only.
+    [InlineData("StoredInSlotDisposedOnOnePathAfterTheStore")]
     public void WrapperKept_ReportsBothLocals(string method)
     {
         var hits = HitsIn(method);
@@ -1079,6 +1599,31 @@ public class FindDisposableMisuseFlowTests
     [InlineData("HandedToAwaitedConstructedTaskReturned")]
     [InlineData("HandedToCreationReturnedByItsOwnLambda")]
     [InlineData("HandedToTypeParameterInitializerReturned")]
+    // Round 5: the local a member is stored through may point at an object that outlives the method.
+    [InlineData("StoredInElementOfLocalAliasingField")]
+    [InlineData("StoredInMemberOfForeachVariable")]
+    [InlineData("StoredInMemberOfCallResultLocal")]
+    [InlineData("StoredInMemberOfLocalStoredBefore")]
+    [InlineData("StoredInMemberOfRefLocal")]
+    [InlineData("StoredInMemberOfLocalReassignedExisting")]
+    [InlineData("StoredInMemberOfLocalWrittenThroughRefAlias")]
+    // Round 5: a struct that writes through to other storage.
+    [InlineData("StoredInSpanParameterElement")]
+    [InlineData("StoredInArraySegmentParameterElement")]
+    [InlineData("StoredInSpanLocalOverField")]
+    [InlineData("StoredInFieldOfStructRefLocal")]
+    // Round 5: wrapped in itself, then returned or stored; on one path only, too.
+    [InlineData("WrappedInItselfThenReturned")]
+    [InlineData("WrappedInItselfThenStored")]
+    [InlineData("ReassignedToWrapperOfItselfThenReturned")]
+    // Round 5: ConfigureAwait passes the task's result through.
+    [InlineData("PassedToCallReturnedThroughConfigureAwait")]
+    // Round 7 controls: the holder is stored or yielded before the store, on every path to it.
+    [InlineData("StoredInMemberOfLocalYieldedBefore")]
+    [InlineData("StoredInMemberOfLocalStoredBeforeInALoop")]
+    [InlineData("StoredInMemberOfLocalStoredBeforeInAnIf")]
+    // Round 6 control: a local first given null, then an existing object.
+    [InlineData("StoredInNullInitializedLocalGivenExisting")]
     public void HandedToAnOwner_IsReportedAsTransferredAtInfo(string method)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -1101,6 +1646,46 @@ public class FindDisposableMisuseFlowTests
         Assert.Equal(DisposableMisuseSeverity.Info, s.Severity);
         var h = Assert.Single(hits, h => string.Equals(h.Snippet, "h = new Holder(s)", StringComparison.Ordinal));
         Assert.Equal(DisposableMisuseSeverity.Warning, h.Severity);
+    }
+
+    [Theory]
+    [InlineData("StoredInSlotDisposedAfterGuard")]
+    [InlineData("StoredInSlotDisposedAfterThrowGuard")]
+    public void StoredInAHolderDisposedOnEveryPathFromTheStore_IsTransferred(string method)
+    {
+        // The guard leaves before the store, so every path that stores `s` in the slot disposes
+        // the slot. The slot itself is not disposed on the guard's path, and is still reported.
+        var hits = HitsIn(method);
+
+        Assert.Equal(2, hits.Count);
+        var s = Assert.Single(hits, h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
+        Assert.Equal(DisposableMisusePattern.OwnershipTransferred, s.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Info, s.Severity);
+        var slot = Assert.Single(hits, h => string.Equals(h.Snippet, "slot = new Slot()", StringComparison.Ordinal));
+        Assert.Equal(DisposableMisuseSeverity.Warning, slot.Severity);
+    }
+
+    [Theory]
+    // Round 7: a disposal before the store, through an alias, a wrapper or a using statement.
+    [InlineData("StoredInSlotDisposedThroughWrapperBeforeTheStore")]
+    [InlineData("StoredInSlotDisposedThroughAliasBeforeTheStore")]
+    [InlineData("StoredInSlotUsedInUsingBeforeTheStore")]
+    // Round 7: a return before the store leaves on a path that never reaches it.
+    [InlineData("StoredInLocalReturnedEarlyBeforeTheStore")]
+    [InlineData("StoredInLocalReturnedEarlyThroughAliasBeforeTheStore")]
+    // Round 7: the hand-off is of an object the store does not always see.
+    [InlineData("StoredInHolderCreatedOnOneBranchStoredOnTheOther")]
+    [InlineData("StoredInLocalStoredBeforeOnOnePath")]
+    [InlineData("StoredInLocalStoredBeforeOnlyInALambda")]
+    [InlineData("StoredInLocalStoredBeforeAsAConditionalOperand")]
+    [InlineData("StoredInHolderStoredBeforeALoopThatReplacesIt")]
+    public void StoredInAHolderHandedOnOnlyBeforeTheStore_IsKept(string method)
+    {
+        // Only `s` is asserted: the holder itself may be released, handed on or kept.
+        var s = Assert.Single(HitsIn(method), h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
+
+        Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, s.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Warning, s.Severity);
     }
 
     [Theory]
