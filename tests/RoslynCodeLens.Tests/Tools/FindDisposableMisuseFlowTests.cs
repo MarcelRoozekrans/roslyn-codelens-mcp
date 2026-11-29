@@ -1,0 +1,765 @@
+using Microsoft.CodeAnalysis;
+using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
+using RoslynCodeLens.Tools;
+using RoslynCodeLens.Tests.Fixtures;
+
+namespace RoslynCodeLens.Tests.Tools;
+
+/// <summary>
+/// Issue 614, review of PR 626: which initializers create a value, which disposals run on every
+/// path, which forms hand a value to an owner, and how reassignment cuts the link between a local
+/// and the value it was initialized with. Each method of <see cref="Source"/> is one case, and
+/// every rule has a "still reported" control beside it.
+/// </summary>
+public class FindDisposableMisuseFlowTests
+{
+    private const string Source = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Threading.Tasks;
+
+        namespace Flow;
+
+        public sealed class Holder : IDisposable
+        {
+            public Holder(Stream s) { S = s; }
+            public Stream S { get; }
+            public Holder Twin() => new Holder(S);
+            public void Dispose() => S.Dispose();
+        }
+
+        public sealed class Res : IDisposable
+        {
+            public Res Clone() => new Res();
+            public void Dispose() { }
+        }
+
+        public sealed class Outer
+        {
+            public Holder? Inner { get; set; }
+        }
+
+        public sealed class Factory
+        {
+            public MemoryStream Create() => new MemoryStream();
+        }
+
+        public sealed class Owner
+        {
+            public Stream Stream { get; } = Stream.Null;
+        }
+
+        public class Cases
+        {
+            private readonly Holder?[] _items = new Holder?[4];
+            private readonly Dictionary<string, Holder> _byKey = new();
+            private readonly Factory? _factory = new();
+            private readonly Owner? _owner = new();
+            private readonly Stream _field = Stream.Null;
+            private Holder? _holderField;
+            private List<Holder>? _list;
+            private int _count;
+
+            // ============ 1a. NULL-CONDITIONAL DISPOSAL ============
+
+            public void NullConditionalDispose() { var s = new MemoryStream(); s.WriteByte(1); s?.Dispose(); }
+
+            public void NullConditionalDisposeInFinally()
+            {
+                var s = Make();
+                try { s!.WriteByte(1); }
+                finally { s?.Dispose(); }
+            }
+
+            public async Task NullConditionalDisposeAsync() { var s = new MemoryStream(); await (s?.DisposeAsync() ?? default); }
+
+            public void NullConditionalDisposeThroughAs() { var s = new MemoryStream(); (s as IDisposable)?.Dispose(); }
+
+            public void NullConditionalDisposeOfAnotherValue() { var r = new Res(); r?.Clone().Dispose(); }
+
+            public void HandedToNullConditionallyDisposedWrapper()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                h?.Dispose();
+            }
+
+            public void HandedToInlineNullConditionallyDisposedCreation() { var s = new MemoryStream(); new Holder(s)?.Dispose(); }
+
+            public void HandedToWrapperWhoseTwinIsDisposed()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                h?.Twin().Dispose();
+            }
+
+            // ============ 1b. CONDITIONAL WRAPPER RESULTS ============
+
+            public Holder HandedToConditionalWrapperReturned(bool flag)
+            {
+                var s = new MemoryStream();
+                var h = flag ? new Holder(s) : new Holder(s);
+                return h;
+            }
+
+            public Holder? HandedToConditionalWrapperOrNullReturned(bool flag)
+            {
+                var s = new MemoryStream();
+                var h = flag ? new Holder(s) : null;
+                return h;
+            }
+
+            public Holder HandedToCoalescedWrapperReturned() { var s = new MemoryStream(); return Existing() ?? new Holder(s); }
+
+            public Holder HandedToSwitchWrapperReturned(int kind)
+            {
+                var s = new MemoryStream();
+                return kind switch { 0 => new Holder(s), _ => throw new ArgumentException("kind") };
+            }
+
+            public void HandedToConditionalWrapperInUsing(bool flag)
+            {
+                var s = new MemoryStream();
+                using var h = flag ? new Holder(s) : new Holder(Stream.Null);
+                h.S.WriteByte(1);
+            }
+
+            public void HandedToConditionalWrapperDropped(bool flag)
+            {
+                var s = new MemoryStream();
+                var h = flag ? new Holder(s) : new Holder(Stream.Null);
+                h.GetHashCode();
+            }
+
+            public void HandedToConditionalWrapperUsedAsReceiver(bool flag)
+            {
+                var s = new MemoryStream();
+                (flag ? new Holder(s) : new Holder(Stream.Null)).GetHashCode();
+            }
+
+            // ============ 1c. REASSIGNMENT ============
+
+            public void WrapperReassignedThenDisposed()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                h = new Holder(Stream.Null);
+                h.Dispose();
+            }
+
+            public Holder WrapperReassignedThenReturned()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                h = new Holder(Stream.Null);
+                return h;
+            }
+
+            public Holder WrapperReassignedOnOnePathThenReturned(bool flag)
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                if (flag) h = new Holder(Stream.Null);
+                return h;
+            }
+
+            public void WrapperReassignedAfterDispose()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                h.Dispose();
+                h = null!;
+                h?.GetHashCode();
+            }
+
+            public void LocalReassignedThenDisposed()
+            {
+                var s = new MemoryStream();
+                s = new MemoryStream();
+                s.Dispose();
+            }
+
+            public Holder LocalReassignedThenHandedToReturnedWrapper()
+            {
+                var s = new MemoryStream();
+                s = new MemoryStream();
+                return new Holder(s);
+            }
+
+            public void LocalDisposedThenCleared()
+            {
+                var s = new MemoryStream();
+                s.Dispose();
+                s = null!;
+                s?.GetHashCode();
+            }
+
+            public void WrapperReassignedByDeconstruction()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                int n;
+                (h, n) = (new Holder(Stream.Null), 1);
+                h.Dispose();
+            }
+
+            public void WrapperReassignedByOutArgument()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                Reopen(out h);
+                h.Dispose();
+            }
+
+            // The first value is handed to the wrapper on one path and returned on the other.
+            public Stream ReassignedToWrapperOfItselfThenReturned(bool flag)
+            {
+                Stream s = new MemoryStream();
+                if (flag) s = new BufferedStream(s);
+                return s;
+            }
+
+            // ============ CREATING INITIALIZERS ============
+
+            public void CoalesceWithThrow() { var s = Make() ?? throw new InvalidOperationException(); s.WriteByte(1); }
+
+            public void ConditionalCreationOrThrow(bool flag) { var s = flag ? new MemoryStream() : throw new ArgumentException("flag"); s.WriteByte(1); }
+
+            public void ConditionalCreationOrNull(bool flag) { MemoryStream? s = flag ? new MemoryStream() : null; s?.WriteByte(1); }
+
+            public void ConditionalCreationOrDefault(bool flag) { MemoryStream? s = flag ? new MemoryStream() : default; s?.WriteByte(1); }
+
+            public void SwitchExpressionOfCreations(int kind)
+            {
+                var s = kind switch { 0 => new MemoryStream(), 1 => Make()!, _ => throw new ArgumentException("kind") };
+                s.WriteByte(1);
+            }
+
+            public void ConditionalAccessFactory() { var s = _factory?.Create(); s?.WriteByte(1); }
+
+            public void DynamicArgumentCreation(dynamic bytes) { var s = new MemoryStream(bytes); s.WriteByte(1); }
+
+            public void NullForgivingFactory() { var s = Make()!; s.WriteByte(1); }
+
+            public void ParenthesizedNullForgivingFactory() { var s = (Make()!); s.WriteByte(1); }
+
+            public async Task AwaitedConditionalFactory(bool flag) { var s = await (flag ? MakeAsync() : MakeAsync()); s.WriteByte(1); }
+
+            // Controls: nothing here is created by the method.
+            public void SwitchExpressionWithExistingArm(int kind) { var s = kind switch { 0 => new MemoryStream(), _ => _field }; s.WriteByte(1); }
+
+            public void ConditionalNullOrExisting(bool flag) { var s = flag ? null : _field; s?.WriteByte(1); }
+
+            public void CoalesceExistingWithThrow() { var s = _field ?? throw new InvalidOperationException(); s.WriteByte(1); }
+
+            public void ConditionalAccessProperty() { var s = _owner?.Stream; s?.WriteByte(1); }
+
+            // ============ WRAPPER INSIDE A RETURN OR A STORE ============
+
+            public int WrapperUsedInReturnedExpression() { var s = new MemoryStream(); return new Holder(s).GetHashCode(); }
+
+            public long WrapperLocalUsedInReturnedExpression()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                return h.S.Length;
+            }
+
+            public void WrapperUsedInStoredExpression() { var s = new MemoryStream(); _count = new Holder(s).GetHashCode(); }
+
+            public int WrapperPassedToCallUsedInReturnedExpression() { var s = new MemoryStream(); return Keep(new Holder(s)).GetHashCode(); }
+
+            // Kept from the old rule for `return Wrap(x);`: a method may hand the value on.
+            public Holder WrapperPassedToReturnedCall() { var s = new MemoryStream(); return Keep(new Holder(s)); }
+
+            // ============ OTHER FORMS OF STORE AND RETURN ============
+
+            public void HandedToCreationStoredInElement(int i) { var s = new MemoryStream(); _items[i] = new Holder(s); }
+
+            public void HandedToCreationStoredInIndexer(string key) { var s = new MemoryStream(); _byKey[key] = new Holder(s); }
+
+            public void HandedToCreationCoalesceAssigned() { var s = new MemoryStream(); _holderField ??= new Holder(s); }
+
+            public Holder HandedToCreationAssignedToLocalThenReturned()
+            {
+                var s = new MemoryStream();
+                Holder h;
+                h = new Holder(s);
+                return h;
+            }
+
+            public IEnumerable<Holder> HandedToYieldedCreation() { var s = new MemoryStream(); yield return new Holder(s); }
+
+            public Holder HandedToAliasedWrapperReturned()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                var g = h;
+                return g;
+            }
+
+            public Outer HandedToInitializerWrapperReturned() { var s = new MemoryStream(); return new Outer { Inner = new Holder(s) }; }
+
+            public void HandedToCreationStoredInOutParameter(out Holder h) { var s = new MemoryStream(); h = new Holder(s); }
+
+            public void WrapperPassedToStoredCall() { var s = new MemoryStream(); _holderField = Keep(new Holder(s)); }
+
+            public Holder WrapperPassedToNestedReturnedCall() { var s = new MemoryStream(); return Keep(Keep(new Holder(s))); }
+
+            public async Task<Holder> WrapperPassedToAwaitedReturnedCall() { var s = new MemoryStream(); return await Task.FromResult(new Holder(s)); }
+
+            public Holder[] HandedToCreationInReturnedArray() { var s = new MemoryStream(); return new[] { new Holder(s) }; }
+
+            public Holder[,] HandedToCreationInReturnedMultidimensionalArray() { var s = new MemoryStream(); return new Holder[,] { { new Holder(s) } }; }
+
+            public void HandedToCreationInStoredCollectionInitializer() { var s = new MemoryStream(); _list = new List<Holder> { new Holder(s) }; }
+
+            public List<Holder> HandedToCreationInReturnedCollectionExpression() { var s = new MemoryStream(); return [new Holder(s)]; }
+
+            public (Holder, int) HandedToCreationInReturnedTuple() { var s = new MemoryStream(); return (new Holder(s), 1); }
+
+            // Controls.
+            public void HandedToCreationAssignedToLocalThenDropped()
+            {
+                var s = new MemoryStream();
+                Holder h;
+                h = new Holder(s);
+                h.GetHashCode();
+            }
+
+            public void HandedToCreationAssignedToParameter(Holder h)
+            {
+                var s = new MemoryStream();
+                h = new Holder(s);
+                h.GetHashCode();
+            }
+
+            public void HandedToCreationInDroppedArray()
+            {
+                var s = new MemoryStream();
+                var a = new[] { new Holder(s) };
+                a.GetHashCode();
+            }
+
+            public void HandedToCreationInDroppedCollectionInitializer()
+            {
+                var s = new MemoryStream();
+                var list = new List<Holder> { new Holder(s) };
+                list.GetHashCode();
+            }
+
+            public void HandedToInitializerWrapperDropped()
+            {
+                var s = new MemoryStream();
+                var o = new Outer { Inner = new Holder(s) };
+                o.GetHashCode();
+            }
+
+            // ============ DISPOSAL ON EVERY PATH ============
+
+            public void DisposedStraightLine() { var s = new MemoryStream(); s.WriteByte(1); s.Dispose(); }
+
+            public void DisposedInFinally(bool flag)
+            {
+                var s = new MemoryStream();
+                try
+                {
+                    if (flag) return;
+                    s.WriteByte(1);
+                }
+                finally
+                {
+                    s.Dispose();
+                }
+            }
+
+            public async Task DisposedAsyncConfigured() { var s = new MemoryStream(); s.WriteByte(1); await s.DisposeAsync().ConfigureAwait(false); }
+
+            public void DisposedAfterLoopWithBreak(byte[] bytes)
+            {
+                var s = new MemoryStream();
+                foreach (var b in bytes)
+                {
+                    if (b == 0) break;
+                    s.WriteByte(b);
+                }
+                s.Dispose();
+            }
+
+            public void DisposedAfterLocalFunctionThatReturns()
+            {
+                var s = new MemoryStream();
+                int Local() { return 1; }
+                s.WriteByte((byte)Local());
+                Func<int> f = () => { return 2; };
+                f();
+                s.Dispose();
+            }
+
+            public void DisposedInSwitchSection(int kind)
+            {
+                switch (kind)
+                {
+                    case 1:
+                        var s = new MemoryStream();
+                        s.Dispose();
+                        break;
+                }
+            }
+
+            public void UsingStatementStraightLine() { var s = new MemoryStream(); using (s) { s.WriteByte(1); } }
+
+            public void HandedToWrapperDisposedInFinally()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                try { h.S.WriteByte(1); }
+                finally { h.Dispose(); }
+            }
+
+            // Controls: some path skips the disposal.
+            public void DisposedOnOnePathOnly(bool flag) { var s = new MemoryStream(); s.WriteByte(1); if (flag) s.Dispose(); }
+
+            public void DisposeAsyncNotAwaited() { var s = new MemoryStream(); var pending = s.DisposeAsync(); pending.GetHashCode(); }
+
+            public bool DisposedAfterEarlyReturn()
+            {
+                var s = new MemoryStream();
+                if (s.Length == 0) return false;
+                s.Dispose();
+                return true;
+            }
+
+            public void DisposedAfterThrow(bool bad)
+            {
+                var s = new MemoryStream();
+                if (bad) throw new InvalidOperationException();
+                s.Dispose();
+            }
+
+            public void DisposedAfterGoto(bool flag)
+            {
+                var s = new MemoryStream();
+                if (flag) goto done;
+                s.Dispose();
+                done:
+                s.GetHashCode();
+            }
+
+            public void DisposedAfterBreakOutOfTheLoop(bool flag)
+            {
+                while (true)
+                {
+                    var s = new MemoryStream();
+                    if (flag) break;
+                    s.Dispose();
+                }
+            }
+
+            public IEnumerable<int> DisposedAfterYieldReturn()
+            {
+                var s = new MemoryStream();
+                yield return 1;
+                s.Dispose();
+            }
+
+            public void DisposedOnlyInCatch()
+            {
+                var s = new MemoryStream();
+                try { s.WriteByte(1); }
+                catch { s.Dispose(); throw; }
+            }
+
+            public void DisposedOnlyInLambda() { var s = new MemoryStream(); Action cleanup = () => s.Dispose(); s.WriteByte(1); cleanup.GetHashCode(); }
+
+            public void DisposedInLambdaPassedToCall() { var s = new MemoryStream(); Run(() => s.Dispose()); }
+
+            public void DisposedInLoop(int n)
+            {
+                var s = new MemoryStream();
+                for (var i = 0; i < n; i++) s.Dispose();
+            }
+
+            public void DisposedInFinallyAfterEarlyReturn(bool flag)
+            {
+                var s = new MemoryStream();
+                if (flag) return;
+                try { s.WriteByte(1); }
+                finally { s.Dispose(); }
+            }
+
+            public void DisposedInNestedFinally(bool flag)
+            {
+                var s = new MemoryStream();
+                if (flag)
+                {
+                    try { s.WriteByte(1); }
+                    finally { s.Dispose(); }
+                }
+            }
+
+            public void DisposedInFinallyOnOnePath(bool flag)
+            {
+                var s = new MemoryStream();
+                try { s.WriteByte(1); }
+                finally { if (flag) s.Dispose(); }
+            }
+
+            public void DisposedInFinallyAfterThrow(bool bad)
+            {
+                var s = new MemoryStream();
+                try { s.WriteByte(1); }
+                finally
+                {
+                    if (bad) throw new InvalidOperationException();
+                    s.Dispose();
+                }
+            }
+
+            public void DisposedAfterContinue(int[] items)
+            {
+                foreach (var item in items)
+                {
+                    var s = new MemoryStream();
+                    if (item == 0) continue;
+                    s.Dispose();
+                }
+            }
+
+            public void UsingStatementOnOnePath(bool flag)
+            {
+                var s = new MemoryStream();
+                if (flag)
+                {
+                    using (s) { s.WriteByte(1); }
+                }
+            }
+
+            public void HandedToWrapperDisposedOnOnePath(bool flag)
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                if (flag) h.Dispose();
+            }
+
+            private static MemoryStream? Make() => new MemoryStream();
+
+            private static Task<MemoryStream> MakeAsync() => Task.FromResult(new MemoryStream());
+
+            private static Holder? Existing() => null;
+
+            private static Holder Keep(Holder holder) => holder;
+
+            private static void Reopen(out Holder holder) => holder = new Holder(Stream.Null);
+
+            private static void Run(Action action) => action();
+        }
+        """;
+
+    private static readonly Lazy<(LoadedSolution Loaded, FindDisposableMisuseResult Result)> Analysis = new(() =>
+    {
+        var loaded = WithoutTestFrameworks(RenameTestWorkspace.Create(
+            RenameTestWorkspaceOptions.FrameworkReferences, ("Flow.cs", Source)).Loaded);
+        return (loaded, FindDisposableMisuseLogic.Execute(loaded, new SymbolResolver(loaded)));
+    });
+
+    // The framework closure of the test host holds xunit, which would make the project a test
+    // project, and the tool skips those. Only the BCL is kept.
+    private static LoadedSolution WithoutTestFrameworks(LoadedSolution loaded)
+    {
+        var project = loaded.Solution.Projects.Single();
+        var bcl = project.MetadataReferences.Where(r =>
+        {
+            var name = Path.GetFileNameWithoutExtension(((PortableExecutableReference)r).FilePath!);
+            return name.StartsWith("System", StringComparison.Ordinal)
+                || name is "mscorlib" or "netstandard" or "Microsoft.CSharp";
+        });
+        var solution = project.WithMetadataReferences(bcl).Solution;
+        var compilations = new System.Collections.Concurrent.ConcurrentDictionary<ProjectId, Compilation>();
+        compilations[project.Id] = solution.GetProject(project.Id)!.GetCompilationAsync().GetAwaiter().GetResult()!;
+        return new LoadedSolution { Solution = solution, Compilations = compilations };
+    }
+
+    [Fact]
+    public void SourceCompiles()
+    {
+        var errors = Analysis.Value.Loaded.Compilations.Values
+            .SelectMany(c => c.GetDiagnostics())
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .Select(d => d.ToString())
+            .ToList();
+
+        Assert.Empty(errors);
+    }
+
+    [Theory]
+    // 1a: `x?.Dispose()` is a disposal of x.
+    [InlineData("NullConditionalDispose")]
+    [InlineData("NullConditionalDisposeInFinally")]
+    [InlineData("NullConditionalDisposeAsync")]
+    [InlineData("NullConditionalDisposeThroughAs")]
+    // Disposal that runs on every path from the declaration.
+    [InlineData("DisposedStraightLine")]
+    [InlineData("DisposedInFinally")]
+    [InlineData("DisposedAsyncConfigured")]
+    [InlineData("DisposedAfterLoopWithBreak")]
+    [InlineData("DisposedAfterLocalFunctionThatReturns")]
+    [InlineData("DisposedInSwitchSection")]
+    [InlineData("UsingStatementStraightLine")]
+    // A write after the disposal does not undo it.
+    [InlineData("LocalDisposedThenCleared")]
+    // Returned on one path, handed to a wrapper that is returned on the other.
+    [InlineData("ReassignedToWrapperOfItselfThenReturned")]
+    // Initializers that create nothing.
+    [InlineData("SwitchExpressionWithExistingArm")]
+    [InlineData("ConditionalNullOrExisting")]
+    [InlineData("CoalesceExistingWithThrow")]
+    [InlineData("ConditionalAccessProperty")]
+    public void Released_IsNotReported(string method)
+    {
+        Assert.Empty(HitsIn(method));
+    }
+
+    [Theory]
+    // 1a control: the disposed value is the clone, not r.
+    [InlineData("NullConditionalDisposeOfAnotherValue", "r = new Res()")]
+    // Disposal on some paths only.
+    [InlineData("DisposedOnOnePathOnly", "s = new MemoryStream()")]
+    [InlineData("DisposeAsyncNotAwaited", "s = new MemoryStream()")]
+    [InlineData("DisposedAfterEarlyReturn", "s = new MemoryStream()")]
+    [InlineData("DisposedAfterThrow", "s = new MemoryStream()")]
+    [InlineData("DisposedAfterGoto", "s = new MemoryStream()")]
+    [InlineData("DisposedAfterBreakOutOfTheLoop", "s = new MemoryStream()")]
+    [InlineData("DisposedAfterYieldReturn", "s = new MemoryStream()")]
+    [InlineData("DisposedOnlyInCatch", "s = new MemoryStream()")]
+    [InlineData("DisposedOnlyInLambda", "s = new MemoryStream()")]
+    [InlineData("DisposedInLambdaPassedToCall", "s = new MemoryStream()")]
+    [InlineData("DisposedInLoop", "s = new MemoryStream()")]
+    [InlineData("DisposedInFinallyAfterEarlyReturn", "s = new MemoryStream()")]
+    [InlineData("DisposedInNestedFinally", "s = new MemoryStream()")]
+    [InlineData("DisposedInFinallyOnOnePath", "s = new MemoryStream()")]
+    [InlineData("UsingStatementOnOnePath", "s = new MemoryStream()")]
+    // 1b control: the wrapper is only a receiver.
+    [InlineData("HandedToConditionalWrapperUsedAsReceiver", "s = new MemoryStream()")]
+    // 1c: the release is of a later value.
+    [InlineData("WrapperReassignedThenReturned", "s = new MemoryStream()")]
+    [InlineData("WrapperReassignedOnOnePathThenReturned", "s = new MemoryStream()")]
+    [InlineData("LocalReassignedThenDisposed", "s = new MemoryStream()")]
+    [InlineData("LocalReassignedThenHandedToReturnedWrapper", "s = new MemoryStream()")]
+    [InlineData("DisposedInFinallyAfterThrow", "s = new MemoryStream()")]
+    [InlineData("DisposedAfterContinue", "s = new MemoryStream()")]
+    [InlineData("HandedToCreationAssignedToParameter", "s = new MemoryStream()")]
+    [InlineData("HandedToCreationInDroppedArray", "s = new MemoryStream()")]
+    [InlineData("HandedToCreationInDroppedCollectionInitializer", "s = new MemoryStream()")]
+    // Initializers that create the value.
+    [InlineData("CoalesceWithThrow", "s = Make() ?? throw new InvalidOperationException()")]
+    [InlineData("ConditionalCreationOrThrow", "s = flag ? new MemoryStream() : throw new ArgumentException(\"flag\")")]
+    [InlineData("ConditionalCreationOrNull", "s = flag ? new MemoryStream() : null")]
+    [InlineData("ConditionalCreationOrDefault", "s = flag ? new MemoryStream() : default")]
+    [InlineData("SwitchExpressionOfCreations", "s = kind switch { 0 => new MemoryStream(), 1 => Make()!, _ => throw new Argument...")]
+    [InlineData("ConditionalAccessFactory", "s = _factory?.Create()")]
+    [InlineData("DynamicArgumentCreation", "s = new MemoryStream(bytes)")]
+    [InlineData("NullForgivingFactory", "s = Make()!")]
+    [InlineData("ParenthesizedNullForgivingFactory", "s = (Make()!)")]
+    [InlineData("AwaitedConditionalFactory", "s = await (flag ? MakeAsync() : MakeAsync())")]
+    // A wrapper used inside a return or a store, not returned or stored itself.
+    [InlineData("WrapperUsedInReturnedExpression", "s = new MemoryStream()")]
+    [InlineData("WrapperLocalUsedInReturnedExpression", "s = new MemoryStream()")]
+    [InlineData("WrapperUsedInStoredExpression", "s = new MemoryStream()")]
+    [InlineData("WrapperPassedToCallUsedInReturnedExpression", "s = new MemoryStream()")]
+    // The wrapper is assigned to a local that is dropped.
+    [InlineData("HandedToCreationAssignedToLocalThenDropped", "s = new MemoryStream()")]
+    [InlineData("HandedToInitializerWrapperDropped", "s = new MemoryStream()")]
+    public void Kept_IsReportedAsNotDisposed(string method, string snippet)
+    {
+        var hit = Assert.Single(HitsIn(method));
+
+        Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
+        Assert.Equal(snippet, hit.Snippet);
+    }
+
+    [Theory]
+    // 1a controls: the twin is disposed, not h; or h is disposed on one path only.
+    [InlineData("HandedToWrapperWhoseTwinIsDisposed")]
+    [InlineData("HandedToWrapperDisposedOnOnePath")]
+    // 1b control: the conditional wrapper is dropped.
+    [InlineData("HandedToConditionalWrapperDropped")]
+    // 1c: the wrapper's first value is never disposed.
+    [InlineData("WrapperReassignedThenDisposed")]
+    [InlineData("WrapperReassignedByDeconstruction")]
+    [InlineData("WrapperReassignedByOutArgument")]
+    public void WrapperKept_ReportsBothLocals(string method)
+    {
+        var hits = HitsIn(method);
+
+        Assert.Equal(2, hits.Count);
+        Assert.All(hits, h =>
+        {
+            Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, h.Pattern);
+            Assert.Equal(DisposableMisuseSeverity.Warning, h.Severity);
+        });
+        Assert.Contains(hits, h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    // 1a
+    [InlineData("HandedToNullConditionallyDisposedWrapper")]
+    [InlineData("HandedToInlineNullConditionallyDisposedCreation")]
+    // 1b
+    [InlineData("HandedToConditionalWrapperReturned")]
+    [InlineData("HandedToConditionalWrapperOrNullReturned")]
+    [InlineData("HandedToCoalescedWrapperReturned")]
+    [InlineData("HandedToSwitchWrapperReturned")]
+    [InlineData("HandedToConditionalWrapperInUsing")]
+    // 1c: a write after the disposal does not undo it.
+    [InlineData("WrapperReassignedAfterDispose")]
+    // Other forms of store and return.
+    [InlineData("WrapperPassedToReturnedCall")]
+    [InlineData("HandedToCreationStoredInElement")]
+    [InlineData("HandedToCreationStoredInIndexer")]
+    [InlineData("HandedToCreationCoalesceAssigned")]
+    [InlineData("HandedToCreationAssignedToLocalThenReturned")]
+    [InlineData("HandedToYieldedCreation")]
+    [InlineData("HandedToInitializerWrapperReturned")]
+    [InlineData("HandedToCreationStoredInOutParameter")]
+    [InlineData("WrapperPassedToStoredCall")]
+    [InlineData("WrapperPassedToNestedReturnedCall")]
+    [InlineData("WrapperPassedToAwaitedReturnedCall")]
+    [InlineData("HandedToCreationInReturnedArray")]
+    [InlineData("HandedToCreationInReturnedMultidimensionalArray")]
+    [InlineData("HandedToCreationInStoredCollectionInitializer")]
+    [InlineData("HandedToCreationInReturnedCollectionExpression")]
+    [InlineData("HandedToCreationInReturnedTuple")]
+    [InlineData("HandedToWrapperDisposedInFinally")]
+    public void HandedToAnOwner_IsReportedAsTransferredAtInfo(string method)
+    {
+        var hit = Assert.Single(HitsIn(method));
+
+        Assert.Equal(DisposableMisusePattern.OwnershipTransferred, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Info, hit.Severity);
+        Assert.Equal("s = new MemoryStream()", hit.Snippet);
+    }
+
+    [Fact]
+    public void HandedToAWrapperReturnedThroughAnAlias_IsTransferred_TheAliasedLocalIsNot()
+    {
+        // The wrapper's own references are followed into the alias, so `s` is handed on. The
+        // wrapper local itself keeps the rule from before: an alias of it is not followed, and it
+        // is still reported.
+        var hits = HitsIn("HandedToAliasedWrapperReturned");
+
+        Assert.Equal(2, hits.Count);
+        var s = Assert.Single(hits, h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
+        Assert.Equal(DisposableMisuseSeverity.Info, s.Severity);
+        var h = Assert.Single(hits, h => string.Equals(h.Snippet, "h = new Holder(s)", StringComparison.Ordinal));
+        Assert.Equal(DisposableMisuseSeverity.Warning, h.Severity);
+    }
+
+    private static List<DisposableMisuseViolation> HitsIn(string method)
+        => Analysis.Value.Result.Violations
+            .Where(v => string.Equals(v.ContainingMethod, $"Cases.{method}", StringComparison.Ordinal))
+            .ToList();
+}

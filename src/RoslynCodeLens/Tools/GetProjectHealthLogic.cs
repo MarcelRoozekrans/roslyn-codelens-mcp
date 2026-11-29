@@ -19,7 +19,8 @@ public static class GetProjectHealthLogic
         var reflection = FindReflectionUsageLogic.Execute(loaded, resolver, symbol: null);
         var async = FindAsyncViolationsLogic.Execute(loaded, resolver).Violations;
         // An Info finding, a value handed to an owning wrapper, is not misuse: it is left out of
-        // the count, and of the hotspots where its severity would sort it ahead of the warnings.
+        // the count, and of the hotspots, where it sorts after the errors and warnings and would
+        // fill the slots they leave free.
         var disposable = FindDisposableMisuseLogic.Execute(loaded, resolver).Violations
             .Where(d => d.Severity != DisposableMisuseSeverity.Info);
 

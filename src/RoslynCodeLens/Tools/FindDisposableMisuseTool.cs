@@ -11,17 +11,23 @@ public static class FindDisposableMisuseTool
     [Description(
         "Detect IDisposable / IAsyncDisposable instances at risk of leaking. " +
         "Patterns: local variables holding a disposable the method created (by new or a " +
-        "method call) that aren't wrapped in using/await using/returned/assigned-to-field-" +
-        "or-out-parameter (DisposableNotDisposed, warning); bare-expression-statement discards " +
-        "of a disposable creator/factory (DisposableDiscarded, error); and created values " +
-        "passed to a constructor whose result is returned, stored or disposed " +
+        "method call, also through ?:, ??, switch, ?. or await, where the other arms yield " +
+        "null, default or throw) that aren't wrapped in using/await using/returned/assigned-" +
+        "to-field-or-out-parameter, or disposed by Dispose(), DisposeAsync(), ?.Dispose() or " +
+        "using (x) on every path: in a later statement of the same block or in the finally of " +
+        "one, with no return, throw, jump, yield or reassignment before it (DisposableNotDisposed, " +
+        "warning); bare-expression-statement discards of a disposable creator/factory " +
+        "(DisposableDiscarded, error); and created values passed to a constructor whose result " +
+        "is itself returned, stored in a field, property, element or out parameter, disposed, or " +
+        "put in an array, collection or tuple of which that holds, before any reassignment " +
         "(OwnershipTransferred, info: the wrapper may have been told to leave it open). " +
         "A local read from a field, property, element or parameter is not reported, nor one " +
         "taken out of or stored into such a location by Interlocked.Exchange/CompareExchange. " +
         "Returns a summary plus a per-violation list (severity error/warning/info, location, " +
         "containing method, snippet). Skips test projects and generated code. " +
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +
-        "via a method argument is not detected. " +
+        "via a method argument is not detected, except to a call whose result is returned or " +
+        "stored; a hand-off to a wrapper on only some paths still counts. " +
         "Static analysis only — no fix suggestions.")]
     public static FindDisposableMisuseResult Execute(
         MultiSolutionManager manager,
