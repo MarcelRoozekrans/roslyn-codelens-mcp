@@ -62,6 +62,57 @@ public class FindUnusedSymbolsToolTests
         Assert.DoesNotContain(items, i => i.SymbolName.Contains("ICrossProjectOnly", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("TestLib.Square.Area")]
+    [InlineData("TestLib.Square.Scale")]
+    [InlineData("TestLib.Square.Changed")]
+    public void FindUnusedSymbols_ImplicitInterfaceImplementation_IsNotReported(string symbolName)
+    {
+        // Every call site binds to IShape's member, so Square's members are only reached through the interface.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, symbolName, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("TestLib.SquareResource.Dispose")]
+    [InlineData("TestLib.SquareResourceBase.Dispose")]
+    [InlineData("TestLib.GenericSquareResourceBase<T>.Dispose")]
+    public void FindUnusedSymbols_ImplementationOfMetadataInterface_IsNotReported(string symbolName)
+    {
+        // SquareResourceBase and its generic counterpart declare Dispose, but only their derived types declare IDisposable.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, symbolName, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void FindUnusedSymbols_StaticOverloadMatchingAConstructedImplementation_IsStillReported()
+    {
+        // SquareSinkBase<int>.Accept(int) implements ISquareSink<int>.Accept and has the same parameter list
+        // as the static SquareSinkBase<T>.Accept(int), which implements nothing and is never called.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        var accept = Assert.Single(items, i => string.Equals(i.SymbolName, "TestLib.SquareSinkBase<T>.Accept", StringComparison.Ordinal));
+        Assert.Contains("static", File.ReadAllLines(accept.File)[accept.Line - 1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FindUnusedSymbols_OverrideProperty_IsNotReported()
+    {
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.DerivedSquareResource.Label", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void FindUnusedSymbols_MemberOutsideTheInterface_IsStillReported()
+    {
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        Assert.Contains(items, i => string.Equals(i.SymbolName, "TestLib.Square.NotPartOfTheShapeContract", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void BuildSummary_GroupsByKind()
     {
