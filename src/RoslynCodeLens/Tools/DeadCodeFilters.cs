@@ -43,17 +43,21 @@ internal static class DeadCodeFilters
         "McpServerTool", "McpServerToolType",
     ];
 
-    // BenchmarkDotNet, namespace BenchmarkDotNet.Attributes
+    // BenchmarkDotNet. Unlike the lists above, these are matched by class name and namespace,
+    // because an application can declare its own attribute with names as generic as Params.
+    private const string BenchmarkNamespace = "BenchmarkDotNet.Attributes";
+
     private static readonly string[] BenchmarkAttributes =
     [
-        "Benchmark", "GlobalSetup", "GlobalCleanup", "IterationSetup", "IterationCleanup",
-        "Params", "ParamsSource", "ParamsAllValues", "Arguments", "ArgumentsSource",
-        "BenchmarkCategory",
+        "BenchmarkAttribute", "GlobalSetupAttribute", "GlobalCleanupAttribute",
+        "IterationSetupAttribute", "IterationCleanupAttribute", "ParamsAttribute",
+        "ParamsSourceAttribute", "ParamsAllValuesAttribute", "ArgumentsAttribute",
+        "ArgumentsSourceAttribute", "BenchmarkCategoryAttribute",
     ];
 
     private static readonly string[] BenchmarkMethodAttributes =
     [
-        "Benchmark",
+        "BenchmarkAttribute",
     ];
 
     private static readonly string[] GeneratedAttributes =
@@ -94,7 +98,7 @@ internal static class DeadCodeFilters
 
         // BenchmarkDotNet members. A benchmark class itself is handled by IsBenchmarkType, so
         // that its members are still walked and a dead helper in it is still reported.
-        if (symbol is not INamedTypeSymbol && HasAnyAttribute(symbol, BenchmarkAttributes))
+        if (symbol is not INamedTypeSymbol && HasBenchmarkAttribute(symbol, BenchmarkAttributes))
             return Reason.Benchmark;
 
         // Test container — walk BaseType chain
@@ -153,7 +157,7 @@ internal static class DeadCodeFilters
         {
             foreach (var member in current.GetMembers())
             {
-                if (member is IMethodSymbol m && HasAnyAttribute(m, BenchmarkMethodAttributes))
+                if (member is IMethodSymbol m && HasBenchmarkAttribute(m, BenchmarkMethodAttributes))
                     return true;
             }
         }
@@ -320,8 +324,45 @@ internal static class DeadCodeFilters
     }
 
     private static bool IsBenchmarkSourceClass(INamedTypeSymbol? cls)
-        => cls is { Name: "ArgumentsSourceAttribute" or "ParamsSourceAttribute" } &&
-           string.Equals(cls.ContainingNamespace.ToDisplayString(), "BenchmarkDotNet.Attributes", StringComparison.Ordinal);
+        => cls is { Name: "ArgumentsSourceAttribute" or "ParamsSourceAttribute" } && IsInBenchmarkNamespace(cls);
+
+    // BenchmarkDotNet's attributes are top-level classes of that namespace, never nested ones.
+    private static bool IsInBenchmarkNamespace(INamedTypeSymbol cls)
+        => cls.ContainingType is null &&
+           string.Equals(cls.ContainingNamespace.ToDisplayString(), BenchmarkNamespace, StringComparison.Ordinal);
+
+    /// <summary>
+    /// True when the symbol carries one of the named BenchmarkDotNet attribute classes, or a
+    /// subclass of one. BenchmarkDotNet v0.15.8 reads each of them by its type, through
+    /// <c>GetCustomAttributes</c>, <c>GetCustomAttribute</c>, <c>HasAttribute</c> or
+    /// <c>ResolveAttribute</c>, in <c>BenchmarkConverter</c> and <c>DefaultCategoryDiscoverer</c>,
+    /// and all of them return subclasses too. The resolved class
+    /// is matched, so an alias works. An attribute that doesn't resolve, or a same-named one outside
+    /// <c>BenchmarkDotNet.Attributes</c>, doesn't count.
+    /// </summary>
+    private static bool HasBenchmarkAttribute(ISymbol symbol, string[] classNames)
+    {
+        foreach (var attr in symbol.GetAttributes())
+        {
+            for (var cls = attr.AttributeClass; cls != null; cls = cls.BaseType)
+            {
+                // The name first: it is cheap, and rules out System.Attribute and most classes.
+                if (HasAnyName(cls, classNames) && cls.TypeKind != TypeKind.Error && IsInBenchmarkNamespace(cls))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasAnyName(INamedTypeSymbol cls, string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (string.Equals(cls.Name, name, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// Adds the member that BenchmarkDotNet reads for the source called <paramref name="name"/>.

@@ -230,18 +230,171 @@ public class DeadCodeFiltersTests
     public void Classify_BenchmarkCategoryOnClass_LeavesTheClassToIsBenchmarkType()
     {
         var src = """
-            class BenchmarkCategoryAttribute : System.Attribute {}
+            using BenchmarkDotNet.Attributes;
+            namespace BenchmarkDotNet.Attributes { class BenchmarkCategoryAttribute : System.Attribute {} }
             [BenchmarkCategory] class C { public void M() {} }
             """;
+        Assert.Equal("BenchmarkDotNet.Attributes.BenchmarkCategoryAttribute", GetType(src, "C").GetAttributes().Single().AttributeClass!.ToDisplayString());
         Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(GetType(src, "C")));
         Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(GetMethod(src, "C", "M")));
+    }
+
+    [Theory]
+    [InlineData("Benchmark", "public void M() {}")]
+    [InlineData("GlobalSetup", "public void M() {}")]
+    [InlineData("GlobalCleanup", "public void M() {}")]
+    [InlineData("IterationSetup", "public void M() {}")]
+    [InlineData("IterationCleanup", "public void M() {}")]
+    [InlineData("Arguments", "public void M() {}")]
+    [InlineData("ArgumentsSource", "public void M() {}")]
+    [InlineData("BenchmarkCategory", "public void M() {}")]
+    [InlineData("Params", "public int M { get; set; }")]
+    [InlineData("ParamsSource", "public int M { get; set; }")]
+    [InlineData("ParamsAllValues", "public int M;")]
+    public void Classify_SameNamedAttributeOutsideBenchmarkDotNet_ReturnsNone(string attrName, string member)
+    {
+        // An application can declare its own attribute with a BenchmarkDotNet name.
+        var src = $$"""
+            namespace Acme
+            {
+                class {{attrName}}Attribute : System.Attribute {}
+                class C { [{{attrName}}] {{member}} }
+            }
+            """;
+        var symbol = GetType(src, "Acme.C").GetMembers("M").Single();
+        Assert.Equal("Acme." + attrName + "Attribute", symbol.GetAttributes().Single().AttributeClass!.ToDisplayString());
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(symbol));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("BenchmarkDotNet")]
+    [InlineData("BenchmarkDotNet.Attributes.Custom")]
+    [InlineData("Acme.BenchmarkDotNet.Attributes")]
+    public void Classify_BenchmarkAttributeInOtherNamespace_ReturnsNone(string ns)
+    {
+        // Only the exact namespace counts, not one that contains it or ends with it.
+        var decl = "class BenchmarkAttribute : System.Attribute {} class C { [Benchmark] public void M() {} }";
+        var src = ns.Length == 0 ? decl : $"namespace {ns} {{ {decl} }}";
+        var prefix = ns.Length == 0 ? "" : ns + ".";
+        var method = GetMethod(src, prefix + "C", "M");
+        Assert.Equal(prefix + "BenchmarkAttribute", method.GetAttributes().Single().AttributeClass!.ToDisplayString());
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(method));
+    }
+
+    [Fact]
+    public void Classify_BenchmarkAttributeNestedInClassOfBenchmarkNamespace_ReturnsNone()
+    {
+        // BenchmarkDotNet's attributes are top-level classes; a nested one of the same name isn't one.
+        var src = """
+            namespace BenchmarkDotNet.Attributes
+            {
+                class Outer { public class BenchmarkAttribute : System.Attribute {} }
+                class C { [Outer.Benchmark] public void M() {} }
+            }
+            """;
+        var method = GetMethod(src, "BenchmarkDotNet.Attributes.C", "M");
+        Assert.Equal("BenchmarkDotNet.Attributes.Outer.BenchmarkAttribute", method.GetAttributes().Single().AttributeClass!.ToDisplayString());
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(method));
+    }
+
+    [Fact]
+    public void Classify_SubclassOfSameNamedAttributeOutsideBenchmarkDotNet_ReturnsNone()
+    {
+        var src = """
+            namespace Acme
+            {
+                class BenchmarkAttribute : System.Attribute {}
+                class FastBenchmarkAttribute : BenchmarkAttribute {}
+                class C { [FastBenchmark] public void M() {} }
+            }
+            """;
+        var method = GetMethod(src, "Acme.C", "M");
+        Assert.Equal("Acme.FastBenchmarkAttribute", method.GetAttributes().Single().AttributeClass!.ToDisplayString());
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(method));
+    }
+
+    [Fact]
+    public void Classify_UnresolvedBenchmarkAttribute_ReturnsNone()
+    {
+        // Without a reference that declares it, the attribute can't be shown to be BenchmarkDotNet's.
+        var src = """
+            using BenchmarkDotNet.Attributes;
+            class C { [Benchmark] public void M() {} }
+            """;
+        var method = GetMethod(src, "C", "M");
+        Assert.Equal(TypeKind.Error, method.GetAttributes().Single().AttributeClass!.TypeKind);
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(method));
+    }
+
+    [Fact]
+    public void Classify_AliasOrSubclassOfBenchmarkDotNetAttribute_ReturnsBenchmark()
+    {
+        var src = """
+            using B = BenchmarkDotNet.Attributes.BenchmarkAttribute;
+            namespace BenchmarkDotNet.Attributes
+            {
+                class BenchmarkAttribute : System.Attribute {}
+                class ParamsAttribute : System.Attribute {}
+            }
+            namespace Acme
+            {
+                class MyBenchmarkAttribute : BenchmarkDotNet.Attributes.BenchmarkAttribute {}
+                class MyParamsAttribute : BenchmarkDotNet.Attributes.ParamsAttribute {}
+                class C
+                {
+                    [B] public void Aliased() {}
+                    [MyBenchmark] public void Subclassed() {}
+                    [MyParams] public int P { get; set; }
+                }
+            }
+            """;
+        var type = GetType(src, "Acme.C");
+        Assert.Equal(DeadCodeFilters.Reason.Benchmark, DeadCodeFilters.Classify(type.GetMembers("Aliased").Single()));
+        Assert.Equal(DeadCodeFilters.Reason.Benchmark, DeadCodeFilters.Classify(type.GetMembers("Subclassed").Single()));
+        Assert.Equal(DeadCodeFilters.Reason.Benchmark, DeadCodeFilters.Classify(type.GetMembers("P").Single()));
+    }
+
+    [Fact]
+    public void IsBenchmarkType_SameNamedAttributeOutsideBenchmarkDotNet_ReturnsFalse()
+    {
+        var src = """
+            namespace Acme
+            {
+                class BenchmarkAttribute : System.Attribute {}
+                public class Runner { [Benchmark] public void Run() {} }
+                public class Group { public class Inner { [Benchmark] public void Run() {} } }
+            }
+            """;
+        var runner = GetType(src, "Acme.Runner");
+        Assert.Equal("Acme.BenchmarkAttribute", runner.GetMembers("Run").Single().GetAttributes().Single().AttributeClass!.ToDisplayString());
+        Assert.False(DeadCodeFilters.IsBenchmarkType(runner));
+        Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Acme.Group")));
+    }
+
+    [Fact]
+    public void IsBenchmarkType_AliasOrSubclassOfBenchmarkAttribute_ReturnsTrue()
+    {
+        var src = """
+            using B = BenchmarkDotNet.Attributes.BenchmarkAttribute;
+            namespace BenchmarkDotNet.Attributes { class BenchmarkAttribute : System.Attribute {} }
+            namespace Acme
+            {
+                class MyBenchmarkAttribute : BenchmarkDotNet.Attributes.BenchmarkAttribute {}
+                public class Aliased { [B] public void Run() {} }
+                public class Subclassed { [MyBenchmark] public void Run() {} }
+            }
+            """;
+        Assert.True(DeadCodeFilters.IsBenchmarkType(GetType(src, "Acme.Aliased")));
+        Assert.True(DeadCodeFilters.IsBenchmarkType(GetType(src, "Acme.Subclassed")));
     }
 
     [Fact]
     public void IsBenchmarkType_TypeWithBenchmarkMethodOrDerivedFromOne_ReturnsTrue()
     {
         var src = """
-            class BenchmarkAttribute : System.Attribute {}
+            using BenchmarkDotNet.Attributes;
+            namespace BenchmarkDotNet.Attributes { class BenchmarkAttribute : System.Attribute {} }
             abstract class BaseBenchmarks { [Benchmark] public void Run() {} }
             class DerivedBenchmarks : BaseBenchmarks {}
             class Plain { public void M() {} }
@@ -255,7 +408,8 @@ public class DeadCodeFiltersTests
     public void IsBenchmarkType_TypeGroupingPublicNestedBenchmarks_ReturnsTrue()
     {
         var src = """
-            class BenchmarkAttribute : System.Attribute {}
+            using BenchmarkDotNet.Attributes;
+            namespace BenchmarkDotNet.Attributes { class BenchmarkAttribute : System.Attribute {} }
             public class Group { public class Inner { [Benchmark] public void Run() {} } }
             public class Outer { public class Middle { public class Inner { [Benchmark] public void Run() {} } } }
             """;
@@ -277,7 +431,8 @@ public class DeadCodeFiltersTests
         // count as grouping it. Inner's own accessibility is left to includeInternal, as for a
         // top-level class, so Inner itself is still a benchmark type here.
         var src = $$"""
-            class BenchmarkAttribute : System.Attribute {}
+            using BenchmarkDotNet.Attributes;
+            namespace BenchmarkDotNet.Attributes { class BenchmarkAttribute : System.Attribute {} }
             public class Host { {{accessibility}} class Inner { [Benchmark] public void Run() {} } }
             """;
         Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Host")));
@@ -289,9 +444,12 @@ public class DeadCodeFiltersTests
     {
         // Inner is public, but a containing type isn't, so BenchmarkDotNet rejects it too.
         var src = """
-            class BenchmarkAttribute : System.Attribute {}
+            using BenchmarkDotNet.Attributes;
+            namespace BenchmarkDotNet.Attributes { class BenchmarkAttribute : System.Attribute {} }
             public class Host { private class Mid { public class Inner { [Benchmark] public void Run() {} } } }
+            public class Visible { [Benchmark] public void Run() {} }
             """;
+        Assert.True(DeadCodeFilters.IsBenchmarkType(GetType(src, "Visible")));
         Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Host")));
         Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Host+Mid")));
         Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Host+Mid+Inner")));
@@ -302,7 +460,8 @@ public class DeadCodeFiltersTests
     {
         // The nested benchmark class belongs to the base type that declares it, not to the derived one.
         var src = """
-            class BenchmarkAttribute : System.Attribute {}
+            using BenchmarkDotNet.Attributes;
+            namespace BenchmarkDotNet.Attributes { class BenchmarkAttribute : System.Attribute {} }
             public class BaseGroup { public class Inner { [Benchmark] public void Run() {} } }
             public class Derived : BaseGroup {}
             """;
@@ -630,6 +789,27 @@ public class DeadCodeFiltersTests
             }
             """;
         return CollectSourceMembersOf(src);
+    }
+
+    [Fact]
+    public void AddSourceMembers_SourceAttributeNestedInClassOfBenchmarkNamespace_NamesNoMember()
+    {
+        // Only the top-level ArgumentsSourceAttribute is BenchmarkDotNet's; the nested one names nothing.
+        var src = """
+            namespace BenchmarkDotNet.Attributes
+            {
+                class ArgumentsSourceAttribute : System.Attribute { public ArgumentsSourceAttribute(string name) {} }
+                class Outer { public class ArgumentsSourceAttribute : System.Attribute { public ArgumentsSourceAttribute(string name) {} } }
+                class C
+                {
+                    [Outer.ArgumentsSource("Nested")] public void FromNested(int v) {}
+                    [ArgumentsSource("TopLevel")] public void FromTopLevel(int v) {}
+                    public int[] Nested() => new int[0];
+                    public int[] TopLevel() => new int[0];
+                }
+            }
+            """;
+        Assert.Equal(["C.TopLevel"], CollectSourceMembersOf(src));
     }
 
     private static List<string> CollectSourceMembersOf(string src)

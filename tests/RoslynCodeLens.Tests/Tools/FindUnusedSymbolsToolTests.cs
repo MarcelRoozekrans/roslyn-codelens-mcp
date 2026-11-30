@@ -306,6 +306,17 @@ public class FindUnusedSymbolsToolTests
     }
 
     [Theory]
+    [InlineData("LookalikeRunner")]
+    [InlineData("LookalikeSettings.UnusedLevel")]
+    [InlineData("LookalikeSettings.UnusedPrepare")]
+    public void SameNamedAttributesOutsideBenchmarkDotNet_DontHideUnusedSymbols(string symbol)
+    {
+        // The exact benchmark count above also shows none of them is counted as a benchmark.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+        Assert.Contains(items, i => string.Equals(i.SymbolName, "TestLib.LookalikeFixtures." + symbol, StringComparison.Ordinal));
+    }
+
+    [Theory]
     [InlineData("OuterBenchmarks")]
     [InlineData("OuterBenchmarks.InnerBenchmarks")]
     [InlineData("ReferencedBenchmarkHost.HostedBenchmarks")]
