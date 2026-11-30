@@ -133,11 +133,22 @@ internal static class DeadCodeFilters
     }
 
     /// <summary>
-    /// True when the type, or a base type, declares a <c>[Benchmark]</c> method. BenchmarkDotNet
-    /// finds such a class by reflection, so nothing has to reference it.
+    /// True when the type, or a base type, declares a <c>[Benchmark]</c> method, or when a type
+    /// nested in it, through public types only and at any depth, does. BenchmarkDotNet finds such
+    /// a class by reflection, nested classes included, so nothing has to reference it, nor the
+    /// class that groups it. A nested type counts only when every type containing it is public.
     /// </summary>
     public static bool IsBenchmarkType(INamedTypeSymbol type)
     {
+        // BenchmarkDotNet v0.15.8 CompilationValidator rejects a benchmark in a non-visible class:
+        // "all declaring types must be public". The type's own accessibility is left to the
+        // caller's includeInternal setting, as for a top-level class.
+        for (var container = type.ContainingType; container != null; container = container.ContainingType)
+        {
+            if (container.DeclaredAccessibility != Accessibility.Public)
+                return false;
+        }
+
         for (var current = type; current != null; current = current.BaseType)
         {
             foreach (var member in current.GetMembers())
@@ -145,6 +156,14 @@ internal static class DeadCodeFilters
                 if (member is IMethodSymbol m && HasAnyAttribute(m, BenchmarkMethodAttributes))
                     return true;
             }
+        }
+
+        // Only the type's own nested types: one nested in a base type is grouped by the base. Only
+        // public ones, for the same validator rule: a non-public one never runs.
+        foreach (var nested in type.GetTypeMembers())
+        {
+            if (nested.DeclaredAccessibility == Accessibility.Public && IsBenchmarkType(nested))
+                return true;
         }
         return false;
     }

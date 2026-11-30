@@ -251,6 +251,65 @@ public class DeadCodeFiltersTests
         Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Plain")));
     }
 
+    [Fact]
+    public void IsBenchmarkType_TypeGroupingPublicNestedBenchmarks_ReturnsTrue()
+    {
+        var src = """
+            class BenchmarkAttribute : System.Attribute {}
+            public class Group { public class Inner { [Benchmark] public void Run() {} } }
+            public class Outer { public class Middle { public class Inner { [Benchmark] public void Run() {} } } }
+            """;
+        Assert.True(DeadCodeFilters.IsBenchmarkType(GetType(src, "Group")));
+        Assert.True(DeadCodeFilters.IsBenchmarkType(GetType(src, "Outer")));
+        Assert.True(DeadCodeFilters.IsBenchmarkType(GetType(src, "Outer+Middle")));
+    }
+
+    [Theory]
+    [InlineData("private")]
+    [InlineData("protected")]
+    [InlineData("internal")]
+    [InlineData("protected internal")]
+    [InlineData("private protected")]
+    public void IsBenchmarkType_TypeWhoseOnlyNestedBenchmarkIsNotPublic_ReturnsFalse(string accessibility)
+    {
+        // BenchmarkDotNet v0.15.8 CompilationValidator rejects a benchmark in a non-visible class:
+        // "all declaring types must be public". So the nested class never runs, and Host doesn't
+        // count as grouping it. Inner's own accessibility is left to includeInternal, as for a
+        // top-level class, so Inner itself is still a benchmark type here.
+        var src = $$"""
+            class BenchmarkAttribute : System.Attribute {}
+            public class Host { {{accessibility}} class Inner { [Benchmark] public void Run() {} } }
+            """;
+        Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Host")));
+        Assert.True(DeadCodeFilters.IsBenchmarkType(GetType(src, "Host+Inner")));
+    }
+
+    [Fact]
+    public void IsBenchmarkType_BenchmarkInsideNonPublicClass_ReturnsFalse()
+    {
+        // Inner is public, but a containing type isn't, so BenchmarkDotNet rejects it too.
+        var src = """
+            class BenchmarkAttribute : System.Attribute {}
+            public class Host { private class Mid { public class Inner { [Benchmark] public void Run() {} } } }
+            """;
+        Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Host")));
+        Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Host+Mid")));
+        Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Host+Mid+Inner")));
+    }
+
+    [Fact]
+    public void IsBenchmarkType_DerivedFromTypeGroupingBenchmarks_ReturnsFalse()
+    {
+        // The nested benchmark class belongs to the base type that declares it, not to the derived one.
+        var src = """
+            class BenchmarkAttribute : System.Attribute {}
+            public class BaseGroup { public class Inner { [Benchmark] public void Run() {} } }
+            public class Derived : BaseGroup {}
+            """;
+        Assert.True(DeadCodeFilters.IsBenchmarkType(GetType(src, "BaseGroup")));
+        Assert.False(DeadCodeFilters.IsBenchmarkType(GetType(src, "Derived")));
+    }
+
     [Theory]
     [InlineData("[ArgumentsSource(\"Data\")]", "C.Data")]
     [InlineData("[ArgumentsSource(nameof(Data))]", "C.Data")]

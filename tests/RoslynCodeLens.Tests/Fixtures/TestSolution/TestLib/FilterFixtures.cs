@@ -303,4 +303,77 @@ namespace TestLib.FilterFixtures
 
         public int CountShadowed() => ShadowedArgs.Length;
     }
+
+    // Benchmark classes grouped as public nested classes. BenchmarkDotNet discovers each nested
+    // class by reflection, so neither it nor a class that only groups such classes is unused.
+    // Nothing references OuterBenchmarks, so its members are walked through the benchmark-type path.
+    public class OuterBenchmarks
+    {
+        [Benchmark] public void OuterRun() { }
+
+        public void UnusedOuterHelper() { }
+
+        public class InnerBenchmarks
+        {
+            [Benchmark] public void InnerRun() { }
+
+            public void UnusedInnerHelper() { }
+        }
+
+        // Control: an ordinary nested class that nothing references is still reported.
+        public class UnusedNestedType { }
+    }
+
+    // Its nested benchmark references it, so its members are walked through the ordinary path.
+    public class ReferencedBenchmarkHost
+    {
+        public class HostedBenchmarks
+        {
+            [Benchmark] public Type HostedRun() => typeof(ReferencedBenchmarkHost);
+        }
+    }
+
+    // Nothing references this class. It only groups benchmark classes, one of them two levels down.
+    public class BenchmarkGroup
+    {
+        public void UnusedGroupHelper() { }
+
+        public class GroupedBenchmarks
+        {
+            [Benchmark] public void GroupedRun() { }
+        }
+
+        public class Deeper
+        {
+            public class DeepBenchmarks
+            {
+                [Benchmark] public void DeepRun() { }
+            }
+        }
+    }
+
+    // Control: a class that groups only ordinary nested classes is still reported.
+    public class PlainGroup
+    {
+        public class PlainNested { }
+    }
+
+    // Control: BenchmarkDotNet rejects a benchmark in a non-public class, so this one never runs
+    // and the class containing it is still reported.
+    public class PrivateBenchmarkHost
+    {
+        private class HiddenBenchmarks
+        {
+            [Benchmark] public void HiddenRun() { }
+        }
+
+        // Public itself, but inside a private class, so BenchmarkDotNet rejects it as well.
+        private class HiddenGroup
+        {
+            public class ExposedBenchmarks
+            {
+                [Benchmark] public void ExposedRun() { }
+            }
+        }
+    }
 }
