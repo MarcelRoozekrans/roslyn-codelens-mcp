@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.21.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.1...v2.21.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **find_tests_for_symbol:** follow interface and virtual dispatch ([e832f85](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e832f85db96058da73d4bd749351a04f3aaf3a63)), closes [#615](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/615)
+* **find_unused_symbols:** skip implicit interface implementations ([545432f](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/545432fce4f6d941f16911ea328cf0cd2badcb70)), closes [#609](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/609)
+
 ## [2.21.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.0...v2.21.1) (2026-11-29)
 
 
