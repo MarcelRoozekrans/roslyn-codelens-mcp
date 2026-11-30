@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using RoslynCodeLens;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
@@ -181,7 +182,7 @@ public class FindAsyncViolationsToolTests
     public void CompletionGuard_ValueTaskFastPath_ReportsOnlyTheSlowPath()
     {
         // The repro from issue #613: the GetResult behind IsCompletedSuccessfully does not block.
-        var result = FindAsyncViolationsLogic.Execute(_loaded, _resolver);
+        var result = CompletionGuardScan();
 
         var hit = Assert.Single(ViolationsIn(result, "ValueTaskFastPath"));
         Assert.Equal(AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult, hit.Pattern);
@@ -238,9 +239,17 @@ public class FindAsyncViolationsToolTests
     [InlineData("TaskBox.GuardedStructIntElementWrite")]
     [InlineData("Gen.GuardedOwnInstantiationStaticField")]
     [InlineData("GuardedFieldAfterHatIndexOnString")]
+    [InlineData("GuardedFieldAwaitOptionsWithoutForceYielding")]
+    [InlineData("GuardedLocalByValueExtensionProperty")]
+    [InlineData("GuardedLocalReadInFinallyOuterFilterReadsOnly")]
+    [InlineData("GuardedReadonlyClassValueTaskFieldCompletionCheck")]
+    [InlineData("GuardedStaticReadonlyValueTaskField")]
+    [InlineData("GuardedReadonlyClassFieldReadInFinallyAfterThrow")]
+    [InlineData("GuardedLocalDynamicCallBetween")]
+    [InlineData("GuardedLocalNullForgivingBetween")]
     public void CompletionGuard_SkipsReadOfCompletedReceiver(string methodName)
     {
-        var result = FindAsyncViolationsLogic.Execute(_loaded, _resolver);
+        var result = CompletionGuardScan();
 
         Assert.Empty(ViolationsIn(result, methodName));
     }
@@ -376,14 +385,43 @@ public class FindAsyncViolationsToolTests
     [InlineData("UnguardedFieldNullableSourceTupleUserConversion", AsyncViolationPattern.SyncOverAsyncResult)]
     [InlineData("UnguardedFieldNestedNullableSourceTupleUserConversion", AsyncViolationPattern.SyncOverAsyncResult)]
     [InlineData("LazyInit.UnguardedOwnBeforeFieldInitStaticField", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedValueTaskFieldCompletionCheck", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedValueTaskFieldEarlyExit", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
+    [InlineData("UnguardedValueTaskAwaiterField", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
+    [InlineData("UnguardedFieldAwaitForceYielding", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldAwaitOptionsNotConstant", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldStaticFieldOfReferencedAssembly", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByRefExtensionPropertySetter", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByRefExtensionPropertyGetter", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByExtensionIncrement", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByRefExtensionDecrement", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalAliasedThroughRefExtensionProperty", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReadInFinallyAfterOuterFilterWrite", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReadInFinallyAfterEarlyExitOuterFilterWrite", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldReadInFinallyAfterThrow", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedVolatileField", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("ReadonlyBox.UnguardedReadonlyStructValueTaskField", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldReadInCatchAfterThrow", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedFieldReadAfterCaughtThrow", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByRefExtensionPropertyPattern", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByRefExtensionPropertyInSwitchExpression", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByRefExtensionPropertyInSwitchStatement", AsyncViolationPattern.SyncOverAsyncResult)]
+    [InlineData("UnguardedLocalReplacedByRefExtensionPostfixDecrement", AsyncViolationPattern.SyncOverAsyncResult)]
     public void CompletionGuard_StillReportsReadTheGuardDoesNotCover(string methodName, AsyncViolationPattern pattern)
     {
-        var result = FindAsyncViolationsLogic.Execute(_loaded, _resolver);
+        var result = CompletionGuardScan();
 
         var hit = Assert.Single(ViolationsIn(result, methodName));
         Assert.Equal(pattern, hit.Pattern);
         Assert.Equal(AsyncViolationSeverity.Error, hit.Severity);
     }
+
+    // The completion-guard tests only read the result, so one scan of the shared solution serves
+    // them all, and a new fixture row adds an assertion, not a scan.
+    private static readonly ConditionalWeakTable<LoadedSolution, FindAsyncViolationsResult> CompletionGuardScans = new();
+
+    private FindAsyncViolationsResult CompletionGuardScan() =>
+        CompletionGuardScans.GetValue(_loaded, loaded => FindAsyncViolationsLogic.Execute(loaded, _resolver));
 
     // A name without a type is a method of CompletionGuards.
     private static List<AsyncViolation> ViolationsIn(FindAsyncViolationsResult result, string methodName)

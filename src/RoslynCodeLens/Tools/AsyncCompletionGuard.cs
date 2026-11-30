@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -16,8 +17,12 @@ namespace RoslynCodeLens.Tools;
 /// The check is syntactic, with every member it relies on bound, and deliberately conservative:
 /// whatever it cannot rule out is reported. The receiver must be a local, parameter or field, named
 /// directly or through <c>this.</c>, and not a ref local, a ref, in or out parameter or a ref field,
-/// whose storage can be written under another name. For <c>GetResult()</c> it may sit behind the framework's own
-/// <c>GetAwaiter()</c> and <c>ConfigureAwait(...)</c>, or be an awaiter local.
+/// whose storage can be written under another name, nor a volatile field, which another thread
+/// writes. For <c>GetResult()</c> it may sit behind the framework's own
+/// <c>GetAwaiter()</c> and <c>ConfigureAwait(...)</c>, or be an awaiter local. Other threads are
+/// otherwise not considered: a field that another thread replaces without <c>volatile</c> is not
+/// seen. Nor is a write through reflection, a pointer or <c>Unsafe</c>, which step outside the
+/// language's ref rules.
 /// </para>
 /// <para>
 /// The guard must test that same symbol with the framework's <c>IsCompleted</c>,
@@ -31,30 +36,41 @@ namespace RoslynCodeLens.Tools;
 /// </para>
 /// <para>
 /// The receiver must not be written between the guard and the read: assigned, deconstructed into,
-/// passed by ref or out, or the receiver of a <c>this ref</c> extension, in the guarded region or
-/// in a later operand of the guard's condition. A field counts as written under any qualifier. The
-/// guard is declined for the whole member when the receiver could change out of sight there: a
-/// lambda or local function that assigns it, or a ref to it, as a ref local, a ref return, a ref
-/// argument or a <c>this ref</c> extension receiver. A read inside a lambda or local function
+/// passed by ref or out, given to <c>++</c> or <c>--</c>, or the receiver of a <c>this ref</c>
+/// extension method or of a method or property of an <c>extension(ref ...)</c> block, also in a
+/// property pattern, in the
+/// guarded region or in a later operand of the guard's condition. A field counts as written under
+/// any qualifier. A read in a <c>finally</c> inside the region runs after the exception filters
+/// of the enclosing <c>catch</c> clauses, so the guard is declined when one of them writes the
+/// receiver. The guard is declined for the whole member when the receiver could change out of
+/// sight there: a lambda or local function that assigns it, or a ref to it, as a ref local, a ref
+/// return, a ref argument or a ref extension receiver. A read inside a lambda or local function
 /// counts only with a guard inside it too, because it may run after any guard outside.
 /// </para>
 /// <para>
 /// Other code can assign a field, a primary constructor parameter, which is stored in one, and a
 /// variable a lambda, local function or query captures from its enclosing method, unless that
 /// method never assigns it after declaring it, and, for a local, holds no label or <c>goto</c>,
-/// which could run its declaration again. For such a receiver the guard is also declined when,
-/// before the read, the guarded region or a later operand of the condition writes through another
-/// name for it, or may run any other code. Another name is a ref, out or in parameter, a ref local
+/// which could run its declaration again. For such a receiver a <c>ValueTask</c>'s
+/// <c>IsCompleted</c> or <c>IsCompletedSuccessfully</c> does not count, because it can call the
+/// task's <c>IValueTaskSource</c>, and a region that catches an exception or reads in a
+/// <c>finally</c> does not either, because the runtime's <c>FirstChanceException</c> handlers
+/// and any caller's exception filters can run first. Neither applies to a readonly field that is
+/// static or of a class, which only its constructors assign. The guard is also declined
+/// when, before the read, the guarded region or a later operand of the condition writes through
+/// another name for it, or may run any other code. Another name is a ref, out or in parameter, a ref local
 /// or field, or <c>this</c> in a struct, of a type identity-convertible to the receiver's, or a
 /// construction of the same generic type that holds a type parameter, and for a field of a struct
 /// any location of that struct's type, by the same rule. Other code is a call, a delegate, a
 /// constructor, a property, indexer or event accessor, a user-defined operator or conversion, also
 /// inside a tuple conversion, nullable or with a dynamic element, or before a compound assignment's
 /// value, a <c>Deconstruct</c>, a <c>ToString</c> behind string concatenation or interpolation, a
-/// dynamic operation, another type's or construction's static constructor, the reading type's own
-/// static initializers when it has no explicit static constructor, <c>foreach</c>, <c>using</c>,
-/// <c>yield return</c>, or an <c>await</c> of anything but the receiver through the framework's
-/// awaiter. Only operations known to run no other code are allowed, with the receiver's own
+/// dynamic operation, the static constructor of another type or construction outside the core
+/// library, the reading type's own static initializers when it has no explicit static
+/// constructor, <c>foreach</c>, <c>using</c>, <c>yield return</c>, or an <c>await</c> of anything
+/// but the receiver through the framework's awaiter, or of the receiver with
+/// <c>ConfigureAwaitOptions</c> that may hold <c>ForceYielding</c>. Only operations known to run
+/// no other code are allowed, with the receiver's own
 /// <c>GetAwaiter</c>, <c>ConfigureAwait</c>, <c>GetResult</c> and framework properties, and the
 /// framework's length and elements of a string, an array or a span, also through an index from the
 /// end. A <c>nameof</c> operand is not run. Calls into other members are not followed. Code after
@@ -208,10 +224,26 @@ internal static class AsyncCompletionGuard
     }
 
     /// <summary>
+    /// The types whose completion members can run user code: a <c>ValueTask</c> backed by an
+    /// <c>IValueTaskSource</c> asks the source for its status, so <c>IsCompleted</c> and
+    /// <c>IsCompletedSuccessfully</c> on it, or on its awaiters, call into that source.
+    /// </summary>
+    private static readonly HashSet<string> ValueTaskTypes = new(StringComparer.Ordinal)
+    {
+        "System.Threading.Tasks.ValueTask",
+        "System.Threading.Tasks.ValueTask<TResult>",
+        "System.Runtime.CompilerServices.ValueTaskAwaiter",
+        "System.Runtime.CompilerServices.ValueTaskAwaiter<TResult>",
+        "System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter",
+        "System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable<TResult>.ConfiguredValueTaskAwaiter",
+    };
+
+    /// <summary>
     /// The local, parameter or field an expression names directly, or null for anything else.
     /// A property or a call may return a different instance each time, so it never counts. A ref
     /// local, a ref, in or out parameter or a ref field aliases storage that can be written under
-    /// another name, such as the field it refers to, so it does not count either.
+    /// another name, such as the field it refers to, so it does not count either. Nor does a
+    /// volatile field, which another thread is expected to write between any two reads.
     /// </summary>
     private static ISymbol? ResolveReceiver(ExpressionSyntax expression, SemanticModel model)
     {
@@ -224,7 +256,7 @@ internal static class AsyncCompletionGuard
         var symbol = model.GetSymbolInfo(expression).Symbol;
         return symbol is ILocalSymbol { RefKind: RefKind.None }
             or IParameterSymbol { RefKind: RefKind.None }
-            or IFieldSymbol { RefKind: RefKind.None }
+            or IFieldSymbol { RefKind: RefKind.None, IsVolatile: false }
             ? symbol
             : null;
     }
@@ -351,10 +383,14 @@ internal static class AsyncCompletionGuard
             case BinaryExpressionSyntax binary when IsRanToCompletionCheck(binary, receiver, model):
                 return binary.IsKind(SyntaxKind.EqualsExpression) == whenTrue;
 
+            // A ValueTask's check can call its IValueTaskSource, which can replace a receiver that
+            // other code can assign before the check returns true for the old value.
             case MemberAccessExpressionSyntax member when
                 model.GetSymbolInfo(member).Symbol is IPropertySymbol { Name: "IsCompleted" or "IsCompletedSuccessfully" } property &&
                 IsFrameworkMember(property):
-                return whenTrue && IsReceiver(member.Expression, receiver, model);
+                return whenTrue && IsReceiver(member.Expression, receiver, model) &&
+                       !(ValueTaskTypes.Contains(property.ContainingType.OriginalDefinition.ToDisplayString()) &&
+                         IsAssignableElsewhere(receiver, member, model) && !IsReadOnlyOutsideStruct(receiver));
 
             default:
                 return false;
@@ -407,12 +443,51 @@ internal static class AsyncCompletionGuard
     private static bool CanChangeIn(SyntaxNode region, SyntaxNode read, ISymbol receiver, SemanticModel model)
     {
         if (IsWrittenIn(region, receiver, model)) return true;
+
+        var readInFinally = IsInFinallyWithin(region, read);
+        if (readInFinally && IsWrittenByEnclosingFilter(read, receiver, model)) return true;
         if (!IsAssignableElsewhere(receiver, region, model)) return false;
+
+        // An exception, also one thrown by an operation that runs no other code, runs the
+        // runtime's FirstChanceException handlers before a catch in the region, and every
+        // caller's exception filters before a finally there.
+        if ((readInFinally || region.DescendantNodesAndSelf().Any(node => node is CatchClauseSyntax)) &&
+            !IsReadOnlyOutsideStruct(receiver))
+            return true;
 
         var wholeRegion = CanRunAgainAfterRead(region, read);
         return WritesThroughAlias(region, read, wholeRegion, receiver, model) ||
                RunsOtherCode(region, read, wholeRegion, receiver, model);
     }
+
+    /// <summary>
+    /// A readonly field that is static or belongs to a class. Only its type's static
+    /// constructor, or its own instance's constructor or init accessors, can assign it, and none
+    /// of them can run again while a member of that instance or type runs. A readonly field of a
+    /// struct is part of <c>this</c>, which the storage holding the struct can overwrite.
+    /// </summary>
+    private static bool IsReadOnlyOutsideStruct(ISymbol receiver) =>
+        receiver is IFieldSymbol { IsReadOnly: true } field && (field.IsStatic || field.ContainingType.IsReferenceType);
+
+    /// <summary>
+    /// True when <paramref name="read"/> sits in a <c>finally</c> block inside
+    /// <paramref name="region"/>. An exception thrown in its <c>try</c> block, also by an
+    /// operation that runs no other code, such as <c>throw</c>, runs the filter of every enclosing
+    /// <c>catch</c> up the stack before the <c>finally</c>.
+    /// </summary>
+    private static bool IsInFinallyWithin(SyntaxNode region, SyntaxNode read) =>
+        region.Span.Contains(read.Span) &&
+        read.Ancestors().TakeWhile(node => node != region).Any(node => node is FinallyClauseSyntax);
+
+    /// <summary>
+    /// True when the exception filter of a <c>try</c> statement around <paramref name="read"/>
+    /// writes the receiver. A filter inside the guarded region is also seen by the region's own
+    /// write scan; one outside it runs between the guard and a read in a <c>finally</c>.
+    /// </summary>
+    private static bool IsWrittenByEnclosingFilter(SyntaxNode read, ISymbol receiver, SemanticModel model) =>
+        read.Ancestors().OfType<TryStatementSyntax>()
+            .SelectMany(statement => statement.Catches)
+            .Any(clause => clause.Filter is { } filter && IsWrittenIn(filter.FilterExpression, receiver, model));
 
     /// <summary>
     /// A field, or a local or parameter of another method than the one running
@@ -680,19 +755,20 @@ internal static class AsyncCompletionGuard
         IPropertyReferenceOperation property =>
             (IsFrameworkMember(property.Property) && IsOnReceiver(property.Instance, receiver, model)) ||
             IsIntrinsic(property.Property),
-        // Awaiting the completed receiver through the framework's awaiter does not suspend;
-        // awaiting anything else lets other code run.
+        // Awaiting the completed receiver through the framework's awaiter does not suspend, unless
+        // ConfigureAwaitOptions.ForceYielding makes it; awaiting anything else lets other code run.
         IAwaitOperation { Syntax: AwaitExpressionSyntax syntax } awaited =>
-            IsOnReceiver(awaited.Operation, receiver, model) && BindsFrameworkAwait(model.GetAwaitExpressionInfo(syntax)),
+            IsOnReceiver(awaited.Operation, receiver, model) && BindsFrameworkAwait(model.GetAwaitExpressionInfo(syntax)) &&
+            !MayForceYield(awaited.Operation),
 
         // The first use of another type's static field or event can run its static constructor.
         // The type that holds the read, and the receiver's own type, have run theirs. An outer
         // type and another construction of a generic type have their own.
         IFieldReferenceOperation { Field: { IsStatic: true, IsConst: false } field } =>
             SymbolEqualityComparer.Default.Equals(field, receiver) ||
-            RunsNoTypeInitializer(field.ContainingType, readingType),
+            RunsNoTypeInitializer(field.ContainingType, readingType, model.Compilation),
         IEventReferenceOperation { Event: { IsStatic: true } staticEvent } =>
-            RunsNoTypeInitializer(staticEvent.ContainingType, readingType),
+            RunsNoTypeInitializer(staticEvent.ContainingType, readingType, model.Compilation),
         // s[^1] reads the length, then an element.
         IImplicitIndexerReferenceOperation indexer => IsIntrinsic(indexer.IndexerSymbol) && IsIntrinsic(indexer.LengthSymbol),
 
@@ -730,15 +806,41 @@ internal static class AsyncCompletionGuard
         info.GetResultMethod is { } getResult && IsFrameworkMember(getResult);
 
     /// <summary>
+    /// True when <paramref name="awaited"/>, the receiver behind the framework's own
+    /// <c>GetAwaiter()</c> and <c>ConfigureAwait(...)</c>, may be configured with
+    /// <c>ConfigureAwaitOptions.ForceYielding</c>, which suspends even on a completed task: options
+    /// that are not a compile-time constant, or a constant that holds that flag.
+    /// <c>ConfigureAwait(bool)</c> never forces a yield.
+    /// </summary>
+    private static bool MayForceYield(IOperation? awaited)
+    {
+        for (; awaited is IInvocationOperation call; awaited = call.Instance)
+        {
+            if (call.TargetMethod.Parameters is not [{ Type: INamedTypeSymbol { TypeKind: TypeKind.Enum } options }])
+                continue;
+
+            var forceYielding = options.GetMembers("ForceYielding").OfType<IFieldSymbol>().Single().ConstantValue;
+            if (call.Arguments[0].Value.ConstantValue is not { HasValue: true } value ||
+                (Convert.ToInt64(value.Value, CultureInfo.InvariantCulture) &
+                 Convert.ToInt64(forceYielding, CultureInfo.InvariantCulture)) != 0)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// True when using a static member of <paramref name="type"/> from
-    /// <paramref name="readingType"/> runs no static constructor: the type comes from metadata,
-    /// whose initializers are the framework's, or it is the reading type, with the same type
-    /// arguments, and has initialized already. Without an explicit static constructor a type is
+    /// <paramref name="readingType"/> runs no static constructor: the type comes from the core
+    /// library, whose initializers run no user code, or it is the reading type, with the same type
+    /// arguments, and has initialized already. Another referenced assembly may define a static
+    /// constructor that does anything. Without an explicit static constructor a type is
     /// beforefieldinit, and its static initializers may first run when one of its static fields is
     /// used, so it counts as initialized only when it has none.
     /// </summary>
-    private static bool RunsNoTypeInitializer(INamedTypeSymbol type, INamedTypeSymbol? readingType) =>
-        type.DeclaringSyntaxReferences.IsEmpty ||
+    private static bool RunsNoTypeInitializer(INamedTypeSymbol type, INamedTypeSymbol? readingType, Compilation compilation) =>
+        (type.DeclaringSyntaxReferences.IsEmpty &&
+         SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, compilation.ObjectType.ContainingAssembly)) ||
         (SymbolEqualityComparer.Default.Equals(type, readingType) &&
          (type.StaticConstructors.Any(constructor => !constructor.IsImplicitlyDeclared) || !HasStaticInitializers(type)));
 
@@ -824,9 +926,11 @@ internal static class AsyncCompletionGuard
         info.Nested.Any(CallsUserCode);
 
     /// <summary>
-    /// True when <paramref name="region"/> assigns the receiver, deconstructs into it, or passes it
-    /// by ref or out. The whole region counts, not just the part before the read, because a loop
-    /// can run a later write before the read's next iteration.
+    /// True when <paramref name="region"/> assigns the receiver, deconstructs into it, passes it
+    /// by ref or out, applies <c>++</c> or <c>--</c> to it, which assigns the result of a static
+    /// operator and passes the receiver of an instance one by ref, or uses it as the receiver of a
+    /// <c>this ref</c> extension. The whole region counts, not just the part before the read,
+    /// because a loop can run a later write before the read's next iteration.
     /// </summary>
     private static bool IsWrittenIn(SyntaxNode region, ISymbol receiver, SemanticModel model)
     {
@@ -837,8 +941,11 @@ internal static class AsyncCompletionGuard
                 AssignmentExpressionSyntax assignment => assignment.Left,
                 ArgumentSyntax argument when !argument.RefKindKeyword.IsKind(SyntaxKind.None) &&
                                              !argument.RefKindKeyword.IsKind(SyntaxKind.InKeyword) => argument.Expression,
-                InvocationExpressionSyntax invocation => RefExtensionReceiver(invocation, model),
-                _ => null,
+                PrefixUnaryExpressionSyntax prefix when prefix.Kind() is SyntaxKind.PreIncrementExpression
+                                                                      or SyntaxKind.PreDecrementExpression => prefix.Operand,
+                PostfixUnaryExpressionSyntax postfix when postfix.Kind() is SyntaxKind.PostIncrementExpression
+                                                                         or SyntaxKind.PostDecrementExpression => postfix.Operand,
+                _ => RefExtensionReceiver(node, model),
             };
 
             if (target is not null && IsStorageOf(target, receiver, model))
@@ -849,16 +956,50 @@ internal static class AsyncCompletionGuard
     }
 
     /// <summary>
-    /// The receiver expression of a call to an extension that takes it by ref, and may assign it:
-    /// a <c>this ref</c> extension method, or a member of an <c>extension(ref ...)</c> block.
+    /// The receiver expression of a use of an extension that takes it by ref, and may assign it
+    /// or keep a ref to it: a call to a <c>this ref</c> extension method, or a call to a method or
+    /// a use of a property, through its getter or setter, of an <c>extension(ref ...)</c> block,
+    /// also as the first member of a property pattern, which gets the matched expression by ref.
     /// </summary>
-    private static ExpressionSyntax? RefExtensionReceiver(InvocationExpressionSyntax invocation, SemanticModel model) =>
-        invocation.Expression is MemberAccessExpressionSyntax access &&
-        model.GetSymbolInfo(invocation).Symbol is IMethodSymbol method &&
-        (method.ReducedFrom?.Parameters[0].RefKind == RefKind.Ref ||
-         method.ContainingType is { IsExtension: true, ExtensionParameter.RefKind: RefKind.Ref })
-            ? access.Expression
-            : null;
+    private static ExpressionSyntax? RefExtensionReceiver(SyntaxNode node, SemanticModel model) => node switch
+    {
+        InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax access } invocation
+            when TakesReceiverByRef(model.GetSymbolInfo(invocation).Symbol) => access.Expression,
+        MemberAccessExpressionSyntax access
+            when model.GetSymbolInfo(access).Symbol is IPropertySymbol property && TakesReceiverByRef(property) => access.Expression,
+        SubpatternSyntax { ExpressionColon.Expression: var path }
+            when model.GetSymbolInfo(FirstMember(path)).Symbol is IPropertySymbol property && TakesReceiverByRef(property) =>
+            PatternInput(node),
+        _ => null,
+    };
+
+    /// <summary><c>A</c> in the extended property pattern <c>{ A.B.C: ... }</c>, which applies to the input.</summary>
+    private static ExpressionSyntax FirstMember(ExpressionSyntax path)
+    {
+        while (path is MemberAccessExpressionSyntax access)
+            path = access.Expression;
+        return path;
+    }
+
+    /// <summary>
+    /// The expression matched by the innermost <c>is</c>, <c>switch</c> expression or
+    /// <c>switch</c> statement holding <paramref name="subpattern"/>. A nested subpattern applies
+    /// to a member's value instead, but counting the outer input only reports more.
+    /// </summary>
+    private static ExpressionSyntax? PatternInput(SyntaxNode subpattern) =>
+        subpattern.Ancestors()
+            .Select(node => node switch
+            {
+                IsPatternExpressionSyntax isPattern => isPattern.Expression,
+                SwitchExpressionSyntax switchExpression => switchExpression.GoverningExpression,
+                SwitchStatementSyntax switchStatement => switchStatement.Expression,
+                _ => null,
+            })
+            .FirstOrDefault(input => input is not null);
+
+    private static bool TakesReceiverByRef(ISymbol? member) =>
+        (member is IMethodSymbol { ReducedFrom: { } extension } && extension.Parameters[0].RefKind == RefKind.Ref) ||
+        member?.ContainingType is { IsExtension: true, ExtensionParameter.RefKind: RefKind.Ref };
 
     /// <summary>
     /// True when writing <paramref name="target"/> writes the receiver: the receiver under any
@@ -903,10 +1044,8 @@ internal static class AsyncCompletionGuard
                 RefExpressionSyntax reference => IsStorageOf(reference.Expression, receiver, model),
                 ArgumentSyntax argument when argument.RefKindKeyword.IsKind(SyntaxKind.RefKeyword) =>
                     IsStorageOf(argument.Expression, receiver, model),
-                // A this-ref extension may keep the ref, as a ref argument may.
-                InvocationExpressionSyntax invocation =>
-                    RefExtensionReceiver(invocation, model) is { } extended && IsStorageOf(extended, receiver, model),
-                _ => false,
+                // A this-ref extension may keep the ref, as a ref argument may, or return it.
+                _ => RefExtensionReceiver(node, model) is { } extended && IsStorageOf(extended, receiver, model),
             };
 
             if (changes) return true;

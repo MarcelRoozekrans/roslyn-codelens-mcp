@@ -1036,8 +1036,10 @@ public class CompletionGuards
         return 0;
     }
 
-    // The lambda's read can run inside an await of the method, which resumes inline in SetResult
-    // and assigns t.
+    // The method assigns t after capturing it, so other code can replace t, and the lambda calls
+    // gate.SetResult between its check and its read. A continuation that SetResult resumed inline
+    // could assign t there. Here read() runs before the method awaits, so nothing does, but the
+    // guard cannot tell, and reports the read.
     public async Task<int> UnguardedCapturedLocalWrittenByResumedMethod(
         Task<int> t, Task<int> pending, TaskCompletionSource<bool> gate)
     {
@@ -1696,6 +1698,330 @@ public class CompletionGuards
         }
     }
 
+    // ============ REVIEW ROUND 6 ============
+
+    private ValueTask<int> _valueTask = new(1);
+
+    private ValueTaskAwaiter<int> _valueTaskAwaiter = new ValueTask<int>(1).GetAwaiter();
+
+    private volatile Task<int> _volatileTask = Task.FromResult(1);
+
+    // A ValueTask backed by an IValueTaskSource asks the source in IsCompletedSuccessfully, and the
+    // source can replace the field before the read.
+    public int UnguardedValueTaskFieldCompletionCheck()
+    {
+        if (_valueTask.IsCompletedSuccessfully)
+            return _valueTask.Result;
+        return 0;
+    }
+
+    public int UnguardedValueTaskFieldEarlyExit()
+    {
+        if (!_valueTask.IsCompleted) return 0;
+        return _valueTask.GetAwaiter().GetResult();
+    }
+
+    public int UnguardedValueTaskAwaiterField()
+    {
+        if (_valueTaskAwaiter.IsCompleted)
+            return _valueTaskAwaiter.GetResult();
+        return 0;
+    }
+
+    // ForceYielding suspends even on a completed task, and a queued callback can replace the field.
+    public async Task<int> UnguardedFieldAwaitForceYielding()
+    {
+        if (_task.IsCompleted)
+        {
+            await _task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public async Task<int> UnguardedFieldAwaitOptionsNotConstant(ConfigureAwaitOptions options)
+    {
+        if (_task.IsCompleted)
+        {
+            await _task.ConfigureAwait(options);
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public async Task<int> GuardedFieldAwaitOptionsWithoutForceYielding()
+    {
+        if (_task.IsCompleted)
+        {
+            await _task.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext);
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // A static field of a type outside the core library may run that type's static constructor.
+    public int UnguardedFieldStaticFieldOfReferencedAssembly()
+    {
+        if (_task.IsCompleted)
+        {
+            var any = System.Net.IPAddress.Any;
+            return any == null ? 0 : _task.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalReplacedByRefExtensionPropertySetter(ValueTask<int> first, ValueTask<int> next)
+    {
+        if (first.IsCompleted)
+        {
+            first.Replacement = next;
+            return first.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalReplacedByRefExtensionPropertyGetter(ValueTask<int> first)
+    {
+        if (first.IsCompleted)
+        {
+            _ = first.Emptied;
+            return first.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalReplacedByExtensionIncrement(ValueTask<int> first)
+    {
+        if (first.IsCompleted)
+        {
+            first++;
+            return first.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalReplacedByRefExtensionDecrement(ValueTask<int> first)
+    {
+        if (first.IsCompleted)
+        {
+            --first;
+            return first.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalAliasedThroughRefExtensionProperty(ValueTask<int> first, ValueTask<int> next)
+    {
+        ref var alias = ref first.Slot;
+        if (first.IsCompleted)
+        {
+            alias = next;
+            return first.Result;
+        }
+        return 0;
+    }
+
+    // A by-value extension property cannot replace the receiver.
+    public static int GuardedLocalByValueExtensionProperty(ValueTask<int> first)
+    {
+        if (first.IsCompleted)
+        {
+            _ = first.Doubled;
+            return first.Result;
+        }
+        return 0;
+    }
+
+    // The outer filter runs before the inner finally, and assigns t.
+    public int UnguardedLocalReadInFinallyAfterOuterFilterWrite(Task<int> t, Task<int> pending)
+    {
+        try
+        {
+            if (t.IsCompleted)
+            {
+                try { Reset(); }
+                finally { _ = t.Result; }
+            }
+        }
+        catch (InvalidOperationException) when ((t = pending) != null)
+        {
+        }
+        return 0;
+    }
+
+    public int UnguardedLocalReadInFinallyAfterEarlyExitOuterFilterWrite(Task<int> t, Task<int> pending)
+    {
+        try
+        {
+            if (!t.IsCompleted) return 0;
+            try { Reset(); }
+            finally { _ = t.Result; }
+        }
+        catch (InvalidOperationException) when ((t = pending) != null)
+        {
+        }
+        return 0;
+    }
+
+    // A filter that does not write the receiver cannot replace it.
+    public int GuardedLocalReadInFinallyOuterFilterReadsOnly(Task<int> t)
+    {
+        try
+        {
+            if (t.IsCompleted)
+            {
+                try { Reset(); }
+                finally { _ = t.Result; }
+            }
+        }
+        catch (InvalidOperationException) when (t != null)
+        {
+        }
+        catch (ArgumentException)
+        {
+        }
+        return 0;
+    }
+
+    // A caller's exception filter runs before the finally, and can assign the field.
+    public int UnguardedFieldReadInFinallyAfterThrow(Exception error)
+    {
+        if (_task.IsCompleted)
+        {
+            try { throw error; }
+            finally { _ = _task.Result; }
+        }
+        return 0;
+    }
+
+    // Another thread may replace a volatile field between the check and the read.
+    public int UnguardedVolatileField()
+    {
+        if (_volatileTask.IsCompleted)
+            return _volatileTask.Result;
+        return 0;
+    }
+
+    private readonly ValueTask<int> _readonlyValueTask = new(1);
+
+    private static readonly ValueTask<int> s_readonlyValueTask = new(1);
+
+    private readonly Task<int> _readonlyTask = Task.FromResult(1);
+
+    // Only the constructor assigns a readonly field of a class, and it is not running.
+    public int GuardedReadonlyClassValueTaskFieldCompletionCheck()
+    {
+        if (_readonlyValueTask.IsCompletedSuccessfully)
+            return _readonlyValueTask.Result;
+        return 0;
+    }
+
+    public static int GuardedStaticReadonlyValueTaskField()
+    {
+        if (s_readonlyValueTask.IsCompletedSuccessfully)
+            return s_readonlyValueTask.Result;
+        return 0;
+    }
+
+    public int GuardedReadonlyClassFieldReadInFinallyAfterThrow(Exception error)
+    {
+        if (_readonlyTask.IsCompleted)
+        {
+            try { throw error; }
+            finally { _ = _readonlyTask.Result; }
+        }
+        return 0;
+    }
+
+    // A FirstChanceException handler runs when the exception is thrown, before the catch.
+    public int UnguardedFieldReadInCatchAfterThrow(Exception error)
+    {
+        if (_task.IsCompleted)
+        {
+            try { throw error; }
+            catch (InvalidOperationException) { return _task.Result; }
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldReadAfterCaughtThrow(Exception error)
+    {
+        if (_task.IsCompleted)
+        {
+            try { throw error; }
+            catch (InvalidOperationException) { }
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // A property pattern passes the matched variable to a ref extension property by ref.
+    public static int UnguardedLocalReplacedByRefExtensionPropertyPattern(ValueTask<int> first)
+    {
+        if (first.IsCompleted)
+        {
+            _ = first is { Emptied: var emptied };
+            return first.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalReplacedByRefExtensionPropertyInSwitchExpression(ValueTask<int> first)
+    {
+        if (first.IsCompleted)
+        {
+            var emptied = first switch { { Emptied.IsCompleted: true } => 1, _ => 0 };
+            return first.Result + emptied;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalReplacedByRefExtensionPropertyInSwitchStatement(ValueTask<int> first)
+    {
+        if (first.IsCompleted)
+        {
+            switch (first)
+            {
+                case { Emptied: var emptied }:
+                    break;
+            }
+            return first.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalReplacedByRefExtensionPostfixDecrement(ValueTask<int> first)
+    {
+        if (first.IsCompleted)
+        {
+            first--;
+            return first.Result;
+        }
+        return 0;
+    }
+
+    // The null-forgiving ! is a postfix operator that writes nothing.
+    public static int GuardedLocalNullForgivingBetween(Task<int> t, string? name)
+    {
+        if (t.IsCompleted)
+        {
+            var known = name!;
+            return t.Result + known.Length;
+        }
+        return 0;
+    }
+
+    // A dynamic call cannot write a parameter it is not given.
+    public static int GuardedLocalDynamicCallBetween(Task<int> t, dynamic d)
+    {
+        if (t.IsCompleted)
+        {
+            d.Run();
+            return t.Result;
+        }
+        return 0;
+    }
+
     private static void Replace(ref Task<int> t) => t = Other();
 
     private static TaskAwaiter<int> AwaiterOf(Task<int> t) => t.GetAwaiter();
@@ -2051,6 +2377,47 @@ public static class ValueTaskReplacements
     extension(ref ValueTask<int> task)
     {
         public void Swap(ValueTask<int> next) => task = next;
+
+        public ValueTask<int> Replacement
+        {
+            get => task;
+            set => task = value;
+        }
+
+        public ValueTask<int> Emptied
+        {
+            get
+            {
+                task = default;
+                return task;
+            }
+        }
+
+        public ref ValueTask<int> Slot => ref task;
+
+        public void operator --() => task = default;
+    }
+
+    extension(ValueTask<int> task)
+    {
+        public int Doubled => 2;
+
+        public static ValueTask<int> operator ++(ValueTask<int> value) => default;
+    }
+}
+
+// this, readonly field and all, can be overwritten through the storage that holds the struct.
+public struct ReadonlyBox
+{
+    private readonly ValueTask<int> _task;
+
+    public ReadonlyBox(ValueTask<int> task) => _task = task;
+
+    public int UnguardedReadonlyStructValueTaskField()
+    {
+        if (_task.IsCompletedSuccessfully)
+            return _task.Result;
+        return 0;
     }
 }
 
