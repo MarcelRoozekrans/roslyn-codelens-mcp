@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
@@ -2022,6 +2023,377 @@ public class CompletionGuards
         return 0;
     }
 
+    // ============ REVIEW ROUND 7 ============
+
+    // A nested tuple element converts to a non-tuple type through a user-defined operator.
+    public int UnguardedFieldNestedTupleToUserType(((Action, int), int) pair)
+    {
+        if (_task.IsCompleted)
+        {
+            (PairHook, int) converted = pair;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // Boxing a nested tuple element runs no code.
+    public int GuardedFieldNestedTupleBoxedElement(((int, int), int) pair)
+    {
+        if (_task.IsCompleted)
+        {
+            (object, int) boxed = pair;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // An unscoped out parameter can be returned by ref, so the slot aliases t.
+    public static int UnguardedLocalAliasedThroughUnscopedOutReturn(Task<int> pending)
+    {
+        ref var slot = ref InitSlot(out Task<int> t);
+        if (t.IsCompleted)
+        {
+            slot = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalAliasedThroughUnscopedOutExistingLocal(Task<int> pending)
+    {
+        Task<int> t;
+        ref var slot = ref InitSlot(out t);
+        if (t.IsCompleted)
+        {
+            slot = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    // The unscoped out reference escapes into a span the call returns.
+    public static int UnguardedLocalAliasedThroughUnscopedOutSpan(Task<int> pending)
+    {
+        var span = HoldSlot(out var t);
+        if (t.IsCompleted)
+        {
+            span[0] = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldAliasedThroughUnscopedOutReturn(Task<int> pending)
+    {
+        ref var slot = ref InitSlot(out _task);
+        if (_task.IsCompleted)
+        {
+            slot = pending;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // An ordinary out parameter is scoped: the callee cannot keep a reference to t.
+    public static int GuardedLocalFromScopedOut()
+    {
+        MakeTask(out var t);
+        if (t.IsCompleted)
+            return t.Result;
+        return 0;
+    }
+
+    public static int GuardedLocalFromScopedOutOfRefReturningCall()
+    {
+        ref var count = ref CountOf(out var t);
+        if (t.IsCompleted)
+        {
+            count++;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    private static int s_count;
+
+    private static ref Task<int> InitSlot([UnscopedRef] out Task<int> t)
+    {
+        t = Other();
+        return ref t;
+    }
+
+    private static Span<Task<int>> HoldSlot([UnscopedRef] out Task<int> t)
+    {
+        t = Other();
+        return new Span<Task<int>>(ref t);
+    }
+
+    private static void MakeTask(out Task<int> t) => t = Other();
+
+    private static ref int CountOf(out Task<int> t)
+    {
+        t = Other();
+        return ref s_count;
+    }
+
+    // ============ REVIEW ROUND 8 ============
+
+    public int UnguardedFieldNestedTupleToNullableTupleUserConversion(((Action, int), int) pair)
+    {
+        if (_task.IsCompleted)
+        {
+            ((Hook, int)?, int) converted = pair;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // An unscoped out of a method returning bool, with no ref struct, has nowhere to keep the ref.
+    public static int GuardedLocalFromUnscopedOutReturningBool()
+    {
+        if (TryInit(out var t) && t.IsCompleted)
+            return t.Result;
+        return 0;
+    }
+
+    // Either ref may refer to _task.
+    public int UnguardedFieldWrittenThroughRefConditional(bool first, ref Task<int> slot, ref Task<int> other, Task<int> pending)
+    {
+        if (_task.IsCompleted)
+        {
+            (first ? ref slot : ref other) = pending;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldWrittenThroughRefConditionalCoalesce(bool first, ref Task<int>? slot, ref Task<int>? other, Task<int> pending)
+    {
+        if (_task.IsCompleted)
+        {
+            (first ? ref slot : ref other) ??= pending;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int GuardedFieldIntRefConditionalWrite(bool first, ref int a, ref int b)
+    {
+        if (_task.IsCompleted)
+        {
+            (first ? ref a : ref b) = 1;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public static int GuardedLocalRefConditionalOtherLocals(bool first, Task<int> t, Task<int> pending)
+    {
+        var x = Other();
+        var y = Other();
+        if (t.IsCompleted)
+        {
+            (first ? ref x : ref y) = pending;
+            return t.Result + x.Id;
+        }
+        return 0;
+    }
+
+    // object += string formats the object with its own ToString.
+    public int UnguardedFieldObjectConcatenationAssignment(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            object text = hook;
+            text += "!";
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int UnguardedFieldObjectConcatenationAssignmentOfRead(Hook hook)
+    {
+        if (_task.IsCompleted)
+        {
+            object text = hook;
+            text += _task.Result.ToString();
+            return text is null ? 0 : 1;
+        }
+        return 0;
+    }
+
+    // Concatenation formats hook before it evaluates the read.
+    public int UnguardedFieldConcatenationFormatsLeftBeforeRead(Hook hook)
+    {
+        if (_task.IsCompleted)
+            return (hook + _task.Result.ToString()).Length;
+        return 0;
+    }
+
+    public int GuardedFieldStringConcatenationAssignment(string text)
+    {
+        if (_task.IsCompleted)
+        {
+            text += "!";
+            return _task.Result + text.Length;
+        }
+        return 0;
+    }
+
+    // hook is formatted only after the read.
+    public int GuardedFieldConcatenationFormatsAfterRead(Hook hook)
+    {
+        if (_task.IsCompleted)
+            return (_task.Result.ToString() + hook).Length;
+        return 0;
+    }
+
+    // Converting a non-null pair to (Hook, int) runs Hook's implicit operator.
+    public int UnguardedFieldCoalesceTupleUserConversion((Action, int)? pair, (Hook, int) fallback)
+    {
+        if (_task.IsCompleted)
+        {
+            var converted = pair ?? fallback;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public int GuardedFieldCoalesceTupleBuiltInConversion((int, int)? pair, (long, int) fallback)
+    {
+        if (_task.IsCompleted)
+        {
+            var converted = pair ?? fallback;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalWrittenThroughTypedReference(Task<int> t, Task<int> pending)
+    {
+        var reference = __makeref(t);
+        if (t.IsCompleted)
+        {
+            __refvalue(reference, Task<int>) = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    public static int UnguardedLocalWrittenThroughSuppressedRef(Task<int> pending)
+    {
+        Task<int>? t = Other();
+        ref var alias = ref t!;
+        if (t.IsCompleted)
+        {
+            alias = pending;
+            return t.Result;
+        }
+        return 0;
+    }
+
+    // An out var declares a new local; it does not replace one.
+    public int[] GuardedLocalDeclaredByOutVarInLambda(int[] keys) =>
+        keys.Select(k => _taskCache.TryGetValue(k, out var t) && t.IsCompleted ? t.Result : 0).ToArray();
+
+    // (var t, var ok) declares new locals; it does not replace one.
+    public int[] GuardedLocalDeclaredByTupleDeconstructionInLambda(int[] keys) =>
+        keys.Select(k =>
+        {
+            (var t, var ok) = (_taskCache.GetValueOrDefault(k) ?? Other(), true);
+            return ok && t.IsCompleted ? t.Result : 0;
+        }).ToArray();
+
+    // The user-defined + runs after the read, and formats nothing.
+    public int GuardedFieldUserPlusCompoundAssignmentOfRead(Accumulator total)
+    {
+        if (_task.IsCompleted)
+        {
+            total += _task.Result.ToString();
+            return 1;
+        }
+        return 0;
+    }
+
+    // The target is formatted after the read inside it.
+    public int GuardedFieldObjectConcatenationTargetHoldsRead(object[] items)
+    {
+        if (_task.IsCompleted)
+        {
+            items[_task.Result] += "!";
+            return 1;
+        }
+        return 0;
+    }
+
+    public int GuardedFieldIntSubtractAssignment(int count)
+    {
+        if (_task.IsCompleted)
+        {
+            count -= 1;
+            return _task.Result + count;
+        }
+        return 0;
+    }
+
+    // Converting a non-null callback to Hook runs Hook's implicit operator.
+    public int UnguardedFieldCoalesceUserConversion(Action? callback, Hook fallback)
+    {
+        if (_task.IsCompleted)
+        {
+            Hook chosen = callback ?? fallback;
+            return _task.Result;
+        }
+        return 0;
+    }
+
+    // A dynamic call binds at run time, so the guard cannot tell what it does with t.
+    public static int UnguardedLocalOutToDynamicCall(dynamic target)
+    {
+        Task<int> t = Other();
+        target.Fill(out t);
+        if (t.IsCompleted)
+            return t.Result;
+        return 0;
+    }
+
+    // The ref struct the constructor builds keeps a ref to t.
+    public static int UnguardedLocalAliasedThroughRefStructConstructorOut(Task<int> pending)
+    {
+        var holder = new OutSlot(out var t);
+        if (t.IsCompleted)
+        {
+            holder.Set(pending);
+            return t.Result;
+        }
+        return 0;
+    }
+
+    // T may be a ref struct holding a ref to t.
+    public static int UnguardedLocalOutToGenericRefStructReturn<T>(Task<int> pending)
+        where T : allows ref struct
+    {
+        var held = HoldAs<T>(out var t);
+        if (t.IsCompleted)
+            return t.Result;
+        return 0;
+    }
+
+    private static T HoldAs<T>([UnscopedRef] out Task<int> t)
+        where T : allows ref struct
+    {
+        t = Other();
+        return default!;
+    }
+
+    private readonly Dictionary<int, Task<int>> _taskCache = new();
+
+    private static bool TryInit([UnscopedRef] out Task<int> t)
+    {
+        t = Other();
+        return true;
+    }
+
     private static void Replace(ref Task<int> t) => t = Other();
 
     private static TaskAwaiter<int> AwaiterOf(Task<int> t) => t.GetAwaiter();
@@ -2048,6 +2420,16 @@ public class PrimaryGuards(Task<int> task)
         if (task.IsCompleted)
             return task.Result;
         return 0;
+    }
+}
+
+// Converts a tuple holding a callback, and runs it.
+public sealed class PairHook
+{
+    public static implicit operator PairHook((Action Callback, int Value) pair)
+    {
+        pair.Callback();
+        return new PairHook();
     }
 }
 
@@ -2497,4 +2879,68 @@ public static class RedirectingAwaits
 
     // Makes a TaskAwaiter awaitable, through another task.
     public static TaskAwaiter<int> GetAwaiter(this TaskAwaiter<int> awaiter) => Task.FromResult(0).GetAwaiter();
+}
+
+public sealed class Accumulator
+{
+    public static Accumulator operator +(Accumulator total, string text) => total;
+}
+
+// Keeps a ref to the task its constructor sets.
+public ref struct OutSlot
+{
+    private ref Task<int> _slot;
+
+    public OutSlot([UnscopedRef] out Task<int> t)
+    {
+        t = Task.FromResult(1);
+        _slot = ref t;
+    }
+
+    public void Set(Task<int> value) => _slot = value;
+}
+
+// Its static constructor has run in its static members.
+public struct EarlyBox
+{
+    private static Task<int> s_task = Task.FromResult(1);
+    private static int s_reads;
+
+    static EarlyBox() => s_reads = 0;
+
+    public static int GuardedStaticFieldOfStructWithStaticCtorInStaticMethod()
+    {
+        if (s_task.IsCompleted)
+        {
+            s_reads++;
+            return s_task.Result;
+        }
+        return 0;
+    }
+}
+
+public static class LateSlots
+{
+    public static LateBox[] Boxes = new LateBox[1];
+}
+
+// new LateBox { Work = t } runs no constructor, and an instance method of a struct does not run
+// the static constructor. Its first static field use, between the check and the read, does.
+public struct LateBox
+{
+    private static int s_reads;
+
+    public Task<int> Work;
+
+    static LateBox() => LateSlots.Boxes[0] = new LateBox { Work = new TaskCompletionSource<int>().Task };
+
+    public int UnguardedOwnStaticFieldOfStructBeforeTypeInit()
+    {
+        if (Work.IsCompleted)
+        {
+            s_reads++;
+            return Work.Result;
+        }
+        return 0;
+    }
 }

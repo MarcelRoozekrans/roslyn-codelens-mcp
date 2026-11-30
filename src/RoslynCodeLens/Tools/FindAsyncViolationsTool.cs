@@ -19,7 +19,9 @@ public static class FindAsyncViolationsTool
         "local, parameter or field (IsCompleted, IsCompletedSuccessfully, Status == " +
         "RanToCompletion) and can show the receiver is not replaced before the read. The " +
         "match is conservative: a guarded read it cannot prove safe is still reported. " +
-        ".Wait() is always reported.")]
+        "It does not track other threads, unsafe code, reflection, Unsafe or " +
+        "MemoryMarshal: a task replaced that way between the check and the read is " +
+        "not seen. A completion check never skips .Wait().")]
     public static FindAsyncViolationsResult Execute(
         MultiSolutionManager manager,
         [Description(SolutionArgument.Description)] string? solution = null)
