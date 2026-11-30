@@ -485,11 +485,14 @@ public static class FindDisposableMisuseLogic
     // Whether the local `reference` reads is disposed there, by a statement that runs on every
     // path once the statement holding `start` has run.
     private static bool IsDisposedOnEveryPath(IOperation reference, SyntaxNode start)
+        => DisposalStatementOf(reference) is { } statement && RunsOnEveryPathAfter(start, statement);
+
+    // The statement that disposes the value `reference` reads, or null when it does not.
+    private static StatementSyntax? DisposalStatementOf(IOperation reference)
     {
         var (child, consumer) = ConsumerOf(reference);
         var disposal = DisposalOf(child, consumer);
-        var statement = disposal is IUsingOperation ? disposal.Syntax as StatementSyntax : StatementOf(disposal);
-        return statement is not null && RunsOnEveryPathAfter(start, statement);
+        return disposal is IUsingOperation ? disposal.Syntax as StatementSyntax : StatementOf(disposal);
     }
 
     // The statement a disposal makes up, when nothing but an await, a conversion, a call on its
@@ -531,6 +534,14 @@ public static class FindDisposableMisuseLogic
                     .Any(CanLeave) => declaration,
             _ => null,
         };
+        return RunsOnEveryPathAfterStatement(anchor, statement);
+    }
+
+    // Whether `statement` is a later statement of the block or switch section of `anchor`, or a
+    // statement of the finally block of a try statement that is one, with no statement between
+    // that can leave.
+    private static bool RunsOnEveryPathAfterStatement(StatementSyntax? anchor, StatementSyntax statement)
+    {
         var point = statement;
         if (statement.Parent is BlockSyntax
             {
@@ -876,11 +887,13 @@ public static class FindDisposableMisuseLogic
         // Whether the object a member or element belongs to outlives the method. A static member,
         // a parameter, `this`, a call result and any other value the method did not create may be
         // shared. A creation outlives it when it is itself returned, stored or disposed, a local
-        // when the object it holds at `start` does, see IsHeldOutside(ILocalSymbol), and `a ?? b`
-        // or `flag ? a : b` when each operand does.
+        // or an assignment to one, `(o = new Outer())`, when the object the local holds at `start`
+        // does, see IsHeldOutside(ILocalSymbol), and `a ?? b` or `flag ? a : b` when each operand
+        // does.
         private bool IsHeldOutside(IOperation? holder, SyntaxNode start) => WithoutConversions(holder) switch
         {
             ILocalReferenceOperation local => IsHeldOutside(local.Local, start),
+            ISimpleAssignmentOperation { Target: ILocalReferenceOperation target } => IsHeldOutside(target.Local, start),
             IConditionalAccessInstanceOperation instance => IsHeldOutside(AccessedBy(instance), start),
             (IFieldReferenceOperation or IPropertyReferenceOperation or IArrayElementReferenceOperation) and var member =>
                 IsHeldOutside(HolderOf(member), start),
@@ -895,8 +908,10 @@ public static class FindDisposableMisuseLogic
         // gives nothing but new objects, see IsNewObject, and null or default, which give it no
         // object at all. Then the object at `store` is taken to be the one created by the last write
         // of a new object before it. It outlives the method when it is stored or yielded on every
-        // path from that write to the store, see IsHandedOnBefore, or returned, stored or disposed
-        // on every path from the store on. A local given no object before the store holds nothing
+        // path from that write to the store, see IsHandedOnBefore, when it is returned or stored
+        // after the store, or when it is disposed on every path after a statement that holds the
+        // store, see IsDisposedAfter. A write inside the store, as in `(o = new Outer()).Inner = x`,
+        // gives the local the object the store sees, and nothing before the store has seen it. A local given no object before the store holds nothing
         // the store could outlive the method in. A ref local, a foreach, using, pattern or out
         // variable, and a local ever given an existing object or written where the source order
         // cannot place it may hold an object from anywhere.
@@ -934,11 +949,71 @@ public static class FindDisposableMisuseLogic
                     continue;
                 if (write is not ISimpleAssignmentOperation assignment || !IsNewObject(assignment.Value))
                     return true;
-                if (position <= store.SpanStart)
+                if (position <= store.SpanStart || store.Span.Contains(write.Syntax.Span))
                     creation = write.Syntax;
             }
 
-            return creation is not null && (IsHandedOnBefore(local, creation, store) || IsOwned(local, store));
+            return creation is not null
+                && (IsHandedOnBefore(local, creation, store) || IsOwned(local, store) || IsDisposedAfter(local, store));
+        }
+
+        // Whether the object a local holds at `store` is disposed on every path after a statement
+        // that holds the store, before anything is written to the local: a later statement of the
+        // block of that statement, or of the finally of a try statement around it. A statement
+        // that holds the store and can leave by a jump, a return, a throw or a yield, and one in
+        // a lambda or local function, does not count. `if (flag) { h.Item = x; } h.Dispose();` and
+        // `try { h.Item = x; } finally { h.Dispose(); }` dispose what the store put in `h`.
+        private bool IsDisposedAfter(ILocalSymbol local, SyntaxNode store)
+        {
+            var references = ReferencesOf(local);
+            foreach (var (reference, write, position) in references)
+            {
+                if (position <= store.Span.End || IsOnBackEdgeOfWrite(reference.Syntax, store, references))
+                    continue;
+                if (write is not null)
+                    return false;
+                if (DisposalStatementOf(reference) is { } disposal && RunsAfterEveryPathFrom(store, disposal))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // Whether `disposal` runs on every path once some statement that holds `store` has run.
+        private static bool RunsAfterEveryPathFrom(SyntaxNode store, StatementSyntax disposal)
+        {
+            for (var holder = store.FirstAncestorOrSelf<StatementSyntax>(); holder is not null; holder = EnclosingStatement(holder))
+            {
+                if (holder.Parent is BlockSyntax { Parent: TryStatementSyntax { Finally.Block: var finallyBlock } tryStatement } tryBlock
+                    && ReferenceEquals(tryStatement.Block, tryBlock)
+                    && ReferenceEquals(disposal.Parent, finallyBlock)
+                    && !AnyCanLeave(finallyBlock.Statements, 0, finallyBlock.Statements.IndexOf(disposal)))
+                {
+                    return true;
+                }
+
+                if (CanLeave(holder))
+                    return false;
+                if (RunsOnEveryPathAfterStatement(holder, disposal))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // The statement around `statement`, or null at the edge of the method, a lambda or a
+        // local function.
+        private static StatementSyntax? EnclosingStatement(StatementSyntax statement)
+        {
+            foreach (var ancestor in statement.Ancestors())
+            {
+                if (ancestor is AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)
+                    return null;
+                if (ancestor is StatementSyntax enclosing)
+                    return enclosing;
+            }
+
+            return null;
         }
 
         // Whether the object a local is given at `creation` is stored, or yielded, before `store`,
@@ -955,20 +1030,22 @@ public static class FindDisposableMisuseLogic
         {
             var references = ReferencesOf(local);
             if (creation.FirstAncestorOrSelf<StatementSyntax>() is not { Parent: BlockSyntax or SwitchSectionSyntax } anchor
-                || StatementOf(store, anchor.Parent) is not { } storeStatement
+                || StatementIn(store, anchor.Parent) is not { } storeStatement
                 || storeStatement.SpanStart <= anchor.SpanStart
-                || IsOnBackEdgeOfWrite(store, creation, references))
+                || IsOnBackEdgeOfWrite(store, creation, references)
+                || !SymbolEqualityComparer.Default.Equals(semanticModel.GetEnclosingSymbol(store.SpanStart), local.ContainingSymbol)
+                || anchor.Parent.ChildNodes().OfType<LabeledStatementSyntax>()
+                    .Any(label => label.SpanStart > anchor.SpanStart && label.SpanStart <= storeStatement.SpanStart))
             {
                 return false;
             }
 
             foreach (var (reference, write, position) in references)
             {
-                if (position >= storeStatement.SpanStart)
-                    break;
                 if (position > anchor.Span.End
+                    && position < storeStatement.SpanStart
                     && write is null
-                    && ReferenceEquals(StatementOf(reference.Syntax, anchor.Parent), reference.Syntax.FirstAncestorOrSelf<StatementSyntax>())
+                    && ReferenceEquals(StatementIn(reference.Syntax, anchor.Parent), reference.Syntax.FirstAncestorOrSelf<StatementSyntax>())
                     && IsInHome(reference, local)
                     && IsStoredOrYielded(reference))
                 {
@@ -980,26 +1057,47 @@ public static class FindDisposableMisuseLogic
         }
 
         // The statement of `parent`, a block or a switch section, that holds `node`.
-        private static StatementSyntax? StatementOf(SyntaxNode node, SyntaxNode parent)
+        private static StatementSyntax? StatementIn(SyntaxNode node, SyntaxNode parent)
             => node.FirstAncestorOrSelf<StatementSyntax, SyntaxNode>(
                 static (statement, parent) => ReferenceEquals(statement.Parent, parent), parent);
 
-        // `_field = x` or `yield return x`, of the local itself.
+        // `_field = x;` or `yield return x;`, of the local itself, through no conversion but a
+        // built-in one, as a statement of its own: an assignment inside a condition, a `?.` or a
+        // larger expression may not run. The location must belong to `this`, a static member or
+        // a parameter: one of an object in a local, or of an object being created, outlives the
+        // method only when that object does, which may hold on another path than the store's.
         private bool IsStoredOrYielded(IOperation reference)
         {
             var value = reference;
-            while (value.Parent is IConversionOperation conversion)
+            while (value.Parent is IConversionOperation { OperatorMethod: null } conversion)
                 value = conversion;
 
             return value.Parent switch
             {
                 IReturnOperation { Kind: OperationKind.YieldReturn } yielded => IsReturnFromHome(yielded),
-                ISimpleAssignmentOperation assignment when ReferenceEquals(assignment.Value, value) =>
-                    assignment.Target is not ILocalReferenceOperation
-                    && IsStoredOutside(assignment.Target, assignment.Syntax),
+                ISimpleAssignmentOperation { Parent: IExpressionStatementOperation } assignment
+                    when ReferenceEquals(assignment.Value, value) => IsRootedOutside(assignment.Target),
                 _ => false,
             };
         }
+
+        // A field, property or element of `this`, of a static member or of a parameter, through
+        // other fields, properties and elements, or a ref or out parameter. A field of a struct
+        // copied into a by-value parameter is part of the copy.
+        private static bool IsRootedOutside(IOperation target) => target switch
+        {
+            IParameterReferenceOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } => true,
+            IFieldReferenceOperation { Instance: var instance } when IsCopyOfStruct(instance) => false,
+            IFieldReferenceOperation or IPropertyReferenceOperation or IArrayElementReferenceOperation =>
+                WithoutConversions(HolderOf(target)) switch
+                {
+                    null => true,
+                    IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => true,
+                    IParameterReferenceOperation => true,
+                    var holder => IsRootedOutside(holder),
+                },
+            _ => false,
+        };
 
         // An object, array, anonymous object or collection expression the method creates. A
         // struct made by `new` may wrap existing storage, as `new Span<T>(array)` does, so it is

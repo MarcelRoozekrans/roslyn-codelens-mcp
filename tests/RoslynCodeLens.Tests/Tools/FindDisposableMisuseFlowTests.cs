@@ -103,6 +103,17 @@ public class FindDisposableMisuseFlowTests
             public Swapper(MemoryStream s, object o) { }
         }
 
+        public sealed class Bin : IDisposable
+        {
+            public IDisposable? Item { get; set; }
+            public void Dispose() => Item?.Dispose();
+        }
+
+        public sealed class OuterView
+        {
+            public static explicit operator OuterView(Outer o) => new OuterView();
+        }
+
         public sealed class Factory
         {
             public MemoryStream Create() => new MemoryStream();
@@ -128,6 +139,9 @@ public class FindDisposableMisuseFlowTests
             private readonly Outer[] _outerArray = { new Outer() };
             private readonly HolderBox[] _boxes = new HolderBox[1];
             private Outer? _current;
+            private static Outer? s_shared;
+            private Action? _act;
+            private OuterView? _view;
             private Stream? _stream;
 
             // ============ 1a. NULL-CONDITIONAL DISPOSAL ============
@@ -1281,6 +1295,38 @@ public class FindDisposableMisuseFlowTests
                 o.Inner = new Holder(s);
             }
 
+            public void StoredInMemberOfLocalStoredBeforeInASwitchSection(int kind)
+            {
+                switch (kind)
+                {
+                    case 0:
+                        var o = new Outer();
+                        _current = o;
+                        var s = new MemoryStream();
+                        o.Inner = new Holder(s);
+                        break;
+                }
+            }
+
+            public void StoredInLocalCreatedInAConditionStoredOnOnePath(bool flag)
+            {
+                Outer o;
+                if ((o = new Outer()) is not null && flag) _current = o;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInLocalCreatedInTheConditionThatHoldsTheStore()
+            {
+                Outer o;
+                if ((o = new Outer()) is not null)
+                {
+                    _current = o;
+                    var s = new MemoryStream();
+                    o.Inner = new Holder(s);
+                }
+            }
+
             public IEnumerable<Outer> StoredInMemberOfLocalYieldedBefore()
             {
                 var o = new Outer();
@@ -1312,6 +1358,232 @@ public class FindDisposableMisuseFlowTests
                 _current = o;
                 var s = new MemoryStream();
                 o.Inner = new Holder(s);
+            }
+
+            // ============ ROUND 8: A DISPOSAL AFTER A NESTED STORE ============
+
+            public void StoredInSlotInsideTryDisposedInFinally()
+            {
+                var slot = new Slot();
+                try
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                    slot.GetHashCode();
+                }
+                finally { slot.Dispose(); }
+            }
+
+            public void StoredInSlotInsideIfDisposedAfter(bool flag)
+            {
+                var slot = new Slot();
+                if (flag)
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                }
+
+                slot.Dispose();
+            }
+
+            public void StoredInSlotInsideLoopDisposedAfter(int n)
+            {
+                var slot = new Slot();
+                for (var i = 0; i < n; i++)
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                }
+
+                slot.Dispose();
+            }
+
+            public void StoredInSlotInsideIfThatReturnsDisposedAfter(bool flag)
+            {
+                var slot = new Slot();
+                if (flag)
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                    return;
+                }
+
+                slot.Dispose();
+            }
+
+            public void StoredInSlotInsideTryReassignedThenDisposedInFinally()
+            {
+                var slot = new Slot();
+                try
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                    slot = new Slot();
+                }
+                finally { slot.Dispose(); }
+            }
+
+            public void StoredInSlotInsideIfDisposedInALaterFinally(bool flag)
+            {
+                var slot = new Slot();
+                if (flag)
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                }
+
+                try { slot.GetHashCode(); }
+                finally { slot.Dispose(); }
+            }
+
+            public void StoredInSlotInsideIfInASwitchSectionDisposedAfter(int kind, bool flag)
+            {
+                switch (kind)
+                {
+                    case 0:
+                        var slot = new Slot();
+                        if (flag)
+                        {
+                            var s = new MemoryStream();
+                            slot.H = new Holder(s);
+                        }
+
+                        slot.Dispose();
+                        break;
+                }
+            }
+
+            public void StoredInSlotInsideIfDisposedInAnotherIf(bool a, bool b)
+            {
+                var slot = new Slot();
+                if (a)
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                }
+
+                if (b) slot.Dispose();
+            }
+
+            public void StoredInSlotInALambdaDisposedAfter()
+            {
+                var slot = new Slot();
+                Run(() =>
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                });
+                slot.Dispose();
+            }
+
+            // ============ ROUND 8: A HAND-OFF BEFORE THE STORE THAT DOES NOT HOLD ============
+
+            public Pair? StoredInHolderHandedToLocalReturnedEarly(bool flag)
+            {
+                var p = new Pair();
+                var q = new Pair();
+                q.Other = p;
+                if (flag) return q;
+                var s = new MemoryStream();
+                p.H = new Holder(s);
+                return null;
+            }
+
+            public void StoredInHolderHandedToLocalDisposedBeforeTheStore()
+            {
+                var slot = new Slot();
+                var bin = new Bin();
+                bin.Item = slot;
+                bin.Dispose();
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+            }
+
+            public void StoredInHolderHandedToInitializedObjectDisposedBeforeTheStore()
+            {
+                var slot = new Slot();
+                var bin = new Bin { Item = slot };
+                bin.Dispose();
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+            }
+
+            public void StoredInLocalHandedOnByNullConditionalAssignment(Pair? parent)
+            {
+                var p = new Pair();
+                parent?.Other = p;
+                var s = new MemoryStream();
+                p.H = new Holder(s);
+            }
+
+            public void StoredInLocalHandedOnInShortCircuitCondition(bool flag)
+            {
+                var o = new Outer();
+                if (flag && (_current = o) != null) { }
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInLocalHandedOnSkippedByGoto(bool flag)
+            {
+                var o = new Outer();
+                var s = new MemoryStream();
+                if (flag) goto Store;
+                _current = o;
+            Store:
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInLocalRecreatedInTheStore()
+            {
+                var o = new Outer();
+                _current = o;
+                var s = new MemoryStream();
+                (o = new Outer()).Inner = new Holder(s);
+            }
+
+            public void StoredInDeferredLambdaAfterReassignment()
+            {
+                var o = new Outer();
+                _current = o;
+                _act = () =>
+                {
+                    var s = new MemoryStream();
+                    o.Inner = new Holder(s);
+                };
+                o = new Outer();
+            }
+
+            public void StoredInLocalHandedOnThroughUserConversion()
+            {
+                var o = new Outer();
+                _view = (OuterView)o;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInLocalHandedToOutParameter(out Outer result)
+            {
+                var o = new Outer();
+                result = o;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInLocalHandedToStaticField()
+            {
+                var o = new Outer();
+                s_shared = o;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+            }
+
+            public void StoredInLocalHandedToParameterMember(Pair parent)
+            {
+                var p = new Pair();
+                parent.Other = p;
+                var s = new MemoryStream();
+                p.H = new Holder(s);
             }
 
             private static MemoryStream? Make() => new MemoryStream();
@@ -1619,9 +1891,20 @@ public class FindDisposableMisuseFlowTests
     // Round 5: ConfigureAwait passes the task's result through.
     [InlineData("PassedToCallReturnedThroughConfigureAwait")]
     // Round 7 controls: the holder is stored or yielded before the store, on every path to it.
+    [InlineData("StoredInMemberOfLocalStoredBeforeInASwitchSection")]
     [InlineData("StoredInMemberOfLocalYieldedBefore")]
     [InlineData("StoredInMemberOfLocalStoredBeforeInALoop")]
     [InlineData("StoredInMemberOfLocalStoredBeforeInAnIf")]
+    // Round 8: the holder is disposed on every path after the statement that holds the store.
+    [InlineData("StoredInSlotInsideTryDisposedInFinally")]
+    [InlineData("StoredInSlotInsideIfDisposedAfter")]
+    [InlineData("StoredInSlotInsideLoopDisposedAfter")]
+    [InlineData("StoredInSlotInsideIfDisposedInALaterFinally")]
+    [InlineData("StoredInSlotInsideIfInASwitchSectionDisposedAfter")]
+    [InlineData("StoredInLocalHandedToOutParameter")]
+    [InlineData("StoredInLocalHandedToStaticField")]
+    // Round 8 control: a hand-off into a member of a parameter.
+    [InlineData("StoredInLocalHandedToParameterMember")]
     // Round 6 control: a local first given null, then an existing object.
     [InlineData("StoredInNullInitializedLocalGivenExisting")]
     public void HandedToAnOwner_IsReportedAsTransferredAtInfo(string method)
@@ -1679,6 +1962,26 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredInLocalStoredBeforeOnlyInALambda")]
     [InlineData("StoredInLocalStoredBeforeAsAConditionalOperand")]
     [InlineData("StoredInHolderStoredBeforeALoopThatReplacesIt")]
+    [InlineData("StoredInLocalCreatedInAConditionStoredOnOnePath")]
+    // Not covered: the creation's statement also holds the store, so the hand-off between them is
+    // not placed on every path, and the value is reported. This errs toward reporting.
+    [InlineData("StoredInLocalCreatedInTheConditionThatHoldsTheStore")]
+    // Round 8: the statement that holds the store can leave, or writes the holder after it.
+    [InlineData("StoredInSlotInsideIfThatReturnsDisposedAfter")]
+    [InlineData("StoredInSlotInsideTryReassignedThenDisposedInFinally")]
+    [InlineData("StoredInSlotInsideIfDisposedInAnotherIf")]
+    [InlineData("StoredInSlotInALambdaDisposedAfter")]
+    // Round 8: the hand-off before the store is to a local that leaves, or is not on every path.
+    [InlineData("StoredInHolderHandedToLocalReturnedEarly")]
+    [InlineData("StoredInHolderHandedToLocalDisposedBeforeTheStore")]
+    [InlineData("StoredInHolderHandedToInitializedObjectDisposedBeforeTheStore")]
+    [InlineData("StoredInLocalHandedOnByNullConditionalAssignment")]
+    [InlineData("StoredInLocalHandedOnInShortCircuitCondition")]
+    [InlineData("StoredInLocalHandedOnSkippedByGoto")]
+    // Round 8: the store sees another object than the one handed on.
+    [InlineData("StoredInLocalRecreatedInTheStore")]
+    [InlineData("StoredInDeferredLambdaAfterReassignment")]
+    [InlineData("StoredInLocalHandedOnThroughUserConversion")]
     public void StoredInAHolderHandedOnOnlyBeforeTheStore_IsKept(string method)
     {
         // Only `s` is asserted: the holder itself may be released, handed on or kept.
