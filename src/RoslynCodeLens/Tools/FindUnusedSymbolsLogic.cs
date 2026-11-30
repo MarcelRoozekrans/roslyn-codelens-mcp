@@ -21,6 +21,7 @@ public static class FindUnusedSymbolsLogic
     {
         var results = new List<UnusedSymbolInfo>();
         var counts = NewCounts();
+        var interfaceImplementations = CollectInterfaceImplementations(resolver);
 
         foreach (var type in resolver.AllTypes)
         {
@@ -58,20 +59,21 @@ public static class FindUnusedSymbolsLogic
                 continue;
             }
 
-            CollectUnusedMembers(type, referencedSymbols, includeInternal, projectName, resolver, results, counts);
+            CollectUnusedMembers(
+                type, referencedSymbols, interfaceImplementations, includeInternal, projectName, resolver, results, counts);
         }
 
         return (results, counts);
     }
 
     private static void CollectUnusedMembers(
-        INamedTypeSymbol type, HashSet<ISymbol> referencedSymbols, bool includeInternal,
-        string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
+        INamedTypeSymbol type, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
+        bool includeInternal, string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
         Dictionary<string, int> counts)
     {
         foreach (var member in type.GetMembers())
         {
-            if (ShouldSkipMember(member, type, includeInternal, resolver.SymbolComparer)) continue;
+            if (ShouldSkipMember(member, includeInternal, interfaceImplementations)) continue;
 
             var memberReason = DeadCodeFilters.Classify(member);
             if (memberReason != DeadCodeFilters.Reason.None)
@@ -141,6 +143,7 @@ public static class FindUnusedSymbolsLogic
     private static HashSet<ISymbol> CollectReferencedSymbols(LoadedSolution loaded, SymbolResolver resolver)
     {
         var referencedSymbols = new HashSet<ISymbol>(resolver.SymbolComparer);
+        var implicitSymbols = new List<ISymbol>();
 
         foreach (var (_, compilation) in loaded.Compilations)
         {
@@ -160,6 +163,7 @@ public static class FindUnusedSymbolsLogic
                         ObjectCreationExpressionSyntax creation => semanticModel.GetSymbolInfo(creation).Symbol,
                         _ => null
                     };
+                    ImplicitUsageCollector.Collect(node, semanticModel, implicitSymbols);
 
                     if (symbol != null)
                     {
@@ -179,6 +183,15 @@ public static class FindUnusedSymbolsLogic
                         }
                     }
                 }
+
+                // A construct over a generic type binds the constructed member, such as
+                // Resource<int>.DisposeAsync(int). SymbolComparer ignores the containing type's
+                // type arguments and IsStatic, so that member would also match an unrelated static
+                // Resource<T>.DisposeAsync(int). The members checked are declarations, so the
+                // original definition alone is recorded.
+                foreach (var implicitSymbol in implicitSymbols)
+                    AddReference(implicitSymbol.OriginalDefinition, referencedSymbols, suppressSelfReferences, treePath);
+                implicitSymbols.Clear();
             }
         }
 
@@ -267,7 +280,7 @@ public static class FindUnusedSymbolsLogic
     }
 
     private static bool ShouldSkipMember(
-        ISymbol member, INamedTypeSymbol containingType, bool includeInternal, SymbolSignatureComparer comparer)
+        ISymbol member, bool includeInternal, HashSet<ISymbol> interfaceImplementations)
     {
         // Skip implicitly declared
         if (member.IsImplicitlyDeclared)
@@ -290,31 +303,54 @@ public static class FindUnusedSymbolsLogic
             // Skip override methods
             if (method.IsOverride)
                 return true;
-
-            // Skip interface implementation members
-            foreach (var iface in containingType.AllInterfaces)
-            {
-                var impl = containingType.FindImplementationForInterfaceMember(method);
-                if (impl != null && comparer.Equals(impl, method))
-                    return true;
-            }
         }
 
         // Skip override properties
-        if (member is IPropertySymbol prop)
-        {
-            if (prop.IsOverride)
-                return true;
+        if (member is IPropertySymbol { IsOverride: true })
+            return true;
 
-            // Skip interface implementation properties
-            foreach (var iface in containingType.AllInterfaces)
+        // Skip implicit interface implementations: call sites bind to the interface member, so the
+        // implementation itself is never referenced. Explicit implementations are private and skipped above.
+        if (interfaceImplementations.Contains(member))
+            return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// Every member that implements an interface member for some type declared in source.
+    /// FindImplementationForInterfaceMember takes the interface member, not the implementing one,
+    /// so the set is built from the interface side. It spans all source types, because a public
+    /// member of a base type can implement an interface that only a derived type declares, possibly
+    /// in another project.
+    /// </summary>
+    private static HashSet<ISymbol> CollectInterfaceImplementations(SymbolResolver resolver)
+    {
+        var implementations = new HashSet<ISymbol>(resolver.SymbolComparer);
+
+        foreach (var type in resolver.AllTypes)
+        {
+            // AllTypes includes referenced assemblies; their implementations are never reported.
+            if (type.DeclaringSyntaxReferences.IsEmpty)
+                continue;
+
+            foreach (var iface in type.AllInterfaces)
             {
-                var impl = containingType.FindImplementationForInterfaceMember(prop);
-                if (impl != null && comparer.Equals(impl, prop))
-                    return true;
+                foreach (var interfaceMember in iface.GetMembers())
+                {
+                    // Null for interface members nothing implements, such as static members.
+                    if (type.FindImplementationForInterfaceMember(interfaceMember) is not { } impl)
+                        continue;
+
+                    // A base type's member seen through Derived : Base<int> is the constructed member. Only its
+                    // definition is added: the members checked are declarations, and SymbolComparer ignores the
+                    // containing type's type arguments and IsStatic, so the constructed Base<int>.Run(int) would
+                    // also match an unrelated static Base<T>.Run(int).
+                    implementations.Add(impl.OriginalDefinition);
+                }
             }
         }
 
-        return false;
+        return implementations;
     }
 }
