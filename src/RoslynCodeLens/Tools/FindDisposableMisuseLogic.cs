@@ -54,6 +54,7 @@ public static class FindDisposableMisuseLogic
             var idisposable = scan.Compilation.GetTypeByMetadataName("System.IDisposable");
             var iasyncDisposable = scan.Compilation.GetTypeByMetadataName("System.IAsyncDisposable");
             var interlocked = scan.Compilation.GetTypeByMetadataName("System.Threading.Interlocked");
+            var task = scan.Compilation.GetTypeByMetadataName("System.Threading.Tasks.Task");
 
             // The model must come from the tree's OWN compilation, which is what the scan hands
             // back; binding a tree against any other would resolve nothing.
@@ -71,7 +72,7 @@ public static class FindDisposableMisuseLogic
                 var body = (SyntaxNode?)methodDecl.Body ?? methodDecl.ExpressionBody;
                 if (body is null) continue;
 
-                AnalyzeBody(body, semanticModel, idisposable, iasyncDisposable, interlocked,
+                AnalyzeBody(body, semanticModel, idisposable, iasyncDisposable, interlocked, task,
                     containingMethodName, projectName, violations);
             }
         }
@@ -106,6 +107,7 @@ public static class FindDisposableMisuseLogic
         INamedTypeSymbol? idisposable,
         INamedTypeSymbol? iasyncDisposable,
         INamedTypeSymbol? interlocked,
+        INamedTypeSymbol? task,
         string containingMethodName,
         string projectName,
         List<DisposableMisuseViolation> violations)
@@ -126,7 +128,7 @@ public static class FindDisposableMisuseLogic
                 if (declarator.Initializer is null) continue;
 
                 var typeInfo = semanticModel.GetTypeInfo(declarator.Initializer.Value);
-                if (!ImplementsDisposable(typeInfo.Type, idisposable, iasyncDisposable))
+                if (!ImplementsDisposable(typeInfo.Type, idisposable, iasyncDisposable, task))
                     continue;
 
                 var value = semanticModel.GetOperation(WithoutParentheses(declarator.Initializer.Value));
@@ -150,7 +152,7 @@ public static class FindDisposableMisuseLogic
             }
         }
 
-        AnalyzeDiscards(body, semanticModel, idisposable, iasyncDisposable, interlocked,
+        AnalyzeDiscards(body, semanticModel, idisposable, iasyncDisposable, interlocked, task,
             containingMethodName, projectName, violations);
     }
 
@@ -162,6 +164,7 @@ public static class FindDisposableMisuseLogic
         INamedTypeSymbol? idisposable,
         INamedTypeSymbol? iasyncDisposable,
         INamedTypeSymbol? interlocked,
+        INamedTypeSymbol? task,
         string containingMethodName,
         string projectName,
         List<DisposableMisuseViolation> violations)
@@ -171,7 +174,7 @@ public static class FindDisposableMisuseLogic
             if (stmt.Expression is not (ObjectCreationExpressionSyntax or InvocationExpressionSyntax)) continue;
 
             var typeInfo = semanticModel.GetTypeInfo(stmt.Expression);
-            if (!ImplementsDisposable(typeInfo.Type, idisposable, iasyncDisposable))
+            if (!ImplementsDisposable(typeInfo.Type, idisposable, iasyncDisposable, task))
                 continue;
 
             if (semanticModel.GetOperation(stmt.Expression) is IInvocationOperation invocation
@@ -190,12 +193,27 @@ public static class FindDisposableMisuseLogic
         }
     }
 
+    // A null `task`, where the compilation has no Task, matches nothing.
+    private static bool IsTask(ITypeSymbol type, INamedTypeSymbol? task)
+    {
+        for (var current = type; current is not null; current = current.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current, task)) return true;
+        }
+
+        return false;
+    }
+
+    // Task implements IDisposable, but a task does not need disposing, so Task, Task<T> and any
+    // type deriving from Task count as not disposable here, as CA2000 treats them.
     private static bool ImplementsDisposable(
         ITypeSymbol? type,
         INamedTypeSymbol? idisposable,
-        INamedTypeSymbol? iasyncDisposable)
+        INamedTypeSymbol? iasyncDisposable,
+        INamedTypeSymbol? task)
     {
         if (type is null) return false;
+        if (IsTask(type, task)) return false;
 
         if (idisposable is not null)
         {

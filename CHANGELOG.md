@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.21.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.2...v2.21.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** don't report Task locals and discarded tasks ([62ac81d](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/62ac81dedc2101d43c46cb52b86b3e883e45949f)), closes [#634](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/634)
+* **find_unused_symbols:** count members the compiler binds implicitly ([27d95ec](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/27d95ecad2beecc483b3c8c5efa0a4881d014f2b)), closes [#610](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/610)
+
+## [2.21.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.1...v2.21.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **find_tests_for_symbol:** follow interface and virtual dispatch ([e832f85](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e832f85db96058da73d4bd749351a04f3aaf3a63)), closes [#615](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/615)
+* **find_unused_symbols:** skip implicit interface implementations ([545432f](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/545432fce4f6d941f16911ea328cf0cd2badcb70)), closes [#609](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/609)
+
 ## [2.21.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.0...v2.21.1) (2026-11-29)
 
 

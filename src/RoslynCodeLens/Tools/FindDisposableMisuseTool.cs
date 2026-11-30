@@ -30,6 +30,7 @@ public static class FindDisposableMisuseTool
         "taken out of or stored into such a location by Interlocked.Exchange/CompareExchange. " +
         "Returns a summary plus a per-violation list (severity error/warning/info, location, " +
         "containing method, snippet). Skips test projects and generated code. " +
+        "Tasks are not reported, generic and derived ones included, since a task needs no disposing. " +
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +
         "via a method argument is not detected, except to a call whose result, or awaited " +
         "result, can hold it and is returned or stored; a hand-off to a wrapper on only some " +
