@@ -80,6 +80,16 @@ public class MultiInstanceSymbolTests
     }
 
     [Fact]
+    public void FindTestsForSymbol_TestIsViaDispatchOnlyWhenEveryTargetFrameworkDispatches()
+    {
+        var result = FindTestsForSymbolLogic.Execute(_loaded, _resolver, "Shared.Store.Put");
+
+        Assert.Equal(
+            [("Put_DirectlyOnNet10", false), ("Put_DirectlyOnNet9", false), ("Put_ThroughInterface", true)],
+            result.DirectTests.Select(t => (t.FullyQualifiedName.Split('.')[^1], t.ViaDispatch)).Order());
+    }
+
+    [Fact]
     public void FindTestsForSymbol_TestsOnDifferentTargetFrameworks_ReportsEveryTest()
     {
         var result = FindTestsForSymbolLogic.Execute(_loaded, _resolver, "Shared.Publisher.Compute");
