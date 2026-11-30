@@ -154,6 +154,7 @@ public static class FindUnusedSymbolsLogic
     private static HashSet<ISymbol> CollectReferencedSymbols(LoadedSolution loaded, SymbolResolver resolver)
     {
         var referencedSymbols = new HashSet<ISymbol>(resolver.SymbolComparer);
+        var implicitSymbols = new List<ISymbol>();
 
         // Shared by every compilation, so a base type they share is read once.
         var benchmarkSources = new DeadCodeFilters.BenchmarkSources();
@@ -176,6 +177,7 @@ public static class FindUnusedSymbolsLogic
                         ObjectCreationExpressionSyntax creation => semanticModel.GetSymbolInfo(creation).Symbol,
                         _ => null
                     };
+                    ImplicitUsageCollector.Collect(node, semanticModel, implicitSymbols);
 
                     if (symbol != null)
                     {
@@ -195,6 +197,15 @@ public static class FindUnusedSymbolsLogic
                         }
                     }
                 }
+
+                // A construct over a generic type binds the constructed member, such as
+                // Resource<int>.DisposeAsync(int). SymbolComparer ignores the containing type's
+                // type arguments and IsStatic, so that member would also match an unrelated static
+                // Resource<T>.DisposeAsync(int). The members checked are declarations, so the
+                // original definition alone is recorded.
+                foreach (var implicitSymbol in implicitSymbols)
+                    AddReference(implicitSymbol.OriginalDefinition, referencedSymbols, suppressSelfReferences, treePath);
+                implicitSymbols.Clear();
             }
 
             // BenchmarkDotNet reads the members that [ArgumentsSource] and [ParamsSource] name by

@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.21.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.2...v2.21.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** don't report Task locals and discarded tasks ([62ac81d](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/62ac81dedc2101d43c46cb52b86b3e883e45949f)), closes [#634](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/634)
+* **find_unused_symbols:** count members the compiler binds implicitly ([27d95ec](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/27d95ecad2beecc483b3c8c5efa0a4881d014f2b)), closes [#610](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/610)
+
 ## [2.21.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.1...v2.21.2) (2026-11-29)
 
 
