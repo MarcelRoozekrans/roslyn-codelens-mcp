@@ -120,6 +120,15 @@ public class DiFrameworkRegistrationScannerTests
     }
 
     [Fact]
+    public void AddDbContext_with_a_non_constant_context_lifetime_is_not_reported_as_scoped()
+    {
+        var r = Assert.Single(Scan(
+            "var lifetime = ServiceLifetime.Singleton; s.AddDbContext<AppDbContext>(contextLifetime: lifetime);",
+            "AppDbContext"));
+        Assert.Equal("(unresolved)", r.Lifetime);
+    }
+
+    [Fact]
     public void AddDbContext_two_types_registers_service_and_implementation()
     {
         var r = Assert.Single(Scan("s.AddDbContext<IAppDb, AppDb>(o => { });", "IAppDb"));

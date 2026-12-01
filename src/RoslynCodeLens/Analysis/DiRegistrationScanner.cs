@@ -47,6 +47,9 @@ public static class DiRegistrationScanner
     /// </summary>
     private const string UnresolvedFactory = "(factory)";
 
+    /// <summary>Recorded when an explicit lifetime argument is not a compile-time constant.</summary>
+    private const string UnresolvedLifetime = "(unresolved)";
+
     public static IReadOnlyList<DiRegistration> Scan(
         LoadedSolution loaded,
         SymbolResolver resolver,
@@ -179,12 +182,20 @@ public static class DiRegistrationScanner
         if (semanticModel.GetOperation(invocation, cancellationToken) is IInvocationOperation op)
         {
             var arg = op.Arguments.FirstOrDefault(a => string.Equals(a.Parameter?.Name, "contextLifetime", StringComparison.Ordinal));
-            if (arg?.Value.ConstantValue is { HasValue: true } constant
-                && arg.Value.Type is { } enumType)
+            if (arg is not null)
             {
-                var member = enumType.GetMembers().OfType<IFieldSymbol>()
-                    .FirstOrDefault(f => f.HasConstantValue && Equals(f.ConstantValue, constant.Value));
-                if (member is not null) return member.Name;
+                // An omitted argument arrives as an implicit one carrying the parameter default, so
+                // it resolves to Scoped here. A variable or call has no constant: say so rather than
+                // report the default as if it were what the code asked for.
+                if (arg.Value.ConstantValue is { HasValue: true } constant
+                    && arg.Value.Type is { } enumType)
+                {
+                    var member = enumType.GetMembers().OfType<IFieldSymbol>()
+                        .FirstOrDefault(f => f.HasConstantValue && Equals(f.ConstantValue, constant.Value));
+                    if (member is not null) return member.Name;
+                }
+
+                return UnresolvedLifetime;
             }
         }
 
