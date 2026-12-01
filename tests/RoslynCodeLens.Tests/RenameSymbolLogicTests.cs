@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens;
@@ -50,25 +50,6 @@ public class RenameSymbolLogicTests
             LoadDiagnostics = ["RenameProj: metadata reference 'Missing.dll' could not be resolved"],
         };
         return (degraded, new SymbolResolver(degraded));
-    }
-
-    /// <summary>
-    /// Adds a tree to the compilations of the given <paramref name="projects"/> (all when none are given) without adding it
-    /// to the solution's documents, the way a source generator's output appears.
-    /// </summary>
-    private static (LoadedSolution Loaded, SymbolResolver Resolver) WithGeneratedTree(
-        (LoadedSolution Loaded, SymbolResolver Resolver) workspace, string filePath, string source, params string[] projects)
-    {
-        var generated = new LoadedSolution
-        {
-            Solution = workspace.Loaded.Solution,
-            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(workspace.Loaded.Compilations.Select(
-                pair => KeyValuePair.Create(pair.Key,
-                    projects.Length == 0 || projects.Contains(workspace.Loaded.Solution.GetProject(pair.Key)!.Name)
-                        ? pair.Value.AddSyntaxTrees(CSharpSyntaxTree.ParseText(source, path: filePath))
-                        : pair.Value))),
-        };
-        return (generated, new SymbolResolver(generated));
     }
 
     /// <summary>
@@ -167,7 +148,7 @@ public class RenameSymbolLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
             $"Symbol '{symbol}' matched 2 distinct symbols: {candidate} (project Alpha), {candidate} (project Beta). "
-                + "Symbols that share a full name in different projects or assemblies cannot be selected by name.",
+                + "Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 
@@ -177,7 +158,7 @@ public class RenameSymbolLogicTests
         // A generator runs in each project. Without an output directory its documents get the same relative path, and
         // generating the same part gives the same span. That is no linked file, so the two types stay distinct. The
         // generated tree is not in the solution, so the test stops at target resolution instead of running Renamer.
-        var (_, resolver) = WithGeneratedTree(
+        var (_, resolver) = RenameTestWorkspace.WithGeneratedTree(
             RenameTestWorkspace.Create(
                 ("Alpha", [("Alpha/Helper.cs", "namespace Duplicate; public partial class Helper { }")]),
                 ("Beta", [("Beta/Helper.cs", "namespace Duplicate; public partial class Helper { }")])),
@@ -189,7 +170,7 @@ public class RenameSymbolLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
             "Symbol 'Duplicate.Helper' matched 2 distinct symbols: Duplicate.Helper (project Alpha), Duplicate.Helper (project Beta). "
-                + "Symbols that share a full name in different projects or assemblies cannot be selected by name.",
+                + "Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 
@@ -198,7 +179,7 @@ public class RenameSymbolLogicTests
     {
         // Both generated documents have the same path, so the path cannot tell which project a member comes from; the
         // compilation that declares it can.
-        var (_, resolver) = WithGeneratedTree(
+        var (_, resolver) = RenameTestWorkspace.WithGeneratedTree(
             RenameTestWorkspace.Create(
                 ("Alpha", [("Alpha/Helper.cs", "namespace Duplicate; public partial class Helper { }")]),
                 ("Beta", [("Beta/Helper.cs", "namespace Duplicate; public partial class Helper { }")])),
@@ -210,8 +191,7 @@ public class RenameSymbolLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
             "Symbol 'Duplicate.Helper.Generated' matched 2 distinct symbols: Duplicate.Helper.Generated() (project Alpha), "
-                + "Duplicate.Helper.Generated() (project Beta). Symbols that share a full name in different projects or "
-                + "assemblies cannot be selected by name.",
+                + "Duplicate.Helper.Generated() (project Beta). Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 
@@ -222,7 +202,7 @@ public class RenameSymbolLogicTests
         // the generated one only in casing. On a case-sensitive file system that is another file, so the generated
         // documents must not be taken for project documents, which a link could share; the members would then merge into
         // one target.
-        var (_, resolver) = WithGeneratedTree(
+        var (_, resolver) = RenameTestWorkspace.WithGeneratedTree(
             RenameTestWorkspace.Create(
                 ("Alpha", [
                     ("Alpha/Helper.cs", "namespace Duplicate; public partial class Helper { }"),
@@ -240,8 +220,7 @@ public class RenameSymbolLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
             "Symbol 'Duplicate.Helper.Generated' matched 2 distinct symbols: Duplicate.Helper.Generated() (project Alpha), "
-                + "Duplicate.Helper.Generated() (project Beta). Symbols that share a full name in different projects or "
-                + "assemblies cannot be selected by name.",
+                + "Duplicate.Helper.Generated() (project Beta). Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 
@@ -252,7 +231,7 @@ public class RenameSymbolLogicTests
         // project Gamma has a regular document at exactly the generated path (e.g. generator output compiled explicitly).
         // That document is not part of Alpha or Beta, so their generated documents must not be taken for project
         // documents, which a link could share; the members would then merge into one target.
-        var (_, resolver) = WithGeneratedTree(
+        var (_, resolver) = RenameTestWorkspace.WithGeneratedTree(
             RenameTestWorkspace.Create(
                 ("Alpha", [("Alpha/Helper.cs", "namespace Duplicate; public partial class Helper { }")]),
                 ("Beta", [("Beta/Helper.cs", "namespace Duplicate; public partial class Helper { }")]),
@@ -266,8 +245,7 @@ public class RenameSymbolLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
             "Symbol 'Duplicate.Helper.Generated' matched 2 distinct symbols: Duplicate.Helper.Generated() (project Alpha), "
-                + "Duplicate.Helper.Generated() (project Beta). Symbols that share a full name in different projects or "
-                + "assemblies cannot be selected by name.",
+                + "Duplicate.Helper.Generated() (project Beta). Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 
@@ -286,8 +264,7 @@ public class RenameSymbolLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
             "Symbol 'Duplicate.Helper.Common' matched 2 distinct symbols: Duplicate.Helper.Common() (projects Alpha, Beta), "
-                + "Duplicate.Helper.Common() (project Gamma). Symbols that share a full name in different projects or "
-                + "assemblies cannot be selected by name.",
+                + "Duplicate.Helper.Common() (project Gamma). Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 
@@ -314,8 +291,7 @@ public class RenameSymbolLogicTests
             Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
             Assert.Equal(
                 "Symbol 'Duplicate.Helper.Common' matched 2 distinct symbols: Duplicate.Helper.Common() (project Alpha), "
-                    + "Duplicate.Helper.Common() (project Beta). Symbols that share a full name in different projects or "
-                    + "assemblies cannot be selected by name.",
+                    + "Duplicate.Helper.Common() (project Beta). Candidates marked with their origin cannot be selected by the listed name.",
                 ex.Message);
         }
     }
@@ -334,8 +310,7 @@ public class RenameSymbolLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
             "Symbol 'Duplicate.Helper.Common' matched 2 distinct symbols: Duplicate.Helper.Common() (project Lib), "
-                + "Duplicate.Helper.Common() (project Gamma). Symbols that share a full name in different projects or "
-                + "assemblies cannot be selected by name.",
+                + "Duplicate.Helper.Common() (project Gamma). Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 
@@ -411,9 +386,9 @@ public class RenameSymbolLogicTests
 
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
-            "Symbol 'Helper.Common' matched 3 distinct symbols: Duplicate.Helper.Common() (project Alpha), Other.Helper.Common(), "
-                + "Duplicate.Helper.Common() (project Beta). Use a more qualified name; symbols that share a full name in "
-                + "different projects or assemblies cannot be selected by name.",
+            "Symbol 'Helper.Common' matched 3 distinct symbols: Duplicate.Helper.Common() (project Alpha), Other.Helper.Common, "
+                + "Duplicate.Helper.Common() (project Beta). Use a more qualified name. Candidates marked with their origin "
+                + "cannot be selected by the listed name.",
             ex.Message);
     }
 
@@ -433,9 +408,8 @@ public class RenameSymbolLogicTests
 
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
-            "Symbol 'Helper.Common' matched 2 distinct symbols: Third.Helper.Common(), First.Helper.Common() (project Gamma). "
-                + "Use a more qualified name; symbols that share a full name in different projects or assemblies cannot be "
-                + "selected by name.",
+            "Symbol 'Helper.Common' matched 2 distinct symbols: Third.Helper.Common, First.Helper.Common() (project Gamma). "
+                + "Use a more qualified name. Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 

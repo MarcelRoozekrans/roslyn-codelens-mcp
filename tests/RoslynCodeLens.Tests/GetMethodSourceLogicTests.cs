@@ -1,4 +1,4 @@
-using RoslynCodeLens.Models;
+﻿using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
@@ -325,7 +325,7 @@ public class GetMethodSourceLogicTests
 
         Assert.Equal("ambiguous", item.Status);
         Assert.Equal(
-            ["Duplicate.Helper.Common() (project Alpha)", "Duplicate.Helper.Common() (project Beta)", "Other.Helper.Common()"],
+            ["Duplicate.Helper.Common() (project Alpha)", "Duplicate.Helper.Common() (project Beta)", "Other.Helper.Common"],
             item.Candidates!.Order(StringComparer.Ordinal),
             StringComparer.Ordinal);
     }
@@ -347,9 +347,24 @@ public class GetMethodSourceLogicTests
         // The linked declaration is listed under the name only it has. First.Helper.Common would select it too, so
         // Gamma's candidate keeps its project label.
         Assert.Equal(
-            ["First.Helper.Common() (project Gamma)", "Third.Helper.Common()"],
+            ["First.Helper.Common() (project Gamma)", "Third.Helper.Common"],
             item.Candidates!.Order(StringComparer.Ordinal),
             StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void Execute_TypeShadowsQualifiedMethod_OffersOnlyReusableSelectors()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Api; public class Helper { public int Common() => 1; }")]),
+            ("Beta", [("Beta.cs", "namespace Other; public class Helper { public int Common() => 2; }")]),
+            ("Gamma", [("Gamma.cs", "namespace Api.Helper; public class Common { }")]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var ambiguous = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Helper.Common"]));
+        Assert.Equal(["Api.Helper.Common() (project Alpha)", "Other.Helper.Common"], ambiguous.Candidates);
+        var retry = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, [ambiguous.Candidates![1]]));
+        Assert.Equal(("ok", "Beta", "public int Common() => 2;"), (retry.Status, retry.Project, retry.Source));
     }
 
     [Fact]
@@ -390,6 +405,21 @@ public class GetMethodSourceLogicTests
     }
 
     [Fact]
+    public void Execute_GeneratedConstructorsWithIdenticalPaths_ReturnsEachDeclaringProject()
+    {
+        const string part = "namespace Api; public partial class Widget { }";
+        const string path = "Gen/Generator/Widget.g.cs";
+        var (loaded, resolver) = RenameTestWorkspace.WithGeneratedTree(RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", part)]), ("Beta", [("Beta.cs", part)])),
+            path, "namespace Api; partial class Widget { public Widget() { } }");
+
+        var items = GetMethodSourceLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), ["Api.Widget.Widget"]);
+
+        Assert.Equal([("Alpha", path, "public Widget() { }"), ("Beta", path, "public Widget() { }")],
+            items.Select(i => (i.Project, i.File, i.Source)).Order());
+    }
+
+    [Fact]
     public void CtorRequest_LinkedFile_ReturnsTheSourceOfTheOneConstructor()
     {
         // The same file path in two projects stands for a file linked into both: one declaration compiled twice.
@@ -403,8 +433,8 @@ public class GetMethodSourceLogicTests
         var items = GetMethodSourceLogic.Execute(resolver, metadata, ["Shared.Widget.Widget"]);
 
         Assert.Equal(
-            [("ok", "Shared/Widget.cs", "public Widget(int size) { }"), ("ok", "Shared/Widget.cs", "public Widget(int size) { }")],
-            items.Select(i => (i.Status, i.File, i.Source)));
+            [("Alpha", "ok", "Shared/Widget.cs", "public Widget(int size) { }"), ("Beta", "ok", "Shared/Widget.cs", "public Widget(int size) { }")],
+            items.Select(i => (i.Project, i.Status, i.File, i.Source)).Order());
     }
 
     [Fact]

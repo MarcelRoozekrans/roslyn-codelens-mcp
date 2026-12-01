@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Text;
@@ -46,6 +46,22 @@ internal enum RenameTestWorkspaceOptions
 /// </summary>
 internal static class RenameTestWorkspace
 {
+    /// <summary>Adds a generated syntax tree to each selected compilation without creating a project document.</summary>
+    public static (LoadedSolution Loaded, SymbolResolver Resolver) WithGeneratedTree(
+        (LoadedSolution Loaded, SymbolResolver Resolver) workspace, string filePath, string source, params string[] projects)
+    {
+        var generated = new LoadedSolution
+        {
+            Solution = workspace.Loaded.Solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(workspace.Loaded.Compilations.Select(
+                pair => KeyValuePair.Create(pair.Key,
+                    projects.Length == 0 || projects.Contains(workspace.Loaded.Solution.GetProject(pair.Key)!.Name)
+                        ? pair.Value.AddSyntaxTrees(CSharpSyntaxTree.ParseText(source, path: filePath))
+                        : pair.Value))),
+        };
+        return (generated, new SymbolResolver(generated));
+    }
+
     public static (LoadedSolution Loaded, SymbolResolver Resolver) Create(
         params (string FilePath, string Source)[] files)
         => Create(("RenameProj", files));

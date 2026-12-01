@@ -1,4 +1,4 @@
-using Microsoft.CodeAnalysis;
+﻿using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
 
 namespace RoslynCodeLens.Symbols;
@@ -14,11 +14,8 @@ namespace RoslynCodeLens.Symbols;
 /// </summary>
 internal static class LogicalMemberGroups
 {
-    private const string SharedFullNameHint =
-        "Symbols that share a full name in different projects or assemblies cannot be selected by name.";
+    private const string OriginHint = "Candidates marked with their origin cannot be selected by the listed name.";
     private const string QualifyHint = "Use a more qualified name.";
-    private const string MixedHint =
-        "Use a more qualified name; symbols that share a full name in different projects or assemblies cannot be selected by name.";
 
     public static List<IReadOnlyList<ISymbol>> GroupLogicalTargets(IReadOnlyList<ISymbol> symbols, SymbolResolver resolver)
     {
@@ -55,26 +52,32 @@ internal static class LogicalMemberGroups
         => groups.SelectMany(g => g).Select(FullName).Distinct(StringComparer.Ordinal).Count() == 1;
 
     /// <summary>
-    /// Describes the groups of an ambiguous match: one candidate per group, where candidates whose full name also
-    /// matches another candidate name their project (or assembly), plus the hint for the caller.
+    /// Lists, per group, a full name that selects that group alone, or the symbol's display name and origin if no name does.
     /// </summary>
-    /// <remarks>
-    /// A group whose declarations have several full names (a linked file compiled into different namespaces) is listed
-    /// under the first full name that no other group has, so the caller can select it by that name.
-    /// </remarks>
     public static LogicalAmbiguity DescribeAmbiguity(IReadOnlyList<IReadOnlyList<ISymbol>> groups, SymbolResolver resolver)
     {
-        var representatives = groups.Select((_, i) => Representative(groups, i)).ToList();
+        var candidates = new List<string>(groups.Count);
+        var selectable = 0;
+        foreach (var group in groups)
+        {
+            var name = group.Select(FullName).Distinct(StringComparer.Ordinal).FirstOrDefault(candidate =>
+            {
+                // A qualified retry can see a type that shadowed none of the original short-name matches.
+                // A linked group may have several names; the retry need only select its instances under this name.
+                var matches = resolver.FindSymbols(candidate);
+                return matches.Count > 0 && matches.All(s => group.Contains(s, SymbolEqualityComparer.Default))
+                    && GroupLogicalTargets(matches, resolver).Count == 1;
+            });
+            if (name is null)
+                candidates.Add($"{group[0].ToDisplayString()} ({Origin(group, resolver)})");
+            else
+            {
+                candidates.Add(name);
+                selectable++;
+            }
+        }
 
-        var candidates = representatives
-            .Select((r, i) => r.IsUnique
-                ? r.Symbol.ToDisplayString()
-                : $"{r.Symbol.ToDisplayString()} ({Origin(groups[i], resolver)})")
-            .ToList();
-
-        var hint = representatives.All(r => r.IsUnique)
-            ? QualifyHint
-            : representatives.Any(r => r.IsUnique) ? MixedHint : SharedFullNameHint;
+        var hint = selectable == candidates.Count ? QualifyHint : selectable == 0 ? OriginHint : $"{QualifyHint} {OriginHint}";
         return new LogicalAmbiguity(candidates, hint);
     }
 
@@ -85,19 +88,6 @@ internal static class LogicalMemberGroups
         return ConnectedComponents(groups.Select(g => g.SelectMany(s => DeclarationKeys(s, resolver))).ToList())
             .Select(component => (IReadOnlyList<ISymbol>)component.SelectMany(i => groups[i]).ToList())
             .ToList();
-    }
-
-    // The symbol that stands for the group at index: the first one whose full name no other group has (IsUnique), else
-    // the first symbol. A name that any symbol of another group has would select that group too.
-    private static (ISymbol Symbol, bool IsUnique) Representative(IReadOnlyList<IReadOnlyList<ISymbol>> groups, int index)
-    {
-        var otherNames = groups
-            .Where((_, i) => i != index)
-            .SelectMany(g => g)
-            .Select(FullName)
-            .ToHashSet(StringComparer.Ordinal);
-        var unique = groups[index].FirstOrDefault(s => !otherNames.Contains(FullName(s)));
-        return unique is null ? (groups[index][0], false) : (unique, true);
     }
 
     // The items connected by shared keys, directly or through further items. Components are ordered by their first item,

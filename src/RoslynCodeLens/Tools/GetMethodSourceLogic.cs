@@ -1,4 +1,4 @@
-using Microsoft.CodeAnalysis;
+﻿using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
@@ -201,6 +201,9 @@ public static class GetMethodSourceLogic
             yield break;
         }
 
+        var project = resolver.GetDeclaringProjectName(symbol);
+        if (project.Length == 0)
+            project = resolver.GetProjectName(symbol);
         foreach (var reference in refs)
         {
             // Climb to the member declaration: fields/events resolve to the variable
@@ -222,7 +225,7 @@ public static class GetMethodSourceLogic
                 requested, "ok", symbol.ToDisplayString(), KindOf(symbol),
                 span.Path, startLine, span.EndLinePosition.Line + 1,
                 source,
-                resolver.GetProjectName(symbol));
+                project);
         }
     }
 

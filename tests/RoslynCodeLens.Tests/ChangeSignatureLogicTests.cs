@@ -1,4 +1,4 @@
-using Microsoft.CodeAnalysis;
+﻿using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens;
 using RoslynCodeLens.Models;
@@ -654,7 +654,7 @@ public class ChangeSignatureLogicTests
         Assert.Equal(
             "'Duplicate.Helper.Common' matched 2 distinct symbols: Duplicate.Helper.Common(int) (project Alpha), "
                 + "Duplicate.Helper.Common(int) (project Beta). "
-                + "Symbols that share a full name in different projects or assemblies cannot be selected by name.",
+                + "Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 
@@ -689,6 +689,22 @@ public class ChangeSignatureLogicTests
     }
 
     [Fact]
+    public async Task Execute_LinkedImplementationWithSwappedParameterNames_RefusesRemoval()
+    {
+        const string shared = "namespace Demo; public partial class Helper { public partial int Compute(int left, int right) => 0; }";
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Demo; public partial class Helper { public partial int Compute(int left, int right); }"),
+                ("Shared.cs", shared)]),
+            ("Beta", [("Beta.cs", "namespace Demo; public partial class Helper { public partial int Compute(int right, int left); }"),
+                ("Shared.cs", shared)]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "Demo.Helper.Compute",
+            [new SignatureOperation("remove", Parameter: "left")]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("'Demo.Helper.Compute' has inconsistent parameter names across linked declarations: Alpha (left, right), Beta (right, left).", ex.Message);
+    }
+
+    [Fact]
     public async Task ConstructorOfFullNameDeclaredInTwoProjects_IsAmbiguousNamingTheProjects()
     {
         const string helper = "namespace Duplicate; public class Helper { public Helper(int a) { } }";
@@ -703,7 +719,7 @@ public class ChangeSignatureLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
             "'Helper.Helper' matched 2 types: Duplicate.Helper (project Alpha), Duplicate.Helper (project Beta). "
-                + "Symbols that share a full name in different projects or assemblies cannot be selected by name.",
+                + "Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 

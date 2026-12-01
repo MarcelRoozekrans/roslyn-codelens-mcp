@@ -1,4 +1,4 @@
-using Microsoft.CodeAnalysis;
+﻿using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
@@ -146,6 +146,23 @@ public static class ChangeSignatureLogic
                 new { method });
         }
 
+        return ValidateLinkedParameters(target, groups[0], resolver, method);
+    }
+
+    /// <summary>
+    Refuses a positional rewrite if a parameter name denotes different slots across the linked declarations.
+    </summary>
+    private static IMethodSymbol ValidateLinkedParameters(IMethodSymbol target, IReadOnlyList<ISymbol> declarations,
+        SymbolResolver resolver, string method)
+    {
+        var instances = declarations.OfType<IMethodSymbol>();
+        if (instances.Any(m => !m.Parameters.Select(p => p.Name).SequenceEqual(target.Parameters.Select(p => p.Name), StringComparer.Ordinal)))
+        {
+            var layouts = instances.Select(m => $"{resolver.GetDeclaringProjectName(m)} ({string.Join(", ", m.Parameters.Select(p => p.Name))})")
+                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            throw new McpToolException(ToolErrorCode.AmbiguousMatch,
+                $"'{method}' has inconsistent parameter names across linked declarations: {string.Join(", ", layouts)}.", new { method, layouts });
+        }
         return target;
     }
 
@@ -209,7 +226,7 @@ public static class ChangeSignatureLogic
         // Every compilation of a declaration contributes its own symbol for it.
         var declared = LogicalMemberGroups.DistinctDeclarations(candidates, resolver);
         if (declared.Count == 1)
-            return (IMethodSymbol)declared[0];
+            return ValidateLinkedParameters((IMethodSymbol)declared[0], candidates, resolver, method);
 
         if (declared.Count == 0)
         {
