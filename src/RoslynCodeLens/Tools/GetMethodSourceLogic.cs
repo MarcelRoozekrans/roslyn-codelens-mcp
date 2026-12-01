@@ -55,10 +55,24 @@ public static class GetMethodSourceLogic
         {
             return [new MemberSourceInfo(requested, "ambiguous", null, null, null, null, null, null, null,
                 LogicalMemberGroups.DescribeAmbiguity(groups, resolver,
-                    lookup: name => Lookup(resolver, ToLookupName(name)).Symbols).Candidates.ToList())];
+                    lookup: name => LookupAs(resolver, name, constructorRequest: false)).Candidates.ToList())];
         }
 
         return groups.SelectMany(g => GroupItems(resolver, requested, g));
+    }
+
+    /// <summary>
+    /// Resolves a candidate as a retry would, but only if the retry is read as the same kind of request as the one being
+    /// answered: a linked type can have a full name in one project that is the constructor form of its name in another.
+    /// </summary>
+    /// <param name="resolver">The resolver to look the candidate up in.</param>
+    /// <param name="candidate">The candidate request.</param>
+    /// <param name="constructorRequest">Whether the request being answered is a constructor request.</param>
+    /// <returns>The symbols a retry would match, or none if it would be read as the other kind of request.</returns>
+    private static IReadOnlyList<ISymbol> LookupAs(SymbolResolver resolver, string candidate, bool constructorRequest)
+    {
+        var (symbols, isConstructorRequest) = Lookup(resolver, ToLookupName(candidate));
+        return isConstructorRequest == constructorRequest ? symbols : [];
     }
 
     /// <summary>
@@ -157,7 +171,7 @@ public static class GetMethodSourceLogic
                 null, null, null, null, null,
                 LogicalMemberGroups.DescribeAmbiguity(groups, resolver,
                     requestForm: name => $"{name}.{name[(name.LastIndexOf('.') + 1)..]}",
-                    lookup: name => Lookup(resolver, ToLookupName(name)).Symbols).Candidates.ToList())];
+                    lookup: name => LookupAs(resolver, name, constructorRequest: true)).Candidates.ToList())];
         }
 
         return groups.SelectMany(g => g).SelectMany(t => TypeCtorItems(resolver, requested, (INamedTypeSymbol)t));

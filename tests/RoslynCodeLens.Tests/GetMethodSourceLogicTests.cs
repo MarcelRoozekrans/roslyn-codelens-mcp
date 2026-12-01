@@ -386,6 +386,33 @@ public class GetMethodSourceLogicTests
     }
 
     [Fact]
+    public void Execute_LinkedTypeWhoseNameInOneProjectIsConstructorForm_OffersTheTypeSelector()
+    {
+        // One linked declaration, compiled as Api.Widget.Widget in Alpha and as Api.Widget in Beta. A retry with
+        // "Api.Widget.Widget" would find Beta's instance of the same type, but as a constructor request, so only
+        // "Api.Widget" selects the type.
+        const string shared = """
+            #if NESTED
+            namespace Api.Widget;
+            #else
+            namespace Api;
+            #endif
+            public class Widget { public Widget(int size) { } }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(RenameTestWorkspace.Create(
+            ("Alpha", [("Shared.cs", shared)]),
+            ("Beta", [("Shared.cs", shared)]),
+            ("Gamma", [("Gamma.cs", "namespace Other; public class Widget { }")])), "Alpha", "NESTED");
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var ambiguous = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Widget"]));
+        Assert.Equal("ambiguous", ambiguous.Status);
+        Assert.Equal(["Api.Widget", "Other.Widget"], ambiguous.Candidates!.Order(StringComparer.Ordinal));
+        var retry = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Api.Widget"]));
+        Assert.Equal(("unsupportedKind", "Api.Widget"), (retry.Status, retry.Symbol));
+    }
+
+    [Fact]
     public void CtorRequest_FullNameDeclaredInTwoProjects_ReturnsTheSourceOfEach()
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(
