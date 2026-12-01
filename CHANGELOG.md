@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.4...v2.22.0) (2026-12-01)
+
+
+### Features
+
+* **find_unused_symbols:** treat BenchmarkDotNet members as entry points ([7c6718a](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/7c6718a9e22407e1c12278950a741687883b5d52)), closes [#611](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/611)
+
 ## [2.21.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.3...v2.21.4) (2026-11-30)
 
 
