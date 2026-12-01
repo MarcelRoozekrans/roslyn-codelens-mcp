@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.21.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.3...v2.21.4) (2026-11-30)
+
+
+### Bug Fixes
+
+* **find_async_violations:** skip GetResult after a completion check ([544b3e8](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/544b3e88d33b71ccd586c33a161340827939ddef)), closes [#613](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/613)
+
 ## [2.21.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.2...v2.21.3) (2026-11-30)
 
 
