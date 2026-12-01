@@ -904,7 +904,7 @@ public static class FindDisposableMisuseLogic
             var fails = consumer switch
             {
                 IBinaryOperation { OperatorKind: BinaryOperatorKind.NotEquals, OperatorMethod: null } comparison =>
-                    IsSameValue(ReferenceEquals(comparison.LeftOperand, child) ? comparison.RightOperand : comparison.LeftOperand, comparand),
+                    IsSameValue(ReferenceEquals(comparison.LeftOperand, child) ? comparison.RightOperand : comparison.LeftOperand, comparand, comparison),
                 IIsPatternOperation { Pattern: INegatedPatternOperation { Pattern: IConstantPatternOperation constant } } =>
                     YieldsNoValue(constant.Value) && YieldsNoValue(comparand),
                 _ => false,
@@ -935,25 +935,33 @@ public static class FindDisposableMisuseLogic
             return false;
         }
 
-        // Whether two operands of one comparison yield the same value: both null or default, or
-        // both read the same plain local or by-value parameter. A field may change between the
-        // two reads, the exchange itself writes one, and a ref local or parameter may alias the
+        // Whether two operands of `comparison` yield the same value: both null or default, or both
+        // read the same plain local or by-value parameter that nothing in the comparison writes,
+        // as a ref argument between the two reads would. A field may change between the two
+        // reads, the exchange itself writes one, and a ref local or parameter may alias the
         // location.
-        private static bool IsSameValue(IOperation left, IOperation right)
+        private static bool IsSameValue(IOperation left, IOperation right, IOperation comparison)
         {
             left = WithoutConversions(left)!;
             right = WithoutConversions(right)!;
             if (YieldsNoValue(left) && YieldsNoValue(right))
                 return true;
 
-            return (left, right) switch
+            ISymbol? read = (left, right) switch
             {
-                (ILocalReferenceOperation { Local.RefKind: RefKind.None } a, ILocalReferenceOperation b) =>
-                    SymbolEqualityComparer.Default.Equals(a.Local, b.Local),
-                (IParameterReferenceOperation { Parameter.RefKind: RefKind.None } a, IParameterReferenceOperation b) =>
-                    SymbolEqualityComparer.Default.Equals(a.Parameter, b.Parameter),
-                _ => false,
+                (ILocalReferenceOperation { Local.RefKind: RefKind.None } a, ILocalReferenceOperation b)
+                    when SymbolEqualityComparer.Default.Equals(a.Local, b.Local) => a.Local,
+                (IParameterReferenceOperation { Parameter.RefKind: RefKind.None } a, IParameterReferenceOperation b)
+                    when SymbolEqualityComparer.Default.Equals(a.Parameter, b.Parameter) => a.Parameter,
+                _ => null,
             };
+            return read is not null && !comparison.DescendantsAndSelf().Any(node => node switch
+            {
+                ILocalReferenceOperation local => SymbolEqualityComparer.Default.Equals(local.Local, read) && WriteOf(local) is not null,
+                IParameterReferenceOperation parameter =>
+                    SymbolEqualityComparer.Default.Equals(parameter.Parameter, read) && WriteOf(parameter) is not null,
+                _ => false,
+            });
         }
 
         // Whether the value a local holds from `start` on leaves the method: the local is a using
@@ -1036,7 +1044,13 @@ public static class FindDisposableMisuseLogic
             }
 
             var references = ReferencesOf(holder);
-            if (IsInLoopKeepingTheObject(store, declaration.GetSyntax(), references))
+            var disposals = references
+                .Where(r => r.Write is null && r.Position > store.Span.End)
+                .Select(r => DisposalStatementOf(r.Reference))
+                .OfType<StatementSyntax>()
+                .Where(disposal => RunsAfterEveryPathFrom(store, disposal))
+                .ToList();
+            if (IsInLoopKeepingTheObject(store, declaration.GetSyntax(), references, disposals))
                 return true;
 
             foreach (var (reference, write, position) in references)
@@ -1070,10 +1084,12 @@ public static class FindDisposableMisuseLogic
         }
 
         // Whether a loop around `store`, inside the declaration of the local, writes nothing to
-        // the local and cannot be ended by a pass, see CanExit: its next pass stores into the
-        // same object again. Within a lambda or local function, the loops
+        // the local, cannot be ended by a pass, see CanExit, and holds none of `disposals`, the
+        // disposals of the local on every path from the store: its next pass stores into the same
+        // object again, over a value nothing disposed. Within a lambda or local function, the loops
         // around it are not followed.
-        private static bool IsInLoopKeepingTheObject(SyntaxNode store, SyntaxNode declaration, List<LocalReference> references)
+        private static bool IsInLoopKeepingTheObject(
+            SyntaxNode store, SyntaxNode declaration, List<LocalReference> references, List<StatementSyntax> disposals)
         {
             for (var ancestor = store.Parent;
                  ancestor is not null && !ancestor.Span.Contains(declaration.Span);
@@ -1081,8 +1097,11 @@ public static class FindDisposableMisuseLogic
             {
                 if (ancestor is AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)
                     return false;
-                if (LoopBody(ancestor) is not null && !CanExit(ancestor) && !AnyWriteWithin(ancestor, references))
+                if (LoopBody(ancestor) is not null && !CanExit(ancestor) && !AnyWriteWithin(ancestor, references)
+                    && !disposals.Exists(disposal => ancestor.Span.Contains(disposal.Span)))
+                {
                     return true;
+                }
             }
 
             return false;

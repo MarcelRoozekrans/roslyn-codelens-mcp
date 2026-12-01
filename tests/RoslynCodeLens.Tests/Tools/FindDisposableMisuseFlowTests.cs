@@ -177,6 +177,7 @@ public class FindDisposableMisuseFlowTests
             private Stream? _stream;
             private Token? _token;
             private Func<Stream>? _getter;
+            private readonly MemoryStream?[] _items2 = new MemoryStream?[1];
 
             // ============ 1a. NULL-CONDITIONAL DISPOSAL ============
 
@@ -2003,6 +2004,41 @@ public class FindDisposableMisuseFlowTests
                 slot.Dispose();
             }
 
+            // ============ ROUND 9c: CodeRabbit's replies ============
+
+            // The comparand is written between its two reads, so the comparison does not tell
+            // whether the exchange failed.
+            public void StoredByCompareExchangeOfExpectedWrittenInTheCondition()
+            {
+                var expected = _items2[0];
+                var s = new MemoryStream();
+                if (expected != Interlocked.CompareExchange(ref _items2[Reset(ref expected)], s, expected)) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeOfExpectedParameterWrittenInTheCondition(MemoryStream? expected)
+            {
+                var s = new MemoryStream();
+                if (expected != Interlocked.CompareExchange(ref _items2[Reset(ref expected)], s, expected)) s.Dispose();
+            }
+
+            // The slot is disposed on each pass, after the store and before the next one.
+            public void StoredInSlotInsideLoopDisposedEachPass(int n)
+            {
+                var slot = new Slot();
+                for (var i = 0; i < n; i++)
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                    slot.Dispose();
+                }
+            }
+
+            private static int Reset(ref MemoryStream? stream)
+            {
+                stream = null;
+                return 0;
+            }
+
             private static string Describe(Stream stream) => stream.CanRead ? "r" : "-";
 
             private static byte[] Bytes(Stream stream) => new byte[stream.CanRead ? 1 : 0];
@@ -2258,6 +2294,9 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredByCompareExchangeReassignedBeforeDisposal", "s = new MemoryStream()")]
     [InlineData("StoredInSlotInsideDoLoopDisposedAfter", "s = new MemoryStream()")]
     [InlineData("StoredInSlotInsideForeachDisposedAfter", "s = new MemoryStream(item)")]
+    // Round 9c: the comparand is written inside the condition.
+    [InlineData("StoredByCompareExchangeOfExpectedParameterWrittenInTheCondition", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeOfExpectedWrittenInTheCondition", "s = new MemoryStream()")]
     [InlineData("HandedToWrapperConvertedToLocalReturned", "s = new MemoryStream()")]
     // Round 9: the stored wrapper is replaced before the holder is released, or the store goes
     // into an object the method drops.
@@ -2436,6 +2475,9 @@ public class FindDisposableMisuseFlowTests
     [Theory]
     [InlineData("StoredInSlotDisposedAfterGuard")]
     [InlineData("StoredInSlotDisposedAfterThrowGuard")]
+    // Round 9c: the slot is disposed on each pass, so no pass replaces an undisposed wrapper. The
+    // loop may not run, so the slot itself is still reported.
+    [InlineData("StoredInSlotInsideLoopDisposedEachPass")]
     public void StoredInAHolderDisposedOnEveryPathFromTheStore_IsTransferred(string method)
     {
         // The guard leaves before the store, so every path that stores `s` in the slot disposes
