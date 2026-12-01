@@ -45,6 +45,53 @@ internal static class LogicalMemberGroups
     }
 
     /// <summary>
+    /// <paramref name="symbol"/> followed by the instances of its declaration in the other compilations, whatever name each
+    /// compiles to: <c>#if</c> can compile a file linked into several projects into a different namespace per project, so a
+    /// qualified name finds only some of the instances. A symbol without a source declaration yields just itself.
+    /// </summary>
+    /// <param name="symbol">A type or member.</param>
+    /// <param name="resolver">The resolver whose types and members are searched.</param>
+    /// <returns>The symbols that share a declaration with <paramref name="symbol"/>, directly or through each other, starting
+    /// with <paramref name="symbol"/>.</returns>
+    public static IReadOnlyList<ISymbol> LinkedInstances(ISymbol symbol, SymbolResolver resolver)
+    {
+        var result = new List<ISymbol> { symbol };
+        var keys = DeclarationKeys(symbol, resolver).ToHashSet();
+        if (keys.Count == 0)
+            return result;
+
+        // A linked declaration has the same simple name in every compilation; only its containing namespace can differ.
+        var sameName = symbol is INamedTypeSymbol
+            ? resolver.TypesBySimpleName.GetValueOrDefault(symbol.Name)?.Cast<ISymbol>()
+            : resolver.MembersBySimpleName.GetValueOrDefault(symbol.Name);
+        var pending = (sameName ?? [])
+            .Where(s => s.Kind == symbol.Kind && string.Equals(s.Name, symbol.Name, StringComparison.Ordinal)
+                && !SymbolEqualityComparer.Default.Equals(s, symbol))
+            .Select(s => (Symbol: s, Keys: DeclarationKeys(s, resolver).ToList()))
+            .ToList();
+
+        // As in DistinctDeclarations, partial parts can connect two instances only through a third one.
+        bool added;
+        do
+        {
+            added = false;
+            for (var i = 0; i < pending.Count; i++)
+            {
+                if (!pending[i].Keys.Exists(keys.Contains))
+                    continue;
+
+                result.Add(pending[i].Symbol);
+                keys.UnionWith(pending[i].Keys);
+                pending.RemoveAt(i--);
+                added = true;
+            }
+        }
+        while (added);
+
+        return result;
+    }
+
+    /// <summary>
     /// True when every symbol of the groups has the same full name, i.e. the groups differ only in the project or
     /// assembly that declares them.
     /// </summary>
@@ -53,11 +100,13 @@ internal static class LogicalMemberGroups
 
     /// <summary>
     /// Lists, per group, a request that selects that group alone, or the symbol's display name and origin if no request does.
+    /// The full names of a group are tried first; an explicit interface implementation is then also tried under its member
+    /// name (<c>Type.Dispose</c>), because its full name names the interface (<c>Type.System.IDisposable.Dispose</c>).
     /// </summary>
     /// <param name="groups">The logical targets a request matched, as returned by <see cref="GroupLogicalTargets"/>.</param>
     /// <param name="resolver">The resolver the requests are checked against.</param>
-    /// <param name="requestForm">Turns a full name of a group into the request a tool reads as that group, e.g. the
-    /// <c>Type.Type</c> form of a constructor request. Defaults to the full name itself.</param>
+    /// <param name="requestForm">Turns a name of a group into the request a tool reads as that group, e.g. the
+    /// <c>Type.Type</c> form of a constructor request. Defaults to the name itself.</param>
     /// <param name="lookup">Resolves a request the way the tool does. Defaults to <see cref="SymbolResolver.FindSymbols"/>.</param>
     /// <returns>One candidate per group, in group order, and a hint on how to use them.</returns>
     public static LogicalAmbiguity DescribeAmbiguity(IReadOnlyList<IReadOnlyList<ISymbol>> groups, SymbolResolver resolver,
@@ -69,7 +118,8 @@ internal static class LogicalMemberGroups
         var selectable = 0;
         foreach (var group in groups)
         {
-            var name = group.Select(FullName).Distinct(StringComparer.Ordinal).Select(requestForm).FirstOrDefault(candidate =>
+            var names = group.Select(FullName).Concat(group.Select(ExplicitImplementationName).OfType<string>());
+            var name = names.Distinct(StringComparer.Ordinal).Select(requestForm).FirstOrDefault(candidate =>
             {
                 // A qualified retry can see a type that shadowed none of the original short-name matches.
                 // A linked group may have several names; the retry need only select its instances under this name.
@@ -169,6 +219,22 @@ internal static class LogicalMemberGroups
     private static string FullName(ISymbol symbol) => symbol is IMethodSymbol { ContainingType: { } type } method
         ? $"{type.ToDisplayString()}.{method.Name}"
         : symbol.ToDisplayString();
+
+    // Containing type + the member name without its interface, for an explicit interface implementation; null otherwise. A
+    // tool that resolves "Type.Dispose" to "Type.System.IDisposable.Dispose" accepts it, which DescribeAmbiguity verifies.
+    private static string? ExplicitImplementationName(ISymbol symbol)
+    {
+        var isExplicit = symbol switch
+        {
+            IMethodSymbol method => method.ExplicitInterfaceImplementations.Length > 0,
+            IPropertySymbol property => property.ExplicitInterfaceImplementations.Length > 0,
+            IEventSymbol @event => @event.ExplicitInterfaceImplementations.Length > 0,
+            _ => false,
+        };
+        return isExplicit && symbol.ContainingType is { } type
+            ? $"{type.ToDisplayString()}.{symbol.Name[(symbol.Name.LastIndexOf('.') + 1)..]}"
+            : null;
+    }
 
     // The projects whose compilations declare the group, in group order. A file path cannot tell them: a linked file
     // belongs to several projects, and generators can give their documents the same path in every project.

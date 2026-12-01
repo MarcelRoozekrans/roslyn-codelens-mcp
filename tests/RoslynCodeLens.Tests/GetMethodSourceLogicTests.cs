@@ -230,6 +230,23 @@ public class GetMethodSourceLogicTests
     }
 
     [Fact]
+    public void Ambiguous_ExplicitInterfaceImplementations_OffersTheMemberNameAsSelector()
+    {
+        // The full names A.Widget.System.IDisposable.Dispose and B.Widget.System.IDisposable.Dispose select nothing, but
+        // the member name each was requested by selects it alone.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("A.cs", "namespace A; public class Widget : System.IDisposable { void System.IDisposable.Dispose() { } }"),
+            ("B.cs", "namespace B; public class Widget : System.IDisposable { void System.IDisposable.Dispose() => _ = 2; }"));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var ambiguous = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Widget.Dispose"]));
+        Assert.Equal("ambiguous", ambiguous.Status);
+        Assert.Equal(["A.Widget.Dispose", "B.Widget.Dispose"], ambiguous.Candidates!.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        var retry = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["B.Widget.Dispose"]));
+        Assert.Equal(("ok", "void System.IDisposable.Dispose() => _ = 2;"), (retry.Status, retry.Source));
+    }
+
+    [Fact]
     public void Indexer_ReachableViaBothRequestForms()
     {
         const string source = """

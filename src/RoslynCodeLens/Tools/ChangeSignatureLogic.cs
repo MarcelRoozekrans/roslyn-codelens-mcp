@@ -146,7 +146,8 @@ public static class ChangeSignatureLogic
                 new { method });
         }
 
-        return ValidateLinkedParameters(target, groups[0], resolver, method);
+        // The request finds only the instances compiled under its name; #if can compile a linked file into another namespace.
+        return ValidateLinkedParameters(target, LogicalMemberGroups.LinkedInstances(target, resolver), resolver, method);
     }
 
     /// <summary>
@@ -155,7 +156,7 @@ public static class ChangeSignatureLogic
     /// (a <c>params</c> array that is no longer last). With identical lists, validating <paramref name="target"/> covers all.
     /// </summary>
     /// <param name="target">The declaration the rewrite is computed for.</param>
-    /// <param name="declarations">The instances of that declaration in every compilation.</param>
+    /// <param name="declarations">The instances of that declaration in every compilation, including <paramref name="target"/>.</param>
     /// <param name="resolver">The resolver that names the declaring projects.</param>
     /// <param name="method">The request, for the error message.</param>
     /// <returns><paramref name="target"/>.</returns>
@@ -224,14 +225,17 @@ public static class ChangeSignatureLogic
     /// constructor declared in source. Several declared constructors and no primary one is the
     /// same ambiguity as method overloads. A partial type in a file linked into several projects
     /// has an instance per project, and each project can add its own constructors, so they must
-    /// all stand for the same one.
+    /// all stand for the same one. That includes the instances a qualified request does not find
+    /// because <c>#if</c> compiles the linked file into another namespace there.
     /// </summary>
     private static IMethodSymbol ResolveConstructor(
         IReadOnlyList<INamedTypeSymbol> types, string method, SymbolResolver resolver)
     {
+        var instances = types.SelectMany(t => LogicalMemberGroups.LinkedInstances(t, resolver))
+            .Distinct(SymbolEqualityComparer.Default).Cast<INamedTypeSymbol>();
         var hasPrimary = false;
         var candidates = new List<ISymbol>();
-        foreach (var instance in types)
+        foreach (var instance in instances)
         {
             var primary = instance.InstanceConstructors.FirstOrDefault(IsPrimaryConstructor);
             hasPrimary |= primary != null;

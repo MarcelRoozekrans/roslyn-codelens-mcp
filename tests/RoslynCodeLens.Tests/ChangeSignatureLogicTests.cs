@@ -730,6 +730,37 @@ public class ChangeSignatureLogicTests
     }
 
     [Fact]
+    public async Task Execute_LinkedFileCompiledIntoTwoNamespacesWithSwappedParameterNames_RefusesRemoval()
+    {
+        // The linked file compiles into A in Alpha and into B in Beta, so the qualified request finds only Alpha's instance
+        // of the declaration; Beta's must be compared all the same.
+        const string shared = """
+            #if BETA
+            namespace B;
+            #else
+            namespace A;
+            #endif
+            public class Widget
+            {
+                public int Run(
+            #if BETA
+                    int right, int left
+            #else
+                    int left, int right
+            #endif
+                    ) => 0;
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(("Alpha", [("Shared.cs", shared)]), ("Beta", [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "A.Widget.Run",
+            [new SignatureOperation("remove", Parameter: "left")]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("'A.Widget.Run' has inconsistent parameter lists across linked declarations: Alpha (left, right), Beta (right, left).", ex.Message);
+    }
+
+    [Fact]
     public async Task ConstructorOfFullNameDeclaredInTwoProjects_IsAmbiguousNamingTheProjects()
     {
         const string helper = "namespace Duplicate; public class Helper { public Helper(int a) { } }";
@@ -820,6 +851,29 @@ public class ChangeSignatureLogicTests
             "'Shared.Widget' has 2 constructors: Shared.Widget.Widget(int), Shared.Widget.Widget(string). change_signature edits one "
                 + "constructor, and the type's projects declare different constructors.",
             ex.Message);
+    }
+
+    /// <summary>
+    /// The linked file compiles into A in Alpha and into B in Beta, and only Beta compiles the <c>params</c> modifier. The
+    /// qualified request finds only Alpha's instance of the type, but Beta's constructor must be compared all the same.
+    /// </summary>
+    /// <param name="name">The type form or the constructor form of the request.</param>
+    /// <param name="declaration">An ordinary constructor or a primary constructor.</param>
+    [Theory]
+    [InlineData("A.Widget", "public class Widget { public Widget(PARAMS int[] sizes) { } }")]
+    [InlineData("A.Widget.Widget", "public class Widget { public Widget(PARAMS int[] sizes) { } }")]
+    [InlineData("A.Widget", "public class Widget(PARAMS int[] sizes) { }")]
+    public void ResolveMethod_LinkedFileCompiledIntoTwoNamespacesWithParamsInOneProject_IsAmbiguous(string name, string declaration)
+    {
+        var shared = "#if BETA\nnamespace B;\n#else\nnamespace A;\n#endif\n"
+            + declaration.Replace("PARAMS", "\n#if BETA\nparams\n#endif\n", StringComparison.Ordinal);
+        var (_, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(("Alpha", [("Shared.cs", shared)]), ("Beta", [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var ex = Assert.Throws<McpToolException>(() => ChangeSignatureLogic.ResolveMethod(resolver, name));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal($"'{name}' has inconsistent parameter lists across linked declarations: Alpha (sizes), Beta (params sizes).", ex.Message);
     }
 
     [Fact]
