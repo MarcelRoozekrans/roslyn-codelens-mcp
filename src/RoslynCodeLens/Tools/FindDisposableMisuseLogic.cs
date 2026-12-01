@@ -497,12 +497,66 @@ public static class FindDisposableMisuseLogic
     private static bool IsDisposedOnEveryPath(IOperation reference, SyntaxNode start)
         => DisposalStatementOf(reference) is { } statement && RunsOnEveryPathAfter(start, statement);
 
-    // The statement that disposes the value `reference` reads, or null when it does not.
+    // The statement that disposes the value `reference` reads, or null when it does not. A
+    // disposal under a null check of the same variable alone is its `if` statement, see NullGuardOf.
     private static StatementSyntax? DisposalStatementOf(IOperation reference)
     {
         var (child, consumer) = ConsumerOf(reference);
         var disposal = DisposalOf(child, consumer);
-        return disposal is IUsingOperation or IUsingDeclarationOperation ? disposal.Syntax as StatementSyntax : StatementOf(disposal);
+        var statement = disposal is IUsingOperation or IUsingDeclarationOperation ? disposal.Syntax as StatementSyntax : StatementOf(disposal);
+        return statement is null ? null : NullGuardOf(statement, reference) ?? statement;
+    }
+
+    // The `if` statement around `statement` when it has no else, its branch is `statement` alone,
+    // braced or not, and its condition is `x != null`, `null != x`, `x is not null` or `x is { }`
+    // on the plain local or parameter that `reference` reads. Only the null path skips the
+    // disposal, and that path holds nothing to dispose, so the `if` disposes the value.
+    private static IfStatementSyntax? NullGuardOf(StatementSyntax statement, IOperation reference)
+    {
+        var branch = statement.Parent is BlockSyntax { Statements.Count: 1 } block ? block : statement;
+        if (branch.Parent is not IfStatementSyntax { Else: null } guard || !ReferenceEquals(guard.Statement, branch))
+            return null;
+
+        for (var node = reference.Parent; node is not null; node = node.Parent)
+        {
+            if (node is IConditionalOperation conditional && ReferenceEquals(conditional.Syntax, guard))
+                return IsNotNullCheckOf(conditional.Condition, reference) ? guard : null;
+        }
+
+        return null;
+    }
+
+    private static bool IsNotNullCheckOf(IOperation condition, IOperation reference) => condition switch
+    {
+        IBinaryOperation { OperatorKind: BinaryOperatorKind.NotEquals, OperatorMethod: null } comparison =>
+            IsNullLiteral(comparison.RightOperand) && ReadsSameVariable(comparison.LeftOperand, reference)
+            || IsNullLiteral(comparison.LeftOperand) && ReadsSameVariable(comparison.RightOperand, reference),
+        IIsPatternOperation test => ReadsSameVariable(test.Value, reference) && test.Pattern switch
+        {
+            INegatedPatternOperation { Pattern: IConstantPatternOperation constant } => IsNullLiteral(constant.Value),
+            IRecursivePatternOperation { DeclaredSymbol: null, DeconstructionSubpatterns.IsEmpty: true, PropertySubpatterns.IsEmpty: true } empty =>
+                SymbolEqualityComparer.Default.Equals(empty.MatchedType, empty.InputType),
+            _ => false,
+        },
+        _ => false,
+    };
+
+    private static bool IsNullLiteral(IOperation operand)
+        => WithoutBuiltInConversions(operand) is ILiteralOperation { ConstantValue: { HasValue: true, Value: null } };
+
+    private static bool ReadsSameVariable(IOperation operand, IOperation reference) => (WithoutBuiltInConversions(operand), reference) switch
+    {
+        (ILocalReferenceOperation read, ILocalReferenceOperation local) => SymbolEqualityComparer.Default.Equals(read.Local, local.Local),
+        (IParameterReferenceOperation read, IParameterReferenceOperation parameter) =>
+            SymbolEqualityComparer.Default.Equals(read.Parameter, parameter.Parameter),
+        _ => false,
+    };
+
+    private static IOperation WithoutBuiltInConversions(IOperation operation)
+    {
+        while (operation is IConversionOperation { OperatorMethod: null } conversion)
+            operation = conversion.Operand;
+        return operation;
     }
 
     // The statement a disposal makes up, when nothing but an await, a conversion, a call on its

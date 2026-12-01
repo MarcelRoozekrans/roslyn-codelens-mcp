@@ -15,7 +15,8 @@ public static class FindDisposableMisuseTool
         "a value and each other arm creates one or yields null, default or throw) that " +
         "aren't wrapped in using/await using/returned/assigned-" +
         "to-field-or-out-parameter, or disposed by Dispose(), DisposeAsync(), ?.Dispose(), " +
-        "using (x) or await using of x.ConfigureAwait(false) on every path: " +
+        "using (x) or await using of x.ConfigureAwait(false), also as the only statement of an " +
+        "if with no else on `x != null`, `x is not null` or `x is {}`, on every path: " +
         "in a later statement of the same block or switch section, or " +
         "in the finally of one, with no return, throw, jump, yield or reassignment before it " +
         "(DisposableNotDisposed, warning); bare-expression-statement discards of a disposable " +

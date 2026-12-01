@@ -211,6 +211,38 @@ public class FindDisposableMisuseFlowTests
 
             public void NullConditionalDisposeOfAnotherValue() { var r = new Res(); r?.Clone().Dispose(); }
 
+            // Round 13: a disposal that is the whole branch of an `if` with no else, under a null
+            // check of the same local, disposes the value on every path that holds one.
+            public void NullGuardedDisposeInFinally()
+            {
+                var s = Make();
+                try { s!.WriteByte(1); }
+                finally { if (s != null) s.Dispose(); }
+            }
+
+            public void NullGuardedDisposeBraced() { var s = Make(); s?.WriteByte(1); if (s is not null) { s.Dispose(); } }
+
+            public void NullGuardedDisposeByPropertyPattern() { var s = Make(); s?.WriteByte(1); if (s is { }) s.Dispose(); }
+
+            public void NullGuardedDisposeNullOnLeft() { var s = Make(); s?.WriteByte(1); if (null != s) s.Dispose(); }
+
+            public async Task NullGuardedDisposeAsync() { var s = Make(); s?.WriteByte(1); if (s != null) await s.DisposeAsync(); }
+
+            // Controls: the guard is not a null check of the disposed local alone.
+            public void GuardedByAnotherValue() { var s = new MemoryStream(); s.WriteByte(1); if (_field != null) s.Dispose(); }
+
+            public void NullGuardedDisposeWithElse() { var s = new MemoryStream(); s.WriteByte(1); if (s != null) s.Dispose(); else s.WriteByte(2); }
+
+            public void NullGuardedDisposeAmongOtherStatements(bool flag)
+            {
+                var s = new MemoryStream();
+                if (s != null) { if (flag) return; s.Dispose(); }
+            }
+
+            public void NullGuardedDisposeAndFlag(bool flag) { var s = new MemoryStream(); s.WriteByte(1); if (s != null && flag) s.Dispose(); }
+
+            public void GuardedByIsNull() { var s = new MemoryStream(); s.WriteByte(1); if (s == null) s.Dispose(); }
+
             public void HandedToNullConditionallyDisposedWrapper()
             {
                 var s = new MemoryStream();
@@ -2382,6 +2414,12 @@ public class FindDisposableMisuseFlowTests
     [InlineData("NullConditionalDisposeInFinally")]
     [InlineData("NullConditionalDisposeAsync")]
     [InlineData("NullConditionalDisposeThroughAs")]
+    // Round 13: a disposal guarded only by a null check of the same local.
+    [InlineData("NullGuardedDisposeInFinally")]
+    [InlineData("NullGuardedDisposeBraced")]
+    [InlineData("NullGuardedDisposeByPropertyPattern")]
+    [InlineData("NullGuardedDisposeNullOnLeft")]
+    [InlineData("NullGuardedDisposeAsync")]
     // Disposal that runs on every path from the declaration.
     [InlineData("DisposedStraightLine")]
     [InlineData("DisposedInFinally")]
@@ -2444,6 +2482,12 @@ public class FindDisposableMisuseFlowTests
     [Theory]
     // 1a control: the disposed value is the clone, not r.
     [InlineData("NullConditionalDisposeOfAnotherValue", "r = new Res()")]
+    // Round 13 controls: a guard other than a null check of the disposed local alone.
+    [InlineData("GuardedByAnotherValue", "s = new MemoryStream()")]
+    [InlineData("NullGuardedDisposeWithElse", "s = new MemoryStream()")]
+    [InlineData("NullGuardedDisposeAmongOtherStatements", "s = new MemoryStream()")]
+    [InlineData("NullGuardedDisposeAndFlag", "s = new MemoryStream()")]
+    [InlineData("GuardedByIsNull", "s = new MemoryStream()")]
     // Disposal on some paths only.
     [InlineData("DisposedOnOnePathOnly", "s = new MemoryStream()")]
     [InlineData("DisposeAsyncNotAwaited", "s = new MemoryStream()")]
