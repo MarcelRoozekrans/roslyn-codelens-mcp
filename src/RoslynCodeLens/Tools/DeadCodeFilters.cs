@@ -37,7 +37,7 @@ internal static class DeadCodeFilters
         ]),
         new(NUnitNamespace,
         [
-            "TestAttribute", "TestCaseAttribute", "TestCaseSourceAttribute", "ValuesAttribute",
+            "TestAttribute", "TheoryAttribute", "TestCaseAttribute", "TestCaseSourceAttribute", "ValuesAttribute",
             "ValueSourceAttribute", "RangeAttribute", "RandomAttribute", "CombinatorialAttribute",
             "PairwiseAttribute", "SequentialAttribute", "DatapointAttribute", "DatapointSourceAttribute",
             "SetUpAttribute", "TearDownAttribute", "OneTimeSetUpAttribute", "OneTimeTearDownAttribute",

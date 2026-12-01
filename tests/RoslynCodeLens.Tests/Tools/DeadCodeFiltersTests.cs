@@ -26,6 +26,7 @@ public class DeadCodeFiltersTests
     [InlineData(XunitNs, "Theory")]
     [InlineData(XunitNs, "InlineData")]
     [InlineData(NUnitNs, "Test")]
+    [InlineData(NUnitNs, "Theory")]
     [InlineData(NUnitNs, "TestCase")]
     [InlineData(NUnitNs, "SetUp")]
     [InlineData(NUnitNs, "OneTimeSetUp")]
@@ -58,6 +59,18 @@ public class DeadCodeFiltersTests
             """;
         var type = GetType(src, "C");
         Assert.Equal(DeadCodeFilters.Reason.TestContainer, DeadCodeFilters.Classify(type));
+    }
+
+    // An NUnit class needs no [TestFixture]: a [Theory] method makes it a test container.
+    [Fact]
+    public void Classify_MemberOfClassWithNUnitTheory_ReturnsTestContainer()
+    {
+        var src = $$"""
+            {{Stub(NUnitNs, "Theory")}}
+            class C { [{{NUnitNs}}.Theory] public void M(bool value) {} public void Helper() {} }
+            """;
+        var helper = GetMethod(src, "C", "Helper");
+        Assert.Equal(DeadCodeFilters.Reason.TestContainer, DeadCodeFilters.Classify(helper));
     }
 
     [Fact]
@@ -262,6 +275,7 @@ public class DeadCodeFiltersTests
     [Theory]
     [InlineData("", "Fact")]
     [InlineData("App", "Test")]
+    [InlineData("App", "Theory")]
     [InlineData("App", "SetUp")]
     [InlineData("App", "TestMethod")]
     [InlineData(XunitNs, "Test")]

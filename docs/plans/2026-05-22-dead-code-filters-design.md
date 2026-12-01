@@ -50,7 +50,7 @@ Each attribute is matched **by class name and namespace**, never by its name alo
 
 **TestMethod attributes** (member-level → filter the method):
 - xUnit, `Xunit`: `Fact`, `Theory`, `InlineData`, `MemberData`, `ClassData`
-- NUnit, `NUnit.Framework`: `Test`, `TestCase`, `TestCaseSource`, `Values`, `ValueSource`, `Range`, `Random`, `Combinatorial`, `Pairwise`, `Sequential`, `Datapoint`, `DatapointSource`, `SetUp`, `TearDown`, `OneTimeSetUp`, `OneTimeTearDown`
+- NUnit, `NUnit.Framework`: `Test`, `Theory`, `TestCase`, `TestCaseSource`, `Values`, `ValueSource`, `Range`, `Random`, `Combinatorial`, `Pairwise`, `Sequential`, `Datapoint`, `DatapointSource`, `SetUp`, `TearDown`, `OneTimeSetUp`, `OneTimeTearDown`
 - MSTest, `Microsoft.VisualStudio.TestTools.UnitTesting`: `TestMethod`, `DataTestMethod`, `DataRow`, `DynamicData`, `TestInitialize`, `TestCleanup`, `ClassInitialize`, `ClassCleanup`, `AssemblyInitialize`, `AssemblyCleanup`
 - TUnit, `TUnit.Core`: `Test` only. It was matched before because it shares NUnit's name; TUnit's other attributes are not covered.
 
