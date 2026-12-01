@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.1...v2.22.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* match dead-code filter attributes by namespace ([3cd5d52](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3cd5d5282cfe82bf806bd28e5349f43d32d22915)), closes [#649](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/649)
+
 ## [2.22.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.0...v2.22.1) (2026-12-01)
 
 
