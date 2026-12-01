@@ -257,15 +257,20 @@ public static class FindDisposableMisuseLogic
     // throw, and at least one creates. An element, field or property read, a cast or `as` of an
     // existing value, a parameter, and an Interlocked.Exchange or CompareExchange, which yields
     // the old value of its location, are not creations. What an awaited task yields is created
-    // when a call made the task, or when the task was made from a created value: `await new
-    // ValueTask<Stream>(_field)` and `await Task.FromResult(_field)` yield the field's value, with
-    // or without ConfigureAwait.
+    // when a call made the task, or when the task was made from a created value or from a task
+    // that yields one: `await new ValueTask<Stream>(_field)` and `await Task.FromResult(_field)`
+    // yield the field's value, with or without ConfigureAwait, and `await new
+    // ValueTask<Stream>(OpenAsync())` yields what `await OpenAsync()` does.
     private static bool CreatesValue(
         [NotNullWhen(true)] IOperation? operation, INamedTypeSymbol? interlocked, bool awaited = false)
         => WithoutConversions(operation) switch
         {
-            IObjectCreationOperation creation when awaited =>
-                IsValueTaskOfResult(creation) && CreatesValue(creation.Arguments[0].Value, interlocked),
+            IObjectCreationOperation creation when awaited => ValueTaskSourceOf(creation) switch
+            {
+                ValueTaskSource.Result => CreatesValue(creation.Arguments[0].Value, interlocked),
+                ValueTaskSource.Task => CreatesValue(creation.Arguments[0].Value, interlocked, awaited: true),
+                _ => false,
+            },
             IObjectCreationOperation or IDynamicObjectCreationOperation or ITypeParameterObjectCreationOperation => !awaited,
             IInvocationOperation invocation when awaited && IsFromResult(invocation) =>
                 CreatesValue(invocation.Arguments[0].Value, interlocked),
@@ -310,10 +315,33 @@ public static class FindDisposableMisuseLogic
     private const string ValueTaskType = "System.Threading.Tasks.ValueTask";
     private const string ValueTaskOfResultType = "System.Threading.Tasks.ValueTask`1";
 
-    // `new ValueTask<T>(result)`, the constructor that takes the result itself.
-    private static bool IsValueTaskOfResult(IObjectCreationOperation creation)
-        => creation.Constructor is { OriginalDefinition.Parameters: [{ Type: ITypeParameterSymbol }] } constructor
-           && IsDeclaredIn(constructor, creation, ValueTaskOfResultType);
+    private enum ValueTaskSource
+    {
+        None,
+
+        // `new ValueTask<T>(result)`, the constructor that takes the result itself.
+        Result,
+
+        // `new ValueTask<T>(task)`, the constructor that takes a Task<T> whose result it yields.
+        Task,
+    }
+
+    // Which ValueTask<T> constructor `creation` calls, if any. An IValueTaskSource<T> one is None.
+    private static ValueTaskSource ValueTaskSourceOf(IObjectCreationOperation creation)
+    {
+        if (creation.Constructor is not { OriginalDefinition.Parameters: [{ Type: var parameter }] } constructor
+            || !IsDeclaredIn(constructor, creation, ValueTaskOfResultType))
+        {
+            return ValueTaskSource.None;
+        }
+
+        if (parameter is ITypeParameterSymbol)
+            return ValueTaskSource.Result;
+        return SymbolEqualityComparer.Default.Equals(
+                parameter.OriginalDefinition, creation.SemanticModel!.Compilation.GetTypeByMetadataName(TaskOfResultType))
+            ? ValueTaskSource.Task
+            : ValueTaskSource.None;
+    }
 
     // Task.FromResult or ValueTask.FromResult, which make a completed task of their argument.
     private static bool IsFromResult(IInvocationOperation invocation)
@@ -427,9 +455,9 @@ public static class FindDisposableMisuseLogic
     // instance itself, so `x?.Clone().Dispose()` disposes the clone, not x.
     private static IOperation? DisposalOf(IOperation value, IOperation? consumer) => consumer switch
     {
-        IUsingOperation @using when ReferenceEquals(@using.Resources, value) => @using,
+        IUsingOperation or IVariableInitializerOperation => UsingOf(value, consumer),
         IArgumentOperation { Parameter.Ordinal: 0, Parent: IInvocationOperation call } when IsConfigureAwaitOfAsyncDisposable(call) =>
-            AwaitUsingOf(call),
+            UsingOf(ConsumerOf(call)),
         IInvocationOperation call when ReferenceEquals(call.Instance, value) && IsDisposeCall(call) => call,
         IConditionalAccessOperation access when ReferenceEquals(access.Operation, value)
             && access.WhenNotNull is IInvocationOperation { Instance: IConditionalAccessInstanceOperation } call
@@ -448,20 +476,21 @@ public static class FindDisposableMisuseLogic
            && IsDeclaredIn(method, call, "System.Threading.Tasks.TaskAsyncEnumerableExtensions")
            && SymbolEqualityComparer.Default.Equals(source, call.SemanticModel!.Compilation.GetTypeByMetadataName("System.IAsyncDisposable"));
 
-    // The `await using` that disposes the result of `configured`: a using statement whose
-    // resource it is, `await using (x.ConfigureAwait(false))`, or a using declaration it
-    // initializes, `await using var c = x.ConfigureAwait(false);`. Null for anything else.
-    private static IOperation? AwaitUsingOf(IInvocationOperation configured)
+    // The using that disposes `value`, held by `consumer`: a using statement whose resource it
+    // is, `using (x)`, or one that declares a local it initializes, `using (var y = x)`, or a
+    // using declaration, `using var y = x;`, `await using` included. Null for anything else.
+    private static IOperation? UsingOf(IOperation value, IOperation? consumer) => consumer switch
     {
-        var (child, consumer) = ConsumerOf(configured);
-        return consumer switch
+        IUsingOperation @using when ReferenceEquals(@using.Resources, value) => @using,
+        IVariableInitializerOperation
         {
-            IUsingOperation @using when ReferenceEquals(@using.Resources, child) => @using,
-            IVariableInitializerOperation { Parent: IVariableDeclaratorOperation { Parent.Parent.Parent: IUsingDeclarationOperation declaration } } =>
-                declaration,
-            _ => null,
-        };
-    }
+            Parent: IVariableDeclaratorOperation { Parent.Parent.Parent: (IUsingOperation or IUsingDeclarationOperation) and var @using },
+        } => @using,
+        _ => null,
+    };
+
+    private static IOperation? UsingOf((IOperation Child, IOperation? Consumer) consumed)
+        => UsingOf(consumed.Child, consumed.Consumer);
 
     // Whether the local `reference` reads is disposed there, by a statement that runs on every
     // path once the statement holding `start` has run.
@@ -740,6 +769,9 @@ public static class FindDisposableMisuseLogic
                     continue;
                 }
 
+                if (IsInDroppingWriteOfItself(reference, local))
+                    continue;
+
                 var proven = !reassigned && !IsOnBackEdgeOfWrite(reference.Syntax, declarator, references);
 
                 // A value passed to a constructor goes where the wrapper goes.
@@ -767,7 +799,8 @@ public static class FindDisposableMisuseLogic
         // whose result can hold it and is returned or stored, a fluent call on it included.
         // Being somewhere inside a returned or stored expression, as a receiver, is not enough,
         // and neither is a return from a lambda or a local function, which may never run. A
-        // local's own disposal counts only on every path, see IsOwned(ILocalSymbol).
+        // local's own disposal counts only on every path, see IsOwned(ILocalSymbol), and so does
+        // a using local it initializes, `using (var y = x)`, which disposes it.
         private bool IsOwned(IOperation value)
         {
             var (child, consumer) = ResultConsumerOf(value);
@@ -781,6 +814,8 @@ public static class FindDisposableMisuseLogic
                     CollectionInitialized(call) is { } collection ? IsOwned(collection) : IsReturnedOrStored(call),
                 IArrayInitializerOperation initializer => IsOwned(ArrayCreated(initializer)),
                 ICollectionExpressionOperation or ITupleOperation => IsOwned(consumer),
+                IVariableInitializerOperation initializer when value is ILocalReferenceOperation && DeclaredLocal(initializer).IsUsing =>
+                    false,
                 IVariableInitializerOperation initializer =>
                     IsOwned(DeclaredLocal(initializer), initializer.Parent!.Syntax),
                 IAssignmentOperation assignment when IsStoreOf(assignment, child) =>
@@ -1051,8 +1086,12 @@ public static class FindDisposableMisuseLogic
                     return false;
                 }
 
-                if (IsOnBackEdgeOfWrite(reference.Syntax, start, references))
+                if (IsOnBackEdgeOfWrite(reference.Syntax, start, references)
+                    || IsInDroppingWriteOfItself(reference, local))
+                {
                     continue;
+                }
+
                 if (IsDisposedOnEveryPath(reference, start) || IsOwned(reference)
                     || IsReleasedByDelegate(reference, local, start))
                 {
@@ -1474,20 +1513,49 @@ public static class FindDisposableMisuseLogic
             return node.Parent!;
         }
 
-        // `x = value` or `x ??= value`. Compound assignments and deconstructions store a value
-        // computed from the operand, not the operand.
+        // `x = value`. Compound assignments and deconstructions store a value computed from the
+        // operand, not the operand. `x ??= value` stores nothing when x is already set, so a value
+        // created before it may be dropped.
         private static bool IsStoreOf(IAssignmentOperation assignment, IOperation value)
-            => assignment is ISimpleAssignmentOperation or ICoalesceAssignmentOperation
-               && ReferenceEquals(assignment.Value, value);
+            => assignment is ISimpleAssignmentOperation && ReferenceEquals(assignment.Value, value);
 
         // `x = new BufferedStream(x)`: the write hands the local's old value to a creation, or a
-        // chain of them, whose result it stores back in the local.
+        // chain of them, whose result it stores back in the local. Through a conditional, `??` or
+        // switch expression, every arm must keep the old value, by wrapping it, by being the local
+        // itself, or by throwing: in `x = flag ? new GZipStream(x, ...) : File.OpenRead(path)` the
+        // other arm drops it.
         private static bool IsWrapOfItself(IOperation write, ILocalSymbol local)
-        {
-            if (write is not ISimpleAssignmentOperation assignment)
-                return false;
+            => write is ISimpleAssignmentOperation assignment
+               && ResultArmsOf(assignment.Value).All(arm => WithoutConversions(arm) switch
+               {
+                   IThrowOperation => true,
+                   ILocalReferenceOperation reference => SymbolEqualityComparer.Default.Equals(reference.Local, local),
+                   _ => WrapsLocal(arm, local, assignment),
+               });
 
-            foreach (var reference in assignment.Value.DescendantsAndSelf().OfType<ILocalReferenceOperation>())
+        // Whether `reference` goes back into its own local, itself or wrapped, by a write that may
+        // drop the old value, see IsWrapOfItself: `s = flag ? new GZipStream(s, ...) :
+        // File.OpenRead(path)` keeps `s` on one arm only, so what the local holds after the write
+        // says nothing of `s`. A value the write's right-hand side stores elsewhere, as
+        // `s = Interlocked.Exchange(ref _x, s)` does, still counts.
+        private static bool IsInDroppingWriteOfItself(IOperation reference, ILocalSymbol local)
+        {
+            for (var node = reference.Parent; node is not null; node = node.Parent)
+            {
+                if (node is ISimpleAssignmentOperation { Target: ILocalReferenceOperation target } assignment
+                    && SymbolEqualityComparer.Default.Equals(target.Local, local)
+                    && assignment.Value.Syntax.Span.Contains(reference.Syntax.Span))
+                {
+                    return IsStoredBy(reference, assignment) && !IsWrapOfItself(assignment, local);
+                }
+            }
+
+            return false;
+        }
+
+        private static bool WrapsLocal(IOperation arm, ILocalSymbol local, ISimpleAssignmentOperation assignment)
+        {
+            foreach (var reference in arm.DescendantsAndSelf().OfType<ILocalReferenceOperation>())
             {
                 if (SymbolEqualityComparer.Default.Equals(reference.Local, local)
                     && ConsumerOf(reference).Consumer is IArgumentOperation
@@ -1501,6 +1569,23 @@ public static class FindDisposableMisuseLogic
             }
 
             return false;
+        }
+
+        // The operands that may be the result of `value`: each arm of a conditional, `??` or
+        // switch expression, followed through built-in conversions, or `value` itself.
+        private static IEnumerable<IOperation> ResultArmsOf(IOperation value)
+        {
+            var operation = value;
+            while (operation is IConversionOperation { OperatorMethod: null } conversion)
+                operation = conversion.Operand;
+            return operation switch
+            {
+                IConditionalOperation { WhenFalse: { } whenFalse } conditional =>
+                    ResultArmsOf(conditional.WhenTrue).Concat(ResultArmsOf(whenFalse)),
+                ICoalesceOperation coalesce => ResultArmsOf(coalesce.Value).Concat(ResultArmsOf(coalesce.WhenNull)),
+                ISwitchExpressionOperation switchExpression => switchExpression.Arms.SelectMany(arm => ResultArmsOf(arm.Value)),
+                _ => [value],
+            };
         }
 
         private static bool IsStoredBy(IOperation creation, IOperation assignment)

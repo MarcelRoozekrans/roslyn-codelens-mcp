@@ -11,8 +11,9 @@ public static class FindDisposableMisuseTool
     [Description(
         "Detect IDisposable / IAsyncDisposable instances at risk of leaking. " +
         "Patterns: local variables holding a disposable the method created (by new or a " +
-        "method call, also through ?:, ??, switch, ?. or await, where the other arms yield " +
-        "null, default or throw) that aren't wrapped in using/await using/returned/assigned-" +
+        "method call, also through ?:, ??, switch, ?. or await, where at least one arm creates " +
+        "a value and each other arm creates one or yields null, default or throw) that " +
+        "aren't wrapped in using/await using/returned/assigned-" +
         "to-field-or-out-parameter, or disposed by Dispose(), DisposeAsync(), ?.Dispose(), " +
         "using (x) or await using of x.ConfigureAwait(false) on every path: " +
         "in a later statement of the same block or switch section, or " +

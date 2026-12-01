@@ -2209,6 +2209,92 @@ public class FindDisposableMisuseFlowTests
                 await using (res.ConfigureAwait(false)) { }
             }
 
+            // ============ ROUND 12: a task-backed ValueTask, a using alias on one path, ??=, a self-wrap on one arm ============
+
+            // `new ValueTask<T>(task)` yields what the task does.
+            public async Task AwaitedValueTaskOfFactoryTask() { var s = await new ValueTask<MemoryStream>(MakeAsync()); s.WriteByte(1); }
+
+            // Control: the task is made from a field's value.
+            public async Task AwaitedValueTaskOfFieldTask() { var s = await new ValueTask<Stream>(Task.FromResult(_field)); s.WriteByte(1); }
+
+            // A using alias disposes the local only on the path that reaches it.
+            public void UsingAliasOnOnePath(bool enabled)
+            {
+                var s = new MemoryStream();
+                if (enabled)
+                {
+                    using (var owned = s) { owned.WriteByte(1); }
+                }
+            }
+
+            public void UsingDeclarationAliasOnOnePath(bool enabled)
+            {
+                var s = new MemoryStream();
+                if (enabled)
+                {
+                    using var owned = s;
+                    owned.WriteByte(1);
+                }
+            }
+
+            // Controls: the using alias runs on every path.
+            public void UsingAliasStraightLine()
+            {
+                var s = new MemoryStream();
+                using (var owned = s) { owned.WriteByte(1); }
+            }
+
+            public void UsingDeclarationAliasStraightLine()
+            {
+                var s = new MemoryStream();
+                using var owned = s;
+                owned.WriteByte(1);
+            }
+
+            // `??=` stores nothing when the target is already set.
+            public void StoredByCoalesceAssignment() { var s = new MemoryStream(); _cached ??= s; }
+
+            // The other arm replaces the local without keeping its value.
+            public void WrappedInItselfOnOneArmOnly(bool compress, string fallback)
+            {
+                Stream s = new MemoryStream();
+                s = compress ? new GZipStream(s, CompressionMode.Compress) : File.OpenRead(fallback);
+                s.Dispose();
+            }
+
+            public void KeptOnOneArmOnly(bool keep, string fallback)
+            {
+                Stream s = new MemoryStream();
+                s = keep ? s : File.OpenRead(fallback);
+                s.Dispose();
+            }
+
+            public void WrappedInItselfOnlyWhenNull()
+            {
+                Stream s = new MemoryStream();
+                s = (Stream?)_cached ?? new BufferedStream(s);
+                s.Dispose();
+            }
+
+            // Controls: the other arm keeps the local's value, or every switch arm wraps it.
+            public void WrappedInItselfOnEverySwitchArm(int mode)
+            {
+                Stream s = new MemoryStream();
+                s = mode switch
+                {
+                    0 => new BufferedStream(s),
+                    _ => new GZipStream(s, CompressionMode.Compress),
+                };
+                s.Dispose();
+            }
+
+            public void WrappedInItselfOrKept(bool compress)
+            {
+                Stream s = new MemoryStream();
+                s = compress ? new GZipStream(s, CompressionMode.Compress) : s;
+                s.Dispose();
+            }
+
             private static int Reset(ref MemoryStream? stream)
             {
                 stream = null;
@@ -2344,6 +2430,12 @@ public class FindDisposableMisuseFlowTests
     // Round 11: `await using` of the local's ConfigureAwait.
     [InlineData("DisposedByConfiguredAwaitUsing")]
     [InlineData("DisposedByConfiguredAwaitUsingDeclaration")]
+    // Round 12: a task made from a field's value; a using alias on every path.
+    [InlineData("AwaitedValueTaskOfFieldTask")]
+    [InlineData("UsingAliasStraightLine")]
+    [InlineData("UsingDeclarationAliasStraightLine")]
+    // Round 12: each arm of the reassignment keeps the value, which the disposal then releases.
+    [InlineData("WrappedInItselfOrKept")]
     public void Released_IsNotReported(string method)
     {
         Assert.Empty(HitsIn(method));
@@ -2488,6 +2580,16 @@ public class FindDisposableMisuseFlowTests
     [InlineData("ConfiguredButNotDisposed", "s = new MemoryStream()")]
     [InlineData("DisposedByConfiguredAwaitUsingOnOnePath", "s = new MemoryStream()")]
     [InlineData("DisposedByLookAlikeConfiguredAwaitUsing", "res = new Res()")]
+    // Round 12: a task-backed ValueTask; a using alias on one path; `??=`, which may store
+    // nothing; a self-wrap on one arm only.
+    [InlineData("AwaitedValueTaskOfFactoryTask", "s = await new ValueTask<MemoryStream>(MakeAsync())")]
+    [InlineData("UsingAliasOnOnePath", "s = new MemoryStream()")]
+    [InlineData("UsingDeclarationAliasOnOnePath", "s = new MemoryStream()")]
+    [InlineData("StoredByCoalesceAssignment", "s = new MemoryStream()")]
+    [InlineData("HandedToCreationCoalesceAssigned", "s = new MemoryStream()")]
+    [InlineData("WrappedInItselfOnOneArmOnly", "s = new MemoryStream()")]
+    [InlineData("KeptOnOneArmOnly", "s = new MemoryStream()")]
+    [InlineData("WrappedInItselfOnlyWhenNull", "s = new MemoryStream()")]
     [InlineData("HandedToWrapperConvertedToLocalReturned", "s = new MemoryStream()")]
     // Round 9: the stored wrapper is replaced before the holder is released, or the store goes
     // into an object the method drops.
@@ -2513,38 +2615,39 @@ public class FindDisposableMisuseFlowTests
 
     [Theory]
     // 1a controls: the twin is disposed, not h; or h is disposed on one path only.
-    [InlineData("HandedToWrapperWhoseTwinIsDisposed")]
-    [InlineData("HandedToWrapperDisposedOnOnePath")]
+    [InlineData("HandedToWrapperWhoseTwinIsDisposed", "h = new Holder(s)")]
+    [InlineData("HandedToWrapperDisposedOnOnePath", "h = new Holder(s)")]
     // 1b control: the conditional wrapper is dropped.
-    [InlineData("HandedToConditionalWrapperDropped")]
+    [InlineData("HandedToConditionalWrapperDropped", "h = flag ? new Holder(s) : new Holder(Stream.Null)")]
     // 1c: the wrapper's first value is never disposed.
-    [InlineData("WrapperReassignedThenDisposed")]
-    [InlineData("WrapperReassignedByDeconstruction")]
-    [InlineData("WrapperReassignedByOutArgument")]
-    [InlineData("WrapperReturnedByLambda")]
-    [InlineData("WrapperReassignedInLocalFunction")]
+    [InlineData("WrapperReassignedThenDisposed", "h = new Holder(s)")]
+    [InlineData("WrapperReassignedByDeconstruction", "h = new Holder(s)")]
+    [InlineData("WrapperReassignedByOutArgument", "h = new Holder(s)")]
+    [InlineData("WrapperReturnedByLambda", "h = new Holder(s)")]
+    [InlineData("WrapperReassignedInLocalFunction", "h = new Holder(s)")]
     // Round 6: a dynamic local that is invoked, or passed to its own invocation, is only read.
-    [InlineData("InvokedDynamicLocal")]
-    [InlineData("InvokedDynamicLocalPassedToItself")]
-    [InlineData("InvokedDynamicLocalWithRefArgument")]
+    [InlineData("InvokedDynamicLocal", "d = new Holder(s)")]
+    [InlineData("InvokedDynamicLocalPassedToItself", "d = new Holder(s)")]
+    [InlineData("InvokedDynamicLocalWithRefArgument", "d = new Holder(s)")]
     // Round 6 control: the slot is disposed on one path from the store only.
-    [InlineData("StoredInSlotDisposedOnOnePathAfterTheStore")]
+    [InlineData("StoredInSlotDisposedOnOnePathAfterTheStore", "slot = new Slot()")]
     // Round 9: the wrapper's first value is replaced before the return, or only read in it.
-    [InlineData("WrapperReassignedThenReturned")]
-    [InlineData("WrapperReassignedOnOnePathThenReturned")]
-    [InlineData("WrapperReassignedOnLoopBackEdge")]
-    [InlineData("WrapperLocalUsedInReturnedExpression")]
-    public void WrapperKept_ReportsBothLocals(string method)
+    [InlineData("WrapperReassignedThenReturned", "h = new Holder(s)")]
+    [InlineData("WrapperReassignedOnOnePathThenReturned", "h = new Holder(s)")]
+    [InlineData("WrapperReassignedOnLoopBackEdge", "h = new Holder(s)")]
+    [InlineData("WrapperLocalUsedInReturnedExpression", "h = new Holder(s)")]
+    public void WrapperKept_ReportsBothLocals(string method, string other)
     {
         var hits = HitsIn(method);
 
-        Assert.Equal(2, hits.Count);
         Assert.All(hits, h =>
         {
             Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, h.Pattern);
             Assert.Equal(DisposableMisuseSeverity.Warning, h.Severity);
         });
-        Assert.Contains(hits, h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
+        Assert.Equal(
+            new[] { "s = new MemoryStream()", other }.Order(StringComparer.Ordinal),
+            hits.Select(h => h.Snippet).Order(StringComparer.Ordinal));
     }
 
     [Theory]
@@ -2563,7 +2666,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("WrapperPassedToReturnedCall")]
     [InlineData("HandedToCreationStoredInElement")]
     [InlineData("HandedToCreationStoredInIndexer")]
-    [InlineData("HandedToCreationCoalesceAssigned")]
     [InlineData("HandedToCreationAssignedToLocalThenReturned")]
     [InlineData("HandedToYieldedCreation")]
     [InlineData("HandedToInitializerWrapperReturned")]
@@ -2583,6 +2685,7 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredInArrayParameterElement")]
     [InlineData("AssignedInStatementThenDisposed")]
     [InlineData("ConditionallyWrappedInItselfThenUsing")]
+    [InlineData("WrappedInItselfOnEverySwitchArm")]
     [InlineData("WrappedInItselfThenDisposed")]
     [InlineData("HandedToAnonymousObjectReturned")]
     [InlineData("HandedToWithExpressionReturned")]
