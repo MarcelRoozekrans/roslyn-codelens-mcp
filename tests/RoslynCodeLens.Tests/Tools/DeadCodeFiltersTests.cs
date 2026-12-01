@@ -13,47 +13,72 @@ public class DeadCodeFiltersTests
         Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(method));
     }
 
+    private const string XunitNs = "Xunit";
+    private const string NUnitNs = "NUnit.Framework";
+    private const string MSTestNs = "Microsoft.VisualStudio.TestTools.UnitTesting";
+    private const string TUnitNs = "TUnit.Core";
+    private const string McpNs = "ModelContextProtocol.Server";
+    private const string Mef1Ns = "System.ComponentModel.Composition";
+    private const string Mef2Ns = "System.Composition";
+
     [Theory]
-    [InlineData("Fact")]
-    [InlineData("Theory")]
-    [InlineData("Test")]
-    [InlineData("TestCase")]
-    [InlineData("TestMethod")]
-    [InlineData("DataRow")]
-    [InlineData("SetUp")]
-    [InlineData("OneTimeSetUp")]
-    [InlineData("TestInitialize")]
-    [InlineData("ClassCleanup")]
-    public void Classify_TestMethodAttribute_ReturnsTestMethod(string attrName)
+    [InlineData(XunitNs, "Fact")]
+    [InlineData(XunitNs, "Theory")]
+    [InlineData(XunitNs, "InlineData")]
+    [InlineData(NUnitNs, "Test")]
+    [InlineData(NUnitNs, "Theory")]
+    [InlineData(NUnitNs, "TestCase")]
+    [InlineData(NUnitNs, "SetUp")]
+    [InlineData(NUnitNs, "OneTimeSetUp")]
+    [InlineData(MSTestNs, "TestMethod")]
+    [InlineData(MSTestNs, "DataRow")]
+    [InlineData(MSTestNs, "TestInitialize")]
+    [InlineData(MSTestNs, "ClassCleanup")]
+    [InlineData(TUnitNs, "Test")]
+    public void Classify_TestMethodAttribute_ReturnsTestMethod(string ns, string attrName)
     {
         var src = $$"""
-            class {{attrName}}Attribute : System.Attribute {}
-            class C { [{{attrName}}] public void M() {} }
+            {{Stub(ns, attrName)}}
+            class C { [{{ns}}.{{attrName}}] public void M() {} }
             """;
         var method = GetMethod(src, "C", "M");
         Assert.Equal(DeadCodeFilters.Reason.TestMethod, DeadCodeFilters.Classify(method));
     }
 
     [Theory]
-    [InlineData("TestClass")]
-    [InlineData("TestFixture")]
-    [InlineData("Collection")]
-    public void Classify_TestContainerType_ReturnsTestContainer(string attrName)
+    [InlineData(MSTestNs, "TestClass")]
+    [InlineData(NUnitNs, "TestFixture")]
+    [InlineData(NUnitNs, "TestFixtureSource")]
+    [InlineData(XunitNs, "Collection")]
+    [InlineData(XunitNs, "CollectionDefinition")]
+    public void Classify_TestContainerType_ReturnsTestContainer(string ns, string attrName)
     {
         var src = $$"""
-            class {{attrName}}Attribute : System.Attribute {}
-            [{{attrName}}] class C { public void M() {} }
+            {{Stub(ns, attrName)}}
+            [{{ns}}.{{attrName}}("x")] class C { public void M() {} }
             """;
         var type = GetType(src, "C");
         Assert.Equal(DeadCodeFilters.Reason.TestContainer, DeadCodeFilters.Classify(type));
     }
 
+    // An NUnit class needs no [TestFixture]: a [Theory] method makes it a test container.
+    [Fact]
+    public void Classify_MemberOfClassWithNUnitTheory_ReturnsTestContainer()
+    {
+        var src = $$"""
+            {{Stub(NUnitNs, "Theory")}}
+            class C { [{{NUnitNs}}.Theory] public void M(bool value) {} public void Helper() {} }
+            """;
+        var helper = GetMethod(src, "C", "Helper");
+        Assert.Equal(DeadCodeFilters.Reason.TestContainer, DeadCodeFilters.Classify(helper));
+    }
+
     [Fact]
     public void Classify_MethodInTestContainer_ReturnsTestContainer()
     {
-        var src = """
-            class TestClassAttribute : System.Attribute {}
-            [TestClass] class C { public void M() {} }
+        var src = $$"""
+            {{Stub(MSTestNs, "TestClass")}}
+            [{{MSTestNs}}.TestClass] class C { public void M() {} }
             """;
         var method = GetMethod(src, "C", "M");
         Assert.Equal(DeadCodeFilters.Reason.TestContainer, DeadCodeFilters.Classify(method));
@@ -62,9 +87,9 @@ public class DeadCodeFiltersTests
     [Fact]
     public void Classify_MethodInBaseTestClass_ReturnsTestContainer()
     {
-        var src = """
-            class TestClassAttribute : System.Attribute {}
-            [TestClass] class Base { public void M() {} }
+        var src = $$"""
+            {{Stub(MSTestNs, "TestClass")}}
+            [{{MSTestNs}}.TestClass] class Base { public void M() {} }
             class Derived : Base {}
             """;
         var method = GetMethod(src, "Base", "M");
@@ -74,9 +99,9 @@ public class DeadCodeFiltersTests
     [Fact]
     public void Classify_MethodInheritsTestContainerViaBaseChain_ReturnsTestContainer()
     {
-        var src = """
-            class TestClassAttribute : System.Attribute {}
-            [TestClass] class Base { public virtual void Helper() {} }
+        var src = $$"""
+            {{Stub(MSTestNs, "TestClass")}}
+            [{{MSTestNs}}.TestClass] class Base { public virtual void Helper() {} }
             class Derived : Base { public void OwnHelper() {} }
             """;
         var method = GetMethod(src, "Derived", "OwnHelper");
@@ -89,8 +114,8 @@ public class DeadCodeFiltersTests
     public void Classify_McpAttribute_ReturnsMcpTool(string attrName)
     {
         var src = $$"""
-            class {{attrName}}Attribute : System.Attribute {}
-            class C { [{{attrName}}] public void Execute() {} }
+            {{Stub(McpNs, attrName)}}
+            class C { [{{McpNs}}.{{attrName}}] public void Execute() {} }
             """;
         var method = GetMethod(src, "C", "Execute");
         Assert.Equal(DeadCodeFilters.Reason.McpTool, DeadCodeFilters.Classify(method));
@@ -99,11 +124,11 @@ public class DeadCodeFiltersTests
     [Fact]
     public void Classify_McpServerToolTypeOnClass_FiltersClassAndMembers()
     {
-        var src = """
-            class McpServerToolTypeAttribute : System.Attribute {}
-            class McpServerToolAttribute : System.Attribute {}
-            [McpServerToolType] class MyTool {
-                [McpServerTool] public void Execute() {}
+        var src = $$"""
+            {{Stub(McpNs, "McpServerToolType")}}
+            {{Stub(McpNs, "McpServerTool")}}
+            [{{McpNs}}.McpServerToolType] class MyTool {
+                [{{McpNs}}.McpServerTool] public void Execute() {}
             }
             """;
         var type = GetType(src, "MyTool");
@@ -112,30 +137,35 @@ public class DeadCodeFiltersTests
         Assert.Equal(DeadCodeFilters.Reason.McpTool, DeadCodeFilters.Classify(method));
     }
 
+    // The real BCL attributes, from the referenced runtime assemblies.
     [Theory]
-    [InlineData("CompilerGenerated")]
-    [InlineData("GeneratedCode")]
-    [InlineData("DebuggerNonUserCode")]
-    public void Classify_GeneratedAttribute_ReturnsGenerated(string attrName)
+    [InlineData("System.Runtime.CompilerServices.CompilerGenerated")]
+    [InlineData("System.CodeDom.Compiler.GeneratedCode(\"gen\", \"1.0\")")]
+    [InlineData("System.Diagnostics.DebuggerNonUserCode")]
+    public void Classify_GeneratedAttribute_ReturnsGenerated(string attribute)
     {
         var src = $$"""
-            namespace System.Runtime.CompilerServices { class {{attrName}}Attribute : System.Attribute {} }
-            class C { [System.Runtime.CompilerServices.{{attrName}}] public void M() {} }
+            class C { [{{attribute}}] public void M() {} }
             """;
         var method = GetMethod(src, "C", "M");
         Assert.Equal(DeadCodeFilters.Reason.Generated, DeadCodeFilters.Classify(method));
     }
 
     [Theory]
-    [InlineData("Export")]
-    [InlineData("Import")]
-    [InlineData("ImportMany")]
-    [InlineData("ImportingConstructor")]
-    public void Classify_CompositionAttribute_ReturnsComposition(string attrName)
+    [InlineData(Mef1Ns, "Export")]
+    [InlineData(Mef1Ns, "InheritedExport")]
+    [InlineData(Mef1Ns, "Import")]
+    [InlineData(Mef1Ns, "ImportMany")]
+    [InlineData(Mef1Ns, "ImportingConstructor")]
+    [InlineData(Mef2Ns, "Export")]
+    [InlineData(Mef2Ns, "Import")]
+    [InlineData(Mef2Ns, "ImportMany")]
+    [InlineData(Mef2Ns, "ImportingConstructor")]
+    public void Classify_CompositionAttribute_ReturnsComposition(string ns, string attrName)
     {
         var src = $$"""
-            class {{attrName}}Attribute : System.Attribute {}
-            class C { [{{attrName}}] public void M() {} }
+            {{Stub(ns, attrName)}}
+            class C { [{{ns}}.{{attrName}}] public void M() {} }
             """;
         var method = GetMethod(src, "C", "M");
         Assert.Equal(DeadCodeFilters.Reason.Composition, DeadCodeFilters.Classify(method));
@@ -170,12 +200,25 @@ public class DeadCodeFiltersTests
         Assert.Equal(DeadCodeFilters.Reason.Interop, DeadCodeFilters.Classify(field));
     }
 
+    // The real BCL attributes, from the referenced runtime assemblies.
+    [Theory]
+    [InlineData("[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]")]
+    [InlineData("[System.Runtime.CompilerServices.InlineArray(4)]")]
+    public void Classify_FieldInStructWithRealBclAttribute_ReturnsInterop(string attribute)
+    {
+        var src = $$"""
+            {{attribute}} struct S { public int Element; }
+            """;
+        var field = GetField(src, "S", "Element");
+        Assert.Equal(DeadCodeFilters.Reason.Interop, DeadCodeFilters.Classify(field));
+    }
+
     [Fact]
     public void Classify_AttributeMatchesWithoutSuffix()
     {
-        var src = """
-            class FactAttribute : System.Attribute {}
-            class C { [Fact] public void M() {} }
+        var src = $$"""
+            {{Stub(XunitNs, "Fact")}}
+            class C { [Xunit.Fact] public void M() {} }
             """;
         var method = GetMethod(src, "C", "M");
         Assert.Equal(DeadCodeFilters.Reason.TestMethod, DeadCodeFilters.Classify(method));
@@ -184,14 +227,133 @@ public class DeadCodeFiltersTests
     [Fact]
     public void Classify_CustomAttributeInheritingFromKnown_ReturnsTestMethod()
     {
-        var src = """
-            class FactAttribute : System.Attribute {}
-            class MyFactAttribute : FactAttribute {}
-            class C { [MyFact] public void M() {} }
+        var src = $$"""
+            {{Stub(XunitNs, "Fact")}}
+            namespace App { class MyFactAttribute : Xunit.FactAttribute {} }
+            class C { [App.MyFact] public void M() {} }
             """;
         var method = GetMethod(src, "C", "M");
         Assert.Equal(DeadCodeFilters.Reason.TestMethod, DeadCodeFilters.Classify(method));
     }
+
+    // #649: the repro from the issue. An application's own attributes that share a framework
+    // attribute's name hide nothing.
+    [Theory]
+    [InlineData("Acme.Jobs", "Unused")]
+    [InlineData("Acme.Jobs", "AlsoUnused")]
+    [InlineData("Acme.Orders", "Unused")]
+    [InlineData("Acme.Plugin", "Unused")]
+    [InlineData("Acme.Plain", "Unused")]
+    public void Classify_ApplicationAttributesWithFrameworkNames_ReturnsNone(string typeName, string member)
+    {
+        var src = """
+            namespace Acme
+            {
+                class TestAttribute : System.Attribute {}
+                class CollectionAttribute : System.Attribute { public CollectionAttribute(string name) {} }
+                class ExportAttribute : System.Attribute {}
+
+                public class Jobs
+                {
+                    [Test] public void Unused() {}
+                    public void AlsoUnused() {}
+                }
+
+                [Collection("orders")] public class Orders { public void Unused() {} }
+
+                [Export] public class Plugin { public void Unused() {} }
+
+                public class Plain { public void Unused() {} }
+            }
+            """;
+        var method = GetMethod(src, typeName, member);
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(method));
+    }
+
+    // Each filter's names, in a namespace that isn't the framework's: the global namespace, an
+    // application namespace, and another framework's namespace that doesn't declare the name.
+    [Theory]
+    [InlineData("", "Fact")]
+    [InlineData("App", "Test")]
+    [InlineData("App", "Theory")]
+    [InlineData("App", "SetUp")]
+    [InlineData("App", "TestMethod")]
+    [InlineData(XunitNs, "Test")]
+    [InlineData(TUnitNs, "SetUp")]
+    [InlineData("App", "Collection")]
+    [InlineData("App", "TestFixture")]
+    [InlineData("App", "McpServerTool")]
+    [InlineData("App", "GeneratedCode")]
+    [InlineData("App", "Export")]
+    [InlineData("App", "Import")]
+    [InlineData(Mef2Ns, "InheritedExport")]
+    public void Classify_SameNamedAttributeOutsideItsFramework_ReturnsNone(string ns, string attrName)
+    {
+        var decl = $$"""class {{attrName}}Attribute : System.Attribute { public {{attrName}}Attribute(params object[] a) {} }""";
+        var declared = ns.Length == 0 ? decl : "namespace " + ns + " { " + decl + " }";
+        var usage = ns.Length == 0 ? attrName : ns + "." + attrName;
+        var src = $$"""
+            {{declared}}
+            [{{usage}}] class C { [{{usage}}] public void M() {} }
+            """;
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(GetType(src, "C")));
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(GetMethod(src, "C", "M")));
+    }
+
+    [Fact]
+    public void Classify_SameNamedInteropAttributesOutsideInteropServices_ReturnsNone()
+    {
+        var src = """
+            namespace App {
+                class FieldOffsetAttribute : System.Attribute { public FieldOffsetAttribute(int o) {} }
+                class StructLayoutAttribute : System.Attribute { public StructLayoutAttribute(int l) {} }
+                class InlineArrayAttribute : System.Attribute { public InlineArrayAttribute(int l) {} }
+                [StructLayout(0), InlineArray(2)] struct S { [FieldOffset(0)] public int X; }
+            }
+            """;
+        var field = GetField(src, "App.S", "X");
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(field));
+    }
+
+    [Fact]
+    public void Classify_AttributeNestedInClassOfFrameworkNamespace_ReturnsNone()
+    {
+        var src = """
+            namespace Xunit
+            {
+                class Outer { public class FactAttribute : System.Attribute {} }
+                class C { [Outer.Fact] public void M() {} }
+            }
+            """;
+        var method = GetMethod(src, "Xunit.C", "M");
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(method));
+    }
+
+    [Fact]
+    public void Classify_SubclassOfSameNamedAttributeOutsideItsFramework_ReturnsNone()
+    {
+        var src = """
+            namespace App
+            {
+                class TestAttribute : System.Attribute {}
+                class SlowTestAttribute : TestAttribute {}
+                class C { [SlowTest] public void M() {} }
+            }
+            """;
+        var method = GetMethod(src, "App.C", "M");
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(method));
+    }
+
+    [Fact]
+    public void Classify_UnresolvedTestAttribute_ReturnsNone()
+    {
+        var method = GetMethod("class C { [Test] public void M() {} }", "C", "M");
+        Assert.Equal(DeadCodeFilters.Reason.None, DeadCodeFilters.Classify(method));
+    }
+
+    /// <summary>A stand-in for a framework attribute class, so a test needs no package.</summary>
+    private static string Stub(string ns, string name)
+        => $$"""namespace {{ns}} { class {{name}}Attribute : System.Attribute { public {{name}}Attribute(params object[] a) {} } }""";
 
     [Theory]
     [InlineData("Benchmark")]

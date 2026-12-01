@@ -46,30 +46,34 @@ The `FilteredCounts` keys are camelCase strings matching the JSON shape (`testMe
 
 ## Attribute lists
 
-All names matched **by simple name (with/without `Attribute` suffix) AND by full name**. The match also walks the attribute class's own `BaseType` chain so custom attributes that inherit from these are caught.
+Each attribute is matched **by class name and namespace**, never by its name alone, because an application can declare its own `[Test]`, `[Collection]` or `[Export]` (#649). The match walks the attribute class's own `BaseType` chain, so a custom attribute that inherits from a framework attribute, such as xUnit's `[SkippableFact]`, is caught; an alias works because the resolved class is matched. An attribute that doesn't resolve, or one nested in a class, never matches. The names below are written without the `Attribute` suffix; the class names carry it.
 
 **TestMethod attributes** (member-level → filter the method):
-- xUnit: `Fact`, `Theory`, `InlineData`, `MemberData`, `ClassData`
-- NUnit: `Test`, `TestCase`, `TestCaseSource`, `Values`, `ValueSource`, `Range`, `Random`, `Combinatorial`, `Pairwise`, `Sequential`, `Datapoint`, `DatapointSource`, `SetUp`, `TearDown`, `OneTimeSetUp`, `OneTimeTearDown`
-- MSTest: `TestMethod`, `DataTestMethod`, `DataRow`, `DynamicData`, `TestInitialize`, `TestCleanup`, `ClassInitialize`, `ClassCleanup`, `AssemblyInitialize`, `AssemblyCleanup`
+- xUnit, `Xunit`: `Fact`, `Theory`, `InlineData`, `MemberData`, `ClassData`
+- NUnit, `NUnit.Framework`: `Test`, `Theory`, `TestCase`, `TestCaseSource`, `Values`, `ValueSource`, `Range`, `Random`, `Combinatorial`, `Pairwise`, `Sequential`, `Datapoint`, `DatapointSource`, `SetUp`, `TearDown`, `OneTimeSetUp`, `OneTimeTearDown`
+- MSTest, `Microsoft.VisualStudio.TestTools.UnitTesting`: `TestMethod`, `DataTestMethod`, `DataRow`, `DynamicData`, `TestInitialize`, `TestCleanup`, `ClassInitialize`, `ClassCleanup`, `AssemblyInitialize`, `AssemblyCleanup`
+- TUnit, `TUnit.Core`: `Test` only. It was matched before because it shares NUnit's name; TUnit's other attributes are not covered.
 
 **TestContainer attributes** (type-level → filter the type AND its members):
-- `TestClass`, `TestFixture`, `TestFixtureSource`, `Collection`, `CollectionDefinition`
+- xUnit, `Xunit`: `Collection`, `CollectionDefinition`
+- NUnit, `NUnit.Framework`: `TestFixture`, `TestFixtureSource`
+- MSTest, `Microsoft.VisualStudio.TestTools.UnitTesting`: `TestClass`
 
 A member is treated as `TestContainer`-filtered if any type in its `containingType.BaseType` chain matches a container attribute OR contains a TestMethod-attributed method. This catches base test classes without their own attribute.
 
-**MCP attributes** (filter type and members):
+**MCP attributes** (filter type and members), `ModelContextProtocol.Server`:
 - `McpServerTool`, `McpServerToolType`
 
 **Generated-code attributes** (filter symbol or its containing type):
-- `CompilerGenerated`, `GeneratedCode`, `DebuggerNonUserCode`
+- `System.Runtime.CompilerServices.CompilerGenerated`, `System.CodeDom.Compiler.GeneratedCode`, `System.Diagnostics.DebuggerNonUserCode`
 
 **Composition (MEF) attributes** (filter symbol or its containing type):
-- `Export`, `InheritedExport`, `Import`, `ImportMany`, `ImportingConstructor`
+- MEF 1, `System.ComponentModel.Composition`: `Export`, `InheritedExport`, `Import`, `ImportMany`, `ImportingConstructor`
+- MEF 2, `System.Composition`: `Export`, `Import`, `ImportMany`, `ImportingConstructor`
 
 **Interop attributes** (filter fields only):
-- On field: `FieldOffset`, `MarshalAs`
-- On containing struct: `StructLayout`, `InlineArray`
+- On field: `System.Runtime.InteropServices.FieldOffset`, `System.Runtime.InteropServices.MarshalAs`
+- On containing struct: `System.Runtime.InteropServices.StructLayout`, `System.Runtime.CompilerServices.InlineArray`
 
 ## Tool / summary changes
 
