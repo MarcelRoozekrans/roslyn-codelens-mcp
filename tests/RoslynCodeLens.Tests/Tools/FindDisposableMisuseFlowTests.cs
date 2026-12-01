@@ -112,6 +112,12 @@ public class FindDisposableMisuseFlowTests
             public void Dispose() => H?.Dispose();
         }
 
+        public sealed class AsyncSlot : IAsyncDisposable
+        {
+            public Holder? H { get; set; }
+            public ValueTask DisposeAsync() { H?.Dispose(); return default; }
+        }
+
         public sealed class Swapper
         {
             public Swapper(ref MemoryStream s, object o) { s = new MemoryStream(); }
@@ -242,6 +248,130 @@ public class FindDisposableMisuseFlowTests
             public void NullGuardedDisposeAndFlag(bool flag) { var s = new MemoryStream(); s.WriteByte(1); if (s != null && flag) s.Dispose(); }
 
             public void GuardedByIsNull() { var s = new MemoryStream(); s.WriteByte(1); if (s == null) s.Dispose(); }
+
+            // Round 14: each branch of an if with an else disposes the local as a whole.
+            public void DisposedOnBothBranches(bool flag) { var s = new MemoryStream(); s.WriteByte(1); if (flag) s.Dispose(); else s.Dispose(); }
+
+            public async Task DisposedOnBothBranchesAsyncOrNot(bool flag) { var s = new MemoryStream(); s.WriteByte(1); if (flag) await s.DisposeAsync(); else s.Dispose(); }
+
+            public void DisposedOnBothBracedBranchesInFinally(bool flag)
+            {
+                var s = new MemoryStream();
+                try { s.WriteByte(1); }
+                finally { if (flag) { s.Dispose(); } else { s.Dispose(); } }
+            }
+
+            public void DisposedOnEveryBranchOfElseIf(bool a, bool b)
+            {
+                var s = new MemoryStream();
+                if (a) s.Dispose(); else if (b) s.Dispose(); else s.Dispose();
+            }
+
+            public void DisposedOnOneBranchOrNullGuarded(bool flag)
+            {
+                var s = Make();
+                if (flag) s?.Dispose(); else if (s != null) s.Dispose();
+            }
+
+            // Controls: some branch does not dispose the local alone.
+            public void DisposedOnOneBranchOfIfElse(bool flag) { var s = new MemoryStream(); if (flag) s.Dispose(); else s.WriteByte(2); }
+
+            public void DisposedOnOneBranchOfElseIf(bool a, bool b) { var s = new MemoryStream(); if (a) s.Dispose(); else if (b) s.Dispose(); }
+
+            public void ElseDisposesAnotherValue(bool flag) { var s = new MemoryStream(); if (flag) s.Dispose(); else _field.Dispose(); }
+
+            public void ThenDisposesAnotherValue(bool flag) { var s = new MemoryStream(); if (flag) _field.Dispose(); else s.Dispose(); }
+
+            public void BranchDisposesAfterAnotherStatement(bool flag)
+            {
+                var s = new MemoryStream();
+                if (flag) s.Dispose(); else { if (_count > 0) return; s.Dispose(); }
+            }
+
+            // Round 14: a call result that is an array of scalars, at any depth, cannot hold the local.
+            public string[] PassedToStringArrayReturningCallReturned() { var s = new MemoryStream(); return Names(s); }
+
+            public int[][] PassedToJaggedIntArrayReturningCallReturned() { var s = new MemoryStream(); return Jagged(s); }
+
+            public Stream[] PassedToStreamArrayReturningCallReturned() { var s = new MemoryStream(); return AllOf(s); }
+
+            public object[] PassedToObjectArrayReturningCallReturned() { var s = new MemoryStream(); return Boxed(s); }
+
+            private static string[] Names(Stream stream) => new[] { stream.CanRead ? "r" : "-" };
+
+            private static int[][] Jagged(Stream stream) => new[] { new[] { stream.CanRead ? 1 : 0 } };
+
+            private static Stream[] AllOf(Stream stream) => new[] { stream };
+
+            private static object[] Boxed(Stream stream) => new object[] { stream };
+
+            // Round 14: a conversion that can turn a held value into null hides whether the
+            // exchange failed.
+            private object? _sentinelSlot;
+
+            public void StoredByCompareExchangeResultAsStream()
+            {
+                var s = new MemoryStream();
+                if ((Interlocked.CompareExchange(ref _sentinelSlot, s, null) as Stream) != null) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeResultCastToStream()
+            {
+                var s = new MemoryStream();
+                if ((Stream?)Interlocked.CompareExchange(ref _sentinelSlot, s, null) is not null) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeResultCastToObject()
+            {
+                var s = new MemoryStream();
+                if ((object?)Interlocked.CompareExchange(ref _cached, s, null) != null) s.Dispose();
+            }
+
+            // Round 14: a using of the holder that is still open at the store disposes what it holds.
+            public void StoredInSlotInsideUsingOfIt()
+            {
+                var slot = new Slot();
+                var s = new MemoryStream();
+                using (slot) { slot.H = new Holder(s); }
+            }
+
+            public async Task StoredInSlotInsideAwaitUsingOfIt()
+            {
+                var slot = new AsyncSlot();
+                var s = new MemoryStream();
+                await using (slot) { slot.H = new Holder(s); }
+            }
+
+            // Controls: the using ended before the store, holds another object, or the store is
+            // in a lambda or after a write to the local.
+            public void StoredInSlotAfterUsingOfIt()
+            {
+                var slot = new Slot();
+                var s = new MemoryStream();
+                using (slot) { }
+                slot.H = new Holder(s);
+            }
+
+            public void StoredInSlotInsideUsingOfAnother()
+            {
+                var slot = new Slot();
+                var s = new MemoryStream();
+                using (new Slot()) { slot.H = new Holder(s); }
+            }
+
+            public void StoredInSlotByLambdaInsideUsingOfIt()
+            {
+                var slot = new Slot();
+                var s = new MemoryStream();
+                using (slot) { Run(() => slot.H = new Holder(s)); }
+            }
+
+            public void StoredInSlotReplacedInsideUsingOfIt()
+            {
+                var slot = new Slot();
+                var s = new MemoryStream();
+                using (slot) { slot = new Slot(); slot.H = new Holder(s); }
+            }
 
             public void HandedToNullConditionallyDisposedWrapper()
             {
@@ -2420,6 +2550,16 @@ public class FindDisposableMisuseFlowTests
     [InlineData("NullGuardedDisposeByPropertyPattern")]
     [InlineData("NullGuardedDisposeNullOnLeft")]
     [InlineData("NullGuardedDisposeAsync")]
+    // Round 14: each branch disposes the local, a call result cannot hold it, or the exchange
+    // result is only converted to object.
+    [InlineData("DisposedOnBothBranches")]
+    [InlineData("DisposedOnBothBranchesAsyncOrNot")]
+    [InlineData("DisposedOnBothBracedBranchesInFinally")]
+    [InlineData("DisposedOnEveryBranchOfElseIf")]
+    [InlineData("DisposedOnOneBranchOrNullGuarded")]
+    [InlineData("StoredByCompareExchangeResultCastToObject")]
+    [InlineData("PassedToStreamArrayReturningCallReturned")]
+    [InlineData("PassedToObjectArrayReturningCallReturned")]
     // Disposal that runs on every path from the declaration.
     [InlineData("DisposedStraightLine")]
     [InlineData("DisposedInFinally")]
@@ -2488,6 +2628,19 @@ public class FindDisposableMisuseFlowTests
     [InlineData("NullGuardedDisposeAmongOtherStatements", "s = new MemoryStream()")]
     [InlineData("NullGuardedDisposeAndFlag", "s = new MemoryStream()")]
     [InlineData("GuardedByIsNull", "s = new MemoryStream()")]
+    // Round 14 controls and cases.
+    [InlineData("DisposedOnOneBranchOfIfElse", "s = new MemoryStream()")]
+    [InlineData("DisposedOnOneBranchOfElseIf", "s = new MemoryStream()")]
+    [InlineData("ElseDisposesAnotherValue", "s = new MemoryStream()")]
+    [InlineData("ThenDisposesAnotherValue", "s = new MemoryStream()")]
+    [InlineData("BranchDisposesAfterAnotherStatement", "s = new MemoryStream()")]
+    [InlineData("PassedToStringArrayReturningCallReturned", "s = new MemoryStream()")]
+    [InlineData("PassedToJaggedIntArrayReturningCallReturned", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeResultAsStream", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeResultCastToStream", "s = new MemoryStream()")]
+    [InlineData("StoredInSlotAfterUsingOfIt", "s = new MemoryStream()")]
+    [InlineData("StoredInSlotByLambdaInsideUsingOfIt", "s = new MemoryStream()")]
+    [InlineData("StoredInSlotReplacedInsideUsingOfIt", "s = new MemoryStream()")]
     // Disposal on some paths only.
     [InlineData("DisposedOnOnePathOnly", "s = new MemoryStream()")]
     [InlineData("DisposeAsyncNotAwaited", "s = new MemoryStream()")]
@@ -2675,6 +2828,8 @@ public class FindDisposableMisuseFlowTests
     [InlineData("InvokedDynamicLocalWithRefArgument", "d = new Holder(s)")]
     // Round 6 control: the slot is disposed on one path from the store only.
     [InlineData("StoredInSlotDisposedOnOnePathAfterTheStore", "slot = new Slot()")]
+    // Round 14 control: the using holds another object.
+    [InlineData("StoredInSlotInsideUsingOfAnother", "slot = new Slot()")]
     // Round 9: the wrapper's first value is replaced before the return, or only read in it.
     [InlineData("WrapperReassignedThenReturned", "h = new Holder(s)")]
     [InlineData("WrapperReassignedOnOnePathThenReturned", "h = new Holder(s)")]
@@ -2800,6 +2955,9 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredInStructLocalField")]
     [InlineData("StoredInStructLocalFieldCopiedOutAfter")]
     [InlineData("StoredInDefaultStructLocalFieldReturned")]
+    // Round 14: a using of the holder is open at the store, and a call result that can hold it.
+    [InlineData("StoredInSlotInsideUsingOfIt")]
+    [InlineData("StoredInSlotInsideAwaitUsingOfIt")]
     public void HandedToAnOwner_IsReportedAsTransferredAtInfo(string method)
     {
         var hit = Assert.Single(HitsIn(method));

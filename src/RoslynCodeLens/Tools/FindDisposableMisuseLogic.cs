@@ -498,13 +498,62 @@ public static class FindDisposableMisuseLogic
         => DisposalStatementOf(reference) is { } statement && RunsOnEveryPathAfter(start, statement);
 
     // The statement that disposes the value `reference` reads, or null when it does not. A
-    // disposal under a null check of the same variable alone is its `if` statement, see NullGuardOf.
-    private static StatementSyntax? DisposalStatementOf(IOperation reference)
+    // disposal under a null check of the same variable alone, see NullGuardOf, or one branch of
+    // an if whose other branch disposes it too, see EitherBranchOf, is its `if` statement.
+    private static StatementSyntax? DisposalStatementOf(IOperation reference) => DisposalStatementOf(reference, within: null);
+
+    // As above, but never wider than `within`, when given.
+    private static StatementSyntax? DisposalStatementOf(IOperation reference, StatementSyntax? within)
     {
         var (child, consumer) = ConsumerOf(reference);
         var disposal = DisposalOf(child, consumer);
         var statement = disposal is IUsingOperation or IUsingDeclarationOperation ? disposal.Syntax as StatementSyntax : StatementOf(disposal);
-        return statement is null ? null : NullGuardOf(statement, reference) ?? statement;
+        while (statement is not null
+               && (NullGuardOf(statement, reference) ?? EitherBranchOf(statement, reference, within)) is { } wider
+               && IsWithin(wider, within))
+        {
+            statement = wider;
+        }
+
+        return statement;
+    }
+
+    // The `if` statement with an else that has `statement` alone, braced or not, as one branch,
+    // when the other branch is, the same way, a disposal of the plain local or parameter that
+    // `reference` reads. Each path through the `if` then disposes the value.
+    private static bool IsWithin(SyntaxNode node, StatementSyntax? within)
+        => within is null || within.Span.Contains(node.Span);
+
+    // Only an `if` inside `within` is looked at, so each branch is checked within itself.
+    private static IfStatementSyntax? EitherBranchOf(StatementSyntax statement, IOperation reference, StatementSyntax? within)
+    {
+        var branch = statement.Parent is BlockSyntax { Statements.Count: 1 } block ? block : statement;
+        var (guard, isThen) = branch.Parent switch
+        {
+            IfStatementSyntax { Else: not null } thenOf when ReferenceEquals(thenOf.Statement, branch) => (thenOf, true),
+            ElseClauseSyntax { Parent: IfStatementSyntax elseOf } => (elseOf, false),
+            _ => (null, false),
+        };
+        if (guard is null || !IsWithin(guard, within))
+            return null;
+
+        var other = isThen ? guard.Else!.Statement : guard.Statement;
+        var otherStatement = other is BlockSyntax { Statements.Count: 1 } otherBlock ? otherBlock.Statements[0] : other;
+        for (var node = reference.Parent; node is not null; node = node.Parent)
+        {
+            if (node is not IConditionalOperation conditional || !ReferenceEquals(conditional.Syntax, guard))
+                continue;
+
+            var otherOperation = isThen ? conditional.WhenFalse : conditional.WhenTrue;
+            return otherOperation is not null
+                   && otherOperation.Descendants().Any(read => read is ILocalReferenceOperation or IParameterReferenceOperation
+                       && ReadsSameVariable(read, reference)
+                       && ReferenceEquals(DisposalStatementOf(read, otherStatement), otherStatement))
+                ? guard
+                : null;
+        }
+
+        return null;
     }
 
     // The `if` statement around `statement` when it has no else, its branch is `statement` alone,
@@ -551,6 +600,23 @@ public static class FindDisposableMisuseLogic
             SymbolEqualityComparer.Default.Equals(read.Parameter, parameter.Parameter),
         _ => false,
     };
+
+    // Whether every conversion from `operation` out to `outermost` is an implicit identity or
+    // reference conversion, which keeps a value null exactly when it was null. An `as` or a
+    // downcast can turn a value of another type into null, or throw.
+    private static bool IsNullPreserving(IOperation operation, IOperation outermost)
+    {
+        for (var node = operation; !ReferenceEquals(node, outermost); node = node.Parent!)
+        {
+            if (node.Parent is IConversionOperation { Conversion: var conversion }
+                && !(conversion.IsImplicit && (conversion.IsIdentity || conversion.IsReference)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private static IOperation WithoutBuiltInConversions(IOperation operation)
     {
@@ -971,10 +1037,14 @@ public static class FindDisposableMisuseLogic
             }
         }
 
-        private static bool CanHold(ITypeSymbol? type)
-            => type is { SpecialType: not (SpecialType.System_Void or SpecialType.System_String) }
-               and not INamedTypeSymbol { IsValueType: true, IsGenericType: false }
-               and not IArrayTypeSymbol { ElementType: INamedTypeSymbol { IsValueType: true, IsGenericType: false } };
+        // An array can hold what its elements can, at any depth: `string[]` and `int[][]` cannot.
+        private static bool CanHold(ITypeSymbol? type) => type switch
+        {
+            IArrayTypeSymbol array => CanHold(array.ElementType),
+            null or { SpecialType: SpecialType.System_Void or SpecialType.System_String } => false,
+            INamedTypeSymbol { IsValueType: true, IsGenericType: false } => false,
+            _ => true,
+        };
 
         private bool IsReturnFromHome(IReturnOperation returned)
             => SymbolEqualityComparer.Default.Equals(FunctionOf(returned), _home);
@@ -1016,6 +1086,8 @@ public static class FindDisposableMisuseLogic
         {
             var comparand = exchange.Arguments.First(a => a.Parameter?.Ordinal == 2).Value;
             var (child, consumer) = ConsumerOf(exchange);
+            if (!IsNullPreserving(exchange, child))
+                return false;
             var fails = consumer switch
             {
                 IBinaryOperation { OperatorKind: BinaryOperatorKind.NotEquals, OperatorMethod: null } comparison =>
@@ -1373,6 +1445,9 @@ public static class FindDisposableMisuseLogic
         private bool IsDisposedAfter(ILocalSymbol local, SyntaxNode store)
         {
             var references = ReferencesOf(local);
+            if (IsInUsingOf(references, store))
+                return true;
+
             foreach (var (reference, write, position) in references)
             {
                 if (position <= store.Span.End || IsOnBackEdgeOfWrite(reference.Syntax, store, references))
@@ -1381,6 +1456,25 @@ public static class FindDisposableMisuseLogic
                     return false;
                 if (DisposalStatementOf(reference) is { } disposal && RunsAfterEveryPathFrom(store, disposal))
                     return true;
+            }
+
+            return false;
+        }
+
+        // Whether `store` is in the body of a `using (x)`, `using (var y = x)` or their await
+        // forms, of the local, not
+        // in a lambda or local function there, and nothing in that body writes to the local. The
+        // using disposes, at the end of its body, the object the local holds at the store.
+        private static bool IsInUsingOf(List<LocalReference> references, SyntaxNode store)
+        {
+            foreach (var (reference, _, _) in references)
+            {
+                if (UsingOf(ConsumerOf(reference)) is not IUsingOperation { Body.Syntax: var body } || !body.Span.Contains(store.Span))
+                    continue;
+
+                return !store.Ancestors().TakeWhile(a => !ReferenceEquals(a, body))
+                           .Any(a => a is AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)
+                       && !references.Any(r => r.Write is not null && body.Span.Contains(r.Reference.Syntax.Span));
             }
 
             return false;

@@ -16,7 +16,8 @@ public static class FindDisposableMisuseTool
         "aren't wrapped in using/await using/returned/assigned-" +
         "to-field-or-out-parameter, or disposed by Dispose(), DisposeAsync(), ?.Dispose(), " +
         "using (x) or await using of x.ConfigureAwait(false), also as the only statement of an " +
-        "if with no else on `x != null`, `x is not null` or `x is {}`, on every path: " +
+        "if with no else on `x != null`, `x is not null` or `x is {}`, or of each branch of an " +
+        "if with an else, on every path: " +
         "in a later statement of the same block or switch section, or " +
         "in the finally of one, with no return, throw, jump, yield or reassignment before it " +
         "(DisposableNotDisposed, warning); bare-expression-statement discards of a disposable " +
@@ -43,7 +44,7 @@ public static class FindDisposableMisuseTool
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +
         "via a method argument is not detected, except to a call or user-defined conversion " +
         "whose result, or awaited result, can hold it (not void, a string, a scalar or an " +
-        "array of scalars) and is returned or stored, a fluent call on it, one returning its " +
+        "array of those, at any depth) and is returned or stored, a fluent call on it, one returning its " +
         "own type, included; a hand-off to a wrapper on only some " +
         "paths still counts. " +
         "Static analysis only — no fix suggestions.")]
