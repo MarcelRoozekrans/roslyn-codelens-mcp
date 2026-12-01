@@ -79,6 +79,12 @@ public class FindDisposableMisuseFlowTests
             public Holder? H;
         }
 
+        public struct DisposableBox : IDisposable
+        {
+            public Holder? H;
+            public void Dispose() => H?.Dispose();
+        }
+
         public sealed record HolderRecord(Holder? H);
 
         public sealed class Pair
@@ -305,6 +311,15 @@ public class FindDisposableMisuseFlowTests
 
             private static object[] Boxed(Stream stream) => new object[] { stream };
 
+            // Round 15: a nullable scalar cannot hold the local either.
+            public int? PassedToNullableIntReturningCallReturned() { var s = new MemoryStream(); return Count(s); }
+
+            public int?[] PassedToNullableIntArrayReturningCallReturned() { var s = new MemoryStream(); return Counts(s); }
+
+            private static int? Count(Stream stream) => stream.CanRead ? 1 : null;
+
+            private static int?[] Counts(Stream stream) => new int?[] { stream.CanRead ? 1 : null };
+
             // Round 14: a conversion that can turn a held value into null hides whether the
             // exchange failed.
             private object? _sentinelSlot;
@@ -364,6 +379,38 @@ public class FindDisposableMisuseFlowTests
                 var slot = new Slot();
                 var s = new MemoryStream();
                 using (slot) { Run(() => slot.H = new Holder(s)); }
+            }
+
+            // Round 15: a using of a struct local disposes a copy taken before the store.
+            public void StoredInStructSlotInsideUsingOfIt()
+            {
+                var box = new DisposableBox();
+                var s = new MemoryStream();
+                using (box) { box.H = new Holder(s); }
+            }
+
+            public void StoredInStructSlotInsideUsingAliasOfIt()
+            {
+                var box = new DisposableBox();
+                var s = new MemoryStream();
+                using (var copy = box) { box.H = new Holder(s); }
+            }
+
+            // Controls: the struct local itself is disposed, or copied by a using after the store.
+            public void StoredInStructSlotDisposedAfter()
+            {
+                var box = new DisposableBox();
+                var s = new MemoryStream();
+                box.H = new Holder(s);
+                box.Dispose();
+            }
+
+            public void StoredInStructSlotThenUsingOfIt()
+            {
+                var box = new DisposableBox();
+                var s = new MemoryStream();
+                box.H = new Holder(s);
+                using (box) { }
             }
 
             public void StoredInSlotReplacedInsideUsingOfIt()
@@ -2641,6 +2688,11 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredInSlotAfterUsingOfIt", "s = new MemoryStream()")]
     [InlineData("StoredInSlotByLambdaInsideUsingOfIt", "s = new MemoryStream()")]
     [InlineData("StoredInSlotReplacedInsideUsingOfIt", "s = new MemoryStream()")]
+    // Round 15: a nullable scalar result, or a using of a struct local copied before the store.
+    [InlineData("PassedToNullableIntReturningCallReturned", "s = new MemoryStream()")]
+    [InlineData("PassedToNullableIntArrayReturningCallReturned", "s = new MemoryStream()")]
+    [InlineData("StoredInStructSlotInsideUsingOfIt", "s = new MemoryStream()")]
+    [InlineData("StoredInStructSlotInsideUsingAliasOfIt", "s = new MemoryStream()")]
     // Disposal on some paths only.
     [InlineData("DisposedOnOnePathOnly", "s = new MemoryStream()")]
     [InlineData("DisposeAsyncNotAwaited", "s = new MemoryStream()")]
@@ -2958,6 +3010,9 @@ public class FindDisposableMisuseFlowTests
     // Round 14: a using of the holder is open at the store, and a call result that can hold it.
     [InlineData("StoredInSlotInsideUsingOfIt")]
     [InlineData("StoredInSlotInsideAwaitUsingOfIt")]
+    // Round 15 controls: the struct local holds the object when it is disposed.
+    [InlineData("StoredInStructSlotDisposedAfter")]
+    [InlineData("StoredInStructSlotThenUsingOfIt")]
     public void HandedToAnOwner_IsReportedAsTransferredAtInfo(string method)
     {
         var hit = Assert.Single(HitsIn(method));

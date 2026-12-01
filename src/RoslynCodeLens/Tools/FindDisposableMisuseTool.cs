@@ -43,8 +43,8 @@ public static class FindDisposableMisuseTool
         "Tasks are not reported, generic and derived ones included, since a task needs no disposing. " +
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +
         "via a method argument is not detected, except to a call or user-defined conversion " +
-        "whose result, or awaited result, can hold it (not void, a string, a scalar or an " +
-        "array of those, at any depth) and is returned or stored, a fluent call on it, one returning its " +
+        "whose result, or awaited result, can hold it (not void, a string, a scalar, nullable " +
+        "or not, or an array of those, at any depth) and is returned or stored, a fluent call on it, one returning its " +
         "own type, included; a hand-off to a wrapper on only some " +
         "paths still counts. " +
         "Static analysis only — no fix suggestions.")]

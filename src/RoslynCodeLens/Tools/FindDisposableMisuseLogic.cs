@@ -1037,10 +1037,12 @@ public static class FindDisposableMisuseLogic
             }
         }
 
-        // An array can hold what its elements can, at any depth: `string[]` and `int[][]` cannot.
+        // An array can hold what its elements can, at any depth, and a nullable value type what
+        // its underlying type can: `string[]`, `int[][]`, `int?` and `int?[]` cannot.
         private static bool CanHold(ITypeSymbol? type) => type switch
         {
             IArrayTypeSymbol array => CanHold(array.ElementType),
+            INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable => CanHold(nullable.TypeArguments[0]),
             null or { SpecialType: SpecialType.System_Void or SpecialType.System_String } => false,
             INamedTypeSymbol { IsValueType: true, IsGenericType: false } => false,
             _ => true,
@@ -1445,7 +1447,7 @@ public static class FindDisposableMisuseLogic
         private bool IsDisposedAfter(ILocalSymbol local, SyntaxNode store)
         {
             var references = ReferencesOf(local);
-            if (IsInUsingOf(references, store))
+            if (IsInUsingOf(local, references, store))
                 return true;
 
             foreach (var (reference, write, position) in references)
@@ -1462,11 +1464,15 @@ public static class FindDisposableMisuseLogic
         }
 
         // Whether `store` is in the body of a `using (x)`, `using (var y = x)` or their await
-        // forms, of the local, not
-        // in a lambda or local function there, and nothing in that body writes to the local. The
-        // using disposes, at the end of its body, the object the local holds at the store.
-        private static bool IsInUsingOf(List<LocalReference> references, SyntaxNode store)
+        // forms, of the local, not in a lambda or local function there, and nothing in that body
+        // writes to the local. The using disposes, at the end of its body, the object the local
+        // holds at the store. Only for a reference type: a using of a struct local disposes a
+        // copy taken before the store.
+        private static bool IsInUsingOf(ILocalSymbol local, List<LocalReference> references, SyntaxNode store)
         {
+            if (!local.Type.IsReferenceType)
+                return false;
+
             foreach (var (reference, _, _) in references)
             {
                 if (UsingOf(ConsumerOf(reference)) is not IUsingOperation { Body.Syntax: var body } || !body.Span.Contains(store.Span))
