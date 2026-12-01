@@ -150,8 +150,8 @@ public static class ChangeSignatureLogic
     }
 
     /// <summary>
-    Refuses a positional rewrite if a parameter name denotes different slots across the linked declarations.
-    </summary>
+    /// Refuses a positional rewrite if a parameter name denotes different slots across the linked declarations.
+    /// </summary>
     private static IMethodSymbol ValidateLinkedParameters(IMethodSymbol target, IReadOnlyList<ISymbol> declarations,
         SymbolResolver resolver, string method)
     {
