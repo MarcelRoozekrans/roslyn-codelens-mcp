@@ -135,8 +135,9 @@ public class GetMethodSourceLogicTests
         Assert.Null(item.Source);
         Assert.NotNull(item.Candidates);
         Assert.Equal(2, item.Candidates!.Count);
-        Assert.Contains("First.Dup", item.Candidates);
-        Assert.Contains("Second.Dup", item.Candidates);
+        Assert.Equal(["First.Dup.Dup", "Second.Dup.Dup"], item.Candidates.Order(StringComparer.Ordinal));
+        Assert.Equal(["public Dup(int x) { }", "public Dup(string s) { }"],
+            GetMethodSourceLogic.Execute(resolver, metadata, item.Candidates).Select(i => i.Source).Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -368,6 +369,23 @@ public class GetMethodSourceLogicTests
     }
 
     [Fact]
+    public void Execute_TypeNameInConstructorForm_IsNotOfferedAsSelector()
+    {
+        // "Api.Widget.Widget" is the full name of Beta's type, but get_method_source reads that spelling as a request for
+        // the constructor of Alpha's Api.Widget, so it cannot select Beta's type.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Api; public class Widget { public Widget(int size) { } }")]),
+            ("Beta", [("Beta.cs", "namespace Api.Widget; public class Widget { }")]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var ambiguous = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Widget"]));
+        Assert.Equal("ambiguous", ambiguous.Status);
+        Assert.Equal(["Api.Widget", "Api.Widget.Widget (project Beta)"], ambiguous.Candidates!.Order(StringComparer.Ordinal));
+        var retry = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Api.Widget"]));
+        Assert.Equal(("unsupportedKind", "Api.Widget"), (retry.Status, retry.Symbol));
+    }
+
+    [Fact]
     public void CtorRequest_FullNameDeclaredInTwoProjects_ReturnsTheSourceOfEach()
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(
@@ -399,7 +417,7 @@ public class GetMethodSourceLogicTests
 
         Assert.Equal("ambiguous", item.Status);
         Assert.Equal(
-            ["Duplicate.Helper (project Alpha)", "Duplicate.Helper (project Beta)", "Other.Helper"],
+            ["Duplicate.Helper (project Alpha)", "Duplicate.Helper (project Beta)", "Other.Helper.Helper"],
             item.Candidates!.Order(StringComparer.Ordinal),
             StringComparer.Ordinal);
     }

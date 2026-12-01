@@ -701,7 +701,32 @@ public class ChangeSignatureLogicTests
         var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "Demo.Helper.Compute",
             [new SignatureOperation("remove", Parameter: "left")]));
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
-        Assert.Equal("'Demo.Helper.Compute' has inconsistent parameter names across linked declarations: Alpha (left, right), Beta (right, left).", ex.Message);
+        Assert.Equal("'Demo.Helper.Compute' has inconsistent parameter lists across linked declarations: Alpha (left, right), Beta (right, left).", ex.Message);
+    }
+
+    [Fact]
+    public async Task Execute_LinkedDeclarationWithParamsInOneProject_RefusesReorder()
+    {
+        // Only Beta compiles the params modifier, so moving 'rest' to the front is valid in Alpha but leaves Beta with a
+        // params array that is not last.
+        const string shared = """
+            namespace Demo;
+            public class Helper
+            {
+                public int Compute(int first,
+            #if BETA
+                    params
+            #endif
+                    int[] rest) => 0;
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(("Alpha", [("Shared.cs", shared)]), ("Beta", [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "Demo.Helper.Compute",
+            [new SignatureOperation("reorder", Order: ["rest", "first"])]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("'Demo.Helper.Compute' has inconsistent parameter lists across linked declarations: Alpha (first, rest), Beta (first, params rest).", ex.Message);
     }
 
     [Fact]

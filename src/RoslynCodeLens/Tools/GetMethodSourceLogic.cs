@@ -33,31 +33,12 @@ public static class GetMethodSourceLogic
     private static IEnumerable<MemberSourceInfo> ResolveOne(
         SymbolResolver resolver, MetadataSymbolResolver metadata, string requested)
     {
-        // Indexers are named "this[]" in the symbol table; accept the natural
-        // "Type.this" spelling too. Items still echo the original request.
-        var lookup = requested.EndsWith(".this", StringComparison.Ordinal)
-            ? requested + "[]"
-            : requested;
+        // Items echo the original request.
+        var lookup = ToLookupName(requested);
+        var (matches, isConstructorRequest) = Lookup(resolver, lookup);
+        if (isConstructorRequest)
+            return CtorItems(resolver, requested, matches);
 
-        // Constructor request form: "Ns.Type.Type" (member segment == type simple name).
-        // Must run before FindSymbols — constructors are named ".ctor"/".cctor", so the
-        // member index never matches them under the type's name.
-        var lastDot = lookup.LastIndexOf('.');
-        if (lastDot > 0)
-        {
-            var typePart = lookup[..lastDot];
-            var memberPart = lookup[(lastDot + 1)..];
-            if (string.Equals(typePart.Split('.')[^1], memberPart, StringComparison.Ordinal))
-            {
-                var ctorItems = CtorItems(resolver, requested, typePart).ToList();
-                if (ctorItems.Count > 0)
-                    return ctorItems;
-            }
-        }
-
-        var matches = resolver.FindSymbols(lookup);
-        if (matches.Count == 0)
-            matches = FindExplicitImplementations(resolver, lookup);
         if (matches.Count == 0)
         {
             var resolved = metadata.Resolve(lookup);
@@ -73,10 +54,49 @@ public static class GetMethodSourceLogic
         if (groups.Count > 1 && !LogicalMemberGroups.ShareOneFullName(groups))
         {
             return [new MemberSourceInfo(requested, "ambiguous", null, null, null, null, null, null, null,
-                LogicalMemberGroups.DescribeAmbiguity(groups, resolver).Candidates.ToList())];
+                LogicalMemberGroups.DescribeAmbiguity(groups, resolver,
+                    lookup: name => Lookup(resolver, ToLookupName(name)).Symbols).Candidates.ToList())];
         }
 
         return groups.SelectMany(g => GroupItems(resolver, requested, g));
+    }
+
+    /// <summary>
+    /// Indexers are named "this[]" in the symbol table; the natural "Type.this" spelling is accepted too.
+    /// </summary>
+    /// <param name="requested">The name as the caller passed it.</param>
+    /// <returns>The name to look up.</returns>
+    private static string ToLookupName(string requested)
+        => requested.EndsWith(".this", StringComparison.Ordinal) ? requested + "[]" : requested;
+
+    /// <summary>
+    /// Resolves a name the way a request reads it: "Ns.Type.Type" (last segment equal to the type's simple name) asks
+    /// for the constructors of the types named "Ns.Type"; any other name, or that form if it names no type, is looked
+    /// up as a member, falling back to explicit interface implementations.
+    /// </summary>
+    /// <param name="resolver">The resolver to look the name up in.</param>
+    /// <param name="lookup">The name, after <see cref="ToLookupName"/>.</param>
+    /// <returns>The matched symbols, and whether they are the types of a constructor request.</returns>
+    private static (IReadOnlyList<ISymbol> Symbols, bool IsConstructorRequest) Lookup(SymbolResolver resolver, string lookup)
+    {
+        // The constructor form must be checked first: constructors are named ".ctor"/".cctor", so the member index never
+        // matches them under the type's name.
+        var lastDot = lookup.LastIndexOf('.');
+        if (lastDot > 0)
+        {
+            var typePart = lookup[..lastDot];
+            if (string.Equals(typePart.Split('.')[^1], lookup[(lastDot + 1)..], StringComparison.Ordinal))
+            {
+                var types = resolver.FindSymbols(typePart).OfType<INamedTypeSymbol>().ToList<ISymbol>();
+                if (types.Count > 0)
+                    return (types, true);
+            }
+        }
+
+        var matches = resolver.FindSymbols(lookup);
+        if (matches.Count == 0)
+            matches = FindExplicitImplementations(resolver, lookup);
+        return (matches, false);
     }
 
     private static IEnumerable<MemberSourceInfo> GroupItems(
@@ -124,26 +144,20 @@ public static class GetMethodSourceLogic
     }
 
     private static IEnumerable<MemberSourceInfo> CtorItems(
-        SymbolResolver resolver, string requested, string typeName)
+        SymbolResolver resolver, string requested, IReadOnlyList<ISymbol> types)
     {
-        var types = resolver.FindSymbols(typeName)
-            .OfType<INamedTypeSymbol>()
-            .ToList<ISymbol>();
-
-        // No such type — this wasn't a ctor request after all; the caller falls
-        // through to normal member resolution.
-        if (types.Count == 0)
-            return [];
-
         // Distinct types share the name: merging their ctors as "ok" would silently
         // interleave unrelated constructors. Report ambiguity, consistent with the
         // member path — including its answer for types that share one full name.
+        // Candidates keep the constructor form, so a retry asks for constructors again.
         var groups = LogicalMemberGroups.GroupLogicalTargets(types, resolver);
         if (groups.Count > 1 && !LogicalMemberGroups.ShareOneFullName(groups))
         {
             return [new MemberSourceInfo(requested, "ambiguous", null, null,
                 null, null, null, null, null,
-                LogicalMemberGroups.DescribeAmbiguity(groups, resolver).Candidates.ToList())];
+                LogicalMemberGroups.DescribeAmbiguity(groups, resolver,
+                    requestForm: name => $"{name}.{name[(name.LastIndexOf('.') + 1)..]}",
+                    lookup: name => Lookup(resolver, ToLookupName(name)).Symbols).Candidates.ToList())];
         }
 
         return groups.SelectMany(g => g).SelectMany(t => TypeCtorItems(resolver, requested, (INamedTypeSymbol)t));

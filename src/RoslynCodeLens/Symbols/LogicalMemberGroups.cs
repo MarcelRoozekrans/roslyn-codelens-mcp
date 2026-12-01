@@ -52,19 +52,28 @@ internal static class LogicalMemberGroups
         => groups.SelectMany(g => g).Select(FullName).Distinct(StringComparer.Ordinal).Count() == 1;
 
     /// <summary>
-    /// Lists, per group, a full name that selects that group alone, or the symbol's display name and origin if no name does.
+    /// Lists, per group, a request that selects that group alone, or the symbol's display name and origin if no request does.
     /// </summary>
-    public static LogicalAmbiguity DescribeAmbiguity(IReadOnlyList<IReadOnlyList<ISymbol>> groups, SymbolResolver resolver)
+    /// <param name="groups">The logical targets a request matched, as returned by <see cref="GroupLogicalTargets"/>.</param>
+    /// <param name="resolver">The resolver the requests are checked against.</param>
+    /// <param name="requestForm">Turns a full name of a group into the request a tool reads as that group, e.g. the
+    /// <c>Type.Type</c> form of a constructor request. Defaults to the full name itself.</param>
+    /// <param name="lookup">Resolves a request the way the tool does. Defaults to <see cref="SymbolResolver.FindSymbols"/>.</param>
+    /// <returns>One candidate per group, in group order, and a hint on how to use them.</returns>
+    public static LogicalAmbiguity DescribeAmbiguity(IReadOnlyList<IReadOnlyList<ISymbol>> groups, SymbolResolver resolver,
+        Func<string, string>? requestForm = null, Func<string, IReadOnlyList<ISymbol>>? lookup = null)
     {
+        requestForm ??= name => name;
+        lookup ??= resolver.FindSymbols;
         var candidates = new List<string>(groups.Count);
         var selectable = 0;
         foreach (var group in groups)
         {
-            var name = group.Select(FullName).Distinct(StringComparer.Ordinal).FirstOrDefault(candidate =>
+            var name = group.Select(FullName).Distinct(StringComparer.Ordinal).Select(requestForm).FirstOrDefault(candidate =>
             {
                 // A qualified retry can see a type that shadowed none of the original short-name matches.
                 // A linked group may have several names; the retry need only select its instances under this name.
-                var matches = resolver.FindSymbols(candidate);
+                var matches = lookup(candidate);
                 return matches.Count > 0 && matches.All(s => group.Contains(s, SymbolEqualityComparer.Default))
                     && GroupLogicalTargets(matches, resolver).Count == 1;
             });

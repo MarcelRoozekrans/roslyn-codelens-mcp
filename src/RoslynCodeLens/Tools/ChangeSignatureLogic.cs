@@ -150,21 +150,39 @@ public static class ChangeSignatureLogic
     }
 
     /// <summary>
-    /// Refuses a positional rewrite if a parameter name denotes different slots across the linked declarations.
+    /// Refuses a positional rewrite if the linked declarations disagree on a parameter's name or modifiers, e.g. through
+    /// <c>#if</c>: a name would denote different slots, and a rewrite valid in one project could be invalid in another
+    /// (a <c>params</c> array that is no longer last). With identical lists, validating <paramref name="target"/> covers all.
     /// </summary>
+    /// <param name="target">The declaration the rewrite is computed for.</param>
+    /// <param name="declarations">The instances of that declaration in every compilation.</param>
+    /// <param name="resolver">The resolver that names the declaring projects.</param>
+    /// <param name="method">The request, for the error message.</param>
+    /// <returns><paramref name="target"/>.</returns>
+    /// <exception cref="McpToolException">The parameter lists differ in a name or modifier.</exception>
     private static IMethodSymbol ValidateLinkedParameters(IMethodSymbol target, IReadOnlyList<ISymbol> declarations,
         SymbolResolver resolver, string method)
     {
         var instances = declarations.OfType<IMethodSymbol>();
-        if (instances.Any(m => !m.Parameters.Select(p => p.Name).SequenceEqual(target.Parameters.Select(p => p.Name), StringComparer.Ordinal)))
+        if (instances.Any(m => !m.Parameters.Select(ParameterLayout).SequenceEqual(target.Parameters.Select(ParameterLayout), StringComparer.Ordinal)))
         {
-            var layouts = instances.Select(m => $"{resolver.GetDeclaringProjectName(m)} ({string.Join(", ", m.Parameters.Select(p => p.Name))})")
+            var layouts = instances.Select(m => $"{resolver.GetDeclaringProjectName(m)} ({string.Join(", ", m.Parameters.Select(ParameterLayout))})")
                 .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
             throw new McpToolException(ToolErrorCode.AmbiguousMatch,
-                $"'{method}' has inconsistent parameter names across linked declarations: {string.Join(", ", layouts)}.", new { method, layouts });
+                $"'{method}' has inconsistent parameter lists across linked declarations: {string.Join(", ", layouts)}.", new { method, layouts });
         }
         return target;
     }
+
+    // The parameter without its type, which a positional rewrite does not depend on: "this params ref name" as far as present.
+    private static string ParameterLayout(IParameterSymbol parameter)
+        => string.Join(' ', new[]
+        {
+            parameter.IsThis ? "this" : "",
+            parameter.IsParams ? "params" : "",
+            MethodDisplayHelpers.BuildParameter(parameter).Modifier,
+            parameter.Name,
+        }.Where(part => part.Length > 0));
 
     /// <summary>
     /// The `Type.Type` spelling get_method_source and get_overloads accept for a constructor.
