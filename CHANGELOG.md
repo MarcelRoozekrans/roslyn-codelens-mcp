@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.0...v2.22.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* report AddHttpClient, AddHostedService and AddDbContext registrations ([af1506e](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/af1506e455a13742006b401e6584a708143b80fd)), closes [#646](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/646)
+
 ## [2.22.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.4...v2.22.0) (2026-12-01)
 
 
