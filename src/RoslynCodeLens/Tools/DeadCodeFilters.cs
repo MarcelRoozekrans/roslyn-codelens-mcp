@@ -16,68 +16,107 @@ internal static class DeadCodeFilters
         Benchmark,
     }
 
-    private static readonly string[] TestMethodAttributes =
+    /// <summary>
+    /// Attribute classes of one framework: the namespace and the class names in it. An attribute
+    /// is matched by its class name and namespace, never by its name alone, because an application
+    /// can declare its own attribute with a name as generic as <c>Test</c>, <c>Collection</c> or
+    /// <c>Export</c>.
+    /// </summary>
+    private readonly record struct FrameworkAttributes(string Namespace, string[] ClassNames);
+
+    private const string XunitNamespace = "Xunit";
+    private const string NUnitNamespace = "NUnit.Framework";
+    private const string MSTestNamespace = "Microsoft.VisualStudio.TestTools.UnitTesting";
+
+    private static readonly FrameworkAttributes[] TestMethodAttributes =
     [
-        // xUnit
-        "Fact", "Theory", "InlineData", "MemberData", "ClassData",
-        // NUnit
-        "Test", "TestCase", "TestCaseSource", "Values", "ValueSource", "Range",
-        "Random", "Combinatorial", "Pairwise", "Sequential",
-        "Datapoint", "DatapointSource",
-        "SetUp", "TearDown", "OneTimeSetUp", "OneTimeTearDown",
-        // MSTest
-        "TestMethod", "DataTestMethod", "DataRow", "DynamicData",
-        "TestInitialize", "TestCleanup",
-        "ClassInitialize", "ClassCleanup",
-        "AssemblyInitialize", "AssemblyCleanup",
+        new(XunitNamespace,
+        [
+            "FactAttribute", "TheoryAttribute", "InlineDataAttribute", "MemberDataAttribute",
+            "ClassDataAttribute",
+        ]),
+        new(NUnitNamespace,
+        [
+            "TestAttribute", "TestCaseAttribute", "TestCaseSourceAttribute", "ValuesAttribute",
+            "ValueSourceAttribute", "RangeAttribute", "RandomAttribute", "CombinatorialAttribute",
+            "PairwiseAttribute", "SequentialAttribute", "DatapointAttribute", "DatapointSourceAttribute",
+            "SetUpAttribute", "TearDownAttribute", "OneTimeSetUpAttribute", "OneTimeTearDownAttribute",
+        ]),
+        new(MSTestNamespace,
+        [
+            "TestMethodAttribute", "DataTestMethodAttribute", "DataRowAttribute", "DynamicDataAttribute",
+            "TestInitializeAttribute", "TestCleanupAttribute",
+            "ClassInitializeAttribute", "ClassCleanupAttribute",
+            "AssemblyInitializeAttribute", "AssemblyCleanupAttribute",
+        ]),
+        // TUnit: only [Test], which was matched before by sharing NUnit's name.
+        new("TUnit.Core", ["TestAttribute"]),
     ];
 
-    private static readonly string[] TestContainerAttributes =
+    private static readonly FrameworkAttributes[] TestContainerAttributes =
     [
-        "TestClass", "TestFixture", "TestFixtureSource",
-        "Collection", "CollectionDefinition",
+        new(XunitNamespace, ["CollectionAttribute", "CollectionDefinitionAttribute"]),
+        new(NUnitNamespace, ["TestFixtureAttribute", "TestFixtureSourceAttribute"]),
+        new(MSTestNamespace, ["TestClassAttribute"]),
     ];
 
-    private static readonly string[] McpAttributes =
+    private static readonly FrameworkAttributes[] McpAttributes =
     [
-        "McpServerTool", "McpServerToolType",
+        new("ModelContextProtocol.Server", ["McpServerToolAttribute", "McpServerToolTypeAttribute"]),
     ];
 
-    // BenchmarkDotNet. Unlike the lists above, these are matched by class name and namespace,
-    // because an application can declare its own attribute with names as generic as Params.
+    // BenchmarkDotNet v0.15.8 reads each of these by its type, through GetCustomAttributes,
+    // GetCustomAttribute, HasAttribute or ResolveAttribute, in BenchmarkConverter and
+    // DefaultCategoryDiscoverer, and all of them return subclasses too.
     private const string BenchmarkNamespace = "BenchmarkDotNet.Attributes";
 
-    private static readonly string[] BenchmarkAttributes =
+    private static readonly FrameworkAttributes[] BenchmarkAttributes =
     [
-        "BenchmarkAttribute", "GlobalSetupAttribute", "GlobalCleanupAttribute",
-        "IterationSetupAttribute", "IterationCleanupAttribute", "ParamsAttribute",
-        "ParamsSourceAttribute", "ParamsAllValuesAttribute", "ArgumentsAttribute",
-        "ArgumentsSourceAttribute", "BenchmarkCategoryAttribute",
+        new(BenchmarkNamespace,
+        [
+            "BenchmarkAttribute", "GlobalSetupAttribute", "GlobalCleanupAttribute",
+            "IterationSetupAttribute", "IterationCleanupAttribute", "ParamsAttribute",
+            "ParamsSourceAttribute", "ParamsAllValuesAttribute", "ArgumentsAttribute",
+            "ArgumentsSourceAttribute", "BenchmarkCategoryAttribute",
+        ]),
     ];
 
-    private static readonly string[] BenchmarkMethodAttributes =
+    private static readonly FrameworkAttributes[] BenchmarkMethodAttributes =
     [
-        "BenchmarkAttribute",
+        new(BenchmarkNamespace, ["BenchmarkAttribute"]),
     ];
 
-    private static readonly string[] GeneratedAttributes =
+    private static readonly FrameworkAttributes[] GeneratedAttributes =
     [
-        "CompilerGenerated", "GeneratedCode", "DebuggerNonUserCode",
+        new("System.Runtime.CompilerServices", ["CompilerGeneratedAttribute"]),
+        new("System.CodeDom.Compiler", ["GeneratedCodeAttribute"]),
+        new("System.Diagnostics", ["DebuggerNonUserCodeAttribute"]),
     ];
 
-    private static readonly string[] CompositionAttributes =
+    private static readonly FrameworkAttributes[] CompositionAttributes =
     [
-        "Export", "InheritedExport", "Import", "ImportMany", "ImportingConstructor",
+        // MEF 1
+        new("System.ComponentModel.Composition",
+        [
+            "ExportAttribute", "InheritedExportAttribute", "ImportAttribute", "ImportManyAttribute",
+            "ImportingConstructorAttribute",
+        ]),
+        // MEF 2, which has no InheritedExport
+        new("System.Composition",
+        [
+            "ExportAttribute", "ImportAttribute", "ImportManyAttribute", "ImportingConstructorAttribute",
+        ]),
     ];
 
-    private static readonly string[] InteropFieldAttributes =
+    private static readonly FrameworkAttributes[] InteropFieldAttributes =
     [
-        "FieldOffset", "MarshalAs",
+        new("System.Runtime.InteropServices", ["FieldOffsetAttribute", "MarshalAsAttribute"]),
     ];
 
-    private static readonly string[] InteropStructAttributes =
+    private static readonly FrameworkAttributes[] InteropStructAttributes =
     [
-        "StructLayout", "InlineArray",
+        new("System.Runtime.InteropServices", ["StructLayoutAttribute"]),
+        new("System.Runtime.CompilerServices", ["InlineArrayAttribute"]),
     ];
 
     public static Reason Classify(ISymbol symbol)
@@ -98,7 +137,7 @@ internal static class DeadCodeFilters
 
         // BenchmarkDotNet members. A benchmark class itself is handled by IsBenchmarkType, so
         // that its members are still walked and a dead helper in it is still reported.
-        if (symbol is not INamedTypeSymbol && HasBenchmarkAttribute(symbol, BenchmarkAttributes))
+        if (symbol is not INamedTypeSymbol && HasAnyAttribute(symbol, BenchmarkAttributes))
             return Reason.Benchmark;
 
         // Test container — walk BaseType chain
@@ -157,7 +196,7 @@ internal static class DeadCodeFilters
         {
             foreach (var member in current.GetMembers())
             {
-                if (member is IMethodSymbol m && HasBenchmarkAttribute(m, BenchmarkMethodAttributes))
+                if (member is IMethodSymbol m && HasAnyAttribute(m, BenchmarkMethodAttributes))
                     return true;
             }
         }
@@ -332,39 +371,6 @@ internal static class DeadCodeFilters
            string.Equals(cls.ContainingNamespace.ToDisplayString(), BenchmarkNamespace, StringComparison.Ordinal);
 
     /// <summary>
-    /// True when the symbol carries one of the named BenchmarkDotNet attribute classes, or a
-    /// subclass of one. BenchmarkDotNet v0.15.8 reads each of them by its type, through
-    /// <c>GetCustomAttributes</c>, <c>GetCustomAttribute</c>, <c>HasAttribute</c> or
-    /// <c>ResolveAttribute</c>, in <c>BenchmarkConverter</c> and <c>DefaultCategoryDiscoverer</c>,
-    /// and all of them return subclasses too. The resolved class
-    /// is matched, so an alias works. An attribute that doesn't resolve, or a same-named one outside
-    /// <c>BenchmarkDotNet.Attributes</c>, doesn't count.
-    /// </summary>
-    private static bool HasBenchmarkAttribute(ISymbol symbol, string[] classNames)
-    {
-        foreach (var attr in symbol.GetAttributes())
-        {
-            for (var cls = attr.AttributeClass; cls != null; cls = cls.BaseType)
-            {
-                // The name first: it is cheap, and rules out System.Attribute and most classes.
-                if (HasAnyName(cls, classNames) && cls.TypeKind != TypeKind.Error && IsInBenchmarkNamespace(cls))
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool HasAnyName(INamedTypeSymbol cls, string[] names)
-    {
-        foreach (var name in names)
-        {
-            if (string.Equals(cls.Name, name, StringComparison.Ordinal))
-                return true;
-        }
-        return false;
-    }
-
-    /// <summary>
     /// Adds the member that BenchmarkDotNet reads for the source called <paramref name="name"/>.
     /// Its <c>GetValidValuesForParamsSource</c> takes the first public method with that name in
     /// <paramref name="target"/> or a base type, static or instance. Only when there is none does
@@ -407,23 +413,50 @@ internal static class DeadCodeFilters
     private static bool HasPublicGetter(ISymbol member)
         => member is IPropertySymbol { GetMethod.DeclaredAccessibility: Accessibility.Public };
 
-    private static bool HasAnyAttribute(ISymbol symbol, string[] names)
+    /// <summary>
+    /// True when the symbol carries one of the <paramref name="known"/> attribute classes, or a
+    /// subclass of one. The frameworks read their attributes by type, and a subclass counts too,
+    /// as for xUnit's <c>[SkippableFact]</c>. The resolved class is matched, so an alias works. An
+    /// attribute that doesn't resolve, a same-named one in another namespace or one nested in a
+    /// class doesn't count: the framework attributes are all top-level classes.
+    /// </summary>
+    private static bool HasAnyAttribute(ISymbol symbol, FrameworkAttributes[] known)
     {
         foreach (var attr in symbol.GetAttributes())
         {
             for (var cls = attr.AttributeClass; cls != null; cls = cls.BaseType)
             {
-                var simple = cls.Name;
-                var simpleNoSuffix = simple.EndsWith("Attribute", StringComparison.Ordinal)
-                    ? simple[..^"Attribute".Length]
-                    : simple;
-                foreach (var name in names)
-                {
-                    if (string.Equals(simple, name, StringComparison.Ordinal)) return true;
-                    if (string.Equals(simple, name + "Attribute", StringComparison.Ordinal)) return true;
-                    if (string.Equals(simpleNoSuffix, name, StringComparison.Ordinal)) return true;
-                }
+                if (IsKnownClass(cls, known))
+                    return true;
             }
+        }
+        return false;
+    }
+
+    private static bool IsKnownClass(INamedTypeSymbol cls, FrameworkAttributes[] known)
+    {
+        if (cls.TypeKind == TypeKind.Error || cls.ContainingType is not null)
+            return false;
+
+        string? ns = null;
+        foreach (var framework in known)
+        {
+            // The name first: it is cheap, and rules out System.Attribute and most classes.
+            if (!HasAnyName(cls, framework.ClassNames))
+                continue;
+            ns ??= cls.ContainingNamespace.ToDisplayString();
+            if (string.Equals(ns, framework.Namespace, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasAnyName(INamedTypeSymbol cls, string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (string.Equals(cls.Name, name, StringComparison.Ordinal))
+                return true;
         }
         return false;
     }
