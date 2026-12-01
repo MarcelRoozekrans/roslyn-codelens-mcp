@@ -59,6 +59,11 @@ public class FindDisposableMisuseFlowTests
             Holder? H { get; set; }
         }
 
+        public sealed class PlainSlot : IHolderSlot
+        {
+            public Holder? H { get; set; }
+        }
+
         public struct HolderBox
         {
             public Holder? H;
@@ -2033,6 +2038,123 @@ public class FindDisposableMisuseFlowTests
                 }
             }
 
+            // ============ ROUND 10: the comparand written by a local function, a holder alias, a struct local ============
+
+            // A local function writes the comparand between its two reads.
+            public void StoredByCompareExchangeOfExpectedWrittenByALocalFunction()
+            {
+                var expected = _items2[0];
+                int Clear() { expected = null; return 0; }
+                var s = new MemoryStream();
+                if (expected != Interlocked.CompareExchange(ref _items2[Clear()], s, expected)) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeOfExpectedParameterWrittenByALocalFunction(MemoryStream? expected)
+            {
+                int Clear() { expected = null; return 0; }
+                var s = new MemoryStream();
+                if (expected != Interlocked.CompareExchange(ref _items2[Clear()], s, expected)) s.Dispose();
+            }
+
+            // Control: a local function that only reads the comparand.
+            public void StoredByCompareExchangeOfExpectedReadByALocalFunction()
+            {
+                var expected = _items2[0];
+                int Index() => expected is null ? 0 : 0;
+                var s = new MemoryStream();
+                if (expected != Interlocked.CompareExchange(ref _items2[Index()], s, expected)) s.Dispose();
+            }
+
+            // The holder is an alias of an object the method creates and drops.
+            public void StoredInMemberOfAliasOfDroppedLocal()
+            {
+                var s = new MemoryStream();
+                var a = new Outer();
+                var b = a;
+                b.Inner = new Holder(s);
+            }
+
+            // The alias goes through a reference conversion, which keeps the object.
+            public void StoredInMemberOfAliasThroughInterfaceOfDroppedLocal()
+            {
+                var s = new MemoryStream();
+                var a = new PlainSlot();
+                IHolderSlot b = a;
+                b.H = new Holder(s);
+            }
+
+            // Not covered: the aliased local is written before the store, so the alias is not
+            // followed, and the holder may hold an object from anywhere. This errs toward Info.
+            public void StoredInMemberOfAliasOfLocalWrittenBefore()
+            {
+                var s = new MemoryStream();
+                var a = new Outer();
+                var b = a;
+                a = new Outer();
+                b.Inner = new Holder(s);
+                a.GetHashCode();
+            }
+
+            // Controls: the aliased object leaves through either local, or is not the method's.
+            public Outer StoredInMemberOfAliasOfReturnedLocal()
+            {
+                var s = new MemoryStream();
+                var a = new Outer();
+                var b = a;
+                b.Inner = new Holder(s);
+                return a;
+            }
+
+            public Outer StoredInMemberOfAliasReturned()
+            {
+                var s = new MemoryStream();
+                var a = new Outer();
+                var b = a;
+                b.Inner = new Holder(s);
+                return b;
+            }
+
+            public void StoredInMemberOfAliasOfParameter(Outer o)
+            {
+                var s = new MemoryStream();
+                var b = o;
+                b.Inner = new Holder(s);
+            }
+
+            // A struct local dropped, or copied out only before the store.
+            public void StoredInStructLocalFieldDropped()
+            {
+                var s = new MemoryStream();
+                var box = new HolderBox();
+                box.H = new Holder(s);
+                box.GetHashCode();
+            }
+
+            public void StoredInStructLocalFieldCopiedOutBefore()
+            {
+                var s = new MemoryStream();
+                var box = new HolderBox();
+                _boxes[0] = box;
+                box.H = new Holder(s);
+            }
+
+            // Controls: the struct local is copied out after the store, or returned from default.
+            public void StoredInStructLocalFieldCopiedOutAfter()
+            {
+                var s = new MemoryStream();
+                var box = new HolderBox();
+                box.H = new Holder(s);
+                _boxes[0] = box;
+            }
+
+            public HolderBox StoredInDefaultStructLocalFieldReturned()
+            {
+                var s = new MemoryStream();
+                HolderBox box = default;
+                box.H = new Holder(s);
+                return box;
+            }
+
             private static int Reset(ref MemoryStream? stream)
             {
                 stream = null;
@@ -2164,6 +2286,7 @@ public class FindDisposableMisuseFlowTests
     [InlineData("FluentInstanceCallReturned")]
     [InlineData("ReturnedThroughUserImplicitConversion")]
     [InlineData("StoredByCompareExchangeDisposedAfterLogging")]
+    [InlineData("StoredByCompareExchangeOfExpectedReadByALocalFunction")]
     public void Released_IsNotReported(string method)
     {
         Assert.Empty(HitsIn(method));
@@ -2220,7 +2343,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredInLocalDictionaryIndexer", "s = new MemoryStream()")]
     [InlineData("StoredInLocalObjectProperty", "s = new MemoryStream()")]
     [InlineData("StoredInMemberOfLocalObject", "s = new MemoryStream()")]
-    [InlineData("StoredInStructLocalField", "s = new MemoryStream()")]
     [InlineData("StoredInStructParameterField", "s = new MemoryStream()")]
     [InlineData("ReturnedByExpressionLambda", "s = new MemoryStream()")]
     [InlineData("ReturnedByBlockLambda", "s = new MemoryStream()")]
@@ -2297,6 +2419,14 @@ public class FindDisposableMisuseFlowTests
     // Round 9c: the comparand is written inside the condition.
     [InlineData("StoredByCompareExchangeOfExpectedParameterWrittenInTheCondition", "s = new MemoryStream()")]
     [InlineData("StoredByCompareExchangeOfExpectedWrittenInTheCondition", "s = new MemoryStream()")]
+    // Round 10: a local function writes the comparand; the holder is an alias of a dropped
+    // object; a struct local is dropped, or copied out only before the store.
+    [InlineData("StoredByCompareExchangeOfExpectedWrittenByALocalFunction", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeOfExpectedParameterWrittenByALocalFunction", "s = new MemoryStream()")]
+    [InlineData("StoredInMemberOfAliasOfDroppedLocal", "s = new MemoryStream()")]
+    [InlineData("StoredInMemberOfAliasThroughInterfaceOfDroppedLocal", "s = new MemoryStream()")]
+    [InlineData("StoredInStructLocalFieldDropped", "s = new MemoryStream()")]
+    [InlineData("StoredInStructLocalFieldCopiedOutBefore", "s = new MemoryStream()")]
     [InlineData("HandedToWrapperConvertedToLocalReturned", "s = new MemoryStream()")]
     // Round 9: the stored wrapper is replaced before the holder is released, or the store goes
     // into an object the method drops.
@@ -2452,6 +2582,16 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredInSlotDisposedThenOverwritten")]
     [InlineData("StoredInSlotInsideLoopThatRenewsTheSlot")]
     [InlineData("StoredInLocalThenOtherMemberSet")]
+    // Round 10: the aliased holder leaves, or is not the method's; the struct local holding the
+    // wrapper is returned or copied out after the store.
+    [InlineData("StoredInMemberOfAliasOfReturnedLocal")]
+    [InlineData("StoredInMemberOfAliasReturned")]
+    [InlineData("StoredInMemberOfAliasOfParameter")]
+    // Not covered: an alias of a local written before the store is not followed.
+    [InlineData("StoredInMemberOfAliasOfLocalWrittenBefore")]
+    [InlineData("StoredInStructLocalField")]
+    [InlineData("StoredInStructLocalFieldCopiedOutAfter")]
+    [InlineData("StoredInDefaultStructLocalFieldReturned")]
     public void HandedToAnOwner_IsReportedAsTransferredAtInfo(string method)
     {
         var hit = Assert.Single(HitsIn(method));

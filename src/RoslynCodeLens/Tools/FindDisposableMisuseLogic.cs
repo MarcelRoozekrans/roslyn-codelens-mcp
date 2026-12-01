@@ -937,10 +937,11 @@ public static class FindDisposableMisuseLogic
 
         // Whether two operands of `comparison` yield the same value: both null or default, or both
         // read the same plain local or by-value parameter that nothing in the comparison writes,
-        // as a ref argument between the two reads would. A field may change between the two
-        // reads, the exchange itself writes one, and a ref local or parameter may alias the
-        // location.
-        private static bool IsSameValue(IOperation left, IOperation right, IOperation comparison)
+        // as a ref argument between the two reads would, and that no lambda or local function
+        // writes or ref alias reaches, since a call in the comparison may run it. A field may
+        // change between the two reads, the exchange itself writes one, and a ref local or
+        // parameter may alias the location.
+        private bool IsSameValue(IOperation left, IOperation right, IOperation comparison)
         {
             left = WithoutConversions(left)!;
             right = WithoutConversions(right)!;
@@ -955,13 +956,39 @@ public static class FindDisposableMisuseLogic
                     when SymbolEqualityComparer.Default.Equals(a.Parameter, b.Parameter) => a.Parameter,
                 _ => null,
             };
-            return read is not null && !comparison.DescendantsAndSelf().Any(node => node switch
+            return read switch
             {
-                ILocalReferenceOperation local => SymbolEqualityComparer.Default.Equals(local.Local, read) && WriteOf(local) is not null,
+                ILocalSymbol local => !IsWrittenOutOfOrder(local, ReferencesOf(local)) && !IsWrittenIn(comparison, read),
+                IParameterSymbol parameter => !IsWrittenOutOfOrder(parameter, comparison) && !IsWrittenIn(comparison, read),
+                _ => false,
+            };
+        }
+
+        private static bool IsWrittenIn(IOperation operation, ISymbol symbol)
+            => operation.DescendantsAndSelf().Any(node => node switch
+            {
+                ILocalReferenceOperation local => SymbolEqualityComparer.Default.Equals(local.Local, symbol) && WriteOf(local) is not null,
                 IParameterReferenceOperation parameter =>
-                    SymbolEqualityComparer.Default.Equals(parameter.Parameter, read) && WriteOf(parameter) is not null,
+                    SymbolEqualityComparer.Default.Equals(parameter.Parameter, symbol) && WriteOf(parameter) is not null,
                 _ => false,
             });
+
+        // A write to a by-value parameter the source order cannot place, as for a local, see
+        // IsWrittenOutOfOrder(ILocalSymbol, ...): one in a lambda or local function other than
+        // the parameter's own, or one through a ref alias. The whole body around `within` is
+        // searched.
+        private static bool IsWrittenOutOfOrder(IParameterSymbol parameter, IOperation within)
+        {
+            var root = within;
+            while (root.Parent is not null)
+                root = root.Parent;
+            var home = parameter.ContainingSymbol is IMethodSymbol { MethodKind: MethodKind.AnonymousFunction or MethodKind.LocalFunction } function
+                ? function
+                : null;
+            return root.Descendants().OfType<IParameterReferenceOperation>().Any(reference =>
+                SymbolEqualityComparer.Default.Equals(reference.Parameter, parameter)
+                && (reference.Syntax.Parent is RefExpressionSyntax
+                    || WriteOf(reference) is not null && !SymbolEqualityComparer.Default.Equals(FunctionOf(reference), home)));
         }
 
         // Whether the value a local holds from `start` on leaves the method: the local is a using
@@ -1012,15 +1039,18 @@ public static class FindDisposableMisuseLogic
 
         // A field, property, indexer or array element, or a ref or out parameter, holds the value
         // past the method, unless what holds the member or element does not outlive the method
-        // itself. A field of a struct copied into a local or a by-value parameter is part of the
-        // copy. A member set in an object initializer holds the value in the object created. A
-        // value a later store replaces in the member of a local's object is no longer held there,
-        // see IsReplacedBeforeDisposal.
+        // itself. A field of a struct copied into a by-value parameter is part of the copy. A field
+        // of a struct local holds the value in the local, see IsStructLocalHeldOutside. A member
+        // set in an object initializer holds the value in the object created. A value a later
+        // store replaces in the member of a local's object is no longer held there, see
+        // IsReplacedBeforeDisposal.
         private bool IsStoredOutside(IOperation target, SyntaxNode start) => target switch
         {
             IMemberReferenceOperation or IArrayElementReferenceOperation when IsImplicitReceiver(HolderOf(target)) =>
                 ObjectInitializedBy(target.Parent) is { } created && IsOwned(created),
-            IFieldReferenceOperation { Instance: var instance } when IsCopyOfStruct(instance) => false,
+            IFieldReferenceOperation { Instance: var instance } when IsCopyOfStruct(instance) =>
+                WithoutConversions(instance) is ILocalReferenceOperation { Local: var copy }
+                && !IsReplacedBeforeDisposal(target, start) && IsStructLocalHeldOutside(copy, start),
             IFieldReferenceOperation or IPropertyReferenceOperation or IArrayElementReferenceOperation =>
                 !IsReplacedBeforeDisposal(target, start) && IsHeldOutside(HolderOf(target), start),
             IParameterReferenceOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } => true,
@@ -1107,6 +1137,14 @@ public static class FindDisposableMisuseLogic
             return false;
         }
 
+        // Whether a struct local holds what `store` put in one of its fields past the method. The
+        // local is its own storage, so no other local shares it, and a copy made before the
+        // store does not hold the value: only the local's value from the store on counts, when
+        // it is returned, stored or handed on, or disposed on every path after a statement that
+        // holds the store, before anything is written to it again.
+        private bool IsStructLocalHeldOutside(ILocalSymbol local, SyntaxNode store)
+            => !IsWrittenOutOfOrder(local, ReferencesOf(local)) && (IsOwned(local, store) || IsDisposedAfter(local, store));
+
         private static bool IsCopyOfStruct(IOperation? instance) => WithoutConversions(instance) switch
         {
             ILocalReferenceOperation { Local: { RefKind: RefKind.None, Type.IsValueType: true } } => true,
@@ -1162,12 +1200,13 @@ public static class FindDisposableMisuseLogic
                 return true;
 
             SyntaxNode? creation = null;
+            ILocalSymbol? aliased = null;
             if (declarator.Initializer is not null)
             {
                 var initial = ((IVariableDeclaratorOperation)semanticModel.GetOperation(declarator)!).Initializer!.Value;
                 if (!YieldsNoValue(initial))
                 {
-                    if (!IsNewObject(initial))
+                    if (!IsNewObject(initial) && (aliased = AliasedBy(initial, declarator, store)) is null)
                         return true;
                     creation = declarator;
                 }
@@ -1182,11 +1221,28 @@ public static class FindDisposableMisuseLogic
                 if (write is not ISimpleAssignmentOperation assignment || !IsNewObject(assignment.Value))
                     return true;
                 if (position <= store.SpanStart || store.Span.Contains(write.Syntax.Span))
-                    creation = write.Syntax;
+                    (creation, aliased) = (write.Syntax, null);
             }
 
             return creation is not null
-                && (IsHandedOnBefore(local, creation, store) || IsOwned(local, store) || IsDisposedAfter(local, store));
+                && (IsHandedOnBefore(local, creation, store) || IsOwned(local, store) || IsDisposedAfter(local, store)
+                    || aliased is not null && IsHeldOutside(aliased, store));
+        }
+
+        // `var b = a;`: the plain local whose object a local is initialized with, when nothing
+        // writes to it from there to the store, so both hold the same object at the store, and
+        // it outlives the method when it does through either. Only an identity or reference
+        // conversion keeps the object. Null for anything else, a parameter included. A local
+        // declared earlier cannot alias a later one, so following aliases ends.
+        private ILocalSymbol? AliasedBy(IOperation initial, SyntaxNode declarator, SyntaxNode store)
+        {
+            while (initial is IConversionOperation { OperatorMethod: null, Conversion: { IsIdentity: true } or { IsReference: true } } conversion)
+                initial = conversion.Operand;
+            if (initial is not ILocalReferenceOperation { Local: { RefKind: RefKind.None } aliased })
+                return null;
+            return ReferencesOf(aliased).Exists(r => r.Write is not null && r.Position > declarator.SpanStart && r.Position <= store.Span.End)
+                ? null
+                : aliased;
         }
 
         // Whether the object a local holds at `store` is disposed on every path after a statement

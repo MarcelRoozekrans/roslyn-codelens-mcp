@@ -22,7 +22,9 @@ public static class FindDisposableMisuseTool
         "is itself returned by the method, not by a lambda or query clause in it, stored in a " +
         "field, property, element or out parameter of something that outlives the method (a " +
         "local does when it may hold an object the method did not create, or holds one that " +
-        "itself outlives the method; a field of a struct copy never does), disposed, or put in an " +
+        "itself outlives the method, after `var b = a;` through either local; a field of a struct " +
+        "local does when the local is returned, stored or disposed after the store, and a field of " +
+        "a by-value struct parameter never does), disposed, or put in an " +
         "array, collection, tuple or initialized object of which that holds, before any " +
         "reassignment; `x = new BufferedStream(x)` keeps the link " +
         "(OwnershipTransferred, info: the wrapper may have been told to leave it open). " +
