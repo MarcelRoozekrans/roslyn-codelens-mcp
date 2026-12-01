@@ -27,7 +27,7 @@ Tools that include a `summary` aggregate:
 - `find_references` — `{ byProject: { name: count }, byKind: { kind: count } }`
 - `find_callers`, `find_attribute_usages` — `{ byProject: { name: count } }`
 - `search_symbols`, `find_reflection_usage` — `{ byKind: {...} }`
-- `find_unused_symbols` — `{ byKind: {...}, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop } }`
+- `find_unused_symbols` — `{ byKind: {...}, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop, benchmark } }`
 - `find_naming_violations` — `{ byRule: {...} }`
 - `get_complexity_metrics` — `{ max, avg, overThreshold, maxCognitive }` — `max`/`avg`/`overThreshold` describe whichever metric `metric` selected; `maxCognitive` is always the cognitive one
 - `resolve_stack_trace` — `{ byOrigin: { source, metadata, unresolved }, exceptions, skippedFrameLike }` — `skippedFrameLike` counts frame-like-but-unparseable lines (also present in items as `Kind="unknown"`)
@@ -234,7 +234,7 @@ Solutions passed on the CLI at server startup are auto-trusted in session scope 
 - Inline variable → *"Inline variable"*
 
 ### Code Quality Analysis
-- `find_unused_symbols` — dead code (reference-based). Auto-filters test methods, MCP tool entry points, source-generator output, MEF-composed services, and interop-laid-out fields; counts surface in `summary.filteredOut`.
+- `find_unused_symbols` — dead code (reference-based). Auto-filters test methods, MCP tool entry points, source-generator output, MEF-composed services, interop-laid-out fields, and BenchmarkDotNet entry points; counts surface in `summary.filteredOut`.
 - `get_complexity_metrics` — complexity per member (methods, constructors, properties, indexers, operators). Reports **three** numbers per row:
   - `complexity` — cyclomatic: how many independent paths run through the member. **Starts at 1**, so a straight-line method scores 1. Good for "how many tests do I need".
   - `cognitive` — how hard the member is to *follow*: nested structures cost more than flat ones, a whole `switch` costs 1 rather than one per case, and `else`/`else if` cost 1 without a nesting penalty. **Starts at 0** — a `cognitive` of 0 is not a bug, it means nothing branches.
@@ -242,7 +242,7 @@ Solutions passed on the CLI at server startup are auto-trusted in session scope 
 
   **Which to use:** `cognitive` is the better *refactoring-priority* signal — it is what separates a flat 20-case dispatch (easy) from four levels of nested `if` (hard), which cyclomatic scores the same. Use `cyclomatic` for test-coverage budgeting. The `metric` parameter (`"cyclomatic"` default, or `"cognitive"`) selects which one `threshold` filters on and the sort orders by; both numbers are always in the response. `summary` reports `max`/`avg`/`overThreshold` over the selected metric plus `maxCognitive` alongside.
 - `find_naming_violations` — .NET naming conventions.
-- `find_async_violations` — Detects sync-over-async (`.Result`/`.Wait()`/`GetAwaiter().GetResult()`), `async void` outside event handlers, missing awaits in async methods, and fire-and-forget tasks. Severity error/warning per violation. Static analysis; no runtime data.
+- `find_async_violations` — Detects sync-over-async (`.Result`/`.Wait()`/`GetAwaiter().GetResult()`), `async void` outside event handlers, missing awaits in async methods, and fire-and-forget tasks. A `.Result` or `GetResult()` read is skipped only when the tool recognizes a completion check (`IsCompleted`, `IsCompletedSuccessfully`, `Status == RanToCompletion`) on the same local, parameter or field and can show the receiver is not replaced before the read. The match is conservative: a guarded read it cannot prove safe is still reported. It does not track other threads, unsafe code, reflection, `Unsafe` or `MemoryMarshal`: a task replaced that way between the check and the read is not seen. A completion check never skips `.Wait()`. Severity error/warning per violation. Static analysis; no runtime data.
 - `find_disposable_misuse` — Detects `IDisposable`/`IAsyncDisposable` instances not wrapped in `using`/`await using`/returned/assigned-to-field-or-out-parameter (warning), and bare-expression-statement discards of a disposable creator/factory (error). `Task`, `Task<T>` and types derived from them are not reported, since a task needs no disposing. Static analysis; no runtime data.
 
 ### Exception analysis
