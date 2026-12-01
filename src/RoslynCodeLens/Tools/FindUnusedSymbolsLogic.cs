@@ -52,6 +52,15 @@ public static class FindUnusedSymbolsLogic
 
             if (!referencedSymbols.Contains(type))
             {
+                // BenchmarkDotNet discovers a benchmark class by reflection. Count it as filtered,
+                // then still walk its members so a dead helper inside it is reported.
+                if (DeadCodeFilters.IsBenchmarkType(type))
+                {
+                    counts[KeyFor(DeadCodeFilters.Reason.Benchmark)]++;
+                    CollectUnusedMembers(type, referencedSymbols, interfaceImplementations, includeInternal, projectName, resolver, results, counts);
+                    continue;
+                }
+
                 results.Add(new UnusedSymbolInfo(
                     type.ToDisplayString(), type.TypeKind.ToString(),
                     typeFile, typeLine, projectName, resolver.IsGenerated(typeFile),
@@ -109,6 +118,7 @@ public static class FindUnusedSymbolsLogic
         ["generated"] = 0,
         ["composition"] = 0,
         ["interop"] = 0,
+        ["benchmark"] = 0,
     };
 
     private static string KeyFor(DeadCodeFilters.Reason reason) => reason switch
@@ -119,6 +129,7 @@ public static class FindUnusedSymbolsLogic
         DeadCodeFilters.Reason.Generated => "generated",
         DeadCodeFilters.Reason.Composition => "composition",
         DeadCodeFilters.Reason.Interop => "interop",
+        DeadCodeFilters.Reason.Benchmark => "benchmark",
         _ => throw new ArgumentOutOfRangeException(nameof(reason)),
     };
 
@@ -144,6 +155,9 @@ public static class FindUnusedSymbolsLogic
     {
         var referencedSymbols = new HashSet<ISymbol>(resolver.SymbolComparer);
         var implicitSymbols = new List<ISymbol>();
+
+        // Shared by every compilation, so a base type they share is read once.
+        var benchmarkSources = new DeadCodeFilters.BenchmarkSources();
 
         foreach (var (_, compilation) in loaded.Compilations)
         {
@@ -193,6 +207,11 @@ public static class FindUnusedSymbolsLogic
                     AddReference(implicitSymbol.OriginalDefinition, referencedSymbols, suppressSelfReferences, treePath);
                 implicitSymbols.Clear();
             }
+
+            // BenchmarkDotNet reads the members that [ArgumentsSource] and [ParamsSource] name by
+            // reflection, in the concrete benchmark type, so they count as referenced.
+            foreach (var type in SymbolResolver.GetAllTypes(compilation.Assembly.GlobalNamespace))
+                benchmarkSources.AddSourceMembers(type, referencedSymbols);
         }
 
         return referencedSymbols;
@@ -312,6 +331,11 @@ public static class FindUnusedSymbolsLogic
         // Skip implicit interface implementations: call sites bind to the interface member, so the
         // implementation itself is never referenced. Explicit implementations are private and skipped above.
         if (interfaceImplementations.Contains(member))
+            return true;
+
+        // A nested benchmark class is checked, and counted, on its own as a type. BenchmarkDotNet
+        // finds it by reflection, so it is not an unused member of the class that contains it.
+        if (member is INamedTypeSymbol nested && DeadCodeFilters.IsBenchmarkType(nested))
             return true;
 
         return false;
