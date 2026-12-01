@@ -422,11 +422,14 @@ public static class FindDisposableMisuseLogic
     // using (x) { }  or  x.Dispose();  or  x?.Dispose();  or  await x.DisposeAsync();  The
     // operation that disposes `value`, held by `consumer`, or null. An invocation holds a value
     // directly only as its receiver; a value passed as an argument, `Dispose(x)` included, is held
-    // by an IArgumentOperation instead. In `x?.Dispose()` the call's receiver must be the
-    // conditional instance itself, so `x?.Clone().Dispose()` disposes the clone, not x.
+    // by an IArgumentOperation instead, and counts only as the source of a ConfigureAwait that
+    // an `await using` disposes. In `x?.Dispose()` the call's receiver must be the conditional
+    // instance itself, so `x?.Clone().Dispose()` disposes the clone, not x.
     private static IOperation? DisposalOf(IOperation value, IOperation? consumer) => consumer switch
     {
         IUsingOperation @using when ReferenceEquals(@using.Resources, value) => @using,
+        IArgumentOperation { Parameter.Ordinal: 0, Parent: IInvocationOperation call } when IsConfigureAwaitOfAsyncDisposable(call) =>
+            AwaitUsingOf(call),
         IInvocationOperation call when ReferenceEquals(call.Instance, value) && IsDisposeCall(call) => call,
         IConditionalAccessOperation access when ReferenceEquals(access.Operation, value)
             && access.WhenNotNull is IInvocationOperation { Instance: IConditionalAccessInstanceOperation } call
@@ -436,6 +439,29 @@ public static class FindDisposableMisuseLogic
 
     private static bool IsDisposeCall(IInvocationOperation call)
         => call.TargetMethod.Name is "Dispose" or "DisposeAsync";
+
+    // `x.ConfigureAwait(false)` of an IAsyncDisposable, TaskAsyncEnumerableExtensions'
+    // extension: the ConfiguredAsyncDisposable it makes disposes `x` when it is disposed. The
+    // IAsyncEnumerable<T> overload and look-alikes on other types do not count.
+    private static bool IsConfigureAwaitOfAsyncDisposable(IInvocationOperation call)
+        => call.TargetMethod is { Name: "ConfigureAwait", Parameters: [{ Type: var source }, ..] } method
+           && IsDeclaredIn(method, call, "System.Threading.Tasks.TaskAsyncEnumerableExtensions")
+           && SymbolEqualityComparer.Default.Equals(source, call.SemanticModel!.Compilation.GetTypeByMetadataName("System.IAsyncDisposable"));
+
+    // The `await using` that disposes the result of `configured`: a using statement whose
+    // resource it is, `await using (x.ConfigureAwait(false))`, or a using declaration it
+    // initializes, `await using var c = x.ConfigureAwait(false);`. Null for anything else.
+    private static IOperation? AwaitUsingOf(IInvocationOperation configured)
+    {
+        var (child, consumer) = ConsumerOf(configured);
+        return consumer switch
+        {
+            IUsingOperation @using when ReferenceEquals(@using.Resources, child) => @using,
+            IVariableInitializerOperation { Parent: IVariableDeclaratorOperation { Parent.Parent.Parent: IUsingDeclarationOperation declaration } } =>
+                declaration,
+            _ => null,
+        };
+    }
 
     // Whether the local `reference` reads is disposed there, by a statement that runs on every
     // path once the statement holding `start` has run.
@@ -447,7 +473,7 @@ public static class FindDisposableMisuseLogic
     {
         var (child, consumer) = ConsumerOf(reference);
         var disposal = DisposalOf(child, consumer);
-        return disposal is IUsingOperation ? disposal.Syntax as StatementSyntax : StatementOf(disposal);
+        return disposal is IUsingOperation or IUsingDeclarationOperation ? disposal.Syntax as StatementSyntax : StatementOf(disposal);
     }
 
     // The statement a disposal makes up, when nothing but an await, a conversion, a call on its

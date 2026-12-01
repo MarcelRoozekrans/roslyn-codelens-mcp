@@ -64,6 +64,16 @@ public class FindDisposableMisuseFlowTests
             public Holder? H { get; set; }
         }
 
+        public sealed class NoopAsync : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() => default;
+        }
+
+        public static class LookAlikeConfigure
+        {
+            public static NoopAsync ConfigureAwait(this Res res, bool continueOnCapturedContext) => new NoopAsync();
+        }
+
         public struct HolderBox
         {
             public Holder? H;
@@ -2155,6 +2165,50 @@ public class FindDisposableMisuseFlowTests
                 return box;
             }
 
+            // ============ ROUND 11: a configured await using ============
+
+            // `await using` of the ConfiguredAsyncDisposable that ConfigureAwait makes of the local
+            // disposes the local.
+            public async Task DisposedByConfiguredAwaitUsing()
+            {
+                var s = new MemoryStream();
+                await using (s.ConfigureAwait(false))
+                {
+                    s.WriteByte(1);
+                }
+            }
+
+            public async Task DisposedByConfiguredAwaitUsingDeclaration()
+            {
+                var s = new MemoryStream();
+                await using var configured = s.ConfigureAwait(false);
+                s.WriteByte(1);
+            }
+
+            // Controls: the configured value is never disposed, the using is on one path only, or
+            // the ConfigureAwait is a look-alike that does not dispose its receiver.
+            public void ConfiguredButNotDisposed()
+            {
+                var s = new MemoryStream();
+                var configured = s.ConfigureAwait(false);
+                s.WriteByte(1);
+            }
+
+            public async Task DisposedByConfiguredAwaitUsingOnOnePath(bool flag)
+            {
+                var s = new MemoryStream();
+                if (flag)
+                {
+                    await using (s.ConfigureAwait(false)) { }
+                }
+            }
+
+            public async Task DisposedByLookAlikeConfiguredAwaitUsing()
+            {
+                var res = new Res();
+                await using (res.ConfigureAwait(false)) { }
+            }
+
             private static int Reset(ref MemoryStream? stream)
             {
                 stream = null;
@@ -2287,6 +2341,9 @@ public class FindDisposableMisuseFlowTests
     [InlineData("ReturnedThroughUserImplicitConversion")]
     [InlineData("StoredByCompareExchangeDisposedAfterLogging")]
     [InlineData("StoredByCompareExchangeOfExpectedReadByALocalFunction")]
+    // Round 11: `await using` of the local's ConfigureAwait.
+    [InlineData("DisposedByConfiguredAwaitUsing")]
+    [InlineData("DisposedByConfiguredAwaitUsingDeclaration")]
     public void Released_IsNotReported(string method)
     {
         Assert.Empty(HitsIn(method));
@@ -2427,6 +2484,10 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredInMemberOfAliasThroughInterfaceOfDroppedLocal", "s = new MemoryStream()")]
     [InlineData("StoredInStructLocalFieldDropped", "s = new MemoryStream()")]
     [InlineData("StoredInStructLocalFieldCopiedOutBefore", "s = new MemoryStream()")]
+    // Round 11 controls: the configured value is not disposed on every path, or is a look-alike's.
+    [InlineData("ConfiguredButNotDisposed", "s = new MemoryStream()")]
+    [InlineData("DisposedByConfiguredAwaitUsingOnOnePath", "s = new MemoryStream()")]
+    [InlineData("DisposedByLookAlikeConfiguredAwaitUsing", "res = new Res()")]
     [InlineData("HandedToWrapperConvertedToLocalReturned", "s = new MemoryStream()")]
     // Round 9: the stored wrapper is replaced before the holder is released, or the store goes
     // into an object the method drops.
