@@ -159,6 +159,19 @@ public static class FindDisposableMisuseLogic
     // A null `task`, where the compilation has no Task, matches nothing.
     private static bool IsTask(ITypeSymbol type, INamedTypeSymbol? task)
     {
+        // A type parameter is a task when one of its constraints is, even beside an IDisposable
+        // constraint, `where T : Task, IDisposable`, or through another type parameter,
+        // `where U : T`. The compiler drops the constraints that close a cycle, CS0454.
+        if (type is ITypeParameterSymbol typeParameter)
+        {
+            foreach (var constraint in typeParameter.ConstraintTypes)
+            {
+                if (IsTask(constraint, task)) return true;
+            }
+
+            return false;
+        }
+
         for (var current = type; current is not null; current = current.BaseType)
         {
             if (SymbolEqualityComparer.Default.Equals(current, task)) return true;
