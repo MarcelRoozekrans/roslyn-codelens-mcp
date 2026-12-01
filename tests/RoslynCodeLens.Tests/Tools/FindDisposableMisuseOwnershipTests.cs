@@ -155,7 +155,6 @@ public class FindDisposableMisuseOwnershipTests
     [InlineData("ExchangeCache.StoresInArrayElement")]
     [InlineData("ExchangeCache.StoresInRefParameter")]
     [InlineData("ExchangeCache.StoresInOutParameter")]
-    [InlineData("ExchangeCache.StoresWithCompareExchange")]
     [InlineData("ExchangeCache.StoresAsBaseType")]
     [InlineData("ExchangeCache.StoresInObjectOverload")]
     [InlineData("ExchangeCache.StoresByNamedArguments")]
@@ -168,6 +167,8 @@ public class FindDisposableMisuseOwnershipTests
 
     [Theory]
     [InlineData("ExchangeCache.PassedAsComparand", "s = new MemoryStream()")]
+    // CompareExchange stores the value only when the comparison succeeds, and nothing disposes it when it fails.
+    [InlineData("ExchangeCache.StoresWithCompareExchange", "s = new MemoryStream()")]
     [InlineData("ExchangeCache.StoresInLocal", "s = new MemoryStream()")]
     [InlineData("ExchangeCache.PassedSecondToCreation", "s = new MemoryStream()")]
     [InlineData("ExchangeCache.LookAlikeExchange", "s = Swapper.Exchange(ref _cached, null)")]

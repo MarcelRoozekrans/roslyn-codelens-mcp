@@ -114,6 +114,38 @@ public class FindDisposableMisuseFlowTests
             public static explicit operator OuterView(Outer o) => new OuterView();
         }
 
+        public sealed class HolderView
+        {
+            public static explicit operator HolderView(Holder h) => new HolderView();
+        }
+
+        public struct HolderToken
+        {
+            public static explicit operator HolderToken(Holder h) => default;
+        }
+
+        public sealed class StreamView
+        {
+            public StreamView(Stream s) { S = s; }
+            public Stream S { get; }
+            public static implicit operator StreamView(Stream s) => new StreamView(s);
+        }
+
+        public sealed class FluentRes : IDisposable
+        {
+            public FluentRes WithSize(int size) => this;
+            public void Dispose() { }
+        }
+
+        #pragma warning disable CS0660, CS0661
+        public sealed class Token : IDisposable
+        {
+            public static bool operator ==(Token? a, Token? b) => ReferenceEquals(a, b);
+            public static bool operator !=(Token? a, Token? b) => !ReferenceEquals(a, b);
+            public void Dispose() { }
+        }
+        #pragma warning restore CS0660, CS0661
+
         public sealed class Factory
         {
             public MemoryStream Create() => new MemoryStream();
@@ -143,6 +175,8 @@ public class FindDisposableMisuseFlowTests
             private Action? _act;
             private OuterView? _view;
             private Stream? _stream;
+            private Token? _token;
+            private Func<Stream>? _getter;
 
             // ============ 1a. NULL-CONDITIONAL DISPOSAL ============
 
@@ -1586,6 +1620,393 @@ public class FindDisposableMisuseFlowTests
                 p.H = new Holder(s);
             }
 
+            // ============ ROUND 9: second CodeRabbit review ============
+
+            // A known-null left operand of ?? yields nothing, so the right one decides.
+            public void CoalesceOfNullAndFactory() { var s = (MemoryStream?)null ?? Make(); s?.WriteByte(1); }
+
+            public void CoalesceOfDefaultAndCreation() { var s = default(MemoryStream) ?? new MemoryStream(); s.WriteByte(1); }
+
+            public void CoalesceOfFieldAndCreation() { var s = _cached ?? new MemoryStream(); s.WriteByte(1); }
+
+            // new T() through a new() constraint creates the value.
+            public void TypeParameterCreation<T>() where T : IDisposable, new() { var v = new T(); v.GetHashCode(); }
+
+            public void TypeParameterCreationDisposed<T>() where T : IDisposable, new() { var v = new T(); v.Dispose(); }
+
+            // ConfigureAwait yields what awaiting the task does.
+            public async Task AwaitedFromResultOfFieldConfigured() { var s = await Task.FromResult(_cached).ConfigureAwait(false); s?.WriteByte(1); }
+
+            public async Task AwaitedFactoryConfigured() { var s = await MakeAsync().ConfigureAwait(false); s.WriteByte(1); }
+
+            // CompareExchange stores the value only when the comparison succeeds.
+            public void StoredByCompareExchangeThatMayFail() { var s = new MemoryStream(); Interlocked.CompareExchange(ref _cached, s, null); }
+
+            public void StoredByCompareExchangeDisposedOnFailure()
+            {
+                var s = new MemoryStream();
+                if (Interlocked.CompareExchange(ref _cached, s, null) != null) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeDisposedOnFailureInBlock()
+            {
+                var s = new MemoryStream();
+                if (Interlocked.CompareExchange(ref _cached, s, null) is not null)
+                {
+                    s.Dispose();
+                }
+            }
+
+            public void StoredByCompareExchangeOfExpectedDisposedOnFailure(MemoryStream expected)
+            {
+                var s = new MemoryStream();
+                if (Interlocked.CompareExchange(ref _cached, s, expected) != expected) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeOfLocalExpectedDisposedOnFailure()
+            {
+                var expected = _cached;
+                var s = new MemoryStream();
+                if (Interlocked.CompareExchange(ref _cached, s, expected) != expected) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeDisposedOnSuccess()
+            {
+                var s = new MemoryStream();
+                if (Interlocked.CompareExchange(ref _cached, s, null) == null) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeComparedWithAnother(MemoryStream expected)
+            {
+                var s = new MemoryStream();
+                if (Interlocked.CompareExchange(ref _cached, s, expected) != null) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeDisposedAfterAnotherStatement()
+            {
+                var s = new MemoryStream();
+                if (Interlocked.CompareExchange(ref _cached, s, null) != null)
+                {
+                    if (_count > 0) return;
+                    s.Dispose();
+                }
+            }
+
+            public void HandedToCallResultStoredByExchange() { var s = new MemoryStream(); Interlocked.Exchange(ref _holderField, Keep(new Holder(s))); }
+
+            public void HandedToCallResultStoredByCompareExchange() { var s = new MemoryStream(); Interlocked.CompareExchange(ref _holderField, Keep(new Holder(s)), null); }
+
+            public void HandedToCreationStoredByCompareExchange() { var s = new MemoryStream(); Interlocked.CompareExchange(ref _holderField, new Holder(s), null); }
+
+            public void HandedToWrapperStoredByCompareExchangeDisposedOnFailure()
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                if (Interlocked.CompareExchange(ref _holderField, h, null) != null) h.Dispose();
+            }
+
+            // An exchange into an array the method drops does not leave the method.
+            public void ExchangedIntoLocalArray()
+            {
+                var arr = new MemoryStream?[1];
+                var s = new MemoryStream();
+                Interlocked.Exchange(ref arr[0], s);
+            }
+
+            public MemoryStream?[] ExchangedIntoLocalArrayReturned()
+            {
+                var arr = new MemoryStream?[1];
+                var s = new MemoryStream();
+                Interlocked.Exchange(ref arr[0], s);
+                return arr;
+            }
+
+            // A user-defined conversion makes another object; the wrapper is not handed on.
+            public HolderView HandedToWrapperReturnedThroughUserConversion() { var s = new MemoryStream(); return (HolderView)new Holder(s); }
+
+            public HolderView HandedToWrapperConvertedToLocalReturned()
+            {
+                var s = new MemoryStream();
+                var v = (HolderView)new Holder(s);
+                return v;
+            }
+
+            public object HandedToWrapperReturnedThroughBuiltInConversion() { var s = new MemoryStream(); return (object)new Holder(s); }
+
+            // An Interlocked call returns the location's old value, not its arguments.
+            public Holder? HandedToComparandReturned() { var s = new MemoryStream(); return Interlocked.CompareExchange(ref _holderField, null, new Holder(s)); }
+
+            public Holder? HandedToCompareExchangeValueReturned() { var s = new MemoryStream(); return Interlocked.CompareExchange(ref _holderField, new Holder(s), null); }
+
+            // A later store to the same member replaces the wrapper before the holder is released.
+            public void StoredInSlotOverwrittenThenDisposed()
+            {
+                var slot = new Slot();
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+                slot.H = new Holder(Stream.Null);
+                slot.Dispose();
+            }
+
+            public void StoredInSlotDisposedThenOverwritten()
+            {
+                var slot = new Slot();
+                var s = new MemoryStream();
+                slot.H = new Holder(s);
+                slot.Dispose();
+                slot.H = null;
+            }
+
+            public void StoredInSlotInsideLoopThatRenewsTheSlot(int n)
+            {
+                for (var i = 0; i < n; i++)
+                {
+                    var slot = new Slot();
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                    slot.Dispose();
+                }
+            }
+
+            public Outer StoredInLocalThenClearedThenReturned()
+            {
+                var o = new Outer();
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+                o.Inner = null;
+                return o;
+            }
+
+            public void StoredInLocalHandedOnBeforeThenCleared()
+            {
+                var o = new Outer();
+                _current = o;
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+                o.Inner = null;
+            }
+
+            public Pair StoredInLocalThenOtherMemberSet()
+            {
+                var p = new Pair();
+                var s = new MemoryStream();
+                p.H = new Holder(s);
+                p.Other = new Pair();
+                return p;
+            }
+
+            // A write after the store does not change the object the store went into.
+            public void StoredInLocalReplacedAfterTheStore(Outer existing)
+            {
+                var s = new MemoryStream();
+                var o = new Outer();
+                o.Inner = new Holder(s);
+                o = existing;
+                _current = o;
+            }
+
+            // Only the value itself leaves: a scalar computed from it, a return from a lambda
+            // that may never run, or a later value of the local does not take it along.
+            public long ScalarOfLocalReturned() { var s = new MemoryStream(); return s.Length; }
+
+            public void ScalarOfLocalStored() { var s = new MemoryStream(); _count = (int)s.Length; }
+
+            public void LocalReturnedByDroppedLambda() { var s = new MemoryStream(); Func<Stream> get = () => { return s; }; get.GetHashCode(); }
+
+            public void LocalReturnedByItsOwnLambda() { Func<Stream> get = () => { var s = new MemoryStream(); return s; }; get.GetHashCode(); }
+
+            public Stream LocalReassignedThenReturned(Stream replacement) { Stream s = new MemoryStream(); s = replacement; return s; }
+
+            public void LocalReassignedThenStored(MemoryStream replacement) { var s = new MemoryStream(); s = replacement; _cached = s; }
+
+            public Stream LocalReturnedBeforeReassignment(bool flag, MemoryStream other)
+            {
+                var s = new MemoryStream();
+                if (flag) return s;
+                s = other;
+                return s;
+            }
+
+            public Stream LocalAliasedThenReturned() { var s = new MemoryStream(); var t = s; return t; }
+
+            // ============ ROUND 9b: review of round 9 ============
+
+            // An indexer stores at a key, not in one member, and a loop stores at another key.
+            public Dictionary<string, Stream> StoredInLocalDictionaryIndexerTwoKeysReturned()
+            {
+                var map = new Dictionary<string, Stream>();
+                var a = new MemoryStream();
+                map["a"] = a;
+                var b = new MemoryStream();
+                map["b"] = b;
+                return map;
+            }
+
+            public Dictionary<string, Holder> HandedToWrapperStoredInLocalDictionaryInLoopReturned(string[] keys)
+            {
+                var map = new Dictionary<string, Holder>();
+                foreach (var key in keys)
+                {
+                    var s = new MemoryStream();
+                    map[key] = new Holder(s);
+                }
+
+                return map;
+            }
+
+            // A loop pass that leaves after the store never stores again.
+            public void StoredInSlotInsideLoopThenBreak(int n)
+            {
+                var slot = new Slot();
+                for (var i = 0; i < n; i++)
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                    break;
+                }
+
+                slot.Dispose();
+            }
+
+            public Slot StoredInSlotInsideLoopThenReturn(int n)
+            {
+                var slot = new Slot();
+                while (n-- > 0)
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                    return slot;
+                }
+
+                return slot;
+            }
+
+            // A replacement on some paths only leaves the store on the others.
+            public Outer StoredInLocalClearedOnlyInCatchThenReturned()
+            {
+                var o = new Outer();
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+                try { s.WriteByte(1); }
+                catch (IOException) { o.Inner = null; throw; }
+                return o;
+            }
+
+            public Outer StoredInLocalReplacedOnOnePathThenReturned(bool flag)
+            {
+                var o = new Outer();
+                var s = new MemoryStream();
+                o.Inner = new Holder(s);
+                if (flag) o.Inner = null;
+                return o;
+            }
+
+            // A delegate that disposes or returns the local, itself returned or stored.
+            public Action DisposedInLambdaReturned() { var s = new MemoryStream(); return () => s.Dispose(); }
+
+            public void DisposedInLambdaStoredInField() { var s = new MemoryStream(); _act = () => s.Dispose(); }
+
+            public void DisposeMethodGroupStoredInField() { var s = new MemoryStream(); _act = s.Dispose; }
+
+            public Func<Stream> LocalReturnedByReturnedLambda() { var s = new MemoryStream(); return () => s; }
+
+            public void LocalReturnedByLambdaStoredInField() { var s = new MemoryStream(); _getter = () => s; }
+
+            public void DisposedInLambdaStoredThenReassigned()
+            {
+                var s = new MemoryStream();
+                _act = () => s.Dispose();
+                s = new MemoryStream();
+            }
+
+            public void DisposedInLambdaDropped() { var s = new MemoryStream(); Action a = () => s.Dispose(); a.GetHashCode(); }
+
+            // A fluent call hands back its receiver.
+            public FluentRes FluentInstanceCallReturned() { var w = new FluentRes(); return w.WithSize(3); }
+
+            // A string or an array of a scalar cannot hold the value.
+            public string PassedToStringReturningCallReturned() { var s = new MemoryStream(); return Describe(s); }
+
+            public byte[] PassedToByteArrayReturningCallReturned() { var s = new MemoryStream(); return Bytes(s); }
+
+            // CompareExchange: the disposal after other statements of the failure branch, the result
+            // kept in a local, and a user-defined != that decides when the branch runs.
+            public void StoredByCompareExchangeDisposedAfterLogging()
+            {
+                var s = new MemoryStream();
+                if (Interlocked.CompareExchange(ref _cached, s, null) != null)
+                {
+                    _count++;
+                    s.Dispose();
+                }
+            }
+
+            public void StoredByCompareExchangeResultInLocalDisposedOnFailure()
+            {
+                var s = new MemoryStream();
+                var prior = Interlocked.CompareExchange(ref _cached, s, null);
+                if (prior != null) s.Dispose();
+            }
+
+            public void StoredByCompareExchangeComparedByUserOperator()
+            {
+                var t = new Token();
+                if (Interlocked.CompareExchange(ref _token, t, null) != null) t.Dispose();
+            }
+
+            // A user-defined conversion is a call: it hands the value on when its result can hold it.
+            public StreamView ReturnedThroughUserImplicitConversion() { var s = new MemoryStream(); return s; }
+
+            public HolderToken HandedToWrapperReturnedThroughUserConversionToStruct() { var s = new MemoryStream(); return (HolderToken)new Holder(s); }
+
+            public void DisposedInUncalledLocalFunction()
+            {
+                var s = new MemoryStream();
+                void Cleanup() => s.Dispose();
+                _count++;
+            }
+
+            public HolderView HandedToCallResultReturnedThroughUserConversion() { var s = new MemoryStream(); return (HolderView)Keep(new Holder(s)); }
+
+            public void StoredByCompareExchangeReassignedBeforeDisposal()
+            {
+                var s = new MemoryStream();
+                if (Interlocked.CompareExchange(ref _cached, s, null) != null)
+                {
+                    s = new MemoryStream();
+                    s.Dispose();
+                }
+            }
+
+            public void StoredInSlotInsideDoLoopDisposedAfter(int n)
+            {
+                var slot = new Slot();
+                do
+                {
+                    var s = new MemoryStream();
+                    slot.H = new Holder(s);
+                }
+                while (--n > 0);
+
+                slot.Dispose();
+            }
+
+            public void StoredInSlotInsideForeachDisposedAfter(int[] items)
+            {
+                var slot = new Slot();
+                foreach (var item in items)
+                {
+                    var s = new MemoryStream(item);
+                    slot.H = new Holder(s);
+                }
+
+                slot.Dispose();
+            }
+
+            private static string Describe(Stream stream) => stream.CanRead ? "r" : "-";
+
+            private static byte[] Bytes(Stream stream) => new byte[stream.CanRead ? 1 : 0];
+
             private static MemoryStream? Make() => new MemoryStream();
 
             private static Task<MemoryStream> MakeAsync() => Task.FromResult(new MemoryStream());
@@ -1682,6 +2103,31 @@ public class FindDisposableMisuseFlowTests
     [InlineData("ExchangedIntoFieldThenDisposed")]
     [InlineData("AwaitedConstructedTask")]
     [InlineData("AwaitedFromResultOfField")]
+    // Round 9: the right operand of ?? decides only when the left yields nothing; a disposed new
+    // T(); ConfigureAwait of a task of a field; CompareExchange disposing on failure; an exchange
+    // into a returned array; a return before the local is written again; an alias returned.
+    [InlineData("CoalesceOfFieldAndCreation")]
+    [InlineData("TypeParameterCreationDisposed")]
+    [InlineData("AwaitedFromResultOfFieldConfigured")]
+    [InlineData("StoredByCompareExchangeDisposedOnFailure")]
+    [InlineData("StoredByCompareExchangeDisposedOnFailureInBlock")]
+    [InlineData("StoredByCompareExchangeOfExpectedDisposedOnFailure")]
+    [InlineData("StoredByCompareExchangeOfLocalExpectedDisposedOnFailure")]
+    [InlineData("ExchangedIntoLocalArrayReturned")]
+    [InlineData("LocalReturnedByItsOwnLambda")]
+    [InlineData("LocalReturnedBeforeReassignment")]
+    [InlineData("LocalAliasedThenReturned")]
+    // Round 9b: indexer keys, delegates that take the local along, a fluent call, an implicit
+    // user-defined conversion, and a CompareExchange disposal after other statements.
+    [InlineData("StoredInLocalDictionaryIndexerTwoKeysReturned")]
+    [InlineData("DisposedInLambdaReturned")]
+    [InlineData("DisposedInLambdaStoredInField")]
+    [InlineData("DisposeMethodGroupStoredInField")]
+    [InlineData("LocalReturnedByReturnedLambda")]
+    [InlineData("LocalReturnedByLambdaStoredInField")]
+    [InlineData("FluentInstanceCallReturned")]
+    [InlineData("ReturnedThroughUserImplicitConversion")]
+    [InlineData("StoredByCompareExchangeDisposedAfterLogging")]
     public void Released_IsNotReported(string method)
     {
         Assert.Empty(HitsIn(method));
@@ -1709,8 +2155,6 @@ public class FindDisposableMisuseFlowTests
     // 1b control: the wrapper is only a receiver.
     [InlineData("HandedToConditionalWrapperUsedAsReceiver", "s = new MemoryStream()")]
     // 1c: the release is of a later value.
-    [InlineData("WrapperReassignedThenReturned", "s = new MemoryStream()")]
-    [InlineData("WrapperReassignedOnOnePathThenReturned", "s = new MemoryStream()")]
     [InlineData("LocalReassignedThenDisposed", "s = new MemoryStream()")]
     [InlineData("LocalReassignedThenHandedToReturnedWrapper", "s = new MemoryStream()")]
     [InlineData("DisposedInFinallyAfterThrow", "s = new MemoryStream()")]
@@ -1731,7 +2175,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("AwaitedConditionalFactory", "s = await (flag ? MakeAsync() : MakeAsync())")]
     // A wrapper used inside a return or a store, not returned or stored itself.
     [InlineData("WrapperUsedInReturnedExpression", "s = new MemoryStream()")]
-    [InlineData("WrapperLocalUsedInReturnedExpression", "s = new MemoryStream()")]
     [InlineData("WrapperUsedInStoredExpression", "s = new MemoryStream()")]
     [InlineData("WrapperPassedToCallUsedInReturnedExpression", "s = new MemoryStream()")]
     // The wrapper is assigned to a local that is dropped.
@@ -1751,7 +2194,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("DisposedAfterLaterDeclaratorThrows", "s = new()")]
     [InlineData("WrappedInItselfThenDropped", "s = new MemoryStream()")]
     [InlineData("HandedToNestedMemberInitializerDropped", "s = new MemoryStream()")]
-    [InlineData("WrapperReassignedOnLoopBackEdge", "s = new MemoryStream()")]
     [InlineData("LocalReassignedOnLoopBackEdge", "s = new MemoryStream()")]
     [InlineData("LocalReassignedInLambda", "s = new MemoryStream()")]
     [InlineData("LocalReassignedThroughRefAlias", "s = new MemoryStream()")]
@@ -1787,6 +2229,49 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredInMemberOfNullLocalConditionally", "s = new MemoryStream()")]
     // Round 6: a disposal before the store does not dispose what is stored after it.
     [InlineData("StoredInSlotDisposedBeforeTheStore", "s = new MemoryStream()")]
+    // Round 9: creations through a known-null ??, new T() and ConfigureAwait.
+    [InlineData("CoalesceOfNullAndFactory", "s = (MemoryStream?)null ?? Make()")]
+    [InlineData("CoalesceOfDefaultAndCreation", "s = default(MemoryStream) ?? new MemoryStream()")]
+    [InlineData("TypeParameterCreation", "v = new T()")]
+    [InlineData("AwaitedFactoryConfigured", "s = await MakeAsync().ConfigureAwait(false)")]
+    // Round 9: CompareExchange may not store the value, and its result is the old value.
+    [InlineData("StoredByCompareExchangeThatMayFail", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeDisposedOnSuccess", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeComparedWithAnother", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeDisposedAfterAnotherStatement", "s = new MemoryStream()")]
+    [InlineData("HandedToCreationStoredByCompareExchange", "s = new MemoryStream()")]
+    [InlineData("HandedToCallResultStoredByCompareExchange", "s = new MemoryStream()")]
+    [InlineData("HandedToComparandReturned", "s = new MemoryStream()")]
+    [InlineData("HandedToCompareExchangeValueReturned", "s = new MemoryStream()")]
+    // Round 9: an exchange into a dropped array; a user-defined conversion of the wrapper.
+    [InlineData("ExchangedIntoLocalArray", "s = new MemoryStream()")]
+    [InlineData("HandedToWrapperReturnedThroughUserConversionToStruct", "s = new MemoryStream()")]
+    // Round 9b: a delegate that sees a later value, or is dropped; a string or byte[] result;
+    // a CompareExchange result kept in a local, or compared by a user-defined operator.
+    [InlineData("DisposedInLambdaStoredThenReassigned", "s = new MemoryStream()")]
+    [InlineData("DisposedInLambdaDropped", "s = new MemoryStream()")]
+    [InlineData("PassedToStringReturningCallReturned", "s = new MemoryStream()")]
+    [InlineData("PassedToByteArrayReturningCallReturned", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeResultInLocalDisposedOnFailure", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeComparedByUserOperator", "t = new Token()")]
+    [InlineData("DisposedInUncalledLocalFunction", "s = new MemoryStream()")]
+    [InlineData("StoredByCompareExchangeReassignedBeforeDisposal", "s = new MemoryStream()")]
+    [InlineData("StoredInSlotInsideDoLoopDisposedAfter", "s = new MemoryStream()")]
+    [InlineData("StoredInSlotInsideForeachDisposedAfter", "s = new MemoryStream(item)")]
+    [InlineData("HandedToWrapperConvertedToLocalReturned", "s = new MemoryStream()")]
+    // Round 9: the stored wrapper is replaced before the holder is released, or the store goes
+    // into an object the method drops.
+    [InlineData("StoredInSlotInsideLoopDisposedAfter", "s = new MemoryStream()")]
+    [InlineData("StoredInSlotOverwrittenThenDisposed", "s = new MemoryStream()")]
+    [InlineData("StoredInLocalThenClearedThenReturned", "s = new MemoryStream()")]
+    [InlineData("StoredInLocalHandedOnBeforeThenCleared", "s = new MemoryStream()")]
+    [InlineData("StoredInLocalReplacedAfterTheStore", "s = new MemoryStream()")]
+    // Round 9: a scalar of the value, a lambda's return, or a later value of the local.
+    [InlineData("ScalarOfLocalReturned", "s = new MemoryStream()")]
+    [InlineData("ScalarOfLocalStored", "s = new MemoryStream()")]
+    [InlineData("LocalReturnedByDroppedLambda", "s = new MemoryStream()")]
+    [InlineData("LocalReassignedThenReturned", "s = new MemoryStream()")]
+    [InlineData("LocalReassignedThenStored", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -1814,6 +2299,11 @@ public class FindDisposableMisuseFlowTests
     [InlineData("InvokedDynamicLocalWithRefArgument")]
     // Round 6 control: the slot is disposed on one path from the store only.
     [InlineData("StoredInSlotDisposedOnOnePathAfterTheStore")]
+    // Round 9: the wrapper's first value is replaced before the return, or only read in it.
+    [InlineData("WrapperReassignedThenReturned")]
+    [InlineData("WrapperReassignedOnOnePathThenReturned")]
+    [InlineData("WrapperReassignedOnLoopBackEdge")]
+    [InlineData("WrapperLocalUsedInReturnedExpression")]
     public void WrapperKept_ReportsBothLocals(string method)
     {
         var hits = HitsIn(method);
@@ -1898,7 +2388,6 @@ public class FindDisposableMisuseFlowTests
     // Round 8: the holder is disposed on every path after the statement that holds the store.
     [InlineData("StoredInSlotInsideTryDisposedInFinally")]
     [InlineData("StoredInSlotInsideIfDisposedAfter")]
-    [InlineData("StoredInSlotInsideLoopDisposedAfter")]
     [InlineData("StoredInSlotInsideIfDisposedInALaterFinally")]
     [InlineData("StoredInSlotInsideIfInASwitchSectionDisposedAfter")]
     [InlineData("StoredInLocalHandedToOutParameter")]
@@ -1907,6 +2396,23 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredInLocalHandedToParameterMember")]
     // Round 6 control: a local first given null, then an existing object.
     [InlineData("StoredInNullInitializedLocalGivenExisting")]
+    // Round 9 controls: the wrapper is disposed when the exchange fails; a built-in conversion;
+    // the slot is released before the overwrite, renewed in the loop, or another member is set.
+    [InlineData("HandedToWrapperStoredByCompareExchangeDisposedOnFailure")]
+    [InlineData("HandedToCallResultStoredByExchange")]
+    // Round 9b: a user-defined conversion is a call whose result can hold the wrapper; an indexer
+    // key per pass; a loop pass that leaves after the store; a replacement on one path only.
+    [InlineData("HandedToWrapperReturnedThroughUserConversion")]
+    [InlineData("HandedToCallResultReturnedThroughUserConversion")]
+    [InlineData("HandedToWrapperStoredInLocalDictionaryInLoopReturned")]
+    [InlineData("StoredInSlotInsideLoopThenBreak")]
+    [InlineData("StoredInSlotInsideLoopThenReturn")]
+    [InlineData("StoredInLocalClearedOnlyInCatchThenReturned")]
+    [InlineData("StoredInLocalReplacedOnOnePathThenReturned")]
+    [InlineData("HandedToWrapperReturnedThroughBuiltInConversion")]
+    [InlineData("StoredInSlotDisposedThenOverwritten")]
+    [InlineData("StoredInSlotInsideLoopThatRenewsTheSlot")]
+    [InlineData("StoredInLocalThenOtherMemberSet")]
     public void HandedToAnOwner_IsReportedAsTransferredAtInfo(string method)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -1917,18 +2423,14 @@ public class FindDisposableMisuseFlowTests
     }
 
     [Fact]
-    public void HandedToAWrapperReturnedThroughAnAlias_IsTransferred_TheAliasedLocalIsNot()
+    public void HandedToAWrapperReturnedThroughAnAlias_IsTransferred_TheAliasedLocalIsReleased()
     {
-        // The wrapper's own references are followed into the alias, so `s` is handed on. The
-        // wrapper local itself keeps the rule from before: an alias of it is not followed, and it
-        // is still reported.
-        var hits = HitsIn("HandedToAliasedWrapperReturned");
+        // The wrapper's references are followed into the alias, both for `s`, which is handed on,
+        // and for the wrapper local itself, which the alias returns.
+        var hit = Assert.Single(HitsIn("HandedToAliasedWrapperReturned"));
 
-        Assert.Equal(2, hits.Count);
-        var s = Assert.Single(hits, h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
-        Assert.Equal(DisposableMisuseSeverity.Info, s.Severity);
-        var h = Assert.Single(hits, h => string.Equals(h.Snippet, "h = new Holder(s)", StringComparison.Ordinal));
-        Assert.Equal(DisposableMisuseSeverity.Warning, h.Severity);
+        Assert.Equal("s = new MemoryStream()", hit.Snippet);
+        Assert.Equal(DisposableMisuseSeverity.Info, hit.Severity);
     }
 
     [Theory]

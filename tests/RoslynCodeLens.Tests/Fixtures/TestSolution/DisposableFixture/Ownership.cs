@@ -62,7 +62,7 @@ public sealed class ExchangeCache
 
     public async Task ClaimAwaited() { var s = await Interlocked.Exchange(ref _pending, Ready); s.WriteByte(1); }
 
-    // ============ THE LOCAL IS STORED IN THE LOCATION: not reported ============
+    // ============ THE LOCAL IS STORED IN THE LOCATION: not reported, but for a CompareExchange that may fail ============
 
     public void StoresInField() { var s = new MemoryStream(); Interlocked.Exchange(ref _cached, s); }
 

@@ -27,13 +27,19 @@ public static class FindDisposableMisuseTool
         "reassignment; `x = new BufferedStream(x)` keeps the link " +
         "(OwnershipTransferred, info: the wrapper may have been told to leave it open). " +
         "A local read from a field, property, element or parameter is not reported, nor one " +
-        "taken out of or stored into such a location by Interlocked.Exchange/CompareExchange. " +
+        "taken out of such a location by Interlocked.Exchange/CompareExchange, or stored into " +
+        "one that outlives the method by Interlocked.Exchange, or by a CompareExchange of the " +
+        "form `if (Interlocked.CompareExchange(ref _x, s, null) != null) s.Dispose();`. A lambda " +
+        "or Dispose method group that disposes or returns the local releases it when the " +
+        "delegate is returned or stored and the local is not written again. " +
         "Returns a summary plus a per-violation list (severity error/warning/info, location, " +
         "containing method, snippet). Skips test projects and generated code. " +
         "Tasks are not reported, generic and derived ones included, since a task needs no disposing. " +
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +
-        "via a method argument is not detected, except to a call whose result, or awaited " +
-        "result, can hold it and is returned or stored; a hand-off to a wrapper on only some " +
+        "via a method argument is not detected, except to a call or user-defined conversion " +
+        "whose result, or awaited result, can hold it (not void, a string, a scalar or an " +
+        "array of scalars) and is returned or stored, a fluent call on it, one returning its " +
+        "own type, included; a hand-off to a wrapper on only some " +
         "paths still counts. " +
         "Static analysis only — no fix suggestions.")]
     public static FindDisposableMisuseResult Execute(
