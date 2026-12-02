@@ -41,6 +41,8 @@ public static class FindDisposableMisuseTool
         "Returns a summary plus a per-violation list (severity error/warning/info, location, " +
         "containing method, snippet). Skips test projects and generated code. " +
         "Tasks are not reported, generic and derived ones included, since a task needs no disposing. " +
+        "A value of a generic type parameter counts as disposable when one of its constraints does, " +
+        "and as a task when one of them is a task. " +
         "Scope: methods only (not constructors/accessors/operators); ownership transfer " +
         "via a method argument is not detected, except to a call or user-defined conversion " +
         "whose result, or awaited result, can hold it (not void, a string, a scalar, nullable " +
