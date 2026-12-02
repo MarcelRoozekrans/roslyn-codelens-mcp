@@ -9,6 +9,48 @@ namespace RoslynCodeLens.Tests.Symbols;
 public class LogicalMemberGroupsTests
 {
     [Fact]
+    public void GroupLogicalTargets_TypesConnectedOnlyByALaterSymbol_ReturnsOneGroup()
+    {
+        // Each compilation contributes one type, so Gamma's two linked parts make the three types one target.
+        const string first = "namespace Shared; public partial class Widget { }";
+        const string second = "namespace Shared; public partial class Widget { public int Size; }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Widget.First.cs", first)]),
+            ("Beta", [("Shared/Widget.Second.cs", second)]),
+            ("Gamma", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)]));
+        var types = resolver.FindNamedTypes("Shared.Widget")
+            .OrderBy(t => t.ContainingAssembly.Name, StringComparer.Ordinal)
+            .ToList<ISymbol>();
+
+        var groups = LogicalMemberGroups.GroupLogicalTargets(types, resolver);
+
+        Assert.Equal(["Alpha", "Beta", "Gamma"], Assert.Single(groups).Select(t => t.ContainingAssembly.Name));
+    }
+
+    [Fact]
+    public void GroupLogicalTargets_TwoTypesOfOneCompilationConnectedByAnother_KeepsEachType()
+    {
+        // The second linked file compiles into B in Alpha and into A in Beta. Beta's A.Widget shares a part with each of
+        // Alpha's types; that does not make Alpha's two types one target.
+        const string first = "namespace A { public partial class Widget { } }";
+        const string second = "#if BETA\nnamespace A\n#else\nnamespace B\n#endif\n{ public partial class Widget { } }";
+        var (_, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(
+                ("Alpha", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)]),
+                ("Beta", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)])),
+            "Beta", "BETA");
+        var types = resolver.FindSymbols("Widget")
+            .OrderBy(t => t.ContainingAssembly.Name, StringComparer.Ordinal)
+            .ThenBy(t => t.ToDisplayString(), StringComparer.Ordinal)
+            .ToList();
+
+        var groups = LogicalMemberGroups.GroupLogicalTargets(types, resolver);
+
+        Assert.Equal(["Alpha A.Widget", "Alpha B.Widget", "Beta A.Widget"],
+            groups.Select(g => string.Join(", ", g.Select(t => $"{t.ContainingAssembly.Name} {t.ToDisplayString()}"))));
+    }
+
+    [Fact]
     public void DistinctDeclarations_PartsConnectedOnlyByALaterSymbol_ReturnsOneSymbol()
     {
         // Alpha compiles only the first linked part and Beta only the second. Gamma compiles both and is the only symbol

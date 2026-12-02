@@ -131,7 +131,7 @@ public static class ChangeSignatureLogic
         var group = LogicalMemberGroups.DistinctDeclarations(groups[0], resolver);
         if (group.Count > 1)
         {
-            var signatures = group.Select(s => s.ToDisplayString()).OrderBy(s => s, StringComparer.Ordinal).ToList();
+            var signatures = LogicalMemberGroups.DescribeDeclarations(group, resolver);
             throw new McpToolException(ToolErrorCode.AmbiguousMatch,
                 $"'{method}' matched {group.Count} overloads: {string.Join(", ", signatures)}. "
                     + "change_signature edits one overload — qualify the call or rename it first.",
@@ -260,8 +260,7 @@ public static class ChangeSignatureLogic
                 new { method });
         }
 
-        var signatures = declared.Select(c => c.ToDisplayString())
-            .OrderBy(s => s, StringComparer.Ordinal).ToList();
+        var signatures = LogicalMemberGroups.DescribeDeclarations(declared, resolver);
         var reason = hasPrimary
             ? "the type's projects declare different constructors"
             : "a type without a primary constructor does not say which one is meant";
