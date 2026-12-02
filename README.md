@@ -59,11 +59,11 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 - **check_architecture** — Enforce layering rules you supply (`forbid` and `allowOnly`) against the real semantic type graph rather than `using` directives; violations are grouped per boundary with a reference count and example sites
 - **get_complexity_metrics** — Cyclomatic complexity, cognitive complexity and max nesting depth per member (methods, constructors, properties, indexers, operators). Cyclomatic counts paths and starts at 1; cognitive measures how hard the code is to follow and starts at 0. `metric` picks which one the threshold and sort use — cognitive is the better refactoring-priority signal, cyclomatic the better test-budget one
 - **find_naming_violations** — Check .NET naming convention compliance
-- **find_async_violations** — Sync-over-async, `async void` misuse, missing awaits, fire-and-forget tasks; per-violation report with severity
-- **find_disposable_misuse** — `IDisposable`/`IAsyncDisposable` instances not wrapped in `using`/`await using`/returned/assigned to field; severity error/warning per violation. A discarded fluent call that returns its own receiver is not reported; for a compiled method that is assumed when it returns its receiver's type, so one that returns a new instance of that type is missed.
+- **find_async_violations** — Sync-over-async, skipping a `.Result` or `GetResult()` read only when it recognizes a completion check on the same task and can show the task is not replaced before the read (a conservative match that does not track other threads, unsafe code, reflection, `Unsafe` or `MemoryMarshal`; a completion check never skips `.Wait()`); `async void` misuse, missing awaits, fire-and-forget tasks; per-violation report with severity
+- **find_disposable_misuse** — `IDisposable`/`IAsyncDisposable` instances the method creates and does not wrap in `using`/`await using`, return, assign to a field by `=`, `Interlocked.Exchange` or a `CompareExchange` of the form `if (Interlocked.CompareExchange(ref _x, s, null) != null) s.Dispose();`, hand to a returned or stored delegate that disposes it, or dispose on every path; severity error, warning or info per violation. An explicit `Dispose()`, `?.Dispose()`, `DisposeAsync()` or `using (x)` counts only as a later statement of the same block or switch section, or of its `finally`, with no return, throw, jump or reassignment before it. A value handed to a wrapper that is itself returned, stored or disposed is reported as `OwnershipTransferred` at info; a hand-off on only some paths still counts. Tasks are not reported, since a task needs no disposing. A discarded fluent call that returns its own receiver is not reported; for a compiled method that is assumed when it returns its receiver's type, so one that returns a new instance of that type is missed.
 - **find_large_classes** — Find oversized types by member or line count
 - **find_god_objects** — Types combining high size with high cross-namespace coupling; sharper signal than raw size for SRP violations
-- **find_unused_symbols** — Dead code detection via reference analysis. Auto-filters test methods (xUnit/NUnit/MSTest), MCP tool entry points, source-generator output, MEF-composed services, and interop-laid-out fields; filter counts surface in `summary.filteredOut`
+- **find_unused_symbols** — Dead code detection via reference analysis. Auto-filters test methods (xUnit/NUnit/MSTest), MCP tool entry points, source-generator output, MEF-composed services, interop-laid-out fields, and BenchmarkDotNet entry points; filter counts surface in `summary.filteredOut`
 - **get_project_health** — Composite audit aggregating 7 quality dimensions per project (complexity, large classes, naming, unused symbols, reflection, async violations, disposable misuse) with counts and top-N hotspots inline
 - **get_source_generators** — List source generators and their output per project
 - **get_generated_code** — Inspect generated source code from source generators
@@ -117,7 +117,7 @@ Tools that include a `summary` aggregate today:
 - `find_references` — `{ byProject: { name: count }, byKind: { kind: count } }`
 - `find_callers`, `find_attribute_usages` — `{ byProject: { name: count } }`
 - `search_symbols`, `find_reflection_usage` — `{ byKind: {...} }`
-- `find_unused_symbols` — `{ byKind, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop } }`
+- `find_unused_symbols` — `{ byKind, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop, benchmark } }`
 - `find_naming_violations` — `{ byRule: {...} }`
 - `get_complexity_metrics` — `{ max, avg, overThreshold, maxCognitive }` (the first three describe the selected `metric`)
 
