@@ -648,7 +648,7 @@ public class SymbolResolver
             parts.Insert(0, outer.MetadataName);
 
         var name = string.Join('+', parts);
-        for (var ns = type.ContainingNamespace; ns is not null && !ns.IsGlobalNamespace; ns = ns.ContainingNamespace)
+        for (var ns = type.ContainingNamespace; !ns.IsGlobalNamespace; ns = ns.ContainingNamespace)
             name = $"{ns.MetadataName}.{name}";
         return name;
     }
