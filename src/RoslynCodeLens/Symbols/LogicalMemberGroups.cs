@@ -171,7 +171,7 @@ internal static class LogicalMemberGroups
         var merged = new List<(int Index, IReadOnlyList<ISymbol> Group)>();
         foreach (var component in ConnectedComponents(groups.Select(g => g.SelectMany(s => DeclarationKeys(s, resolver))).ToList()))
         {
-            if (ShareACompilation(component.Select(i => groups[i])))
+            if (ShareACompilation(component.Select(i => groups[i]), resolver))
                 merged.AddRange(component.Select(i => (i, groups[i])));
             else
                 merged.Add((component[0], component.SelectMany(i => groups[i]).ToList()));
@@ -181,9 +181,11 @@ internal static class LogicalMemberGroups
     }
 
     // Each compilation has its own assembly symbol, even when the compilations of a multi-targeted project share a name.
-    private static bool ShareACompilation(IEnumerable<IReadOnlyList<ISymbol>> groups)
+    // The resolver represents a type by one instance per assembly name, found in the first of those compilations, so the
+    // symbols' own assemblies would miss that two groups meet in another target framework: membership spans them all.
+    private static bool ShareACompilation(IEnumerable<IReadOnlyList<ISymbol>> groups, SymbolResolver resolver)
         => groups
-            .SelectMany(g => g.Select(s => s.ContainingAssembly).Distinct(SymbolEqualityComparer.Default))
+            .SelectMany(g => g.SelectMany(resolver.GetCompilationAssemblies).Distinct(SymbolEqualityComparer.Default))
             .GroupBy(a => a, SymbolEqualityComparer.Default)
             .Any(compilation => compilation.Skip(1).Any());
 

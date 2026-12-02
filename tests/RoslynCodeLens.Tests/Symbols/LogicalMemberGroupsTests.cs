@@ -50,6 +50,41 @@ public class LogicalMemberGroupsTests
             groups.Select(g => string.Join(", ", g.Select(t => $"{t.ContainingAssembly.Name} {t.ToDisplayString()}"))));
     }
 
+    [Theory]
+    [InlineData("net8.0")]
+    [InlineData("net10.0")]
+    public void GroupLogicalTargets_TwoTypesOfOneTargetFrameworkConnectedByAnother_KeepsEachType(string splitFramework)
+    {
+        // The second file compiles into B for splitFramework and into A for the other target framework, whose A.Widget shares
+        // a part with each type of splitFramework. The resolver keeps one instance per type and assembly name, so the order of
+        // the compilations decides which target framework's A.Widget it finds; neither may make A.Widget and B.Widget one target.
+        const string first = "namespace A { public partial class Widget { } }";
+        const string second = "#if SPLIT\nnamespace B\n#else\nnamespace A\n#endif\n{ public partial class Widget { } }";
+        var (_, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha",
+            [("net8.0", splitFramework == "net8.0" ? ["SPLIT"] : []), ("net10.0", splitFramework == "net10.0" ? ["SPLIT"] : [])],
+            ("Alpha/Widget.First.cs", first), ("Alpha/Widget.Second.cs", second));
+        var types = resolver.FindSymbols("Widget").OrderBy(t => t.ToDisplayString(), StringComparer.Ordinal).ToList();
+
+        var groups = LogicalMemberGroups.GroupLogicalTargets(types, resolver);
+
+        Assert.Equal(["A.Widget", "B.Widget"], groups.Select(g => string.Join(", ", g.Select(t => t.ToDisplayString()))));
+    }
+
+    [Fact]
+    public void GroupLogicalTargets_TypeInADifferentNamespacePerTargetFramework_ReturnsOneGroup()
+    {
+        // Each target framework compiles the one declaration into its own namespace, so A.Widget and B.Widget are one target.
+        const string source = "#if SPLIT\nnamespace B\n#else\nnamespace A\n#endif\n{ public partial class Widget { } }";
+        var (_, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net8.0", ["SPLIT"]), ("net10.0", [])], ("Alpha/Widget.cs", source));
+        var types = resolver.FindSymbols("Widget").OrderBy(t => t.ToDisplayString(), StringComparer.Ordinal).ToList();
+
+        var groups = LogicalMemberGroups.GroupLogicalTargets(types, resolver);
+
+        Assert.Equal(["A.Widget", "B.Widget"], Assert.Single(groups).Select(t => t.ToDisplayString()));
+    }
+
     [Fact]
     public void DistinctDeclarations_PartsConnectedOnlyByALaterSymbol_ReturnsOneSymbol()
     {

@@ -446,6 +446,33 @@ public class RenameSymbolLogicTests
     }
 
     [Fact]
+    public async Task AmbiguousNameWithTwoTypesOfOneTargetFrameworkConnectedByAnother_ListsEachType()
+    {
+        // Alpha targets net8.0 and net10.0. The second file compiles into B for net8.0 only, so net10.0's A.Widget has a part in
+        // each file and shares a declaration with both of net8.0's types; that does not make net8.0's two types one target.
+        const string first = "namespace A { public partial class Widget { } }";
+        const string second = """
+            #if NET8_0
+            namespace B
+            #else
+            namespace A
+            #endif
+            {
+                public partial class Widget { }
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net8.0", ["NET8_0"]), ("net10.0", [])],
+            ("Alpha/Widget.First.cs", first), ("Alpha/Widget.Second.cs", second));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "Widget", "Renamed"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("Symbol 'Widget' matched 2 distinct symbols: A.Widget, B.Widget. Use a more qualified name.", ex.Message);
+    }
+
+    [Fact]
     public void ConstructorTarget_ThrowsInvalidArgument()
     {
         var (loaded, _) = RenameTestWorkspace.Create(("Widget.cs", BasicSource));
