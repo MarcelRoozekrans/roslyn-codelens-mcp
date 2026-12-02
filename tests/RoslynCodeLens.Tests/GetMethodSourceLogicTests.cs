@@ -1,4 +1,4 @@
-using RoslynCodeLens.Models;
+﻿using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
@@ -135,8 +135,9 @@ public class GetMethodSourceLogicTests
         Assert.Null(item.Source);
         Assert.NotNull(item.Candidates);
         Assert.Equal(2, item.Candidates!.Count);
-        Assert.Contains("First.Dup", item.Candidates);
-        Assert.Contains("Second.Dup", item.Candidates);
+        Assert.Equal(["First.Dup.Dup", "Second.Dup.Dup"], item.Candidates.Order(StringComparer.Ordinal));
+        Assert.Equal(["public Dup(int x) { }", "public Dup(string s) { }"],
+            GetMethodSourceLogic.Execute(resolver, metadata, item.Candidates).Select(i => i.Source).Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -229,6 +230,23 @@ public class GetMethodSourceLogicTests
     }
 
     [Fact]
+    public void Ambiguous_ExplicitInterfaceImplementations_OffersTheMemberNameAsSelector()
+    {
+        // The full names A.Widget.System.IDisposable.Dispose and B.Widget.System.IDisposable.Dispose select nothing, but
+        // the member name each was requested by selects it alone.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("A.cs", "namespace A; public class Widget : System.IDisposable { void System.IDisposable.Dispose() { } }"),
+            ("B.cs", "namespace B; public class Widget : System.IDisposable { void System.IDisposable.Dispose() => _ = 2; }"));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var ambiguous = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Widget.Dispose"]));
+        Assert.Equal("ambiguous", ambiguous.Status);
+        Assert.Equal(["A.Widget.Dispose", "B.Widget.Dispose"], ambiguous.Candidates!.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        var retry = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["B.Widget.Dispose"]));
+        Assert.Equal(("ok", "void System.IDisposable.Dispose() => _ = 2;"), (retry.Status, retry.Source));
+    }
+
+    [Fact]
     public void Indexer_ReachableViaBothRequestForms()
     {
         const string source = """
@@ -286,6 +304,199 @@ public class GetMethodSourceLogicTests
         Assert.Null(item.Source);
         Assert.NotNull(item.Candidates);
         Assert.Equal(2, item.Candidates!.Count);
+    }
+
+    private const string AlphaHelper = "namespace Duplicate; public class Helper { public int Common() => 1; }";
+    private const string BetaHelper = "namespace Duplicate; public class Helper { public int Common() => 2; }";
+
+    [Fact]
+    public void FullNameDeclaredInTwoProjects_ReturnsTheSourceOfEach()
+    {
+        // No name selects one of two types that share a full name, so a read-only answer returns both rather than
+        // an ambiguity the caller cannot resolve.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha/Helper.cs", AlphaHelper)]),
+            ("Beta", [("Beta/Helper.cs", BetaHelper)]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var items = GetMethodSourceLogic.Execute(resolver, metadata, ["Duplicate.Helper.Common"]);
+
+        Assert.Equal(
+            [
+                ("ok", "Alpha", "public int Common() => 1;"),
+                ("ok", "Beta", "public int Common() => 2;"),
+            ],
+            items.Select(i => (i.Status, i.Project, i.Source)).Order());
+    }
+
+    [Fact]
+    public void Ambiguous_FullNameDeclaredInTwoProjects_NamesTheProjectOfThoseCandidates()
+    {
+        // "Helper.Common" also matches Other.Helper, so the request stays ambiguous; only the two candidates that
+        // share a full name need their project to be told apart.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha/Helper.cs", AlphaHelper), ("Alpha/Other.cs", "namespace Other; public class Helper { public int Common() => 3; }")]),
+            ("Beta", [("Beta/Helper.cs", BetaHelper)]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var item = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Helper.Common"]));
+
+        Assert.Equal("ambiguous", item.Status);
+        Assert.Equal(
+            ["Duplicate.Helper.Common() (project Alpha)", "Duplicate.Helper.Common() (project Beta)", "Other.Helper.Common"],
+            item.Candidates!.Order(StringComparer.Ordinal),
+            StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void Ambiguous_LinkedFileCompiledIntoTwoNamespaces_IsNotAnsweredAsOneFullName()
+    {
+        // The linked file compiles into First in Alpha and into Third in Beta (as #if around the namespace would do), so
+        // its declaration can be selected as Third.Helper.Common. Only Gamma's First.Helper shares the full name.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Helper.cs", "namespace First; public class Helper { public int Common() => 1; }")]),
+            ("Beta", [("Shared/Helper.cs", "namespace Third; public class Helper { public int Common() => 1; }")]),
+            ("Gamma", [("Gamma/Helper.cs", "namespace First; public class Helper { public int Common() => 3; }")]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var item = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Helper.Common"]));
+
+        Assert.Equal("ambiguous", item.Status);
+        // The linked declaration is listed under the name only it has. First.Helper.Common would select it too, so
+        // Gamma's candidate keeps its project label.
+        Assert.Equal(
+            ["First.Helper.Common() (project Gamma)", "Third.Helper.Common"],
+            item.Candidates!.Order(StringComparer.Ordinal),
+            StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void Execute_TypeShadowsQualifiedMethod_OffersOnlyReusableSelectors()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Api; public class Helper { public int Common() => 1; }")]),
+            ("Beta", [("Beta.cs", "namespace Other; public class Helper { public int Common() => 2; }")]),
+            ("Gamma", [("Gamma.cs", "namespace Api.Helper; public class Common { }")]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var ambiguous = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Helper.Common"]));
+        Assert.Equal(["Api.Helper.Common() (project Alpha)", "Other.Helper.Common"], ambiguous.Candidates);
+        var retry = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, [ambiguous.Candidates![1]]));
+        Assert.Equal(("ok", "Beta", "public int Common() => 2;"), (retry.Status, retry.Project, retry.Source));
+    }
+
+    [Fact]
+    public void Execute_TypeNameInConstructorForm_IsNotOfferedAsSelector()
+    {
+        // "Api.Widget.Widget" is the full name of Beta's type, but get_method_source reads that spelling as a request for
+        // the constructor of Alpha's Api.Widget, so it cannot select Beta's type.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Api; public class Widget { public Widget(int size) { } }")]),
+            ("Beta", [("Beta.cs", "namespace Api.Widget; public class Widget { }")]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var ambiguous = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Widget"]));
+        Assert.Equal("ambiguous", ambiguous.Status);
+        Assert.Equal(["Api.Widget", "Api.Widget.Widget (project Beta)"], ambiguous.Candidates!.Order(StringComparer.Ordinal));
+        var retry = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Api.Widget"]));
+        Assert.Equal(("unsupportedKind", "Api.Widget"), (retry.Status, retry.Symbol));
+    }
+
+    [Fact]
+    public void Execute_LinkedTypeWhoseNameInOneProjectIsConstructorForm_OffersTheTypeSelector()
+    {
+        // One linked declaration, compiled as Api.Widget.Widget in Alpha and as Api.Widget in Beta. A retry with
+        // "Api.Widget.Widget" would find Beta's instance of the same type, but as a constructor request, so only
+        // "Api.Widget" selects the type.
+        const string shared = """
+            #if NESTED
+            namespace Api.Widget;
+            #else
+            namespace Api;
+            #endif
+            public class Widget { public Widget(int size) { } }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(RenameTestWorkspace.Create(
+            ("Alpha", [("Shared.cs", shared)]),
+            ("Beta", [("Shared.cs", shared)]),
+            ("Gamma", [("Gamma.cs", "namespace Other; public class Widget { }")])), "Alpha", "NESTED");
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var ambiguous = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Widget"]));
+        Assert.Equal("ambiguous", ambiguous.Status);
+        Assert.Equal(["Api.Widget", "Other.Widget"], ambiguous.Candidates!.Order(StringComparer.Ordinal));
+        var retry = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Api.Widget"]));
+        Assert.Equal(("unsupportedKind", "Api.Widget"), (retry.Status, retry.Symbol));
+    }
+
+    [Fact]
+    public void CtorRequest_FullNameDeclaredInTwoProjects_ReturnsTheSourceOfEach()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha/Helper.cs", "namespace Duplicate; public class Helper { public Helper() { } }")]),
+            ("Beta", [("Beta/Helper.cs", "namespace Duplicate; public class Helper { public Helper(int a) { } }")]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var items = GetMethodSourceLogic.Execute(resolver, metadata, ["Duplicate.Helper.Helper"]);
+
+        Assert.Equal(
+            [
+                ("ok", "Alpha", "public Helper() { }"),
+                ("ok", "Beta", "public Helper(int a) { }"),
+            ],
+            items.Select(i => (i.Status, i.Project, i.Source)).Order());
+    }
+
+    [Fact]
+    public void CtorRequest_Ambiguous_FullNameDeclaredInTwoProjects_NamesTheProjectOfThoseCandidates()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [
+                ("Alpha/Helper.cs", "namespace Duplicate; public class Helper { public Helper() { } }"),
+                ("Alpha/Other.cs", "namespace Other; public class Helper { public Helper() { } }")]),
+            ("Beta", [("Beta/Helper.cs", "namespace Duplicate; public class Helper { public Helper(int a) { } }")]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var item = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Helper.Helper"]));
+
+        Assert.Equal("ambiguous", item.Status);
+        Assert.Equal(
+            ["Duplicate.Helper (project Alpha)", "Duplicate.Helper (project Beta)", "Other.Helper.Helper"],
+            item.Candidates!.Order(StringComparer.Ordinal),
+            StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void Execute_GeneratedConstructorsWithIdenticalPaths_ReturnsEachDeclaringProject()
+    {
+        const string part = "namespace Api; public partial class Widget { }";
+        const string path = "Gen/Generator/Widget.g.cs";
+        var (loaded, resolver) = RenameTestWorkspace.WithGeneratedTree(RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", part)]), ("Beta", [("Beta.cs", part)])),
+            path, "namespace Api; partial class Widget { public Widget() { } }");
+
+        var items = GetMethodSourceLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), ["Api.Widget.Widget"]);
+
+        Assert.Equal([("Alpha", path, "public Widget() { }"), ("Beta", path, "public Widget() { }")],
+            items.Select(i => (i.Project, i.File, i.Source)).Order());
+    }
+
+    [Fact]
+    public void CtorRequest_LinkedFile_ReturnsTheSourceOfTheOneConstructor()
+    {
+        // The same file path in two projects stands for a file linked into both: one declaration compiled twice.
+        // Like the member form, the answer carries that declaration once per compilation.
+        const string widget = "namespace Shared; public class Widget { public Widget(int size) { } }";
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Widget.cs", widget)]),
+            ("Beta", [("Shared/Widget.cs", widget)]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var items = GetMethodSourceLogic.Execute(resolver, metadata, ["Shared.Widget.Widget"]);
+
+        Assert.Equal(
+            [("Alpha", "ok", "Shared/Widget.cs", "public Widget(int size) { }"), ("Beta", "ok", "Shared/Widget.cs", "public Widget(int size) { }")],
+            items.Select(i => (i.Project, i.Status, i.File, i.Source)).Order());
     }
 
     [Fact]

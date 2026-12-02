@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.22.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.3...v2.22.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* report same-named types of different projects as ambiguous targets ([3e0464a](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3e0464a80a548d517b13d1f476b8fcbc05220b50))
+
+## [2.22.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.2...v2.22.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** report only values the method owns ([804b3cc](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/804b3ccd4254447df325c23d9f9c42e20c865835)), closes [#614](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/614)
+
 ## [2.22.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.1...v2.22.2) (2026-12-01)
 
 
