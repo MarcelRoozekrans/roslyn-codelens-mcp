@@ -176,10 +176,11 @@ public static class ChangeSignatureLogic
     }
 
     // The parameter without its type, which a positional rewrite does not depend on: "this params ref name" as far as present.
+    // IsThis marks the hidden receiver of an instance method; an extension method's receiver is its first parameter.
     private static string ParameterLayout(IParameterSymbol parameter)
         => string.Join(' ', new[]
         {
-            parameter.IsThis ? "this" : "",
+            parameter is { Ordinal: 0, ContainingSymbol: IMethodSymbol { IsExtensionMethod: true } } ? "this" : "",
             parameter.IsParams ? "params" : "",
             MethodDisplayHelpers.BuildParameter(parameter).Modifier,
             parameter.Name,

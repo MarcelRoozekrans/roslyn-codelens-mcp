@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens.Symbols;
@@ -27,6 +27,29 @@ public class LogicalMemberGroupsTests
 
         Assert.Equal(["Alpha", "Beta", "Gamma"], types.Select(t => t.ContainingAssembly.Name));
         Assert.Equal("Alpha", Assert.Single(distinct).ContainingAssembly.Name);
+    }
+
+    [Fact]
+    public void DistinctDeclarations_TwoSymbolsOfOneCompilationConnectedByAnother_ReturnsBoth()
+    {
+        // Input is int in Alpha and string in Beta. Beta's single Run(string) has both linked parts, so it shares a declaration
+        // with each of Alpha's two overloads; that does not make Alpha's overloads one declaration.
+        const string shared = "namespace Demo; public partial class Helper { public partial void Run(Input value); public partial void Run(string value) { } }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared.cs", shared), ("Alpha.cs", "global using Input = System.Int32; namespace Demo; "
+                + "public partial class Helper { public partial void Run(int value) { } public partial void Run(string value); }")]),
+            ("Beta", [("Shared.cs", shared), ("Beta.cs", "global using Input = System.String;")]));
+        var members = resolver.FindSymbols("Demo.Helper.Run")
+            .OrderBy(m => m.ContainingAssembly.Name, StringComparer.Ordinal)
+            .ThenBy(m => m.ToDisplayString(), StringComparer.Ordinal)
+            .ToList();
+
+        var distinct = LogicalMemberGroups.DistinctDeclarations(members, resolver);
+
+        Assert.Equal(["Alpha Demo.Helper.Run(int)", "Alpha Demo.Helper.Run(string)", "Beta Demo.Helper.Run(string)"],
+            members.Select(m => $"{m.ContainingAssembly.Name} {m.ToDisplayString()}"));
+        Assert.Equal(["Alpha Demo.Helper.Run(int)", "Alpha Demo.Helper.Run(string)"],
+            distinct.Select(m => $"{m.ContainingAssembly.Name} {m.ToDisplayString()}"));
     }
 
     /// <summary>

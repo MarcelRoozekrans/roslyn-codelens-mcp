@@ -28,7 +28,8 @@ internal static class LogicalMemberGroups
 
     /// <summary>
     /// One symbol per source declaration of <paramref name="symbols"/>: a declaration in a file linked into several
-    /// projects appears once per compilation. Symbols without a source declaration are all kept.
+    /// projects appears once per compilation. Symbols without a source declaration are all kept, and so are distinct
+    /// symbols of one compilation, e.g. overloads whose linked parts compile into one method in another project.
     /// </summary>
     /// <param name="symbols">A logical target as returned by <see cref="GroupLogicalTargets"/>, or the constructors
     /// of its types.</param>
@@ -38,9 +39,13 @@ internal static class LogicalMemberGroups
     public static IReadOnlyList<ISymbol> DistinctDeclarations(IReadOnlyList<ISymbol> symbols, SymbolResolver resolver)
     {
         // Any shared key makes it the same declaration: a partial type can have one part in a linked file and further
-        // parts per project, so its compilations need not share a part directly.
+        // parts per project, so its compilations need not share a part directly. A key shared through another compilation
+        // never joins two symbols of one compilation, though, so a component keeps every symbol of its largest compilation.
+        // Each compilation has its own assembly symbol, even when the compilations of a multi-targeted project share a name.
         return ConnectedComponents(symbols.Select(s => DeclarationKeys(s, resolver)).ToList())
-            .Select(component => symbols[component[0]])
+            .SelectMany(component => component.Select(i => symbols[i])
+                .GroupBy(s => s.ContainingAssembly, SymbolEqualityComparer.Default)
+                .MaxBy(compilation => compilation.Count())!)
             .ToList();
     }
 

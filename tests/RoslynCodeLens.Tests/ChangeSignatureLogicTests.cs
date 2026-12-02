@@ -689,6 +689,26 @@ public class ChangeSignatureLogicTests
     }
 
     [Fact]
+    public async Task LinkedPartialOverloadsConnectedByAnotherProject_AreAmbiguousOverloads()
+    {
+        // Input is int in Alpha and string in Beta. Alpha's own file completes its two overloads, each with one part in the
+        // linked file; Beta's single Run(string) has both linked parts and so shares a declaration with each of Alpha's.
+        const string shared = "namespace Demo; public partial class Helper { public partial void Run(Input value); public partial void Run(string value) { } }";
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared.cs", shared), ("Alpha.cs", "global using Input = System.Int32; namespace Demo; "
+                + "public partial class Helper { public partial void Run(int value) { } public partial void Run(string value); }")]),
+            ("Beta", [("Shared.cs", shared), ("Beta.cs", "global using Input = System.String;")]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "Demo.Helper.Run",
+            [new SignatureOperation("remove", Parameter: "value")]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            "'Demo.Helper.Run' matched 2 overloads: Demo.Helper.Run(int), Demo.Helper.Run(string). "
+                + "change_signature edits one overload — qualify the call or rename it first.",
+            ex.Message);
+    }
+
+    [Fact]
     public async Task Execute_LinkedImplementationWithSwappedParameterNames_RefusesRemoval()
     {
         const string shared = "namespace Demo; public partial class Helper { public partial int Compute(int left, int right) => 0; }";
@@ -758,6 +778,31 @@ public class ChangeSignatureLogicTests
             [new SignatureOperation("remove", Parameter: "left")]));
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal("'A.Widget.Run' has inconsistent parameter lists across linked declarations: Alpha (left, right), Beta (right, left).", ex.Message);
+    }
+
+    [Fact]
+    public async Task Execute_LinkedExtensionMethodWithReceiverInOneProject_RefusesReorder()
+    {
+        // Only Beta compiles the method as an extension method, so moving 'factor' to the front is valid in Alpha but displaces
+        // Beta's receiver.
+        const string shared = """
+            namespace Demo;
+            public static class Helper
+            {
+                public static int Scale(
+            #if BETA
+                    this
+            #endif
+                    int value, int factor) => value * factor;
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(("Alpha", [("Shared.cs", shared)]), ("Beta", [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "Demo.Helper.Scale",
+            [new SignatureOperation("reorder", Order: ["factor", "value"])]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("'Demo.Helper.Scale' has inconsistent parameter lists across linked declarations: Alpha (value, factor), Beta (this value, factor).", ex.Message);
     }
 
     [Fact]
