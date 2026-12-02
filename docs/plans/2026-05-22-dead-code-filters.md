@@ -1024,7 +1024,7 @@ Branch is `feat/dead-code-filters`. Push, open PR titled "feat: filter false pos
 
 ## Gotchas
 
-- **MCP attribute matching is by simple name.** Our production `[McpServerTool]` is `ModelContextProtocol.Server.McpServerToolAttribute`. The fixture's `[McpServerTool]` is `TestLib.FilterFixtures.McpServerToolAttribute`. Both match because `HasAnyAttribute` checks the simple class name `McpServerToolAttribute` — namespace-agnostic. **Don't break this** by tightening the matcher to require full namespace.
+- **MCP attribute matching is by simple name.** Our production `[McpServerTool]` is `ModelContextProtocol.Server.McpServerToolAttribute`. The fixture's `[McpServerTool]` is `TestLib.FilterFixtures.McpServerToolAttribute`. Both match because `HasAnyAttribute` checks the simple class name `McpServerToolAttribute` — namespace-agnostic. **Don't break this** by tightening the matcher to require full namespace. *Superseded by #649: the matcher now requires the framework's namespace, and the fixture declares its stand-ins in `ModelContextProtocol.Server` and `System.ComponentModel.Composition`.*
 - **Inline attribute shims are intentional.** They avoid pulling NuGet packages into fixtures (which historically flakes on CI restore — see `IsAdapterRestoreFlake`).
 - **`FindUnusedSymbolsLogic.Execute` return type changed** — anything in the codebase that calls it must be updated. As of the design's writing, only `FindUnusedSymbolsTool.cs` calls it. If grep finds others, update them in Task 3.
 - **Don't add new csproj projects.** Bundle all fixture content into existing `TestLib`.

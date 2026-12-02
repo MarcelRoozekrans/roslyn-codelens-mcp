@@ -145,6 +145,7 @@ public class FindUnusedSymbolsToolTests
             ["generated"] = 0,
             ["composition"] = 0,
             ["interop"] = 0,
+            ["benchmark"] = 3,
         };
 
         var summary = FindUnusedSymbolsTool.BuildSummary(items, filteredCounts);
@@ -157,6 +158,7 @@ public class FindUnusedSymbolsToolTests
         Assert.Contains("\"generated\":0", json, StringComparison.Ordinal);
         Assert.Contains("\"composition\":0", json, StringComparison.Ordinal);
         Assert.Contains("\"interop\":0", json, StringComparison.Ordinal);
+        Assert.Contains("\"benchmark\":3", json, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -219,10 +221,145 @@ public class FindUnusedSymbolsToolTests
         Assert.True(counts["mcpTool"] >= 1, "Expected SyntheticMcpTool to be filtered");
     }
 
+    [Theory]
+    [InlineData("SyntheticBenchmarks.Size")]
+    [InlineData("SyntheticBenchmarks.Flag")]
+    [InlineData("SyntheticBenchmarks.FromNameofParams")]
+    [InlineData("SyntheticBenchmarks.FromStringParams")]
+    [InlineData("SyntheticBenchmarks.Setup")]
+    [InlineData("SyntheticBenchmarks.Cleanup")]
+    [InlineData("SyntheticBenchmarks.IterSetup")]
+    [InlineData("SyntheticBenchmarks.IterCleanup")]
+    [InlineData("SyntheticBenchmarks.Run")]
+    [InlineData("SyntheticBenchmarks.WithArguments")]
+    [InlineData("SyntheticBenchmarks.FromNameofArgs")]
+    [InlineData("SyntheticBenchmarks.FromStringArgs")]
+    [InlineData("SyntheticBenchmarks.FromOtherType")]
+    [InlineData("DiscoveredBenchmarks.Discovered")]
+    public void BenchmarkEntryPoints_NeverFlaggedUnused(string member)
+    {
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures." + member, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("SyntheticBenchmarks.NameofParamValues")]
+    [InlineData("SyntheticBenchmarks.StringParamValues")]
+    [InlineData("SyntheticBenchmarks.NameofArgs")]
+    [InlineData("SyntheticBenchmarks.StringArgs")]
+    [InlineData("ExternalBenchmarkArgs.Values")]
+    [InlineData("ExternalBenchmarkArgs.ReorderedValues")]
+    [InlineData("SourceFormBenchmarks.AliasParamValues")]
+    [InlineData("SourceFormBenchmarks.PriorityParamValues")]
+    [InlineData("SourceFormBenchmarks.AliasArgs")]
+    [InlineData("SourceFormBenchmarks.PriorityArgs")]
+    [InlineData("InheritedSourceBenchmarks.InheritedParamValues")]
+    [InlineData("InheritedSourceBenchmarks.InheritedArgs")]
+    [InlineData("SubclassSourceBenchmarks.SubclassParamValues")]
+    [InlineData("SubclassSourceBenchmarks.SubclassArgs")]
+    [InlineData("SubclassSourceBenchmarks.DeeperArgs")]
+    [InlineData("ShadowedSourceBenchmarksBase.ShadowedArgs")]
+    public void BenchmarkSourceMembers_NeverFlaggedUnused(string member)
+    {
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures." + member, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void BenchmarkClassNothingReferences_IsNotReportedButItsHelpersAre()
+    {
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures.DiscoveredBenchmarks", StringComparison.Ordinal));
+        Assert.Contains(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures.DiscoveredBenchmarks.UnusedBenchmarkHelper", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void BenchmarkClassNothingReferences_SkipsItsInterfaceImplementations()
+    {
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures.WorkloadBenchmarks", StringComparison.Ordinal));
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures.WorkloadBenchmarks.Execute", StringComparison.Ordinal));
+        Assert.Contains(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures.WorkloadBenchmarks.UnusedWorkloadHelper", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void FilteredOut_FixtureProject_CountsBenchmarkMembers()
+    {
+        var (_, counts) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        // SyntheticBenchmarks: 4 params members, 4 setup/cleanup methods, 5 benchmark methods.
+        // DiscoveredBenchmarks: the unreferenced class and its benchmark method.
+        // SourceFormBenchmarks: the unreferenced class, 2 params members, 3 benchmark methods.
+        // InheritedSourceBenchmarksBase: 1 params member, 1 benchmark method.
+        // InheritedSourceBenchmarks: the unreferenced class.
+        // SubclassSourceBenchmarks: the unreferenced class, 1 params member, 2 benchmark methods.
+        // ShadowedSourceBenchmarks: 1 benchmark method. Reading its own field references the class.
+        // WorkloadBenchmarks: the unreferenced class and its benchmark method.
+        // OuterBenchmarks: the unreferenced class and its benchmark method.
+        // OuterBenchmarks.InnerBenchmarks: the unreferenced class and its benchmark method.
+        // ReferencedBenchmarkHost.HostedBenchmarks: the unreferenced class and its benchmark method.
+        // BenchmarkGroup: the unreferenced group, GroupedBenchmarks and its method,
+        // Deeper, and DeepBenchmarks and its method.
+        Assert.Equal(43, counts["benchmark"]);
+    }
+
+    [Theory]
+    [InlineData("LookalikeRunner")]
+    [InlineData("LookalikeSettings.UnusedLevel")]
+    [InlineData("LookalikeSettings.UnusedPrepare")]
+    public void SameNamedAttributesOutsideBenchmarkDotNet_DontHideUnusedSymbols(string symbol)
+    {
+        // The exact benchmark count above also shows none of them is counted as a benchmark.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+        Assert.Contains(items, i => string.Equals(i.SymbolName, "TestLib.LookalikeFixtures." + symbol, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("OuterBenchmarks")]
+    [InlineData("OuterBenchmarks.InnerBenchmarks")]
+    [InlineData("ReferencedBenchmarkHost.HostedBenchmarks")]
+    [InlineData("BenchmarkGroup")]
+    [InlineData("BenchmarkGroup.GroupedBenchmarks")]
+    [InlineData("BenchmarkGroup.Deeper")]
+    [InlineData("BenchmarkGroup.Deeper.DeepBenchmarks")]
+    public void NestedBenchmarkClasses_AndTheClassesGroupingThem_NeverFlaggedUnused(string type)
+    {
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures." + type, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("OuterBenchmarks.UnusedOuterHelper")]
+    [InlineData("OuterBenchmarks.InnerBenchmarks.UnusedInnerHelper")]
+    [InlineData("BenchmarkGroup.UnusedGroupHelper")]
+    public void NestedBenchmarkClasses_TheirMembersAreStillWalked(string member)
+    {
+        // Each helper is reached only by walking the members of a class above, so this shows the walk happened.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+        Assert.Contains(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures." + member, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("OuterBenchmarks.UnusedNestedType")]
+    [InlineData("PlainGroup")]
+    [InlineData("PlainGroup.PlainNested")]
+    [InlineData("PrivateBenchmarkHost")]
+    [InlineData("PrivateBenchmarkHost.HiddenGroup.ExposedBenchmarks")]
+    public void NestedBenchmarkClasses_OrdinaryTypesBesideThemAreStillReported(string type)
+    {
+        // Controls: the type check still reports an ordinary nested class, a class grouping only
+        // ordinary classes, a class whose only nested benchmarks are not visible, and a public
+        // benchmark class inside a private one. BenchmarkDotNet runs neither of the last two.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+        Assert.Contains(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures." + type, StringComparison.Ordinal));
+    }
+
     private static IReadOnlyDictionary<string, int> EmptyCounts()
         => new Dictionary<string, int>(StringComparer.Ordinal)
         {
             ["testMethod"] = 0, ["testContainer"] = 0, ["mcpTool"] = 0,
-            ["generated"] = 0, ["composition"] = 0, ["interop"] = 0,
+            ["generated"] = 0, ["composition"] = 0, ["interop"] = 0, ["benchmark"] = 0,
         };
 }

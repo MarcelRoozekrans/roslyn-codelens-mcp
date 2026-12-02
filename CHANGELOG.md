@@ -1,5 +1,63 @@
 # Changelog
 
+## [2.22.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.3...v2.22.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* report same-named types of different projects as ambiguous targets ([3e0464a](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3e0464a80a548d517b13d1f476b8fcbc05220b50))
+
+## [2.22.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.2...v2.22.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** report only values the method owns ([804b3cc](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/804b3ccd4254447df325c23d9f9c42e20c865835)), closes [#614](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/614)
+
+## [2.22.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.1...v2.22.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* match dead-code filter attributes by namespace ([3cd5d52](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3cd5d5282cfe82bf806bd28e5349f43d32d22915)), closes [#649](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/649)
+
+## [2.22.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.0...v2.22.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* report AddHttpClient, AddHostedService and AddDbContext registrations ([af1506e](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/af1506e455a13742006b401e6584a708143b80fd)), closes [#646](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/646)
+
+## [2.22.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.4...v2.22.0) (2026-12-01)
+
+
+### Features
+
+* **find_unused_symbols:** treat BenchmarkDotNet members as entry points ([7c6718a](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/7c6718a9e22407e1c12278950a741687883b5d52)), closes [#611](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/611)
+
+## [2.21.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.3...v2.21.4) (2026-11-30)
+
+
+### Bug Fixes
+
+* **find_async_violations:** skip GetResult after a completion check ([544b3e8](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/544b3e88d33b71ccd586c33a161340827939ddef)), closes [#613](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/613)
+
+## [2.21.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.2...v2.21.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** don't report Task locals and discarded tasks ([62ac81d](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/62ac81dedc2101d43c46cb52b86b3e883e45949f)), closes [#634](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/634)
+* **find_unused_symbols:** count members the compiler binds implicitly ([27d95ec](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/27d95ecad2beecc483b3c8c5efa0a4881d014f2b)), closes [#610](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/610)
+
+## [2.21.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.1...v2.21.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **find_tests_for_symbol:** follow interface and virtual dispatch ([e832f85](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e832f85db96058da73d4bd749351a04f3aaf3a63)), closes [#615](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/615)
+* **find_unused_symbols:** skip implicit interface implementations ([545432f](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/545432fce4f6d941f16911ea328cf0cd2badcb70)), closes [#609](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/609)
+
 ## [2.21.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.21.0...v2.21.1) (2026-11-29)
 
 

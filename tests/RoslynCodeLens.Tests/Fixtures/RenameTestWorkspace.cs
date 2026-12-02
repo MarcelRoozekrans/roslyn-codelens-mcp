@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Text;
@@ -46,6 +46,39 @@ internal enum RenameTestWorkspaceOptions
 /// </summary>
 internal static class RenameTestWorkspace
 {
+    /// <summary>Adds a generated syntax tree to each selected compilation without creating a project document.</summary>
+    public static (LoadedSolution Loaded, SymbolResolver Resolver) WithGeneratedTree(
+        (LoadedSolution Loaded, SymbolResolver Resolver) workspace, string filePath, string source, params string[] projects)
+    {
+        var generated = new LoadedSolution
+        {
+            Solution = workspace.Loaded.Solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(workspace.Loaded.Compilations.Select(
+                pair => KeyValuePair.Create(pair.Key,
+                    projects.Length == 0 || projects.Contains(workspace.Loaded.Solution.GetProject(pair.Key)!.Name)
+                        ? pair.Value.AddSyntaxTrees(CSharpSyntaxTree.ParseText(source, path: filePath))
+                        : pair.Value))),
+        };
+        return (generated, new SymbolResolver(generated));
+    }
+
+    /// <summary>Recompiles every project after defining <paramref name="symbols"/> in the parse options of <paramref name="project"/>.</summary>
+    public static (LoadedSolution Loaded, SymbolResolver Resolver) WithPreprocessorSymbols(
+        (LoadedSolution Loaded, SymbolResolver Resolver) workspace, string project, params string[] symbols)
+    {
+        var solution = workspace.Loaded.Solution;
+        var target = solution.Projects.Single(p => p.Name == project);
+        var parseOptions = target.ParseOptions as CSharpParseOptions ?? CSharpParseOptions.Default;
+        solution = solution.WithProjectParseOptions(target.Id, parseOptions.WithPreprocessorSymbols(symbols));
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(solution.ProjectIds.Select(
+                id => KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!))),
+        };
+        return (loaded, new SymbolResolver(loaded));
+    }
+
     public static (LoadedSolution Loaded, SymbolResolver Resolver) Create(
         params (string FilePath, string Source)[] files)
         => Create(("RenameProj", files));

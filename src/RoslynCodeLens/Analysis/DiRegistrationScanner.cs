@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Operations;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Models;
 
@@ -24,11 +25,30 @@ public static class DiRegistrationScanner
         "AddKeyedTransient", "AddKeyedScoped", "AddKeyedSingleton"
     };
 
+    private static bool IsRegistrationName(string name) =>
+        DiMethodNames.Contains(name) || FrameworkMethodNames.Contains(name);
+
+    /// <summary>
+    /// Framework helpers that register a service without a lifetime-named method. Unlike the
+    /// lifetime methods these are matched by the bound method's namespace as well, so a user method
+    /// that happens to share a name registers nothing.
+    /// </summary>
+    private static readonly HashSet<string> FrameworkMethodNames = new(StringComparer.Ordinal)
+    {
+        "AddHttpClient", "AddHostedService", "AddDbContext"
+    };
+
+    private const string DiNamespace = "Microsoft.Extensions.DependencyInjection";
+    private const string HostedServiceInterface = "Microsoft.Extensions.Hosting.IHostedService";
+
     /// <summary>
     /// Recorded when a factory lambda's body is not a plain <c>new</c>: the service IS registered,
     /// so dropping the row would be wrong, but naming an implementation would be a guess.
     /// </summary>
     private const string UnresolvedFactory = "(factory)";
+
+    /// <summary>Recorded when an explicit lifetime argument is not a compile-time constant.</summary>
+    private const string UnresolvedLifetime = "(unresolved)";
 
     public static IReadOnlyList<DiRegistration> Scan(
         LoadedSolution loaded,
@@ -53,7 +73,7 @@ public static class DiRegistrationScanner
             // Add*/TryAdd* call by name can hold no registration whatever it binds to.
             var invocations = scanTree.Root.DescendantNodes()
                 .OfType<InvocationExpressionSyntax>()
-                .Where(i => GetMethodName(i) is { } name && DiMethodNames.Contains(name))
+                .Where(i => GetMethodName(i) is { } name && IsRegistrationName(name))
                 .ToList();
             if (invocations.Count == 0) continue;
 
@@ -67,7 +87,13 @@ public static class DiRegistrationScanner
                     is not IMethodSymbol methodSymbol)
                     continue;
 
-                if (Describe(invocation, methodSymbol, semanticModel, cancellationToken)
+                var isFramework = FrameworkMethodNames.Contains(methodName);
+                if (isFramework && !IsFrameworkDiMethod(methodSymbol))
+                    continue;
+
+                if ((isFramework
+                        ? DescribeFramework(methodName, methodSymbol)
+                        : Describe(invocation, methodSymbol, semanticModel, cancellationToken))
                     is not ({ } serviceName, { } implementationName))
                     continue;
 
@@ -78,7 +104,9 @@ public static class DiRegistrationScanner
                 results.Add(new DiRegistration(
                     serviceName,
                     implementationName,
-                    ExtractLifetime(methodName),
+                    isFramework
+                        ? FrameworkLifetime(methodName, invocation, semanticModel, cancellationToken)
+                        : ExtractLifetime(methodName),
                     lineSpan.Path,
                     lineSpan.StartLinePosition.Line + 1));
             }
@@ -113,6 +141,65 @@ public static class DiRegistrationScanner
         }
 
         return DescribeTypeOfPair(invocation, semanticModel, cancellationToken);
+    }
+
+    private static bool IsFrameworkDiMethod(IMethodSymbol method) =>
+        string.Equals(method.ContainingNamespace?.ToDisplayString(), DiNamespace, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The pair for the typed framework helpers. The non-generic <c>AddHttpClient("name")</c> names
+    /// no type, so it yields null and is not a registration of one.
+    /// </summary>
+    private static (string Service, string Implementation)? DescribeFramework(
+        string methodName, IMethodSymbol method)
+    {
+        var typeArgs = method.TypeArguments;
+        if (typeArgs.Length == 0) return null;
+
+        if (string.Equals(methodName, "AddHostedService", StringComparison.Ordinal))
+            return (HostedServiceInterface, typeArgs[0].ToDisplayString());
+
+        return typeArgs.Length >= 2
+            ? (typeArgs[0].ToDisplayString(), typeArgs[1].ToDisplayString())
+            : (typeArgs[0].ToDisplayString(), typeArgs[0].ToDisplayString());
+    }
+
+    private static string FrameworkLifetime(
+        string methodName,
+        InvocationExpressionSyntax invocation,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        switch (methodName)
+        {
+            case "AddHttpClient": return "Transient";
+            case "AddHostedService": return "Singleton";
+        }
+
+        // AddDbContext: the contextLifetime parameter, which defaults to Scoped. Bound through the
+        // operation so a named or positional argument both resolve, and optionsLifetime — the other
+        // ServiceLifetime parameter — is never mistaken for it.
+        if (semanticModel.GetOperation(invocation, cancellationToken) is IInvocationOperation op)
+        {
+            var arg = op.Arguments.FirstOrDefault(a => string.Equals(a.Parameter?.Name, "contextLifetime", StringComparison.Ordinal));
+            if (arg is not null)
+            {
+                // An omitted argument arrives as an implicit one carrying the parameter default, so
+                // it resolves to Scoped here. A variable or call has no constant: say so rather than
+                // report the default as if it were what the code asked for.
+                if (arg.Value.ConstantValue is { HasValue: true } constant
+                    && arg.Value.Type is { } enumType)
+                {
+                    var member = enumType.GetMembers().OfType<IFieldSymbol>()
+                        .FirstOrDefault(f => f.HasConstantValue && Equals(f.ConstantValue, constant.Value));
+                    if (member is not null) return member.Name;
+                }
+
+                return UnresolvedLifetime;
+            }
+        }
+
+        return "Scoped";
     }
 
     /// <summary>
