@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.3...v2.22.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* report same-named types of different projects as ambiguous targets ([3e0464a](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3e0464a80a548d517b13d1f476b8fcbc05220b50))
+
 ## [2.22.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.2...v2.22.3) (2026-12-02)
 
 
