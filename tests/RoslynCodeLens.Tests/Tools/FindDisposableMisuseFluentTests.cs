@@ -25,6 +25,22 @@ public class FindDisposableMisuseFluentTests
         _resolver = fixture.Resolver;
     }
 
+    // A "not reported" case passes on code that does not bind, so the fixture must compile.
+    [Fact]
+    public void FluentFixture_Compiles()
+    {
+        var fluentTrees = _loaded.Compilations.Values
+            .SelectMany(c => c.SyntaxTrees.Select(tree => (Compilation: c, Tree: tree)))
+            .Where(x => x.Tree.FilePath.EndsWith(Path.Combine("DisposableFixture", "Fluent.cs"), StringComparison.Ordinal))
+            .ToList();
+
+        Assert.NotEmpty(fluentTrees);
+        Assert.Empty(fluentTrees
+            .SelectMany(x => x.Compilation.GetSemanticModel(x.Tree).GetDiagnostics())
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .Select(d => d.ToString()));
+    }
+
     [Theory]
     [InlineData("FluentInstanceCall")]
     [InlineData("FluentExpressionBodiedCall")]
@@ -35,11 +51,34 @@ public class FindDisposableMisuseFluentTests
     [InlineData("FluentExtensionStaticForm")]
     [InlineData("FluentPartialMethod")]
     [InlineData("FluentChain")]
+    [InlineData("FluentGenericExtension")]
+    [InlineData("FluentOnParameter")]
+    [InlineData("FluentOnField")]
+    [InlineData("FluentOnStaticField")]
+    [InlineData("FluentOnProperty")]
+    [InlineData("FluentOnArrayElement")]
+    [InlineData("FluentOnCapturedLocal")]
+    [InlineData("FluentOnFieldOfField")]
+    [InlineData("FluentOnPropertyOfField")]
+    [InlineData("FluentOnListIndexer")]
+    [InlineData("FluentOnIndexFromEnd")]
+    [InlineData("FluentOnStaticProperty")]
+    [InlineData("FluentOnRowIndexFromEnd")]
     public void SourceFluentCall_IsNotReported(string methodName)
     {
         var result = FindDisposableMisuseLogic.Execute(_loaded, _resolver);
 
         Assert.DoesNotContain(result.Violations, v => string.Equals(v.ContainingMethod, "FluentUse." + methodName, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("FluentOnThis")]
+    [InlineData("FluentOnImplicitThis")]
+    public void SourceFluentCallOnThis_IsNotReported(string methodName)
+    {
+        var result = FindDisposableMisuseLogic.Execute(_loaded, _resolver);
+
+        Assert.DoesNotContain(result.Violations, v => string.Equals(v.ContainingMethod, "FluentWidget." + methodName, StringComparison.Ordinal));
     }
 
     [Theory]
@@ -53,6 +92,16 @@ public class FindDisposableMisuseFluentTests
     [InlineData("DiscardedStaticPassThrough")]
     [InlineData("DiscardedFluentOnNewWidget")]
     [InlineData("DiscardedFluentOnFactory")]
+    [InlineData("DiscardedFluentOnAwaited")]
+    [InlineData("DiscardedFluentOnCoalesce")]
+    [InlineData("DiscardedFluentOnConditional")]
+    [InlineData("DiscardedFluentOnSwitch")]
+    [InlineData("DiscardedFluentOnTypeParameterCreation")]
+    [InlineData("DiscardedFluentOnFieldOfNewHolder")]
+    [InlineData("DiscardedFluentOnPropertyOfAwaited")]
+    [InlineData("DiscardedFluentOnElementOfNewArray")]
+    [InlineData("DiscardedFluentOnIndexFromEndOfNewList")]
+    [InlineData("DiscardedFluentOnRange")]
     public void DiscardOfAnInstanceTheCallMayCreate_IsStillReported(string methodName)
     {
         var result = FindDisposableMisuseLogic.Execute(_loaded, _resolver);

@@ -18,18 +18,36 @@ internal static class FluentCall
 
     // A fluent call hands back its receiver, so what a chain discards is the receiver at its
     // start: `w.WithSize(1).WithSize(2)` discards nothing, while `new Widget().WithSize(1)` and
-    // `Widget.Create().WithSize(1)` discard the instance they create.
+    // `Widget.Create().WithSize(1)` discard the instance they create. The discard is skipped only
+    // when the chain starts at an existing value. Every other start, such as `await`, `??`, `?:`,
+    // `switch` or `new T()`, may create the instance and stays reported.
     private static bool ReturnsReceiver(IInvocationOperation call, Compilation compilation)
     {
         var receiver = ReceiverOf(call);
-        if (receiver is null || !IsFluent(call, receiver, compilation))
-            return false;
+        return receiver is not null
+               && IsFluent(call, receiver, compilation)
+               && IsExistingValue(receiver, compilation);
+    }
 
-        return WithoutConversions(receiver) switch
+    // A local, a parameter, `this`, a static field or property, or a location read, at any depth,
+    // off one of those.
+    // In `new Holder().Widget` the statement creates the holder, and the widget goes with it.
+    private static bool IsExistingValue(IOperation? value, Compilation compilation)
+    {
+        return WithoutConversions(value) switch
         {
-            IObjectCreationOperation => false,
             IInvocationOperation inner => ReturnsReceiver(inner, compilation),
-            _ => true,
+            ILocalReferenceOperation or IParameterReferenceOperation => true,
+            IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => true,
+            IFieldReferenceOperation field => field.Instance is null || IsExistingValue(field.Instance, compilation),
+            IArrayElementReferenceOperation element => IsExistingValue(element.ArrayReference, compilation),
+            // A getter or indexer is trusted to return an existing value; one that creates a new
+            // instance on each read is missed. `list[^1]` binds to the int indexer; a range binds
+            // to a Slice method, which returns a new value, and stays reported.
+            IPropertyReferenceOperation property => property.Instance is null || IsExistingValue(property.Instance, compilation),
+            IImplicitIndexerReferenceOperation { IndexerSymbol: IPropertySymbol } indexer =>
+                IsExistingValue(indexer.Instance, compilation),
+            _ => false,
         };
     }
 
@@ -50,7 +68,8 @@ internal static class FluentCall
         if (definition.DeclaringSyntaxReferences.Length > 0)
         {
             // A source method is fluent when its own body says so. One declared without a body
-            // has nothing to read and stays reported.
+            // has nothing to read and stays reported. The body read is the one the call binds
+            // to, so a virtual method whose override returns a new instance is missed.
             return definition.DeclaringSyntaxReferences
                 .Select(reference => reference.GetSyntax())
                 .OfType<MethodDeclarationSyntax>()

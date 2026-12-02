@@ -40,7 +40,10 @@ public static class FindDisposableMisuseTool
         "delegate is returned or stored and the local is not written again. " +
         "Returns a summary plus a per-violation list (severity error/warning/info, location, " +
         "containing method, snippet). Skips test projects and generated code. " +
-        "A discarded fluent call, one that returns its own receiver, is not reported; for a " +
+        "A discarded fluent call, one that returns its own receiver, is not reported when its " +
+        "chain starts at a local, a parameter, this, a static field or property, or a field, " +
+        "property, indexer or array element read, at any depth, from one of those, with a " +
+        "getter or indexer trusted to return an existing value; for a " +
         "method without source that is assumed when it returns its receiver's type, so a " +
         "compiled method that returns a new instance of that type is missed. " +
         "Tasks are not reported, generic and derived ones included, since a task needs no disposing. " +

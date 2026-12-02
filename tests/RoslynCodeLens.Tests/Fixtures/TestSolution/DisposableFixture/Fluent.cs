@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 
 namespace DisposableFixture;
 
@@ -64,6 +65,11 @@ public sealed partial class FluentWidget : IDisposable
 
     public static FluentWidget Pass(FluentWidget widget) => widget;
 
+    // A chain that starts at `this`, written or implicit, discards nothing.
+    public void FluentOnThis() { this.WithSize(1); }
+
+    public void FluentOnImplicitThis() { WithSize(1); }
+
     public void Dispose() { }
 }
 
@@ -75,10 +81,43 @@ public static class FluentWidgetExtensions
     }
 
     public static FluentWidget Fresh(this FluentWidget widget) => new FluentWidget();
+
+    public static T Tagged<T>(this T value) where T : IDisposable => value;
+}
+
+public class FluentHolder
+{
+    public FluentWidget Widget = new();
+
+    public FluentWidget Current => Widget;
+}
+
+// A range on this row binds to Slice, which returns a new widget.
+public sealed class FluentRow
+{
+    private readonly FluentWidget _first = new();
+
+    public int Count => 1;
+
+    public FluentWidget this[int index] => _first;
+
+    public FluentWidget Slice(int start, int length) => new FluentWidget();
 }
 
 public class FluentUse
 {
+    private readonly FluentRow _row = new();
+
+    private static FluentWidget SharedCurrent => SharedWidget;
+
+    private readonly FluentHolder _holder = new();
+    private readonly List<FluentWidget> _list = [new()];
+    private readonly FluentWidget _widget = new();
+    private static readonly FluentWidget SharedWidget = new();
+    private readonly FluentWidget[] _widgets = [new()];
+
+    private FluentWidget Current => _widget;
+
     public void FluentInstanceCall()
     {
         using var widget = new FluentWidget();
@@ -131,6 +170,74 @@ public class FluentUse
     {
         using var widget = new FluentWidget();
         widget.WithSize(1).WithSize(2);
+    }
+
+    public void FluentGenericExtension()
+    {
+        using var widget = new FluentWidget();
+        widget.Tagged();
+    }
+
+    public void FluentOnParameter(FluentWidget widget)
+    {
+        widget.WithSize(1);
+    }
+
+    public void FluentOnField()
+    {
+        _widget.WithSize(1);
+    }
+
+    public void FluentOnStaticField()
+    {
+        SharedWidget.WithSize(1);
+    }
+
+    public void FluentOnProperty()
+    {
+        Current.WithSize(1);
+    }
+
+    public void FluentOnArrayElement()
+    {
+        _widgets[0].WithSize(1);
+    }
+
+    public void FluentOnCapturedLocal()
+    {
+        using var widget = new FluentWidget();
+        Action resize = () => { widget.WithSize(1); };
+        resize();
+    }
+
+    public void FluentOnFieldOfField()
+    {
+        _holder.Widget.WithSize(1);
+    }
+
+    public void FluentOnPropertyOfField()
+    {
+        _holder.Current.WithSize(1);
+    }
+
+    public void FluentOnListIndexer()
+    {
+        _list[0].WithSize(1);
+    }
+
+    public void FluentOnIndexFromEnd()
+    {
+        _list[^1].WithSize(1);
+    }
+
+    public void FluentOnStaticProperty()
+    {
+        SharedCurrent.WithSize(1);
+    }
+
+    public void FluentOnRowIndexFromEnd()
+    {
+        _row[^1].WithSize(1);
     }
 
     public void DiscardedNewWidget()
@@ -189,4 +296,60 @@ public class FluentUse
     {
         FluentWidget.Create().WithSize(1);
     }
+
+    // The chain starts at a value this statement may create, so its discard stays reported.
+    public async Task DiscardedFluentOnAwaited()
+    {
+        (await CreateAsync()).WithSize(1);
+    }
+
+    public void DiscardedFluentOnCoalesce(FluentWidget? cached)
+    {
+        (cached ?? new FluentWidget()).WithSize(1);
+    }
+
+    public void DiscardedFluentOnConditional(bool flag)
+    {
+        (flag ? new FluentWidget() : FluentWidget.Create()).WithSize(1);
+    }
+
+    public void DiscardedFluentOnSwitch(int kind)
+    {
+        (kind switch { 0 => new FluentWidget(), _ => FluentWidget.Create() }).WithSize(1);
+    }
+
+    public void DiscardedFluentOnTypeParameterCreation<T>() where T : IDisposable, new()
+    {
+        new T().Tagged();
+    }
+
+    // A location read off an instance the statement creates goes with that instance.
+    public void DiscardedFluentOnFieldOfNewHolder()
+    {
+        new FluentHolder().Widget.WithSize(1);
+    }
+
+    public async Task DiscardedFluentOnPropertyOfAwaited()
+    {
+        (await LoadHolderAsync()).Current.WithSize(1);
+    }
+
+    public void DiscardedFluentOnElementOfNewArray()
+    {
+        new[] { new FluentWidget() }[0].WithSize(1);
+    }
+
+    public void DiscardedFluentOnIndexFromEndOfNewList()
+    {
+        new List<FluentWidget> { new() }[^1].WithSize(1);
+    }
+
+    public void DiscardedFluentOnRange()
+    {
+        _row[1..].WithSize(1);
+    }
+
+    private static Task<FluentHolder> LoadHolderAsync() => Task.FromResult(new FluentHolder());
+
+    private static Task<FluentWidget> CreateAsync() => Task.FromResult(FluentWidget.Create());
 }
