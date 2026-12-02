@@ -33,6 +33,10 @@ public class FindDisposableMisuseTaskTests
     [InlineData("TaskLocals.ConstrainedTaskLocal")]
     [InlineData("TaskLocals.DiscardedConstrainedTask")]
     [InlineData("TaskLocals.IndirectlyConstrainedTaskLocal")]
+    [InlineData("TaskLocals.DiscardedIndirectlyConstrainedTask")]
+    [InlineData("TaskLocals.TaskAndDisposableConstrainedLocal")]
+    [InlineData("TaskLocals.IndirectlyTaskAndAsyncDisposableConstrainedLocal")]
+    [InlineData("TaskLocals.DiscardedTaskAndDisposableConstrained")]
     public void Task_IsNotReported(string method)
     {
         Assert.Empty(HitsIn(method));

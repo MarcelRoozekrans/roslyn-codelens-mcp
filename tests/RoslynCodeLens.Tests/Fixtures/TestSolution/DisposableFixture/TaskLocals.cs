@@ -56,12 +56,12 @@ public class TaskLocals
         await pending;
     }
 
-    // A type parameter constrained to Task is a task too. No type-parameter local is reported
-    // today, whatever its constraint, so these also guard against a later change that reports
-    // type parameters by their constraints.
-    public void ConstrainedTaskLocal<T>(T task) where T : Task
+    // A type parameter constrained to Task is a task too, directly or through another type
+    // parameter, even when another of its constraints is IDisposable. The locals are created
+    // by a call, so a rule that skips copies of a parameter cannot hide them.
+    public void ConstrainedTaskLocal<T>(Func<T> start) where T : Task
     {
-        var pending = task;
+        var pending = start();
         pending.Wait();
     }
 
@@ -70,10 +70,34 @@ public class TaskLocals
         start();
     }
 
-    public void IndirectlyConstrainedTaskLocal<T, U>(U task) where T : Task where U : T
+    public void IndirectlyConstrainedTaskLocal<T, U>(Func<U> start) where T : Task where U : T
     {
-        var pending = task;
+        var pending = start();
         pending.Wait();
+    }
+
+    public void DiscardedIndirectlyConstrainedTask<T, U>(Func<U> start) where T : Task where U : T
+    {
+        start();
+    }
+
+    public void TaskAndDisposableConstrainedLocal<T>(Func<T> start) where T : Task, IDisposable
+    {
+        var pending = start();
+        pending.Wait();
+    }
+
+    public void IndirectlyTaskAndAsyncDisposableConstrainedLocal<T, U>(Func<U> start)
+        where T : Task
+        where U : T, IAsyncDisposable
+    {
+        var pending = start();
+        pending.Wait();
+    }
+
+    public void DiscardedTaskAndDisposableConstrained<T>(Func<T> start) where T : Task, IDisposable
+    {
+        start();
     }
 
     // ============ NOT A TASK: still reported ============
