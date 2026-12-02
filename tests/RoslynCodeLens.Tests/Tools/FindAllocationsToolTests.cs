@@ -1,0 +1,1586 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using RoslynCodeLens.Models;
+using RoslynCodeLens.Tests.Fixtures;
+using RoslynCodeLens.Tools;
+
+namespace RoslynCodeLens.Tests.Tools;
+
+/// <summary>
+/// Issue 618: <c>find_allocations</c>. Each method of <see cref="Source"/> is one case, analyzed as the only root
+/// unless the test says otherwise. A case that must not be reported either sits beside a reported control in the same
+/// method, or relies on <see cref="SourceCompiles"/> and on the method being analyzed.
+/// </summary>
+public class FindAllocationsToolTests
+{
+    private const string Source = """
+        using System;
+        using System.Collections;
+        using System.Collections.Generic;
+        using System.Diagnostics.CodeAnalysis;
+        using System.Linq;
+        using System.Linq.Expressions;
+        using System.Text;
+        using System.Threading.Tasks;
+
+        namespace Alloc;
+
+        public struct Plain { public int X; }
+        public struct WithToString { public int X; public override string ToString() => "w"; }
+        public enum Color { Red, Green }
+        public sealed class Widget { public int Size; }
+        public record Rec(int A);
+
+        [AttributeUsage(AttributeTargets.All)]
+        public class HotPathAttribute : Attribute { }
+        public sealed class VeryHotAttribute : HotPathAttribute { }
+
+        public static class ThrowHelper
+        {
+            [DoesNotReturn]
+            public static void Throw(string message) => throw new InvalidOperationException(message);
+
+            [DoesNotReturn]
+            public static void ThrowList(List<int> xs)
+            {
+                var sb = new StringBuilder();
+                foreach (var x in xs)
+                    sb.Append(x);
+                throw new InvalidOperationException(sb.ToString());
+            }
+        }
+
+        public static class Chain
+        {
+            public static void Root(int i) { H1(); if (i < 0) throw Short(); }
+            private static void H1() => H2();
+            private static void H2() => H3();
+            private static void H3() => H4();
+            private static void H4() { if (Environment.TickCount < 0) throw Shared(); }
+            private static Exception Short() => Shared();
+            private static Exception Shared() { Leaf(); return new InvalidOperationException(); }
+            private static void Leaf() { _ = new Widget(); }
+        }
+
+        public static class StringExt
+        {
+            public static int Twice(this string s) => s.Length * 2 + new Widget().Size;
+            extension(string s)
+            {
+                public int Thrice() => s.Length * 3 + new Widget().Size;
+                public int Len => new Widget().Size + s.Length;
+            }
+        }
+
+        public static class IntExt
+        {
+            extension(int i)
+            {
+                public int Double() => i * 2;
+            }
+        }
+
+        public sealed class Notifier
+        {
+            private string _f = "";
+            public string First { get => _f; set { _f = value; _ = new object(); OnChanged(nameof(FullName)); } }
+            public string FullName => $"{First}!";
+            private void OnChanged(string name) { }
+        }
+
+        public class Cases
+        {
+            private int _field;
+            private static void StaticM() { }
+            private void InstanceM() { }
+            private static void Sink(object o) { }
+            private static void Take(params int[] xs) { }
+
+            // ---- object ----
+            public object ObjectClass() => new Widget();
+            public Plain ObjectStruct() { var w = new Widget(); return new Plain(); }
+            public Widget ObjectTargetTyped() { Widget w = new(); return w; }
+            public object ObjectAnonymous() => new { A = 1 };
+            public T ObjectTypeParameter<T>() where T : new() => new T();
+            public T ObjectTypeParameterStruct<T>() where T : struct { var w = new Widget(); return new T(); }
+            public Rec ObjectWith(Rec r) => r with { A = 2 };
+            public Expression<Func<int, int>> ObjectExpressionTree(int k) => x => x + k + "a".Length + new Widget().Size;
+
+            // ---- array ----
+            public int[] ArrayExplicit(int n) => new int[n];
+            public void ArrayParams() { Take(1, 2); Take(); }
+            public static ReadOnlySpan<byte> ArrayConstantBytes { get { _ = new Widget(); return new byte[] { 1, 2, 3 }; } }
+            public static ReadOnlySpan<int> ArrayConstantInts { get { _ = new Widget(); return new int[] { 1, 2, 3 }; } }
+            public Span<byte> ArraySpanTarget() => new byte[] { 1, 2 };
+            public int ArrayNonConstantReadOnlySpan(int a) { ReadOnlySpan<int> s = new int[] { a, 2 }; return s[0]; }
+            public void ArrayCollectionExpressions(int a)
+            {
+                int[] x = [a, 2];
+                List<int> y = [a];
+                IEnumerable<int> u = [a];
+                ReadOnlySpan<int> z = [a, 2];
+                int[] v = [];
+                IEnumerable<int> w = [];
+                IReadOnlyList<int> r = [];
+                ICollection<int> m = [];
+            }
+            public int ArrayCollectionExpressionSpread(List<int> list) { ReadOnlySpan<int> z = [.. list]; return z.Length; }
+
+            // ---- boxing ----
+            public object BoxingToObject(int i) => i;
+            public IComparable BoxingToInterface(int i) => i;
+            public string BoxingConcatWithToString(int i, WithToString w, int? n) => "a" + i + w + n;
+            public string BoxingConcatWithoutToString(Plain p) => "a" + p;
+            public string BoxingConcatTypeParameter<T>(T t) => "a" + t;
+            public void BoxingReceiver(Plain p, Color c, WithToString w)
+            {
+                p.GetHashCode();
+                c.ToString();
+                p.GetType();
+                w.ToString();
+            }
+            public int BoxingTypeParameterReceiver<T>(T t) => t.GetHashCode() + new Widget().Size;
+            public Func<string> BoxingMethodGroupOnStruct(Plain p) => p.ToString;
+            public void BoxingArgument(int i) => Sink(i);
+
+            // ---- closure ----
+            public Func<int> ClosureCapturesLocal() { var k = 1; return () => k; }
+            public void ClosureNonCapturing()
+            {
+                Func<int> a = () => 1;
+                Func<int> b = static () => 2;
+                Func<int, int> c = x => x + 1;
+                var w = new Widget();
+            }
+            public Func<int> ClosureCapturesThis() => () => _field;
+            public Func<int> ClosureCapturesParameter(int p) => () => p;
+            public void ClosureThroughLocalFunction(int k)
+            {
+                Func<int> capturing = () => Captures();
+                Func<int> plain = () => Pure();
+                int Captures() => k;
+                int Pure() => 3;
+            }
+            public void ClosureNested(int k)
+            {
+                Func<int, Func<int>> outer = x => () => x;
+            }
+            public void ClosureStaticMethodGroup(List<int> list)
+            {
+                Action a = StaticM;
+                Action<object> s = Sink;
+                var c = (Action)StaticM;
+                var w = new Widget();
+            }
+            public Action ClosureExplicitDelegate() => new Action(StaticM);
+            public Action ClosureInstanceMethodGroup() => InstanceM;
+            public Action ClosureLocalFunctionDelegate()
+            {
+                Action cached = StaticLocal;
+                return Local;
+                void Local() { }
+                static void StaticLocal() { }
+            }
+            public Func<int> ClosureExtensionOnReceiver(string s) => s.Twice;
+            public Func<string, int> ClosureExtensionStaticForm() { var w = new Widget(); return StringExt.Twice; }
+            public int ClosureConstLocal(List<int> xs) { const int Max = 10; return xs.Where(x => x < Max).Count(); }
+            public Action ClosureWrapsDelegate(Action a) => new Action(a);
+            public Func<string> ClosureNameof(int k) { Func<string> f = () => nameof(k); var w = new Widget(); return f; }
+            public void ClosureLocalFunctionKinds()
+            {
+                Func<int> viaStatic = () => Static();
+                Func<int, int> viaNested = x => { int Inner() => x; return Inner(); };
+                Func<int> viaRecursion = () => Even(3);
+                var w = new Widget();
+                static int Static() => 1;
+                int Even(int n) => n <= 0 ? 0 : Odd(n - 1);
+                int Odd(int n) => Even(n);
+            }
+            public Func<Func<int>> ClosureMethodReferenceToLocal(int k)
+            {
+                return () => Captures;
+                int Captures() => k;
+            }
+
+            // ---- string ----
+            public string StringConcatChain(string a, string b, string c) => a + b + c;
+            public string StringConstant() { const string x = "a" + "b"; var w = new Widget(); return x; }
+            public string StringConstantInterpolated() { const string c = "c"; var s = $"x{c}"; var w = new Widget(); return s; }
+            public string StringCompoundOperands(string s, int i, string a, string b) { s += i; s += a + b; s += $"z{i}"; return s; }
+            public string StringCompound(string s, string x) { s += x; return s; }
+            public string StringInterpolated(int i) => $"x{i}";
+            public void StringHandler(StringBuilder sb, int i) { sb.Append($"x{i}"); var w = new Widget(); }
+            public FormattableString StringFormattable(int i) => $"x{i}";
+            public string StringInterpolatedInConcat(int i, string s) => $"x{i}" + s;
+            public object StringInterpolationToObject(int i) => $"x{i}";
+            public FormattableString StringFormattableHole(int i) => $"id {i}";
+            public void StringHandlerAddition(StringBuilder sb, int x, int y) { sb.Append($"a{x}" + $"b{y}"); _ = new Widget(); }
+
+            // ---- linq ----
+            public int LinqWhere(List<int> xs) => xs.Where(x => x > 1).Count();
+            public List<int> LinqToList(int[] xs) => xs.ToList();
+            public IEnumerable<int> LinqQuery(List<int> list, int k) => from v in list where v > k select v;
+            public IEnumerable<int> LinqNonAllocating(List<int> xs) { var e = Enumerable.Empty<int>(); var a = xs.AsEnumerable(); _ = new Widget(); return e; }
+
+            // ---- foreach ----
+            public int ForeachInterface(IEnumerable<int> seq) { var t = 0; foreach (var x in seq) t += x; return t; }
+            public int ForeachNotReported(List<int> list, int[] arr, string str, Span<int> span)
+            {
+                var t = 0;
+                foreach (var x in list) t += x;
+                foreach (var x in arr) t += x;
+                foreach (var c in str) t += c;
+                foreach (var x in span) t += x;
+                return t + new Widget().Size;
+            }
+            public int ForeachCastArray(int[] arr) { var t = 0; foreach (var x in (IEnumerable<int>)arr) t += x; return t; }
+            public async Task ForeachAwait(IAsyncEnumerable<int> xs) { await foreach (var x in xs) { } }
+            public int ForeachOverLinq(List<int> xs) { var t = 0; foreach (var x in xs.Where(v => v > 0)) t += x; return t; }
+            public int ForeachOverSourceIterator() { var t = 0; foreach (var x in Iterator()) t += x; _ = new Widget(); return t; }
+            public int ForeachOverAsEnumerable(List<int> xs) { var t = 0; foreach (var x in xs.AsEnumerable()) t += x; return t; }
+            public int ForeachOverOrderBy(List<int> xs) { var t = 0; foreach (var x in xs.OrderBy(v => v)) t += x; return t; }
+            public int ForeachOverDefaultIfEmpty(List<int> xs) { var t = 0; foreach (var x in xs.DefaultIfEmpty(0)) t += x; return t; }
+            public int ForeachOverConcat(List<int> xs, int[] ys) { var t = 0; foreach (var x in xs.Concat(ys)) t += x; return t; }
+            public int ForeachOverOfType(List<int> xs) { var t = 0; foreach (var x in xs.OfType<int>()) t += x; return t; }
+            public int ForeachOverTake(int n) { var t = 0; foreach (var x in Enumerable.Range(0, n).Take(n)) t += x; return t; }
+            public int ForeachOverVirtualIterator() { var t = 0; foreach (var x in VirtualItems()) t += x; return t; }
+            public virtual IEnumerable<int> VirtualItems() { yield return 1; }
+            public async Task ForeachAwaitSourceIterator() { await foreach (var x in AsyncItems()) { } }
+            private static async IAsyncEnumerable<int> AsyncItems() { await Task.Yield(); yield return 1; }
+
+            // ---- async / iterator ----
+            public async Task AsyncTask() => await Task.Yield();
+            public async Task<int> AsyncTaskOfT() { await Task.Yield(); return 1; }
+            public async ValueTask AsyncValueTask() { await Task.Yield(); var w = new Widget(); }
+            public Func<Task> AsyncLambda() => static async () => await Task.Yield();
+            public async ValueTask<int> AsyncValueTaskOfT() { await Task.Yield(); return 1; }
+            public async void AsyncVoid() { await Task.Yield(); }
+            public Func<ValueTask> AsyncValueTaskLambda() => static async () => await Task.Yield();
+            public IEnumerable<int> Iterator() { yield return 1; }
+
+            // ---- range ----
+            public int RangeArrayAndString(int[] a, string s) => a[1..].Length + s[..2].Length;
+            public int RangeSpan(Span<int> sp) => sp[1..].Length + new Widget().Size;
+            public int RangeList(List<int> list) => list[1..].Count;
+            public Widget IndexFromEnd(Shelf shelf) => shelf[^1];
+
+            public int BoxingExtensionBlockOnStruct(int x) => x.Double() + new Widget().Size;
+
+            // ---- throw paths ----
+            public Widget ThrowHotFrame(Dictionary<int, Widget> map, int id)
+            {
+                if (!map.TryGetValue(id, out var w))
+                {
+                    var near = map.Keys.Where(k => k == id).Count();
+                    throw new KeyNotFoundException(near.ToString());
+                }
+                return w;
+            }
+            public Func<int>? ThrowHotLocalFunctionFrame(int id)
+            {
+                if (id < 0)
+                {
+                    Func<int> f = Local;
+                    throw new ArgumentException(f.ToString());
+                }
+                return null;
+                int Local() => id;
+            }
+            public void ThrowColdFrames(int i)
+            {
+                try { StaticM(); }
+                catch (Exception ex) { Func<string> f = () => ex.Message; Sink(f); }
+                if (i < 0)
+                {
+                    var label = i.ToString();
+                    Func<string> g = () => label;
+                    throw new ArgumentException(g());
+                }
+            }
+            public void ThrowExpressionTreeCapture(int id)
+            {
+                if (id < 0)
+                    throw new ArgumentException(DescribeTree(() => id));
+            }
+            private static string DescribeTree(Expression<Func<int>> e) => "";
+            public void ThrowViaColdCalleeClosure(int id) { if (id < 0) FailWith(id); }
+            [DoesNotReturn]
+            private static void FailWith(int id) { Func<int> f = () => id; throw new ArgumentException(f().ToString()); }
+            public Widget ThrowNestedLocalHelpers(Dictionary<int, Widget> map, int id)
+            {
+                if (!map.TryGetValue(id, out var w))
+                    throw Outer();
+                return w;
+                Exception Outer() => Inner();
+                Exception Inner() => new KeyNotFoundException();
+            }
+            public void ThrowClosureOverThis(int i)
+            {
+                if (i < 0)
+                {
+                    Func<int> f = () => _field;
+                    throw new ArgumentException(f().ToString());
+                }
+            }
+            public Widget ThrowLocalHelper(Dictionary<int, Widget> map, int id)
+            {
+                if (!map.TryGetValue(id, out var w))
+                    throw NotFound();
+                return w;
+                Exception NotFound() => new KeyNotFoundException($"Id {id}");
+            }
+            public Widget ThrowLocalHelperClosure(Dictionary<int, Widget> map, int id)
+            {
+                if (!map.TryGetValue(id, out var w))
+                    throw NotFound();
+                return w;
+                Exception NotFound() { Func<int> f = () => id; return new KeyNotFoundException(); }
+            }
+            public int LocalHotAndCold(int i)
+            {
+                if (i < 0)
+                    throw new ArgumentException(Make().ToString());
+                return Make().Size;
+                Widget Make() => new Widget();
+            }
+            public void ThrowViaHelper(List<int> xs) { if (xs.Count == 0) ThrowHelper.ThrowList(xs); }
+            public void ThrowSwitchSectionLocalClosure(int k)
+            {
+                switch (k)
+                {
+                    case 0:
+                        return;
+                    default:
+                        var name = k.ToString();
+                        Func<string> f = () => name;
+                        throw new ArgumentException(f());
+                }
+            }
+            public void ThrowAfterLoop(List<Widget> buffer, int n)
+            {
+                var i = 0;
+                while (i++ < n)
+                    buffer.Add(new Widget());
+                throw new InvalidOperationException();
+            }
+            public void ThrowOperand(int i) => throw new InvalidOperationException($"bad {i}");
+            public void ThrowBlock(int i)
+            {
+                var w = new Widget();
+                if (i > 0)
+                {
+                    var m = "bad " + i.ToString();
+                    throw new InvalidOperationException(m);
+                }
+            }
+            public Widget ThrowBlockWithEarlyExit(int i)
+            {
+                if (i > 0)
+                {
+                    if (i > 5) return new Widget();
+                    throw new InvalidOperationException();
+                }
+                return null!;
+            }
+            public void ThrowCatch(int i)
+            {
+                try { StaticM(); }
+                catch (Exception ex) when (ex.Message != $"x{i}") { var s = "caught " + ex.Message; }
+            }
+            public void ThrowSwitchSection(int k)
+            {
+                switch (k)
+                {
+                    case 1:
+                        var m = "a" + k.ToString();
+                        throw new InvalidOperationException(m);
+                    default:
+                        var w = new Widget();
+                        break;
+                }
+            }
+            public void ThrowDoesNotReturn(int i) { if (i > 0) ThrowHelper.Throw($"bad {i}"); }
+            public void ThrowColdCallee(int i) { if (i > 0) throw MakeError(i); }
+            private static Exception MakeError(int i) => new InvalidOperationException(Describe(i));
+            private static string Describe(int i) => "e" + i.ToString();
+            public void ThrowHotAndCold(int i) { var x = Shared(); if (i > 0) throw new InvalidOperationException(Shared().ToString()); }
+            private static Widget Shared() => new Widget();
+
+            // ---- transitive ----
+            public int TransitiveRoot() => LevelA() + 1;
+            private int LevelA() => LevelB();
+            private int LevelB() => new Widget().Size;
+            public int Recursive(int n) => n <= 0 ? new Widget().Size : Recursive(n - 1);
+
+            // ---- callees ----
+            private Widget Prop { get => new Widget(); set { _ = new int[1]; } }
+            private Widget this[int i] => new Widget();
+            public void CalleeProperty() { var p = Prop; Prop = p; var x = this[0]; }
+            public Holder CalleeConstructor() => new Holder();
+            public Derived CalleeBaseConstructor() => new Derived(1);
+            public ImplicitCtor CalleeImplicitConstructor() => new ImplicitCtor();
+            public Primary CalleePrimaryConstructor() => new Primary(3);
+            public Money CalleeOperators(Money a, Money b) { var c = a + b; int v = c; return c; }
+            public int CalleeForeach(Bag bag) { var t = 0; foreach (var x in bag) t += x; return t; }
+            public int CalleeExtensions(string s) => s.Twice() + s.Thrice() + s.Len;
+            public int CalleeLocalFunction() { return Local(); static int Local() => new Widget().Size; }
+            public int CalleeVirtual(IShape shape) => shape.Area();
+            public int CalleePartial(PartialHost host) => host.Compute();
+            public Widget CalleePartialProperty(PartialProps p) => p.Item;
+            public IEnumerable<int> CalleeMethodGroup(List<string> xs) => xs.Select(ParseIt);
+            private static int ParseIt(string s) => new Widget().Size + s.Length;
+        }
+
+        public class Holder
+        {
+            private readonly List<int> _items = new();
+            public Holder() { }
+            public Holder(int x) : this() { }
+        }
+
+        public class BaseWithAlloc { public BaseWithAlloc() { _ = new Widget(); } }
+        public class Derived : BaseWithAlloc { public Derived(int x) { } }
+        public class ImplicitCtor : BaseWithAlloc { private readonly int[] _buffer = new int[8]; }
+        public class Primary(int size) { private readonly int[] _data = new int[size]; }
+
+        public readonly struct Money
+        {
+            public readonly int Value;
+            public Money(int v) { Value = v; }
+            public static Money operator +(Money a, Money b) { _ = new Widget(); return new Money(a.Value + b.Value); }
+            public static implicit operator int(Money m) { _ = new int[1]; return m.Value; }
+        }
+
+        public sealed class Bag
+        {
+            public Enumerator GetEnumerator() => new Enumerator(new Widget());
+            public struct Enumerator
+            {
+                private readonly Widget _w;
+                public Enumerator(Widget w) { _w = w; }
+                public int Current => 0;
+                public bool MoveNext() => false;
+            }
+        }
+
+        public sealed class Shelf
+        {
+            public int Count => 1;
+            public Widget this[int i] { get { return new Widget(); } }
+        }
+
+        public partial class PartialHost { public partial int Compute(); }
+        public partial class PartialProps { public partial Widget Item { get; } }
+        public partial class PartialProps { public partial Widget Item { get => new Widget(); } }
+        public partial class PartialHost { public partial int Compute() => new Widget().Size; }
+
+        public interface IShape { int Area(); }
+        public sealed class Square : IShape { public int Area() => new Widget().Size; }
+
+        public class Hot
+        {
+            [HotPath] public int Marked() => new Widget().Size;
+            [VeryHot] public int MarkedBySubclass() => new int[1].Length;
+            [HotPath] public Widget MarkedProperty => new Widget();
+            public int Unmarked() => new Widget().Size;
+        }
+
+        public static class Statics
+        {
+            private static readonly Func<int> s_cached;
+            static Statics() { s_cached = () => 1; }
+        }
+
+        public static class StaticLambdaStatics
+        {
+            private static readonly Func<int> s_cached;
+            static StaticLambdaStatics() { s_cached = static () => 1; }
+        }
+
+        public static class GenericLocal
+        {
+            public static int Count(List<int> xs)
+            {
+                return N(xs);
+                static int N<T>(List<T> items) => items.Count(x => x is not null);
+            }
+        }
+        """;
+
+    /// <summary>Callee member kinds beyond methods, constructor chains and records.</summary>
+    private const string MoreSource = """
+        using System;
+        using System.Collections.Generic;
+        using System.Runtime.CompilerServices;
+        using System.Threading.Tasks;
+
+        namespace More;
+
+        public struct Pair
+        {
+            public int A, B;
+            public void Deconstruct(out int a, out int b) { _ = new object(); a = A; b = B; }
+        }
+
+        public sealed class Counter
+        {
+            public static Counter operator ++(Counter c) { _ = new int[1]; return c; }
+            public static Counter operator -(Counter c) { _ = new object[1]; return c; }
+        }
+
+        public sealed class Source
+        {
+            private EventHandler? _handler;
+            public event EventHandler Changed
+            {
+                add { _handler = (EventHandler?)Delegate.Combine(_handler, value); _ = new object(); }
+                remove { _ = new int[1]; }
+            }
+        }
+
+        public sealed class Awaitable { public Awaiter GetAwaiter() => new Awaiter(new object()); }
+
+        public readonly struct Awaiter : INotifyCompletion
+        {
+            private readonly object _state;
+            public Awaiter(object state) { _state = state; }
+            public bool IsCompleted => true;
+            public void GetResult() { }
+            public void OnCompleted(Action continuation) { }
+        }
+
+        public record BaseRecord(int X) { public List<int> Items { get; } = new(); }
+        public record DerivedRecord(int X, string Y) : BaseRecord(X);
+
+        public class BaseService { private readonly List<int> _items = new(); }
+        public class Service(int x) : BaseService { public int X => x; }
+        public record PlainBase { public List<int> Items { get; } = new(); }
+        public record PositionalOnPlainBase(int X) : PlainBase;
+
+        public struct BaseCaller
+        {
+            public override string ToString() => base.ToString() ?? "";
+            public override int GetHashCode() => base.GetHashCode();
+        }
+
+        public struct InitStruct
+        {
+            public object O = new();
+            public InitStruct(int x) { }
+        }
+
+        public class Chained
+        {
+            private readonly int[] _a = new int[2];
+            public Chained() { }
+            public Chained(int x) : this() { }
+        }
+
+        public class Props
+        {
+            private int _v;
+            public int Value { get { _ = new object(); return _v; } set { _v = value; _ = new int[1]; } }
+        }
+
+        public enum Flag : byte { A, B }
+
+        public static class Spans
+        {
+            public static ReadOnlySpan<Flag> Flags { get { _ = new object(); return new Flag[] { Flag.A, Flag.B }; } }
+            public static ReadOnlySpan<string> Names => new string[] { "a" };
+        }
+
+        public class Uses
+        {
+            public int Deconstructs(Pair p) { var (a, b) = p; return a + b; }
+            public int Matches(object o) => o is Pair(var a, var b) ? a + b : 0;
+            public Counter Ops(Counter c) { c++; return -c; }
+            public void Subscribes(Source s) { s.Changed += StaticHandler; }
+            public void Unsubscribes(Source s) { s.Changed -= StaticHandler; }
+            public void Writes(Props p) { p.Value++; (p.Value, var y) = (1, 2); }
+            private static void StaticHandler(object? sender, EventArgs e) { }
+            public async Task Awaits(Awaitable a) => await a;
+            public DerivedRecord MakeRecord() => new DerivedRecord(1, "y");
+            public Chained MakeChained() => new Chained(1);
+            public Service MakeService() => new Service(1);
+            public InitStruct MakeDefaultStruct() { _ = new int[1]; return new InitStruct(); }
+            public InitStruct MakeInitStruct() => new InitStruct(1);
+            public bool SameRecord(DerivedRecord a, DerivedRecord b) { _ = new int[1]; return a == b && a.Equals(b) && a.ToString() != "" && a.GetHashCode() != 0; }
+            public PositionalOnPlainBase MakePositional() => new PositionalOnPlainBase(1);
+            public void Bump(Props p) { p.Value += 1; }
+            public int Locals()
+            {
+                return 0;
+                async Task L() => await Task.Yield();
+                IEnumerable<int> I() { yield return 1; }
+            }
+            public IEnumerable<int> IteratorProperty { get { yield return 1; } }
+        }
+
+        public static class StaticsMore
+        {
+            private static readonly Action s_action;
+            static StaticsMore() { s_action = Helper; }
+            private static void Helper() { }
+        }
+        """;
+
+    private static readonly Lazy<(LoadedSolution Loaded, SymbolResolver Resolver)> MoreWorkspace = new(() => Load(MoreSource));
+
+    private static readonly Lazy<(LoadedSolution Loaded, SymbolResolver Resolver)> Workspace = new(() => Load(Source));
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) Load(string source, LanguageVersion? version = null)
+    {
+        var workspace = RenameTestWorkspace.Create(
+            RenameTestWorkspaceOptions.FrameworkReferences | RenameTestWorkspaceOptions.PreviewLanguage,
+            ("/src/Alloc/Cases.cs", source));
+        return version is null ? workspace : WithLanguageVersion(workspace, version.Value);
+    }
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) WithLanguageVersion(
+        (LoadedSolution Loaded, SymbolResolver Resolver) workspace, LanguageVersion version)
+    {
+        var project = workspace.Loaded.Solution.Projects.Single();
+        var options = ((CSharpParseOptions)project.ParseOptions!).WithLanguageVersion(version);
+        var solution = project.WithParseOptions(options).Solution;
+        var compilations = new System.Collections.Concurrent.ConcurrentDictionary<ProjectId, Compilation>();
+        compilations[project.Id] = solution.GetProject(project.Id)!.GetCompilationAsync().GetAwaiter().GetResult()!;
+        var loaded = new LoadedSolution { Solution = solution, Compilations = compilations };
+        return (loaded, new SymbolResolver(loaded));
+    }
+
+    private static FindAllocationsResult Run(
+        string? symbol = null,
+        string? scope = null,
+        string? hotPathAttribute = null,
+        bool transitive = false,
+        int maxDepth = 5,
+        bool includeThrowPaths = false,
+        (LoadedSolution Loaded, SymbolResolver Resolver)? workspace = null)
+    {
+        var (loaded, resolver) = workspace ?? Workspace.Value;
+        var result = FindAllocationsLogic.Execute(
+            loaded,
+            resolver,
+            new FindAllocationsOptions(symbol, scope, hotPathAttribute, transitive, maxDepth, includeThrowPaths, MaxMethods: 500));
+        Assert.NotNull(result);
+        return result;
+    }
+
+    private static List<AllocationSite> Sites(string method, bool transitive = false, bool includeThrowPaths = false)
+    {
+        var result = Run("Cases." + method, transitive: transitive, includeThrowPaths: includeThrowPaths);
+        Assert.True(result.MethodsAnalyzed >= 1, $"{method} was not analyzed");
+        return result.Sites.ToList();
+    }
+
+    private static List<string> Kinds(string method, bool transitive = false, bool includeThrowPaths = false)
+        => Sites(method, transitive, includeThrowPaths).Select(s => s.Kind).ToList();
+
+    private static List<string> Errors(LoadedSolution loaded)
+        => loaded.Compilations.Values
+            .SelectMany(c => c.GetDiagnostics())
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .Select(d => d.ToString())
+            .ToList();
+
+    [Fact]
+    public void SourceCompiles() => Assert.Empty(Errors(Workspace.Value.Loaded));
+
+    // ---- object ----
+
+    [Theory]
+    [InlineData("ObjectClass", "Alloc.Widget")]
+    [InlineData("ObjectTargetTyped", "Alloc.Widget")]
+    [InlineData("ObjectAnonymous", "<anonymous type: int A>")]
+    [InlineData("ObjectTypeParameter", "T")]
+    [InlineData("ObjectWith", "Alloc.Rec")]
+    public void Object_IsReported(string method, string type)
+    {
+        var site = Assert.Single(Sites(method));
+        Assert.Equal("object", site.Kind);
+        Assert.Equal(type, site.Type);
+        Assert.False(site.InThrowPath);
+    }
+
+    [Theory]
+    [InlineData("ObjectStruct")]
+    [InlineData("ObjectTypeParameterStruct")]
+    public void Object_ValueTypeIsNotReported(string method)
+    {
+        // The Widget beside it is the control: the method was walked.
+        var site = Assert.Single(Sites(method));
+        Assert.Equal("Alloc.Widget", site.Type);
+    }
+
+    [Fact]
+    public void Object_ExpressionTreeIsReportedAndItsBodyIsNot()
+    {
+        var site = Assert.Single(Sites("ObjectExpressionTree"));
+        Assert.Equal("object", site.Kind);
+        Assert.StartsWith("System.Linq.Expressions.Expression<", site.Type, StringComparison.Ordinal);
+    }
+
+    // ---- array ----
+
+    [Fact]
+    public void Array_Explicit()
+    {
+        var site = Assert.Single(Sites("ArrayExplicit"));
+        Assert.Equal("array", site.Kind);
+        Assert.Equal("int[]", site.Type);
+    }
+
+    [Fact]
+    public void Array_ParamsWithArgumentsOnly()
+    {
+        // Take() with no arguments passes Array.Empty<int>().
+        var site = Assert.Single(Sites("ArrayParams"));
+        Assert.Equal("array", site.Kind);
+        Assert.Contains("Take(1, 2)", site.Snippet, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("ArrayConstantBytes")]
+    [InlineData("ArrayConstantInts")]
+    public void Array_ConstantDataAsReadOnlySpanIsNotReported(string property)
+    {
+        // The Widget in the same getter shows the body was scanned.
+        var result = Run("Cases." + property);
+        Assert.Equal(["Alloc.Widget"], result.Sites.Select(s => s.Type));
+    }
+
+    [Theory]
+    [InlineData("ArraySpanTarget")]
+    [InlineData("ArrayNonConstantReadOnlySpan")]
+    public void Array_SpanTargetsThatStillAllocate(string method)
+        => Assert.Equal(["array"], Kinds(method));
+
+    [Fact]
+    public void Array_CollectionExpressions()
+    {
+        var sites = Sites("ArrayCollectionExpressions");
+        Assert.All(sites, s => Assert.Equal("array", s.Kind));
+        Assert.Equal(
+            [
+                "int[]",
+                "System.Collections.Generic.List<int>",
+                "System.Collections.Generic.IEnumerable<int>",
+                "System.Collections.Generic.ICollection<int>",
+            ],
+            sites.Select(s => s.Type));
+    }
+
+    [Fact]
+    public void Array_SpreadIntoSpanAllocates()
+        => Assert.Equal(["array"], Kinds("ArrayCollectionExpressionSpread"));
+
+    // ---- boxing ----
+
+    [Theory]
+    [InlineData("BoxingToObject")]
+    [InlineData("BoxingToInterface")]
+    [InlineData("BoxingArgument")]
+    public void Boxing_Conversion(string method)
+    {
+        var site = Assert.Single(Sites(method));
+        Assert.Equal("boxing", site.Kind);
+        Assert.Equal("int", site.Type);
+    }
+
+    [Fact]
+    public void Boxing_ConcatOperandWithOwnToStringIsNotReported()
+        => Assert.Equal(["string"], Kinds("BoxingConcatWithToString"));
+
+    [Theory]
+    [InlineData("BoxingConcatWithoutToString", "Alloc.Plain")]
+    [InlineData("BoxingConcatTypeParameter", "T")]
+    public void Boxing_ConcatOperandWithoutOwnToString(string method, string type)
+    {
+        var sites = Sites(method);
+        Assert.Equal(["string", "boxing"], sites.Select(s => s.Kind).Order(StringComparer.Ordinal).Reverse());
+        Assert.Equal(type, sites.Single(s => s.Kind == "boxing").Type);
+    }
+
+    [Fact]
+    public void Boxing_ReceiverOfMethodDeclaredOnReferenceType()
+    {
+        var sites = Sites("BoxingReceiver");
+        Assert.All(sites, s => Assert.Equal("boxing", s.Kind));
+        Assert.Equal(["p.GetHashCode()", "c.ToString()", "p.GetType()"], sites.Select(s => s.Snippet));
+    }
+
+    [Fact]
+    public void Boxing_TypeParameterReceiverIsNotReported()
+    {
+        var site = Assert.Single(Sites("BoxingTypeParameterReceiver"));
+        Assert.Equal("object", site.Kind);
+    }
+
+    [Fact]
+    public void Boxing_ExtensionBlockMemberOnStructIsNotReceiverBoxing()
+        => Assert.Equal(["object"], Kinds("BoxingExtensionBlockOnStruct"));
+
+    [Fact]
+    public void Boxing_MethodGroupOnStructReceiver()
+        => Assert.Equal(["boxing", "closure"], Kinds("BoxingMethodGroupOnStruct").Order(StringComparer.Ordinal));
+
+    // ---- closure ----
+
+    [Theory]
+    [InlineData("ClosureCapturesLocal")]
+    [InlineData("ClosureCapturesThis")]
+    [InlineData("ClosureCapturesParameter")]
+    [InlineData("ClosureExplicitDelegate")]
+    [InlineData("ClosureInstanceMethodGroup")]
+    [InlineData("ClosureLocalFunctionDelegate")]
+    [InlineData("ClosureExtensionOnReceiver")]
+    public void Closure_IsReported(string method)
+    {
+        var site = Assert.Single(Sites(method));
+        Assert.Equal("closure", site.Kind);
+        Assert.StartsWith("System.", site.Type, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("ClosureNameof")]
+    [InlineData("ClosureLocalFunctionKinds")]
+    public void Closure_LambdasThatCaptureNothingAreNotReported(string method)
+        => Assert.Equal(["object"], Kinds(method));
+
+    [Fact]
+    public void Closure_StaticFormExtensionMethodGroupIsCached()
+        => Assert.Equal(["object"], Kinds("ClosureExtensionStaticForm"));
+
+    [Fact]
+    public void Closure_ConstLocalIsNotACapture()
+        => Assert.Equal(["linq", "linq"], Kinds("ClosureConstLocal"));
+
+    [Fact]
+    public void Closure_WrappingAnExistingDelegate()
+        => Assert.Equal(["closure"], Kinds("ClosureWrapsDelegate"));
+
+    [Fact]
+    public void Closure_LambdaConvertingACapturingLocalFunction()
+        => Assert.Equal(["closure", "closure"], Kinds("ClosureMethodReferenceToLocal"));
+
+    [Fact]
+    public void Closure_NonCapturingLambdasAreNotReported()
+        => Assert.Equal(["object"], Kinds("ClosureNonCapturing"));
+
+    [Fact]
+    public void Closure_ThroughLocalFunction()
+    {
+        var site = Assert.Single(Sites("ClosureThroughLocalFunction"));
+        Assert.Equal("closure", site.Kind);
+        Assert.Contains("Captures()", site.Snippet, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Closure_NestedLambdaCapturesTheOuterLambdasParameter()
+    {
+        var site = Assert.Single(Sites("ClosureNested"));
+        Assert.Equal("() => x", site.Snippet);
+    }
+
+    [Fact]
+    public void Closure_StaticMethodGroupIsCached()
+        => Assert.Equal(["object"], Kinds("ClosureStaticMethodGroup"));
+
+    [Fact]
+    public void Closure_StaticMethodGroupBeforeCSharp11IsReported()
+    {
+        // LocalRewriter_Conversion.cs caches a static method group only from C# 11 on.
+        const string source = """
+            using System;
+            namespace Old;
+            public class Groups
+            {
+                private static void StaticM() { }
+                public Action Make() => StaticM;
+            }
+            """;
+        var workspace = Load(source, LanguageVersion.CSharp10);
+        Assert.Empty(Errors(workspace.Loaded));
+        var result = Run("Groups.Make", workspace: workspace);
+        Assert.Equal(["closure"], result.Sites.Select(s => s.Kind));
+        Assert.Empty(Run("Groups.Make", workspace: Load(source, LanguageVersion.CSharp11)).Sites);
+    }
+
+    [Fact]
+    public void Closure_NonCapturingLambdaInStaticConstructorIsReported()
+    {
+        var result = Run(scope: "Alloc.Statics");
+        var site = Assert.Single(result.Sites);
+        Assert.Equal("closure", site.Kind);
+        Assert.Equal(["closure"], Run(scope: "Alloc.StaticLambdaStatics").Sites.Select(s => s.Kind));
+    }
+
+    [Fact]
+    public void Closure_NonCapturingLambdaInAGenericLocalFunctionIsReported()
+    {
+        // ClosureConversion caches only a non-generic lowered lambda, and it takes the local function's type parameters.
+        Assert.Contains(Run("GenericLocal.Count").Sites, s => s.Kind == "closure");
+    }
+
+    // ---- string ----
+
+    [Theory]
+    [InlineData("StringConcatChain")]
+    [InlineData("StringCompound")]
+    [InlineData("StringInterpolated")]
+    [InlineData("StringFormattable")]
+    [InlineData("StringInterpolatedInConcat")]
+    public void String_IsReportedOncePerExpression(string method)
+        => Assert.Equal(["string"], Kinds(method));
+
+    [Fact]
+    public void String_InterpolationConvertedToObjectIsAString()
+    {
+        var site = Assert.Single(Sites("StringInterpolationToObject"));
+        Assert.Equal("string", site.Kind);
+        Assert.Equal("string", site.Type);
+    }
+
+    [Fact]
+    public void String_FormattableHoleBoxingIsNotReported()
+    {
+        // Stated limit: the hole's conversion to object is not in the operation tree.
+        Assert.Equal(["string"], Kinds("StringFormattableHole"));
+    }
+
+    [Fact]
+    public void String_HandlerAdditionIsNotReported() => Assert.Equal(["object"], Kinds("StringHandlerAddition"));
+
+    [Fact]
+    public void String_ConstantInterpolationIsNotReported() => Assert.Equal(["object"], Kinds("StringConstantInterpolated"));
+
+    [Fact]
+    public void String_CompoundAssignmentOperandsAreOneConcatenationEach()
+        => Assert.Equal(["string", "string", "string"], Kinds("StringCompoundOperands"));
+
+    [Theory]
+    [InlineData("StringConstant")]
+    [InlineData("StringHandler")]
+    public void String_ConstantAndHandlerAreNotReported(string method)
+        => Assert.Equal(["object"], Kinds(method));
+
+    // ---- linq ----
+
+    [Fact]
+    public void Linq_WhereAndCount()
+    {
+        var sites = Sites("LinqWhere");
+        Assert.Equal(["linq", "linq"], sites.Select(s => s.Kind));
+        // Both calls start at xs: the shorter, Where, comes first.
+        Assert.Equal(["System.Linq.Enumerable.Where", "System.Linq.Enumerable.Count"], sites.Select(s => s.Type));
+    }
+
+    [Fact]
+    public void Linq_EmptyAndAsEnumerableAreNotReported() => Assert.Equal(["object"], Kinds("LinqNonAllocating"));
+
+    [Fact]
+    public void Linq_Materialize()
+    {
+        var site = Assert.Single(Sites("LinqToList"));
+        Assert.Equal("materialize", site.Kind);
+        Assert.Equal("System.Linq.Enumerable.ToList", site.Type);
+    }
+
+    [Fact]
+    public void Linq_QuerySyntaxWithCapture()
+        => Assert.Equal(["closure", "linq"], Kinds("LinqQuery").Order(StringComparer.Ordinal));
+
+    // ---- foreach ----
+
+    [Fact]
+    public void Foreach_InterfaceEnumerator()
+    {
+        var site = Assert.Single(Sites("ForeachInterface"));
+        Assert.Equal("enumeratorBoxing", site.Kind);
+        Assert.Equal("System.Collections.Generic.IEnumerator<int>", site.Type);
+    }
+
+    [Fact]
+    public void Foreach_StructEnumeratorArrayStringAndSpanAreNotReported()
+        => Assert.Equal(["object"], Kinds("ForeachNotReported"));
+
+    [Fact]
+    public void Foreach_ArrayCastToInterface()
+        => Assert.Equal(["enumeratorBoxing"], Kinds("ForeachCastArray"));
+
+    [Theory]
+    [InlineData("ForeachOverOrderBy", new[] { "enumeratorBoxing", "linq" })]
+    [InlineData("ForeachOverDefaultIfEmpty", new[] { "enumeratorBoxing", "linq" })]
+    [InlineData("ForeachOverVirtualIterator", new[] { "enumeratorBoxing" })]
+    [InlineData("ForeachOverConcat", new[] { "enumeratorBoxing", "linq" })]
+    [InlineData("ForeachOverOfType", new[] { "enumeratorBoxing", "linq" })]
+    public void Foreach_OverAResultThatMayNotBeItsOwnEnumeratorIsReported(string method, string[] kinds)
+        => Assert.Equal(kinds, Kinds(method).Order(StringComparer.Ordinal));
+
+    [Fact]
+    public void Foreach_OverTakeIsNotReported()
+    {
+        // Stated limit: Take can return an iterator that was already enumerated, whose GetEnumerator clones.
+        Assert.Equal(["linq", "linq"], Kinds("ForeachOverTake"));
+    }
+
+    [Theory]
+    [InlineData("ForeachOverLinq", new[] { "linq" })]
+    [InlineData("ForeachOverSourceIterator", new[] { "object" })]
+    [InlineData("ForeachAwaitSourceIterator", new[] { "asyncStateMachine" })]
+    [InlineData("ForeachOverAsEnumerable", new[] { "enumeratorBoxing" })]
+    public void Foreach_OverAnIteratorItCreatesIsNotEnumeratorBoxing(string method, string[] kinds)
+        => Assert.Equal(kinds, Kinds(method).Order(StringComparer.Ordinal));
+
+    [Fact]
+    public void Foreach_AwaitForeach()
+        => Assert.Equal(["asyncStateMachine", "enumeratorBoxing"], Kinds("ForeachAwait").Order(StringComparer.Ordinal));
+
+    // ---- async / iterator ----
+
+    [Theory]
+    [InlineData("AsyncTask", "System.Threading.Tasks.Task")]
+    [InlineData("AsyncTaskOfT", "System.Threading.Tasks.Task<int>")]
+    public void Async_TaskReturning(string method, string type)
+    {
+        var site = Assert.Single(Sites(method));
+        Assert.Equal("asyncStateMachine", site.Kind);
+        Assert.Equal(type, site.Type);
+    }
+
+    [Theory]
+    [InlineData("AsyncValueTask", new[] { "asyncStateMachine", "object" })]
+    [InlineData("AsyncValueTaskOfT", new[] { "asyncStateMachine" })]
+    [InlineData("AsyncVoid", new[] { "asyncStateMachine" })]
+    [InlineData("AsyncValueTaskLambda", new[] { "asyncStateMachine" })]
+    public void Async_EveryAsyncFunctionIsReported(string method, string[] kinds)
+        => Assert.Equal(kinds, Kinds(method).Order(StringComparer.Ordinal));
+
+    [Fact]
+    public void Async_Lambda() => Assert.Equal(["asyncStateMachine"], Kinds("AsyncLambda"));
+
+    [Fact]
+    public void Iterator_IsReported()
+    {
+        var site = Assert.Single(Sites("Iterator"));
+        Assert.Equal("iterator", site.Kind);
+    }
+
+    // ---- range ----
+
+    [Fact]
+    public void Range_ArrayAndString()
+    {
+        var sites = Sites("RangeArrayAndString");
+        Assert.Equal(["rangeCopy", "rangeCopy"], sites.Select(s => s.Kind));
+    }
+
+    [Fact]
+    public void Range_ListSliceFromCompiledCodeCopies()
+    {
+        var site = Assert.Single(Sites("RangeList"));
+        Assert.Equal("rangeCopy", site.Kind);
+        Assert.Equal("System.Collections.Generic.List<int>", site.Type);
+    }
+
+    [Fact]
+    public void Range_IndexFromEndFollowsTheIndexer()
+    {
+        var site = Assert.Single(Sites("IndexFromEnd", transitive: true));
+        Assert.Contains("Shelf.this[int].get", site.ContainingMethod, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Range_SpanIsNotReported() => Assert.Equal(["object"], Kinds("RangeSpan"));
+
+    // ---- throw paths ----
+
+    [Theory]
+    [InlineData("ThrowOperand", 0, 2)]
+    [InlineData("ThrowBlock", 1, 2)]
+    [InlineData("ThrowCatch", 0, 2)]
+    [InlineData("ThrowSwitchSection", 1, 2)]
+    [InlineData("ThrowDoesNotReturn", 0, 1)]
+    public void Throw_ColdSitesAreOmittedByDefault(string method, int hot, int cold)
+    {
+        var result = Run("Cases." + method);
+        Assert.Equal(hot, result.Sites.Count);
+        Assert.All(result.Sites, s => Assert.False(s.InThrowPath));
+        Assert.Equal(cold, result.ThrowPathSitesOmitted);
+
+        var all = Run("Cases." + method, includeThrowPaths: true);
+        Assert.Equal(hot + cold, all.Sites.Count);
+        Assert.Equal(cold, all.Sites.Count(s => s.InThrowPath));
+        Assert.Equal(0, all.ThrowPathSitesOmitted);
+    }
+
+    [Fact]
+    public void Throw_ClosureCapturingAVariableFromOutsideTheThrowPathIsHot()
+    {
+        // The frame holding id is allocated when the method is entered, whether or not the throw happens.
+        var site = Assert.Single(Sites("ThrowHotFrame"));
+        Assert.Equal("closure", site.Kind);
+        var local = Assert.Single(Sites("ThrowHotLocalFunctionFrame"));
+        Assert.Equal("closure", local.Kind);
+    }
+
+    [Fact]
+    public void Throw_ClosureCapturingAVariableIsNeverOnTheThrowPath()
+    {
+        // Its frame is allocated where the variable's scope begins, which is not modeled: the closure counts as hot.
+        Assert.Equal(["closure", "closure"], Kinds("ThrowColdFrames"));
+    }
+
+    [Fact]
+    public void Throw_ClosureCapturingOnlyThisFollowsTheThrowPath()
+    {
+        var result = Run("Cases.ThrowClosureOverThis");
+        Assert.Empty(result.Sites);
+        Assert.Equal(2, result.ThrowPathSitesOmitted);
+    }
+
+    [Fact]
+    public void Throw_LocalFunctionCalledOnlyFromAThrowPathIsCold()
+    {
+        var result = Run("Cases.ThrowLocalHelper");
+        Assert.Empty(result.Sites);
+        Assert.Equal(2, result.ThrowPathSitesOmitted);
+    }
+
+    [Fact]
+    public void Throw_ClosureInAColdLocalFunctionCapturingAParameterIsHot()
+        => Assert.Equal(["closure"], Kinds("ThrowLocalHelperClosure"));
+
+    [Fact]
+    public void Throw_LocalFunctionCalledFromHotAndColdIsHot()
+        => Assert.Equal(["object"], Kinds("LocalHotAndCold"));
+
+    [Fact]
+    public void Throw_DoesNotReturnCalleeIsCold()
+    {
+        var result = Run("Cases.ThrowViaHelper", transitive: true);
+        Assert.Empty(result.Sites);
+        Assert.Equal(2, result.ThrowPathSitesOmitted);
+    }
+
+    [Fact]
+    public void Throw_ClosureOverASwitchSectionLocalIsHot()
+    {
+        // A local declared in a switch section belongs to the whole switch block, so its frame is allocated on entry.
+        var site = Assert.Single(Sites("ThrowSwitchSectionLocalClosure"));
+        Assert.Equal("closure", site.Kind);
+    }
+
+    [Fact]
+    public void Throw_ColdCalleeIsReachedByItsShortestChain()
+    {
+        var result = Run("Chain.Root", transitive: true, includeThrowPaths: true);
+        var leaf = Assert.Single(result.Sites, s => s.ContainingMethod.Contains("Leaf", StringComparison.Ordinal));
+        Assert.Equal(4, leaf.CallChain.Count);
+    }
+
+    [Fact]
+    public void Throw_CapturingExpressionTreeIsHot()
+    {
+        // The frame holding id is allocated on every call, as for a closure.
+        var site = Assert.Single(Sites("ThrowExpressionTreeCapture"));
+        Assert.Equal("object", site.Kind);
+    }
+
+    [Fact]
+    public void Throw_CapturingClosureInAColdCalleeIsOmitted()
+    {
+        var result = Run("Cases.ThrowViaColdCalleeClosure", transitive: true);
+        Assert.Empty(result.Sites);
+        Assert.Contains(Run("Cases.ThrowViaColdCalleeClosure", transitive: true, includeThrowPaths: true).Sites,
+            s => s.Kind == "closure" && s.InThrowPath);
+    }
+
+    [Fact]
+    public void Throw_LocalFunctionCalledOnlyFromAColdLocalFunctionIsHot()
+    {
+        // Stated limit: only a syntactically cold call counts.
+        Assert.Equal(["object"], Kinds("ThrowNestedLocalHelpers"));
+    }
+
+    [Fact]
+    public void Throw_LoopBeforeTrailingThrowIsHot()
+        => Assert.Equal(["Alloc.Widget"], Sites("ThrowAfterLoop").Select(s => s.Type));
+
+    [Fact]
+    public void Callee_NameofPropertyIsNotFollowed()
+        => Assert.Equal(["object"], Run("Notifier.First", transitive: true).Sites.Select(s => s.Kind));
+
+    [Fact]
+    public void Throw_BlockWithEarlyExitIsHot()
+    {
+        // The block ends in a throw, but the return inside it leaves the block on a normal path.
+        var sites = Sites("ThrowBlockWithEarlyExit");
+        var site = Assert.Single(sites, s => s.Kind == "object" && s.Type == "Alloc.Widget");
+        Assert.False(site.InThrowPath);
+    }
+
+    [Fact]
+    public void Throw_CalleeReachedOnlyFromThrowPathIsCold()
+    {
+        var result = Run("Cases.ThrowColdCallee", transitive: true, includeThrowPaths: true);
+        Assert.All(result.Sites, s => Assert.True(s.InThrowPath));
+        Assert.Contains(result.Sites, s => s.ContainingMethod.Contains("MakeError", StringComparison.Ordinal) && s.Kind == "object");
+        Assert.Contains(result.Sites, s => s.ContainingMethod.Contains("Describe", StringComparison.Ordinal) && s.Kind == "string");
+    }
+
+    [Fact]
+    public void Throw_CalleeReachedFromHotAndColdIsHot()
+    {
+        var result = Run("Cases.ThrowHotAndCold", transitive: true);
+        var site = Assert.Single(result.Sites, s => s.ContainingMethod.Contains("Shared", StringComparison.Ordinal));
+        Assert.False(site.InThrowPath);
+    }
+
+    // ---- transitive ----
+
+    [Fact]
+    public void Transitive_TwoCallsDeep()
+    {
+        var result = Run("Cases.TransitiveRoot", transitive: true);
+        var site = Assert.Single(result.Sites);
+        Assert.Equal("object", site.Kind);
+        Assert.Contains("LevelB", site.ContainingMethod, StringComparison.Ordinal);
+        Assert.Equal(3, site.CallChain.Count);
+        Assert.Contains("TransitiveRoot", site.CallChain[0], StringComparison.Ordinal);
+        Assert.Contains("LevelA", site.CallChain[1], StringComparison.Ordinal);
+        Assert.Contains("LevelB", site.CallChain[2], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Transitive_MaxDepthStopsTheWalk()
+    {
+        var result = Run("Cases.TransitiveRoot", transitive: true, maxDepth: 1);
+        Assert.Empty(result.Sites);
+        Assert.Equal(2, result.MethodsAnalyzed);
+    }
+
+    [Fact]
+    public void Transitive_OffAnalyzesOnlyTheRoot()
+    {
+        var result = Run("Cases.TransitiveRoot");
+        Assert.Empty(result.Sites);
+        Assert.Equal(1, result.MethodsAnalyzed);
+    }
+
+    [Fact]
+    public void Transitive_RecursionTerminates()
+    {
+        var result = Run("Cases.Recursive", transitive: true);
+        Assert.Single(result.Sites);
+        // Recursive itself, once, and Widget's implicit constructor, which could run field initializers.
+        Assert.Equal(2, result.MethodsAnalyzed);
+    }
+
+    // ---- callees ----
+
+    [Fact]
+    public void Callee_PropertyAccessorsAndIndexer()
+    {
+        var result = Run("Cases.CalleeProperty", transitive: true);
+        Assert.Equal(["array", "object", "object"], result.Sites.Select(s => s.Kind).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void Callee_ConstructorRunsFieldInitializers()
+    {
+        var result = Run("Cases.CalleeConstructor", transitive: true);
+        Assert.Equal(["object", "object"], result.Sites.Select(s => s.Kind));
+        Assert.Contains(result.Sites, s => s.Type == "System.Collections.Generic.List<int>");
+    }
+
+    [Theory]
+    [InlineData("CalleeBaseConstructor", new[] { "Alloc.Derived", "Alloc.Widget" })]
+    [InlineData("CalleeImplicitConstructor", new[] { "Alloc.ImplicitCtor", "Alloc.Widget", "int[]" })]
+    [InlineData("CalleePrimaryConstructor", new[] { "Alloc.Primary", "int[]" })]
+    public void Callee_ConstructorChains(string method, string[] types)
+    {
+        var result = Run("Cases." + method, transitive: true);
+        Assert.Equal(types, result.Sites.Select(s => s.Type).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void Callee_UserDefinedOperatorAndConversion()
+    {
+        var result = Run("Cases.CalleeOperators", transitive: true);
+        Assert.Equal(["array", "object"], result.Sites.Select(s => s.Kind).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void Callee_ForeachGetEnumeratorInSource()
+    {
+        var result = Run("Cases.CalleeForeach", transitive: true);
+        var site = Assert.Single(result.Sites);
+        Assert.Equal("Alloc.Widget", site.Type);
+        Assert.Contains("GetEnumerator", site.ContainingMethod, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Callee_ExtensionMethodsAndExtensionMembers()
+    {
+        var result = Run("Cases.CalleeExtensions", transitive: true);
+        Assert.Equal(3, result.Sites.Count);
+        Assert.All(result.Sites, s => Assert.Equal("Alloc.Widget", s.Type));
+    }
+
+    [Fact]
+    public void Callee_LocalFunctionBodyIsPartOfTheMethod()
+    {
+        var result = Run("Cases.CalleeLocalFunction", transitive: true);
+        var site = Assert.Single(result.Sites);
+        Assert.Contains("CalleeLocalFunction", site.ContainingMethod, StringComparison.Ordinal);
+        // The method and Widget's implicit constructor; the local function is not a method of its own.
+        Assert.Equal(2, result.MethodsAnalyzed);
+    }
+
+    [Fact]
+    public void Callee_PartialMethodImplementation()
+    {
+        var site = Assert.Single(Run("Cases.CalleePartial", transitive: true).Sites);
+        Assert.Contains("Compute", site.ContainingMethod, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Callee_PartialPropertyImplementation()
+        => Assert.Equal(["Alloc.Widget"], Run("Cases.CalleePartialProperty", transitive: true).Sites.Select(s => s.Type));
+
+    [Fact]
+    public void Callee_MethodGroupTargetIsFollowed()
+        => Assert.Contains(Run("Cases.CalleeMethodGroup", transitive: true).Sites,
+            s => s.ContainingMethod.Contains("ParseIt", StringComparison.Ordinal) && s.Type == "Alloc.Widget");
+
+    [Theory]
+    [InlineData("PartialHost.Compute", null)]
+    [InlineData("PartialProps.Item", null)]
+    [InlineData(null, "Alloc.PartialHost")]
+    [InlineData(null, "Alloc.PartialProps")]
+    public void Root_PartialMemberScansTheImplementation(string? symbol, string? scope)
+        => Assert.Equal(["Alloc.Widget"], Run(symbol, scope: scope).Sites.Select(s => s.Type));
+
+    [Fact]
+    public void Callee_InterfaceDispatchIsNotFollowed()
+    {
+        var result = Run("Cases.CalleeVirtual", transitive: true);
+        Assert.Empty(result.Sites);
+    }
+
+    // ---- roots ----
+
+    [Fact]
+    public void Scope_TypeName()
+    {
+        var result = Run(scope: "Alloc.Hot");
+        Assert.Equal(4, result.Roots.Count);
+        Assert.Equal(4, result.Sites.Count);
+    }
+
+    [Fact]
+    public void Scope_NamespacePatternMatchesNothingOutside()
+    {
+        var result = Run(scope: "Other.*");
+        Assert.Empty(result.Roots);
+        Assert.Empty(result.Sites);
+    }
+
+    [Theory]
+    [InlineData("**/Alloc/*.cs", true)]
+    [InlineData("/src/Alloc/**", true)]
+    [InlineData("**/Alloc/Case?.cs", true)]
+    [InlineData("**/Other/*.cs", false)]
+    [InlineData("/src/Alloc/C?.cs", false)]
+    public void Scope_FileGlob(string glob, bool matches)
+        => Assert.Equal(matches, Run(scope: glob).Roots.Count > 0);
+
+    [Theory]
+    [InlineData("HotPath")]
+    [InlineData("HotPathAttribute")]
+    [InlineData("Alloc.HotPathAttribute")]
+    public void HotPath_MarkedMembersIncludingSubclassAndProperty(string name)
+    {
+        var result = Run(hotPathAttribute: name);
+        Assert.Equal(3, result.Roots.Count);
+        Assert.Equal(["array", "object", "object"], result.Sites.Select(s => s.Kind).Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(result.Sites, s => s.ContainingMethod.Contains("Unmarked", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void HotPath_SubclassNameMatchesOnlyItself()
+    {
+        var result = Run(hotPathAttribute: "VeryHot");
+        var root = Assert.Single(result.Roots);
+        Assert.Contains("MarkedBySubclass", root, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void HotPath_CombinesWithScope()
+    {
+        var result = Run(scope: "Alloc.Cases", hotPathAttribute: "HotPath");
+        Assert.Empty(result.Roots);
+    }
+
+    [Fact]
+    public void Input_UnknownSymbolReturnsNull()
+    {
+        var (loaded, resolver) = Workspace.Value;
+        Assert.Null(FindAllocationsLogic.Execute(
+            loaded, resolver, new FindAllocationsOptions("Cases.Missing", null, null, true, 5, false, 500)));
+    }
+
+    [Theory]
+    [InlineData(null, null, null)]
+    [InlineData("Cases.ObjectClass", "Alloc.*", null)]
+    [InlineData("Cases.ObjectClass", null, "HotPath")]
+    [InlineData(null, "Alloc.*.Bad.*", null)]
+    public void Input_InvalidCombinations(string? symbol, string? scope, string? attribute)
+    {
+        var (loaded, resolver) = Workspace.Value;
+        Assert.Throws<McpToolException>(() => FindAllocationsLogic.Execute(
+            loaded, resolver, new FindAllocationsOptions(symbol, scope, attribute, true, 5, false, 500)));
+    }
+
+    [Fact]
+    public void Input_PropertySymbolAnalyzesItsAccessors()
+    {
+        var result = Run("Hot.MarkedProperty");
+        Assert.Equal(["object"], result.Sites.Select(s => s.Kind));
+    }
+
+    [Fact]
+    public void Truncated_WhenMethodCapIsHit()
+    {
+        var (loaded, resolver) = Workspace.Value;
+        var result = FindAllocationsLogic.Execute(
+            loaded, resolver, new FindAllocationsOptions("Cases.TransitiveRoot", null, null, true, 5, false, MaxMethods: 2))!;
+        Assert.True(result.Truncated);
+        Assert.Equal(2, result.MethodsAnalyzed);
+    }
+
+    // ---- output ----
+
+    [Fact]
+    public void Summary_CountsReportedSitesByKind()
+    {
+        var result = Run(scope: "Alloc.Hot");
+        Assert.Equal(3, result.Summary["object"]);
+        Assert.Equal(1, result.Summary["array"]);
+    }
+
+    [Fact]
+    public void Site_HasLocationSnippetAndProject()
+    {
+        var site = Assert.Single(Sites("ObjectClass"));
+        Assert.Equal("/src/Alloc/Cases.cs", site.FilePath);
+        Assert.True(site.Line > 0);
+        Assert.Equal("new Widget()", site.Snippet);
+        Assert.Equal("RenameProj", site.Project);
+        Assert.Contains("ObjectClass", site.ContainingMethod, StringComparison.Ordinal);
+        Assert.Single(site.CallChain);
+    }
+
+    [Fact]
+    public void MultiTarget_SameFileInTwoProjectsIsReportedOnce()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            RenameTestWorkspaceOptions.FrameworkReferences | RenameTestWorkspaceOptions.PreviewLanguage,
+            ("Lib.net8", [("/src/Shared/Cases.cs", Source)]),
+            ("Lib.net10", [("/src/Shared/Cases.cs", Source)]));
+        var result = FindAllocationsLogic.Execute(
+            loaded, resolver, new FindAllocationsOptions("Cases.TransitiveRoot", null, null, true, 5, false, 500))!;
+        Assert.Single(result.Sites);
+    }
+
+    // ---- callee member kinds, constructor chains and records ----
+
+    [Fact]
+    public void More_SourceCompiles() => Assert.Empty(Errors(MoreWorkspace.Value.Loaded));
+
+    private static List<AllocationSite> MoreSites(string symbol, bool transitive = true)
+        => Run(symbol, transitive: transitive, workspace: MoreWorkspace.Value).Sites.ToList();
+
+    [Theory]
+    [InlineData("Uses.Unsubscribes", new[] { "array" })]
+    [InlineData("Uses.Writes", new[] { "array", "object" })]
+    [InlineData("Props.Value", new[] { "array", "object" })]
+    [InlineData("Uses.Deconstructs", new[] { "object" })]
+    [InlineData("Uses.Matches", new[] { "object" })]
+    [InlineData("Uses.Ops", new[] { "array", "array" })]
+    [InlineData("Uses.Subscribes", new[] { "object" })]
+    [InlineData("Uses.Awaits", new[] { "asyncStateMachine", "object" })]
+    [InlineData("Uses.Bump", new[] { "array", "object" })]
+    public void More_CalleeMemberKinds(string symbol, string[] kinds)
+        => Assert.Equal(kinds, MoreSites(symbol).Select(s => s.Kind).Order(StringComparer.Ordinal));
+
+    [Fact]
+    public void More_RecordPrimaryConstructorRunsTheBaseRecordsInitializers()
+        => Assert.Equal(
+            ["More.DerivedRecord", "System.Collections.Generic.List<int>"],
+            MoreSites("Uses.MakeRecord").Select(s => s.Type).Order(StringComparer.Ordinal));
+
+    [Theory]
+    [InlineData("Uses.MakeService", "More.Service")]
+    [InlineData("Uses.MakePositional", "More.PositionalOnPlainBase")]
+    public void More_PrimaryConstructorWithoutBaseArgumentsRunsTheBaseConstructor(string symbol, string type)
+        => Assert.Equal([type, "System.Collections.Generic.List<int>"], MoreSites(symbol).Select(s => s.Type).Order(StringComparer.Ordinal));
+
+    [Fact]
+    public void More_BaseCallInAStructBoxesThis()
+    {
+        Assert.Equal(["boxing"], MoreSites("BaseCaller.ToString").Select(s => s.Kind));
+        Assert.Equal(["boxing"], MoreSites("BaseCaller.GetHashCode").Select(s => s.Kind));
+    }
+
+    [Fact]
+    public void More_DefaultStructCreationRunsNoInitializers()
+    {
+        Assert.Equal(["int[]"], MoreSites("Uses.MakeDefaultStruct").Select(s => s.Type));
+        Assert.Equal(["object"], MoreSites("Uses.MakeInitStruct").Select(s => s.Type));
+    }
+
+    [Fact]
+    public void More_CompilerGeneratedRecordMembersAreNotFollowed()
+        => Assert.Equal(["int[]"], MoreSites("Uses.SameRecord").Select(s => s.Type));
+
+    [Fact]
+    public void More_ConstructorChainingToThisRunsInitializersOnce()
+        => Assert.Equal(["More.Chained", "int[]"], MoreSites("Uses.MakeChained").Select(s => s.Type).Order(StringComparer.Ordinal));
+
+    [Fact]
+    public void More_ConstantEnumDataIsNotReportedAndStringArrayIs()
+    {
+        Assert.Equal(["object"], MoreSites("Spans.Flags").Select(s => s.Kind));
+        Assert.Equal(["array"], MoreSites("Spans.Names").Select(s => s.Kind));
+    }
+
+    [Fact]
+    public void More_AsyncAndIteratorLocalFunctions()
+        => Assert.Equal(["asyncStateMachine", "iterator"], MoreSites("Uses.Locals", transitive: false).Select(s => s.Kind).Order(StringComparer.Ordinal));
+
+    [Fact]
+    public void More_IteratorProperty()
+    {
+        var site = Assert.Single(MoreSites("Uses.IteratorProperty"));
+        Assert.Equal("iterator", site.Kind);
+        Assert.StartsWith("get", site.Snippet, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void More_StaticMethodGroupInStaticConstructorIsReported()
+    {
+        var result = Run(scope: "More.StaticsMore", workspace: MoreWorkspace.Value);
+        Assert.Equal(["closure"], result.Sites.Select(s => s.Kind));
+    }
+
+    [Fact]
+    public void Input_NegativeDepthIsRejected()
+    {
+        var (loaded, resolver) = Workspace.Value;
+        Assert.Throws<McpToolException>(() => FindAllocationsLogic.Execute(
+            loaded, resolver, new FindAllocationsOptions("Cases.ObjectClass", null, null, true, -1, false, 500)));
+    }
+}

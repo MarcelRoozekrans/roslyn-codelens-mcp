@@ -1,0 +1,658 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using RoslynCodeLens.Analysis;
+using RoslynCodeLens.Models;
+
+namespace RoslynCodeLens.Tools;
+
+public static class FindAllocationsLogic
+{
+    private const int SnippetMaxLength = 80;
+
+    private static readonly SymbolDisplayFormat SignatureFormat = SymbolDisplayFormat.FullyQualifiedFormat
+        .WithMemberOptions(
+            SymbolDisplayMemberOptions.IncludeContainingType
+            | SymbolDisplayMemberOptions.IncludeParameters
+            | SymbolDisplayMemberOptions.IncludeExplicitInterface
+            | SymbolDisplayMemberOptions.IncludeRef)
+        .WithParameterOptions(SymbolDisplayParameterOptions.IncludeType | SymbolDisplayParameterOptions.IncludeParamsRefOut)
+        .WithGenericsOptions(SymbolDisplayGenericsOptions.IncludeTypeParameters);
+
+    private static readonly SymbolDisplayFormat MethodDisplayFormat = new(
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypes,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
+        memberOptions: SymbolDisplayMemberOptions.IncludeContainingType | SymbolDisplayMemberOptions.IncludeParameters,
+        parameterOptions: SymbolDisplayParameterOptions.IncludeType,
+        miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
+
+    private static readonly SymbolDisplayFormat ScopeTypeFormat = new(
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.None);
+
+    /// <summary>
+    /// Returns null when <see cref="FindAllocationsOptions.Symbol"/> names no method or property.
+    /// </summary>
+    public static FindAllocationsResult? Execute(
+        LoadedSolution loaded,
+        SymbolResolver resolver,
+        FindAllocationsOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        Validate(options);
+
+        var index = new CompilationIndex(loaded);
+        List<MethodRef> roots;
+        if (options.Symbol is not null)
+        {
+            roots = SymbolRoots(resolver, index, options.Symbol);
+            if (roots.Count == 0)
+                return null;
+        }
+        else
+        {
+            roots = DeclaredRoots(loaded, index, options, cancellationToken);
+        }
+
+        var walk = new Walk(index, options, cancellationToken);
+        walk.Run(roots);
+
+        return BuildResult(roots, walk, resolver, index, options);
+    }
+
+    private static void Validate(FindAllocationsOptions options)
+    {
+        if (options.Symbol is not null && (options.Scope is not null || options.HotPathAttribute is not null))
+            throw new McpToolException(ToolErrorCode.InvalidArgument, "Pass either 'symbol', or 'scope' and/or 'hotPathAttribute', not both.");
+        if (options.Symbol is null && options.Scope is null && options.HotPathAttribute is null)
+            throw new McpToolException(ToolErrorCode.InvalidArgument, "Pass 'symbol', 'scope' or 'hotPathAttribute'.");
+        if (options.Scope is not null && !IsFileGlob(options.Scope) && !ScopePattern.IsValid(options.Scope))
+            throw new McpToolException(ToolErrorCode.InvalidArgument,
+                $"Invalid scope '{options.Scope}'. Use a namespace or type ('Demo.Cache', 'Demo.Cache.*', '*') or a file glob ('src/Cache/**/*.cs').");
+        if (options.MaxDepth < 0 || options.MaxMethods < 1)
+            throw new McpToolException(ToolErrorCode.InvalidArgument, "'maxDepth' must be 0 or more and 'maxMethods' 1 or more.");
+    }
+
+    // ---------------- roots ----------------
+
+    private static List<MethodRef> SymbolRoots(SymbolResolver resolver, CompilationIndex index, string symbol)
+    {
+        var declared = new List<ISymbol>(resolver.FindMethods(symbol));
+        if (declared.Count == 0)
+        {
+            var dot = symbol.LastIndexOf('.');
+            if (dot > 0)
+            {
+                foreach (var type in resolver.FindNamedTypes(symbol[..dot]))
+                    declared.AddRange(type.GetMembers(symbol[(dot + 1)..]).OfType<IPropertySymbol>());
+            }
+        }
+
+        // Each declaration is resolved again in every compilation that holds its file, so each target framework of a
+        // multi-targeted project is walked with its own preprocessor symbols.
+        var roots = new List<MethodRef>();
+        foreach (var declaredMember in declared)
+        {
+            // A partial member's definition has no body; the implementation part is the one that runs.
+            var member = declaredMember switch
+            {
+                IMethodSymbol method => method.PartialImplementationPart ?? method,
+                IPropertySymbol property => property.PartialImplementationPart ?? property,
+                _ => declaredMember,
+            };
+            foreach (var reference in member.DeclaringSyntaxReferences)
+            {
+                foreach (var compilation in index.CompilationsOf(reference.SyntaxTree))
+                {
+                    var model = compilation.GetSemanticModel(reference.SyntaxTree);
+                    switch (model.GetDeclaredSymbol(reference.GetSyntax()))
+                    {
+                        case IMethodSymbol method:
+                            roots.Add(new MethodRef(method, compilation));
+                            break;
+                        case IPropertySymbol property:
+                            AddAccessors(roots, property, compilation);
+                            break;
+                    }
+                }
+            }
+        }
+
+        return Distinct(roots);
+    }
+
+    private static List<MethodRef> DeclaredRoots(
+        LoadedSolution loaded, CompilationIndex index, FindAllocationsOptions options, CancellationToken cancellationToken)
+    {
+        Regex? glob = null;
+        string? solutionDirectory = null;
+        if (options.Scope is not null && IsFileGlob(options.Scope))
+        {
+            glob = GlobToRegex(options.Scope);
+            solutionDirectory = Path.GetDirectoryName(loaded.Solution.FilePath);
+        }
+
+        var roots = new List<MethodRef>();
+        foreach (var (_, compilation) in loaded.Compilations)
+        {
+            foreach (var tree in compilation.SyntaxTrees)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (GeneratedCodeDetector.IsGenerated(tree))
+                    continue;
+                if (glob is not null && !MatchesGlob(glob, tree.FilePath, solutionDirectory))
+                    continue;
+
+                var model = compilation.GetSemanticModel(tree);
+                foreach (var node in tree.GetRoot(cancellationToken).DescendantNodes())
+                {
+                    switch (node)
+                    {
+                        case BaseMethodDeclarationSyntax or AccessorDeclarationSyntax
+                            when model.GetDeclaredSymbol(node, cancellationToken) is IMethodSymbol method:
+                            AddDeclaredRoot(roots, method, compilation, options, glob is null);
+                            break;
+                        case BasePropertyDeclarationSyntax { AccessorList: null }
+                            when model.GetDeclaredSymbol(node, cancellationToken) is IPropertySymbol { GetMethod: { } getter }:
+                            AddDeclaredRoot(roots, getter, compilation, options, glob is null);
+                            break;
+                        case TypeDeclarationSyntax { ParameterList: not null }
+                            when model.GetDeclaredSymbol(node, cancellationToken) is INamedTypeSymbol type:
+                            foreach (var constructor in type.InstanceConstructors)
+                            {
+                                if (constructor.DeclaringSyntaxReferences.Any(r => r.GetSyntax(cancellationToken) == node))
+                                    AddDeclaredRoot(roots, constructor, compilation, options, glob is null);
+                            }
+
+                            break;
+                    }
+                }
+            }
+        }
+
+        return Distinct(roots);
+    }
+
+    private static void AddDeclaredRoot(
+        List<MethodRef> roots, IMethodSymbol method, Compilation compilation, FindAllocationsOptions options, bool matchScopeByName)
+    {
+        if (method.IsAbstract || method.IsExtern || (method.IsPartialDefinition && method.PartialImplementationPart is not null))
+            return;
+        if (matchScopeByName && options.Scope is not null && !MatchesScope(method, options.Scope))
+            return;
+        if (options.HotPathAttribute is not null && !IsMarked(method, options.HotPathAttribute))
+            return;
+        roots.Add(new MethodRef(method, compilation));
+    }
+
+    private static void AddAccessors(List<MethodRef> roots, IPropertySymbol property, Compilation compilation)
+    {
+        if (property.GetMethod is { } getter)
+            roots.Add(new MethodRef(getter, compilation));
+        if (property.SetMethod is { } setter)
+            roots.Add(new MethodRef(setter, compilation));
+    }
+
+    private static bool MatchesScope(IMethodSymbol method, string scope)
+    {
+        var ns = method.ContainingNamespace is { IsGlobalNamespace: false } containing ? containing.ToDisplayString() : string.Empty;
+        return ScopePattern.Matches(scope, ns)
+               || method.ContainingType is { } type && ScopePattern.Matches(scope, type.ToDisplayString(ScopeTypeFormat));
+    }
+
+    /// <summary>
+    /// The method, or the property or event it is an accessor of, carries an attribute whose class or one of its base
+    /// classes has the given name: short, with or without "Attribute", or namespace-qualified.
+    /// </summary>
+    private static bool IsMarked(IMethodSymbol method, string attributeName)
+    {
+        var attributes = method.GetAttributes().AsEnumerable();
+        if (method.AssociatedSymbol is { } associated)
+            attributes = attributes.Concat(associated.GetAttributes());
+
+        foreach (var attribute in attributes)
+        {
+            for (var type = attribute.AttributeClass; type is not null; type = type.BaseType)
+            {
+                if (NameMatches(type, attributeName))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool NameMatches(INamedTypeSymbol type, string name)
+    {
+        var full = type.ToDisplayString(ScopeTypeFormat);
+        return string.Equals(type.Name, name, StringComparison.Ordinal)
+               || string.Equals(type.Name, name + "Attribute", StringComparison.Ordinal)
+               || string.Equals(full, name, StringComparison.Ordinal)
+               || string.Equals(full, name + "Attribute", StringComparison.Ordinal);
+    }
+
+    private static bool IsFileGlob(string scope)
+        => scope.Contains('/', StringComparison.Ordinal)
+           || scope.Contains('\\', StringComparison.Ordinal)
+           || scope.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
+
+    private static Regex GlobToRegex(string glob)
+    {
+        var pattern = new StringBuilder("^");
+        var normalized = glob.Replace('\\', '/');
+        for (var i = 0; i < normalized.Length; i++)
+        {
+            var c = normalized[i];
+            if (c == '*' && i + 1 < normalized.Length && normalized[i + 1] == '*')
+            {
+                var slash = i + 2 < normalized.Length && normalized[i + 2] == '/';
+                pattern.Append(slash ? "(?:.*/)?" : ".*");
+                i += slash ? 2 : 1;
+            }
+            else if (c == '*')
+            {
+                pattern.Append("[^/]*");
+            }
+            else if (c == '?')
+            {
+                pattern.Append("[^/]");
+            }
+            else
+            {
+                pattern.Append(Regex.Escape(c.ToString()));
+            }
+        }
+
+        pattern.Append('$');
+        var regexOptions = RegexOptions.CultureInvariant;
+        if (OperatingSystem.IsWindows())
+            regexOptions |= RegexOptions.IgnoreCase;
+        return new Regex(pattern.ToString(), regexOptions, TimeSpan.FromSeconds(1));
+    }
+
+    /// <summary>Matched against the path relative to the solution folder, and against the full path.</summary>
+    private static bool MatchesGlob(Regex glob, string filePath, string? solutionDirectory)
+    {
+        var full = filePath.Replace('\\', '/');
+        if (glob.IsMatch(full))
+            return true;
+        if (solutionDirectory is null)
+            return false;
+        var relative = Path.GetRelativePath(solutionDirectory, filePath).Replace('\\', '/');
+        return glob.IsMatch(relative);
+    }
+
+    private static List<MethodRef> Distinct(List<MethodRef> roots)
+    {
+        var seen = new HashSet<MethodKey>();
+        return roots.Where(r => seen.Add(r.Key)).ToList();
+    }
+
+    // ---------------- walk ----------------
+
+    /// <summary>A method as seen in one compilation.</summary>
+    private sealed record MethodRef(IMethodSymbol Method, Compilation Compilation)
+    {
+        public MethodKey Key => new(Compilation, Method.OriginalDefinition.ToDisplayString(SignatureFormat) + "|" + Method.MethodKind);
+    }
+
+    private readonly record struct MethodKey(Compilation Compilation, string Signature);
+
+    private sealed record Visit(MethodRef Method, IReadOnlyList<string> Chain, bool Cold);
+
+    private sealed record Scan(List<AllocationScanner.Site> Sites, List<AllocationScanner.Callee> Callees);
+
+    private sealed class Walk(CompilationIndex index, FindAllocationsOptions options, CancellationToken cancellationToken)
+    {
+        private readonly Dictionary<MethodKey, Scan> _scans = [];
+        private readonly Dictionary<Compilation, AllocationScanner> _scanners = [];
+
+        public List<Visit> Visits { get; } = [];
+
+        public bool Truncated { get; private set; }
+
+        public int MethodsAnalyzed => _scans.Count;
+
+        /// <summary>
+        /// Breadth first, so each method is reached by a shortest chain. Calls on a throw path are followed only after
+        /// every normal path, so a method reached both ways counts as normal.
+        /// </summary>
+        public void Run(List<MethodRef> roots)
+        {
+            var maxDepth = options.Transitive ? options.MaxDepth : 0;
+            var hot = new HashSet<MethodKey>();
+            // Shallowest first, so a method reached cold from the hot phase deep down is still walked by its shortest
+            // chain, with the most depth left for its callees.
+            var coldQueue = new PriorityQueue<(MethodRef Method, int Depth, IReadOnlyList<string> Chain), int>();
+            var queue = new Queue<(MethodRef Method, int Depth, IReadOnlyList<string> Chain)>();
+            foreach (var root in roots)
+            {
+                if (hot.Add(root.Key))
+                    queue.Enqueue((root, 0, [Display(root.Method)]));
+            }
+
+            while (queue.Count > 0)
+            {
+                var (method, depth, chain) = queue.Dequeue();
+                var scan = ScanMethod(method);
+                if (scan is null)
+                    continue;
+                Visits.Add(new Visit(method, chain, Cold: false));
+                if (depth >= maxDepth)
+                    continue;
+
+                foreach (var callee in scan.Callees)
+                {
+                    if (Resolve(callee.Method) is not { } target)
+                        continue;
+                    var next = (target, depth + 1, Append(chain, target));
+                    if (callee.Cold)
+                        coldQueue.Enqueue(next, next.Item2);
+                    else if (hot.Add(target.Key))
+                        queue.Enqueue(next);
+                }
+            }
+
+            var cold = new HashSet<MethodKey>();
+            while (coldQueue.Count > 0)
+            {
+                var (method, depth, chain) = coldQueue.Dequeue();
+                if (hot.Contains(method.Key) || !cold.Add(method.Key))
+                    continue;
+                var scan = ScanMethod(method);
+                if (scan is null)
+                    continue;
+                Visits.Add(new Visit(method, chain, Cold: true));
+                if (depth >= maxDepth)
+                    continue;
+
+                foreach (var callee in scan.Callees)
+                {
+                    if (Resolve(callee.Method) is { } target)
+                        coldQueue.Enqueue((target, depth + 1, Append(chain, target)), depth + 1);
+                }
+            }
+        }
+
+        public Scan? ScanOf(MethodRef method) => _scans.GetValueOrDefault(method.Key);
+
+        private static IReadOnlyList<string> Append(IReadOnlyList<string> chain, MethodRef method)
+            => [.. chain, Display(method.Method)];
+
+        /// <summary>The callee as declared in source, in the compilation that declares it.</summary>
+        private MethodRef? Resolve(IMethodSymbol callee)
+        {
+            var method = (callee.ReducedFrom ?? callee).OriginalDefinition;
+            method = method.PartialImplementationPart ?? method;
+            if (method.IsAbstract || method.IsExtern || method.MethodKind is MethodKind.LocalFunction or MethodKind.AnonymousFunction)
+                return null;
+
+            // A record's synthesized Equals, ToString, operators and the like point at the record declaration, whose
+            // base list would be scanned as their body. An implicit constructor stays: it runs the initializers.
+            if (method.IsImplicitlyDeclared && method.MethodKind != MethodKind.Constructor)
+                return null;
+            if (!AllocationScanner.IsInSource(method))
+                return null;
+
+            var compilation = index.CompilationOf(method);
+            return compilation is null ? null : new MethodRef(method, compilation);
+        }
+
+        private Scan? ScanMethod(MethodRef method)
+        {
+            if (_scans.TryGetValue(method.Key, out var existing))
+                return existing;
+            if (_scans.Count >= options.MaxMethods)
+            {
+                Truncated = true;
+                return null;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!_scanners.TryGetValue(method.Compilation, out var scanner))
+                _scanners[method.Compilation] = scanner = new AllocationScanner(method.Compilation);
+
+            var scan = new Scan([], []);
+            foreach (var (node, model) in Bodies(method))
+            {
+                if (model.GetOperation(node, cancellationToken) is { } body)
+                    scanner.Scan(body, model, method.Method, scan.Sites, scan.Callees);
+            }
+
+            if (method.Method.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(cancellationToken) is { } declaration)
+                AllocationScanner.ScanSignature(method.Method, declaration, scan.Sites);
+
+            if (method.Method.MethodKind == MethodKind.Constructor
+                && (method.Method.IsImplicitlyDeclared || IsPrimaryWithoutBaseArguments(method.Method)))
+            {
+                AddImplicitBaseConstructors(method.Method, scan);
+            }
+
+            _scans[method.Key] = scan;
+            return scan;
+        }
+
+        /// <summary>
+        /// The syntax nodes whose operations make up the method's body. A constructor also runs the instance field and
+        /// property initializers of its type, unless it chains to another constructor with <c>this(...)</c>; a static
+        /// constructor runs the static ones.
+        /// </summary>
+        private IEnumerable<(SyntaxNode Node, SemanticModel Model)> Bodies(MethodRef method)
+        {
+            var symbol = method.Method;
+            foreach (var reference in symbol.DeclaringSyntaxReferences)
+            {
+                if (!method.Compilation.ContainsSyntaxTree(reference.SyntaxTree))
+                    continue;
+                var node = reference.GetSyntax(cancellationToken);
+                var model = method.Compilation.GetSemanticModel(reference.SyntaxTree);
+                yield return (node, model);
+
+                // A positional record's primary constructor has no body operation; its base call is the base list's.
+                if (node is TypeDeclarationSyntax { BaseList.Types: var baseTypes })
+                {
+                    foreach (var primaryBase in baseTypes.OfType<PrimaryConstructorBaseTypeSyntax>())
+                    {
+                        if (model.GetOperation(node, cancellationToken) is null)
+                            yield return (primaryBase, model);
+                    }
+                }
+            }
+
+            if (symbol.MethodKind is not (MethodKind.Constructor or MethodKind.StaticConstructor) || ChainsToThis(symbol))
+                yield break;
+
+            // new S() on a struct without a parameterless constructor is initobj: no initializer runs.
+            if (symbol is { IsImplicitlyDeclared: true, MethodKind: MethodKind.Constructor, ContainingType.IsValueType: true })
+                yield break;
+
+            foreach (var typeReference in symbol.ContainingType.DeclaringSyntaxReferences)
+            {
+                if (!method.Compilation.ContainsSyntaxTree(typeReference.SyntaxTree)
+                    || typeReference.GetSyntax(cancellationToken) is not TypeDeclarationSyntax type)
+                {
+                    continue;
+                }
+
+                var model = method.Compilation.GetSemanticModel(typeReference.SyntaxTree);
+                foreach (var member in type.Members)
+                {
+                    var isStatic = member.Modifiers.Any(SyntaxKind.StaticKeyword) || member.Modifiers.Any(SyntaxKind.ConstKeyword);
+                    if (isStatic != symbol.IsStatic)
+                        continue;
+
+                    switch (member)
+                    {
+                        case BaseFieldDeclarationSyntax field:
+                            foreach (var variable in field.Declaration.Variables)
+                            {
+                                if (variable.Initializer is { } fieldInitializer)
+                                    yield return (fieldInitializer, model);
+                            }
+
+                            break;
+                        case PropertyDeclarationSyntax { Initializer: { } propertyInitializer }:
+                            yield return (propertyInitializer, model);
+                            break;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// A primary constructor whose base list has no arguments, such as <c>class C(int x) : B</c>, calls the base
+        /// constructor implicitly, and its operation tree doesn't show that call.
+        /// </summary>
+        private bool IsPrimaryWithoutBaseArguments(IMethodSymbol constructor)
+            => constructor.DeclaringSyntaxReferences.Any(r =>
+                r.GetSyntax(cancellationToken) is TypeDeclarationSyntax type
+                && type.BaseList?.Types.Any(t => t is PrimaryConstructorBaseTypeSyntax) != true);
+
+        private bool ChainsToThis(IMethodSymbol constructor)
+            => constructor.DeclaringSyntaxReferences.Any(r =>
+                r.GetSyntax(cancellationToken) is ConstructorDeclarationSyntax { Initializer.ThisOrBaseKeyword.Text: "this" });
+
+        /// <summary>
+        /// An implicit constructor calls the base constructor that takes no arguments. Rather than redo overload
+        /// resolution, every base constructor that needs no argument is followed.
+        /// </summary>
+        private static void AddImplicitBaseConstructors(IMethodSymbol constructor, Scan scan)
+        {
+            foreach (var candidate in constructor.ContainingType.BaseType?.InstanceConstructors ?? [])
+            {
+                if (candidate.Parameters.All(p => p.IsOptional || p.IsParams))
+                    scan.Callees.Add(new AllocationScanner.Callee(candidate, Cold: false));
+            }
+        }
+    }
+
+    /// <summary>Which compilations hold a syntax tree, and which one declares a symbol.</summary>
+    private sealed class CompilationIndex
+    {
+        private readonly Dictionary<SyntaxTree, List<Compilation>> _byTree = [];
+        private readonly Dictionary<IAssemblySymbol, Compilation> _byAssembly = new(SymbolEqualityComparer.Default);
+        private readonly Dictionary<Compilation, ProjectId> _projects = [];
+
+        public CompilationIndex(LoadedSolution loaded)
+        {
+            foreach (var (projectId, compilation) in loaded.Compilations.OrderBy(p => p.Key.Id))
+            {
+                _projects[compilation] = projectId;
+                _byAssembly.TryAdd(compilation.Assembly, compilation);
+                foreach (var tree in compilation.SyntaxTrees)
+                {
+                    if (!_byTree.TryGetValue(tree, out var list))
+                        _byTree[tree] = list = [];
+                    list.Add(compilation);
+                }
+            }
+        }
+
+        public IReadOnlyList<Compilation> CompilationsOf(SyntaxTree tree)
+            => _byTree.TryGetValue(tree, out var list) ? list : [];
+
+        public ProjectId? ProjectOf(Compilation compilation) => _projects.GetValueOrDefault(compilation);
+
+        /// <summary>
+        /// The compilation of the symbol's own assembly. A symbol seen through a reference that needed retargeting,
+        /// such as a netstandard library's from a net10.0 project, has another assembly symbol of the same name.
+        /// </summary>
+        public Compilation? CompilationOf(IMethodSymbol method)
+        {
+            if (_byAssembly.TryGetValue(method.ContainingAssembly, out var own))
+                return own;
+            var location = method.Locations.First(l => l.IsInSource);
+            return CompilationsOf(location.SourceTree!).FirstOrDefault(c => string.Equals(c.Assembly.Name, method.ContainingAssembly.Name, StringComparison.Ordinal));
+        }
+    }
+
+    // ---------------- output ----------------
+
+    private static FindAllocationsResult BuildResult(
+        List<MethodRef> roots, Walk walk, SymbolResolver resolver, CompilationIndex index, FindAllocationsOptions options)
+    {
+        // Two sites can start at one position, such as xs.Where(f).Count(): the key includes the length.
+        var sites = new Dictionary<(string File, int Position, int Length, string Kind), AllocationSite>();
+        var omitted = new HashSet<(string File, int Position, int Length, string Kind)>();
+
+        foreach (var visit in walk.Visits)
+        {
+            var scan = walk.ScanOf(visit.Method)!;
+            var project = index.ProjectOf(visit.Method.Compilation) is { } projectId ? resolver.GetProjectName(projectId) : string.Empty;
+            var containing = Display(visit.Method.Method);
+
+            foreach (var site in scan.Sites)
+            {
+                var span = site.Node.GetLocation().GetLineSpan();
+                var key = (span.Path ?? string.Empty, site.Node.SpanStart, site.Node.Span.Length, site.Kind);
+                if (sites.ContainsKey(key))
+                    continue;
+
+                var inThrowPath = visit.Cold || site.Cold;
+                if (inThrowPath && !options.IncludeThrowPaths)
+                {
+                    omitted.Add(key);
+                    continue;
+                }
+
+                sites[key] = new AllocationSite(
+                    Kind: site.Kind,
+                    Type: site.Type,
+                    FilePath: span.Path ?? string.Empty,
+                    Line: span.StartLinePosition.Line + 1,
+                    Snippet: Snippet(site.Node),
+                    ContainingMethod: containing,
+                    Project: project,
+                    CallChain: visit.Chain,
+                    InThrowPath: inThrowPath);
+            }
+        }
+
+        // A site omitted on one path and reported on another is reported.
+        omitted.ExceptWith(sites.Keys);
+
+        var ordered = sites
+            .OrderBy(p => p.Key.File, StringComparer.Ordinal)
+            .ThenBy(p => p.Key.Position)
+            .ThenBy(p => p.Key.Length)
+            .ThenBy(p => p.Key.Kind, StringComparer.Ordinal)
+            .Select(p => p.Value)
+            .ToList();
+
+        var summary = ordered
+            .GroupBy(s => s.Kind, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
+        return new FindAllocationsResult(
+            Roots: roots.Select(r => Display(r.Method)).Distinct(StringComparer.Ordinal).ToList(),
+            MethodsAnalyzed: walk.MethodsAnalyzed,
+            Truncated: walk.Truncated,
+            ThrowPathSitesOmitted: omitted.Count,
+            Summary: summary,
+            Sites: ordered);
+    }
+
+    private static string Display(IMethodSymbol method) => method.ToDisplayString(MethodDisplayFormat);
+
+    private static string Snippet(SyntaxNode node)
+    {
+        var text = node switch
+        {
+            BaseMethodDeclarationSyntax or LocalFunctionStatementSyntax or AccessorDeclarationSyntax => Header(node),
+            _ => node.ToString(),
+        };
+        text = Regex.Replace(text, @"\s+", " ", RegexOptions.None, TimeSpan.FromSeconds(1)).Trim();
+        return text.Length <= SnippetMaxLength ? text : text[..SnippetMaxLength] + "...";
+    }
+
+    /// <summary>A declaration up to its body, for the sites reported at a declaration.</summary>
+    private static string Header(SyntaxNode node)
+    {
+        var body = node.ChildNodes().FirstOrDefault(n => n is BlockSyntax or ArrowExpressionClauseSyntax);
+        return body is null
+            ? node.ToString()
+            : node.ToString()[..(body.SpanStart - node.SpanStart)];
+    }
+}
