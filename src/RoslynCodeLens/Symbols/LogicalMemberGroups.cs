@@ -1,19 +1,295 @@
-using Microsoft.CodeAnalysis;
+﻿using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
 
 namespace RoslynCodeLens.Symbols;
 
 /// <summary>
-/// Shared grouping of resolver matches into logical targets: all overloads of one
-/// method form a single group (keyed by containing type + name); every other symbol
-/// groups by its full display string. Used by rename_symbol (one rename target) and
-/// get_method_source (one logical request) so their ambiguity semantics stay identical.
+/// Shared grouping of resolver matches into logical targets: all overloads of one method form a single
+/// group (same containing type and name); every other symbol is its own group. Types are compared as the
+/// resolver's <see cref="SymbolResolver.TypeComparer"/> does, so the instances of one type across
+/// compilations (multi-targeting, referencing projects) form one group, while same-named types declared in
+/// different projects or assemblies stay apart. Groups that share a source declaration (a file linked into
+/// several projects) are merged, because they are one declaration. Used by rename_symbol, change_signature
+/// and get_method_source so their ambiguity semantics stay identical.
 /// </summary>
 internal static class LogicalMemberGroups
 {
-    public static List<IGrouping<object, ISymbol>> GroupLogicalTargets(IReadOnlyList<ISymbol> symbols)
-        => symbols.GroupBy(GroupKey).ToList();
+    private const string OriginHint = "Candidates marked with their origin cannot be selected by the listed name.";
+    private const string QualifyHint = "Use a more qualified name.";
 
-    private static object GroupKey(ISymbol s) => s is IMethodSymbol m
-        ? (m.ContainingType?.ToDisplayString() ?? "", m.Name)
-        : s.ToDisplayString();
+    public static List<IReadOnlyList<ISymbol>> GroupLogicalTargets(IReadOnlyList<ISymbol> symbols, SymbolResolver resolver)
+    {
+        var groups = symbols
+            .GroupBy(s => s, new LogicalTargetComparer(resolver))
+            .Select(g => (IReadOnlyList<ISymbol>)g.ToList())
+            .ToList();
+        return MergeSharedDeclarations(groups, resolver);
+    }
+
+    /// <summary>
+    /// One symbol per source declaration of <paramref name="symbols"/>: a declaration in a file linked into several
+    /// projects appears once per compilation. Symbols without a source declaration are all kept, and so are distinct
+    /// symbols of one compilation, e.g. overloads whose linked parts compile into one method in another project.
+    /// </summary>
+    /// <param name="symbols">A logical target as returned by <see cref="GroupLogicalTargets"/>, or the constructors
+    /// of its types.</param>
+    /// <param name="resolver">The resolver that tells project documents from generated ones, which only the
+    /// compilations of one assembly share.</param>
+    /// <returns>The first symbol of each declaration, in the order of <paramref name="symbols"/>.</returns>
+    public static IReadOnlyList<ISymbol> DistinctDeclarations(IReadOnlyList<ISymbol> symbols, SymbolResolver resolver)
+    {
+        // Any shared key makes it the same declaration: a partial type can have one part in a linked file and further
+        // parts per project, so its compilations need not share a part directly. A key shared through another compilation
+        // never joins two symbols of one compilation, though, so a component keeps every symbol of its largest compilation.
+        // Each compilation has its own assembly symbol, even when the compilations of a multi-targeted project share a name.
+        return ConnectedComponents(symbols.Select(s => DeclarationKeys(s, resolver)).ToList())
+            .SelectMany(component => component.Select(i => symbols[i])
+                .GroupBy(s => s.ContainingAssembly, SymbolEqualityComparer.Default)
+                .MaxBy(compilation => compilation.Count())!)
+            .ToList();
+    }
+
+    /// <summary>
+    /// <paramref name="symbol"/> followed by the instances of its declaration in the other compilations, whatever name each
+    /// compiles to: <c>#if</c> can compile a file linked into several projects into a different namespace per project, so a
+    /// qualified name finds only some of the instances. A symbol without a source declaration yields just itself.
+    /// </summary>
+    /// <param name="symbol">A type or member.</param>
+    /// <param name="resolver">The resolver whose types and members are searched.</param>
+    /// <returns>The symbols that share a declaration with <paramref name="symbol"/>, directly or through each other, starting
+    /// with <paramref name="symbol"/>.</returns>
+    public static IReadOnlyList<ISymbol> LinkedInstances(ISymbol symbol, SymbolResolver resolver)
+    {
+        var result = new List<ISymbol> { symbol };
+        var keys = DeclarationKeys(symbol, resolver).ToHashSet();
+        if (keys.Count == 0)
+            return result;
+
+        // A linked declaration has the same simple name in every compilation; only its containing namespace can differ.
+        var sameName = symbol is INamedTypeSymbol
+            ? resolver.TypesBySimpleName.GetValueOrDefault(symbol.Name)?.Cast<ISymbol>()
+            : resolver.MembersBySimpleName.GetValueOrDefault(symbol.Name);
+        var pending = (sameName ?? [])
+            .Where(s => s.Kind == symbol.Kind && string.Equals(s.Name, symbol.Name, StringComparison.Ordinal)
+                && !SymbolEqualityComparer.Default.Equals(s, symbol))
+            .Select(s => (Symbol: s, Keys: DeclarationKeys(s, resolver).ToList()))
+            .ToList();
+
+        // As in DistinctDeclarations, partial parts can connect two instances only through a third one.
+        bool added;
+        do
+        {
+            added = false;
+            for (var i = 0; i < pending.Count; i++)
+            {
+                if (!pending[i].Keys.Exists(keys.Contains))
+                    continue;
+
+                result.Add(pending[i].Symbol);
+                keys.UnionWith(pending[i].Keys);
+                pending.RemoveAt(i--);
+                added = true;
+            }
+        }
+        while (added);
+
+        return result;
+    }
+
+    /// <summary>
+    /// True when every symbol of the groups has the same full name, i.e. the groups differ only in the project or
+    /// assembly that declares them.
+    /// </summary>
+    public static bool ShareOneFullName(IReadOnlyList<IReadOnlyList<ISymbol>> groups)
+        => groups.SelectMany(g => g).Select(FullName).Distinct(StringComparer.Ordinal).Count() == 1;
+
+    /// <summary>
+    /// Lists, per group, a request that selects that group alone, or the symbol's display name and origin if no request does.
+    /// The full names of a group are tried first; an explicit interface implementation is then also tried under its member
+    /// name (<c>Type.Dispose</c>), because its full name names the interface (<c>Type.System.IDisposable.Dispose</c>).
+    /// </summary>
+    /// <param name="groups">The logical targets a request matched, as returned by <see cref="GroupLogicalTargets"/>.</param>
+    /// <param name="resolver">The resolver the requests are checked against.</param>
+    /// <param name="requestForm">Turns a name of a group into the request a tool reads as that group, e.g. the
+    /// <c>Type.Type</c> form of a constructor request. Defaults to the name itself.</param>
+    /// <param name="lookup">Resolves a request the way the tool does. Defaults to <see cref="SymbolResolver.FindSymbols"/>.</param>
+    /// <returns>One candidate per group, in group order, and a hint on how to use them.</returns>
+    public static LogicalAmbiguity DescribeAmbiguity(IReadOnlyList<IReadOnlyList<ISymbol>> groups, SymbolResolver resolver,
+        Func<string, string>? requestForm = null, Func<string, IReadOnlyList<ISymbol>>? lookup = null)
+    {
+        requestForm ??= name => name;
+        lookup ??= resolver.FindSymbols;
+        var candidates = new List<string>(groups.Count);
+        var selectable = 0;
+        foreach (var group in groups)
+        {
+            var names = group.Select(FullName).Concat(group.Select(ExplicitImplementationName).OfType<string>());
+            var name = names.Distinct(StringComparer.Ordinal).Select(requestForm).FirstOrDefault(candidate =>
+            {
+                // A qualified retry can see a type that shadowed none of the original short-name matches.
+                // A linked group may have several names; the retry need only select its instances under this name.
+                var matches = lookup(candidate);
+                return matches.Count > 0 && matches.All(s => group.Contains(s, SymbolEqualityComparer.Default))
+                    && GroupLogicalTargets(matches, resolver).Count == 1;
+            });
+            if (name is null)
+                candidates.Add($"{group[0].ToDisplayString()} ({Origin(group, resolver)})");
+            else
+            {
+                candidates.Add(name);
+                selectable++;
+            }
+        }
+
+        var hint = selectable == candidates.Count ? QualifyHint : selectable == 0 ? OriginHint : $"{QualifyHint} {OriginHint}";
+        return new LogicalAmbiguity(candidates, hint);
+    }
+
+    // A file linked into several projects is compiled into each of their assemblies, so the type comparer sees one
+    // type per assembly. Groups that share a declaration are one target; the first group of a merge keeps its place.
+    private static List<IReadOnlyList<ISymbol>> MergeSharedDeclarations(List<IReadOnlyList<ISymbol>> groups, SymbolResolver resolver)
+    {
+        return ConnectedComponents(groups.Select(g => g.SelectMany(s => DeclarationKeys(s, resolver))).ToList())
+            .Select(component => (IReadOnlyList<ISymbol>)component.SelectMany(i => groups[i]).ToList())
+            .ToList();
+    }
+
+    // The items connected by shared keys, directly or through further items. Components are ordered by their first item,
+    // and each lists its item indexes in ascending order; an item without keys is a component of its own.
+    private static List<List<int>> ConnectedComponents(IReadOnlyList<IEnumerable<DeclarationKey>> keysPerItem)
+    {
+        var root = Enumerable.Range(0, keysPerItem.Count).ToArray();
+        var owner = new Dictionary<DeclarationKey, int>();
+        for (var i = 0; i < keysPerItem.Count; i++)
+        {
+            foreach (var key in keysPerItem[i])
+            {
+                if (!owner.TryAdd(key, i))
+                    Union(owner[key], i);
+            }
+        }
+
+        return Enumerable.Range(0, keysPerItem.Count)
+            .GroupBy(Find)
+            .Select(component => component.ToList())
+            .ToList();
+
+        int Find(int i)
+        {
+            while (root[i] != i)
+                i = root[i] = root[root[i]];
+            return i;
+        }
+
+        void Union(int a, int b)
+        {
+            var (ra, rb) = (Find(a), Find(b));
+            if (ra != rb)
+                root[Math.Max(ra, rb)] = Math.Min(ra, rb);
+        }
+    }
+
+    // Documents without a file path (in-memory workspaces) cannot be told apart, so they never count as shared. A
+    // generated document is shared only within its assembly: the compilations of a multi-targeted project generate the
+    // same document, but two projects can generate the same path and span without sharing anything. A declared symbol
+    // owns its location; synthesized members share theirs (both Equals overloads of a record point at the record's
+    // name), so they also carry their documentation ID, whose types are namespace-qualified (a record named Object) and
+    // which is the same in every compilation of a declaration. Display strings would not do: IntPtr is nint on runtimes
+    // with a numeric IntPtr. A partial method, property or event is listed as its definition part, whose locations leave
+    // out the implementation part's, so those are added: a definition per project with a linked implementation is one
+    // target.
+    private static IEnumerable<DeclarationKey> DeclarationKeys(ISymbol symbol, SymbolResolver resolver)
+    {
+        var synthesized = symbol.IsImplicitlyDeclared
+            ? DocumentationCommentId.CreateDeclarationId(symbol) ?? symbol.MetadataName
+            : "";
+        var implementation = symbol switch
+        {
+            IMethodSymbol method => method.PartialImplementationPart,
+            IPropertySymbol property => (ISymbol?)property.PartialImplementationPart,
+            IEventSymbol @event => @event.PartialImplementationPart,
+            _ => null,
+        };
+        return symbol.Locations.Concat(implementation?.Locations ?? [])
+            .Where(l => l.IsInSource && !string.IsNullOrEmpty(l.SourceTree?.FilePath))
+            .Select(l => new DeclarationKey(
+                l.SourceTree!.FilePath,
+                l.SourceSpan,
+                synthesized,
+                resolver.IsProjectDocument(symbol, l.SourceTree.FilePath) ? "" : symbol.ContainingAssembly?.Name ?? ""));
+    }
+
+    // The name a caller can type: containing type + name for methods (shared by all overloads), the
+    // display string otherwise. Neither contains the project or assembly.
+    private static string FullName(ISymbol symbol) => symbol is IMethodSymbol { ContainingType: { } type } method
+        ? $"{type.ToDisplayString()}.{method.Name}"
+        : symbol.ToDisplayString();
+
+    // Containing type + the member name without its interface, for an explicit interface implementation; null otherwise. A
+    // tool that resolves "Type.Dispose" to "Type.System.IDisposable.Dispose" accepts it, which DescribeAmbiguity verifies.
+    private static string? ExplicitImplementationName(ISymbol symbol)
+    {
+        var isExplicit = symbol switch
+        {
+            IMethodSymbol method => method.ExplicitInterfaceImplementations.Length > 0,
+            IPropertySymbol property => property.ExplicitInterfaceImplementations.Length > 0,
+            IEventSymbol @event => @event.ExplicitInterfaceImplementations.Length > 0,
+            _ => false,
+        };
+        return isExplicit && symbol.ContainingType is { } type
+            ? $"{type.ToDisplayString()}.{symbol.Name[(symbol.Name.LastIndexOf('.') + 1)..]}"
+            : null;
+    }
+
+    // The projects whose compilations declare the group, in group order. A file path cannot tell them: a linked file
+    // belongs to several projects, and generators can give their documents the same path in every project.
+    private static string Origin(IReadOnlyList<ISymbol> group, SymbolResolver resolver)
+    {
+        var projects = group
+            .Select(resolver.GetDeclaringProjectName)
+            .Where(name => name.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        return projects.Count switch
+        {
+            0 => $"assembly {group[0].ContainingAssembly?.Name}",
+            1 => $"project {projects[0]}",
+            _ => $"projects {string.Join(", ", projects)}",
+        };
+    }
+
+    // GeneratedIn is the assembly of a generated document and empty for a project document, which a link can share. Paths
+    // compare as the file system does: on Windows, links that differ only in casing name one file. Generated paths need no
+    // exception, because a generator's hint names are unique regardless of casing.
+    private readonly record struct DeclarationKey(string FilePath, TextSpan Span, string SynthesizedSignature, string GeneratedIn)
+    {
+        public bool Equals(DeclarationKey other)
+            => SolutionLoader.PathComparer.Equals(FilePath, other.FilePath)
+                && Span == other.Span
+                && SynthesizedSignature == other.SynthesizedSignature
+                && GeneratedIn == other.GeneratedIn;
+
+        public override int GetHashCode()
+            => HashCode.Combine(SolutionLoader.PathComparer.GetHashCode(FilePath), Span, SynthesizedSignature, GeneratedIn);
+    }
+
+    private sealed class LogicalTargetComparer(SymbolResolver resolver) : IEqualityComparer<ISymbol>
+    {
+        public bool Equals(ISymbol? x, ISymbol? y)
+        {
+            if (ReferenceEquals(x, y)) return true;
+            if (x is null || y is null) return false;
+            if (x is IMethodSymbol { ContainingType: { } xType } xMethod && y is IMethodSymbol { ContainingType: { } yType } yMethod)
+            {
+                return string.Equals(xMethod.Name, yMethod.Name, StringComparison.Ordinal)
+                    && resolver.TypeComparer.Equals(xType, yType);
+            }
+            if (x is IMethodSymbol || y is IMethodSymbol) return false;
+            return resolver.SymbolComparer.Equals(x, y);
+        }
+
+        public int GetHashCode(ISymbol obj) => obj is IMethodSymbol { ContainingType: { } type } method
+            ? HashCode.Combine(StringComparer.Ordinal.GetHashCode(method.Name), resolver.TypeComparer.GetHashCode(type))
+            : resolver.SymbolComparer.GetHashCode(obj);
+    }
 }

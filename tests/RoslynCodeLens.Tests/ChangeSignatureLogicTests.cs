@@ -1,4 +1,4 @@
-using Microsoft.CodeAnalysis;
+﻿using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens;
 using RoslynCodeLens.Models;
@@ -611,6 +611,314 @@ public class ChangeSignatureLogicTests
 
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Contains("Add(int, string)", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Both synthesized Equals overloads point their declaration at the record's name; sharing that location does not
+    /// make them one declaration.
+    /// </summary>
+    /// <param name="record">The record's name; <c>Object</c> differs from the type of <c>Equals(object?)</c> only in its
+    /// namespace.</param>
+    [Theory]
+    [InlineData("Shipment")]
+    [InlineData("Object")]
+    public async Task SynthesizedRecordEquals_AreAmbiguousOverloads(string record)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ($"{record}.cs", $"namespace SigDemo; public record {record}(int Id);"));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, $"SigDemo.{record}.Equals",
+                [new SignatureOperation("remove", Parameter: "obj")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            $"'SigDemo.{record}.Equals' matched 2 overloads: SigDemo.{record}.Equals(SigDemo.{record}?), "
+                + $"SigDemo.{record}.Equals(object?). change_signature edits one overload — qualify the call or rename it first.",
+            ex.Message);
+    }
+
+    [Fact]
+    public async Task MethodOfFullNameDeclaredInTwoProjects_IsAmbiguousNamingTheProjects()
+    {
+        // Not two overloads: two methods of two distinct types that share a full name.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha/Helper.cs", "namespace Duplicate; public class Helper { public int Common(int a) => a; }")]),
+            ("Beta", [("Beta/Helper.cs", "namespace Duplicate; public class Helper { public int Common(int a) => a; }")]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "Duplicate.Helper.Common",
+                [new SignatureOperation("remove", Parameter: "a")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            "'Duplicate.Helper.Common' matched 2 distinct symbols: Duplicate.Helper.Common(int) (project Alpha), "
+                + "Duplicate.Helper.Common(int) (project Beta). "
+                + "Candidates marked with their origin cannot be selected by the listed name.",
+            ex.Message);
+    }
+
+    [Fact]
+    public async Task PartialMethodWithDefinitionPerProjectAndLinkedImplementation_RewritesEveryPartAndCallSite()
+    {
+        // The definitions do not point at the linked implementation, yet it makes the projects' methods one target.
+        const string alpha = "namespace Demo; public partial class Helper { public partial int Compute(int value, int other); }";
+        const string beta = "namespace Demo; public partial class Helper { public partial int Compute(int value, int other); "
+            + "public int Beta() => Compute(3, 4); }";
+        const string shared = "namespace Demo; public partial class Helper { public partial int Compute(int value, int other) => value; "
+            + "public int Use() => Compute(1, 2); }";
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha/Helper.cs", alpha), ("Shared/Helper.Impl.cs", shared)]),
+            ("Beta", [("Beta/Helper.cs", beta), ("Shared/Helper.Impl.cs", shared)]));
+
+        var result = await RunAsync(loaded, resolver, "Demo.Helper.Compute",
+            [new SignatureOperation("remove", Parameter: "other")]);
+
+        Assert.True(result.Success, result.Message);
+        Assert.Equal(3, result.FilesChanged);
+        // Each linked document reports the same change, so the edits are compared without duplicates.
+        Assert.Equal(
+            [
+                ("Alpha/Helper.cs", "namespace Demo; public partial class Helper { public partial int Compute(int value); }"),
+                ("Beta/Helper.cs", "namespace Demo; public partial class Helper { public partial int Compute(int value); "
+                    + "public int Beta() => Compute(3); }"),
+                ("Shared/Helper.Impl.cs", "namespace Demo; public partial class Helper { public partial int Compute(int value) => value; "
+                    + "public int Use() => Compute(1); }"),
+            ],
+            result.Edits.Select(e => (e.FilePath, e.NewText)).Distinct().Order());
+    }
+
+    [Fact]
+    public async Task LinkedPartialOverloadsConnectedByAnotherProject_AreAmbiguousOverloads()
+    {
+        // Input is int in Alpha and string in Beta. Alpha's own file completes its two overloads, each with one part in the
+        // linked file; Beta's single Run(string) has both linked parts and so shares a declaration with each of Alpha's.
+        const string shared = "namespace Demo; public partial class Helper { public partial void Run(Input value); public partial void Run(string value) { } }";
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared.cs", shared), ("Alpha.cs", "global using Input = System.Int32; namespace Demo; "
+                + "public partial class Helper { public partial void Run(int value) { } public partial void Run(string value); }")]),
+            ("Beta", [("Shared.cs", shared), ("Beta.cs", "global using Input = System.String;")]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "Demo.Helper.Run",
+            [new SignatureOperation("remove", Parameter: "value")]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            "'Demo.Helper.Run' matched 2 overloads: Demo.Helper.Run(int), Demo.Helper.Run(string). "
+                + "change_signature edits one overload — qualify the call or rename it first.",
+            ex.Message);
+    }
+
+    [Fact]
+    public async Task Execute_LinkedImplementationWithSwappedParameterNames_RefusesRemoval()
+    {
+        const string shared = "namespace Demo; public partial class Helper { public partial int Compute(int left, int right) => 0; }";
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Demo; public partial class Helper { public partial int Compute(int left, int right); }"),
+                ("Shared.cs", shared)]),
+            ("Beta", [("Beta.cs", "namespace Demo; public partial class Helper { public partial int Compute(int right, int left); }"),
+                ("Shared.cs", shared)]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "Demo.Helper.Compute",
+            [new SignatureOperation("remove", Parameter: "left")]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("'Demo.Helper.Compute' has inconsistent parameter lists across linked declarations: Alpha (left, right), Beta (right, left).", ex.Message);
+    }
+
+    [Fact]
+    public async Task Execute_LinkedDeclarationWithParamsInOneProject_RefusesReorder()
+    {
+        // Only Beta compiles the params modifier, so moving 'rest' to the front is valid in Alpha but leaves Beta with a
+        // params array that is not last.
+        const string shared = """
+            namespace Demo;
+            public class Helper
+            {
+                public int Compute(int first,
+            #if BETA
+                    params
+            #endif
+                    int[] rest) => 0;
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(("Alpha", [("Shared.cs", shared)]), ("Beta", [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "Demo.Helper.Compute",
+            [new SignatureOperation("reorder", Order: ["rest", "first"])]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("'Demo.Helper.Compute' has inconsistent parameter lists across linked declarations: Alpha (first, rest), Beta (first, params rest).", ex.Message);
+    }
+
+    [Fact]
+    public async Task Execute_LinkedFileCompiledIntoTwoNamespacesWithSwappedParameterNames_RefusesRemoval()
+    {
+        // The linked file compiles into A in Alpha and into B in Beta, so the qualified request finds only Alpha's instance
+        // of the declaration; Beta's must be compared all the same.
+        const string shared = """
+            #if BETA
+            namespace B;
+            #else
+            namespace A;
+            #endif
+            public class Widget
+            {
+                public int Run(
+            #if BETA
+                    int right, int left
+            #else
+                    int left, int right
+            #endif
+                    ) => 0;
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(("Alpha", [("Shared.cs", shared)]), ("Beta", [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "A.Widget.Run",
+            [new SignatureOperation("remove", Parameter: "left")]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("'A.Widget.Run' has inconsistent parameter lists across linked declarations: Alpha (left, right), Beta (right, left).", ex.Message);
+    }
+
+    [Fact]
+    public async Task Execute_LinkedExtensionMethodWithReceiverInOneProject_RefusesReorder()
+    {
+        // Only Beta compiles the method as an extension method, so moving 'factor' to the front is valid in Alpha but displaces
+        // Beta's receiver.
+        const string shared = """
+            namespace Demo;
+            public static class Helper
+            {
+                public static int Scale(
+            #if BETA
+                    this
+            #endif
+                    int value, int factor) => value * factor;
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(("Alpha", [("Shared.cs", shared)]), ("Beta", [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => RunAsync(loaded, resolver, "Demo.Helper.Scale",
+            [new SignatureOperation("reorder", Order: ["factor", "value"])]));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("'Demo.Helper.Scale' has inconsistent parameter lists across linked declarations: Alpha (value, factor), Beta (this value, factor).", ex.Message);
+    }
+
+    [Fact]
+    public async Task ConstructorOfFullNameDeclaredInTwoProjects_IsAmbiguousNamingTheProjects()
+    {
+        const string helper = "namespace Duplicate; public class Helper { public Helper(int a) { } }";
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha/Helper.cs", helper)]),
+            ("Beta", [("Beta/Helper.cs", helper)]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "Helper.Helper",
+                [new SignatureOperation("remove", Parameter: "a")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            "'Helper.Helper' matched 2 types: Duplicate.Helper (project Alpha), Duplicate.Helper (project Beta). "
+                + "Candidates marked with their origin cannot be selected by the listed name.",
+            ex.Message);
+    }
+
+    // The same file path in two projects stands for a file linked into both: one declaration compiled twice.
+    [Theory]
+    [InlineData("Shared.Widget")]
+    [InlineData("Shared.Widget.Widget")]
+    public void ResolveMethod_ConstructorInLinkedFile_ReturnsTheOneConstructor(string name)
+    {
+        const string widget = "namespace Shared; public class Widget { public Widget(int size) { } }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Widget.cs", widget)]),
+            ("Beta", [("Shared/Widget.cs", widget)]));
+
+        var ctor = ChangeSignatureLogic.ResolveMethod(resolver, name);
+
+        Assert.Equal("Shared.Widget.Widget(int)", ctor.ToDisplayString());
+    }
+
+    [Fact]
+    public void ResolveMethod_PartialTypeWithLinkedPart_ReturnsItsConstructor()
+    {
+        // Each project lists its own part first, so the two copies of the type start at different declarations
+        // and are one type only through the linked part.
+        const string shared = "namespace Shared; public partial class Widget { public Widget(int size) { } }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha/Widget.Alpha.cs", "namespace Shared; public partial class Widget { }"), ("Shared/Widget.cs", shared)]),
+            ("Beta", [("Beta/Widget.Beta.cs", "namespace Shared; public partial class Widget { }"), ("Shared/Widget.cs", shared)]));
+
+        var ctor = ChangeSignatureLogic.ResolveMethod(resolver, "Shared.Widget");
+
+        Assert.Equal("Shared.Widget.Widget(int)", ctor.ToDisplayString());
+    }
+
+    /// <summary>
+    /// Only the empty part is linked; each project declares its own constructor, so the one type has two of them and
+    /// neither may be picked for the caller.
+    /// </summary>
+    /// <param name="name">The type form or the constructor form of the request.</param>
+    [Theory]
+    [InlineData("Shared.Widget")]
+    [InlineData("Shared.Widget.Widget")]
+    public void ResolveMethod_LinkedPartialTypeWithConstructorPerProject_IsAmbiguous(string name)
+    {
+        const string shared = "namespace Shared; public partial class Widget { }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Widget.cs", shared), ("Alpha/Widget.Alpha.cs", "namespace Shared; public partial class Widget { public Widget(int size) { } }")]),
+            ("Beta", [("Shared/Widget.cs", shared), ("Beta/Widget.Beta.cs", "namespace Shared; public partial class Widget { public Widget(string name) { } }")]));
+
+        var ex = Assert.Throws<McpToolException>(() => ChangeSignatureLogic.ResolveMethod(resolver, name));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            $"'{name}' has 2 constructors: Shared.Widget.Widget(int), Shared.Widget.Widget(string). change_signature edits one "
+                + "constructor, and a type without a primary constructor does not say which one is meant.",
+            ex.Message);
+    }
+
+    [Fact]
+    public void ResolveMethod_LinkedPartialTypeWithPrimaryConstructorPerProject_IsAmbiguous()
+    {
+        // Each project gives the type a different parameter list on its own part, so the primary constructor does not
+        // say which constructor is meant either.
+        const string shared = "namespace Shared; public partial class Widget { }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Widget.cs", shared), ("Alpha/Widget.Alpha.cs", "namespace Shared; public partial class Widget(int size) { }")]),
+            ("Beta", [("Shared/Widget.cs", shared), ("Beta/Widget.Beta.cs", "namespace Shared; public partial class Widget(string name) { }")]));
+
+        var ex = Assert.Throws<McpToolException>(() => ChangeSignatureLogic.ResolveMethod(resolver, "Shared.Widget"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            "'Shared.Widget' has 2 constructors: Shared.Widget.Widget(int), Shared.Widget.Widget(string). change_signature edits one "
+                + "constructor, and the type's projects declare different constructors.",
+            ex.Message);
+    }
+
+    /// <summary>
+    /// The linked file compiles into A in Alpha and into B in Beta, and only Beta compiles the <c>params</c> modifier. The
+    /// qualified request finds only Alpha's instance of the type, but Beta's constructor must be compared all the same.
+    /// </summary>
+    /// <param name="name">The type form or the constructor form of the request.</param>
+    /// <param name="declaration">An ordinary constructor or a primary constructor.</param>
+    [Theory]
+    [InlineData("A.Widget", "public class Widget { public Widget(PARAMS int[] sizes) { } }")]
+    [InlineData("A.Widget.Widget", "public class Widget { public Widget(PARAMS int[] sizes) { } }")]
+    [InlineData("A.Widget", "public class Widget(PARAMS int[] sizes) { }")]
+    public void ResolveMethod_LinkedFileCompiledIntoTwoNamespacesWithParamsInOneProject_IsAmbiguous(string name, string declaration)
+    {
+        var shared = "#if BETA\nnamespace B;\n#else\nnamespace A;\n#endif\n"
+            + declaration.Replace("PARAMS", "\n#if BETA\nparams\n#endif\n", StringComparison.Ordinal);
+        var (_, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(("Alpha", [("Shared.cs", shared)]), ("Beta", [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var ex = Assert.Throws<McpToolException>(() => ChangeSignatureLogic.ResolveMethod(resolver, name));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal($"'{name}' has inconsistent parameter lists across linked declarations: Alpha (sizes), Beta (params sizes).", ex.Message);
     }
 
     [Fact]
