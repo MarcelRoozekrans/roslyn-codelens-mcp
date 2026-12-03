@@ -24,8 +24,11 @@ public static class FindAllocationsLogic
     private static readonly SymbolDisplayFormat MethodDisplayFormat = new(
         typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypes,
         genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
-        memberOptions: SymbolDisplayMemberOptions.IncludeContainingType | SymbolDisplayMemberOptions.IncludeParameters,
-        parameterOptions: SymbolDisplayParameterOptions.IncludeType,
+        memberOptions: SymbolDisplayMemberOptions.IncludeContainingType
+            | SymbolDisplayMemberOptions.IncludeParameters
+            | SymbolDisplayMemberOptions.IncludeExplicitInterface,
+        // ref, out, in and params tell apart overloads that differ only in how a parameter is passed.
+        parameterOptions: SymbolDisplayParameterOptions.IncludeType | SymbolDisplayParameterOptions.IncludeParamsRefOut,
         miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
 
     private static readonly SymbolDisplayFormat ScopeTypeFormat = new(
@@ -92,8 +95,9 @@ public static class FindAllocationsLogic
 
         // Each declaration is resolved again in every compilation that holds its file, so each target framework of a
         // multi-targeted project is walked with its own preprocessor symbols. The resolver keeps one type per assembly
-        // name, and each target framework parses the file into its own tree, so another target's member is found by
-        // its documentation id in that target's tree.
+        // name, and each target framework parses a file into its own tree, so another target's member is found by its
+        // documentation id, through the files of its containing type that the target also compiles: the target may
+        // declare or implement the member in a file of its own, as for platform files.
         var roots = new List<MethodRef>();
         foreach (var declaredMember in declared)
         {
@@ -104,14 +108,16 @@ public static class FindAllocationsLogic
             {
                 foreach (var compilation in index.CompilationsOf(reference.SyntaxTree))
                     AddRoot(roots, compilation.GetSemanticModel(reference.SyntaxTree).GetDeclaredSymbol(reference.GetSyntax()), compilation);
+            }
 
-                foreach (var (compilation, tree) in index.OtherParsesOf(reference.SyntaxTree))
+            foreach (var typeReference in declaredMember.ContainingType.DeclaringSyntaxReferences)
+            {
+                foreach (var (compilation, tree) in index.OtherParsesOf(typeReference.SyntaxTree))
                 {
                     foreach (var candidate in DocumentationCommentId.GetSymbolsForDeclarationId(id, compilation))
                     {
-                        var implementation = ImplementationPart(candidate);
-                        if (implementation.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == tree))
-                            AddRoot(roots, implementation, compilation);
+                        if (candidate.ContainingType.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == tree))
+                            AddRoot(roots, ImplementationPart(candidate), compilation);
                     }
                 }
             }
@@ -773,13 +779,16 @@ public static class FindAllocationsLogic
             .Select(p => p.Value)
             .ToList();
 
-    /// <summary>The method with its namespace and containing types; parameter types stay short.</summary>
+    /// <summary>
+    /// The method with its namespace and containing types; parameter types stay short. A static constructor would
+    /// display as the instance one, so it is marked.
+    /// </summary>
     private static string Display(IMethodSymbol method)
     {
         var name = method.ToDisplayString(MethodDisplayFormat);
-        return method.ContainingNamespace is { IsGlobalNamespace: false } containing
-            ? containing.ToDisplayString() + "." + name
-            : name;
+        if (method.ContainingNamespace is { IsGlobalNamespace: false } containing)
+            name = containing.ToDisplayString() + "." + name;
+        return method.MethodKind == MethodKind.StaticConstructor ? "static " + name : name;
     }
 
     private static string Snippet(SyntaxNode node)

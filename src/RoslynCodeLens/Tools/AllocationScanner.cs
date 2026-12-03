@@ -414,10 +414,11 @@ internal sealed class AllocationScanner
         switch (creation.Target)
         {
             case IMethodReferenceOperation methodReference:
-                // The delegate's target runs when the delegate is invoked; it is followed like a call. A local
-                // function is part of this body.
+                // The delegate's target runs when the delegate is invoked; it is followed like a call. Like a lambda's
+                // body, it is not put on a throw path by where the delegate is made, as the delegate may be invoked
+                // after that path ends; a [DoesNotReturn] target still is. A local function is part of this body.
                 if (methodReference.Method.MethodKind != MethodKind.LocalFunction)
-                    AddCallee(context, methodReference.Method, creation);
+                    context.Callees.Add(new Callee(methodReference.Method, ColdPath.DoesNotReturn(methodReference.Method)));
 
                 if (!IsCachedMethodGroup(creation, methodReference, context))
                 {

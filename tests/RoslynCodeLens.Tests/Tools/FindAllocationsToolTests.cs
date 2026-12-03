@@ -766,6 +766,53 @@ public class FindAllocationsToolTests
                 return id;
                 IEnumerable<int> Values() { yield return 1; }
             }
+
+            public static Func<object> MethodGroupFactory()
+            {
+                try { return s_factory!; }
+                catch (InvalidOperationException) { return new Func<object>(MakeList); }
+            }
+
+            public static Func<object> DoesNotReturnMethodGroup() => new Func<object>(Fail);
+
+            public static Func<object> ColdLocalMethodGroupFactory()
+            {
+                try { return s_factory!; }
+                catch (InvalidOperationException) { return Make(); }
+                Func<object> Make() => new Func<object>(MakeList);
+            }
+
+            public static Func<object> ColdCallerFactory()
+            {
+                try { return s_factory!; }
+                catch (InvalidOperationException) { return MakeFactory(); }
+            }
+
+            private static Func<object> MakeFactory() => new Func<object>(MakeList);
+
+            private static object MakeList() => new List<int>();
+
+            [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+            private static object Fail() { _ = new object[1]; throw new InvalidOperationException(); }
+        }
+
+        public sealed class Bag : IEnumerable<int>
+        {
+            public IEnumerator<int> GetEnumerator() { _ = new object(); yield return 1; }
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() { _ = new int[1]; return GetEnumerator(); }
+        }
+
+        public sealed class StaticAndInstance
+        {
+            private static readonly object s_gate;
+            static StaticAndInstance() { s_gate = new object(); }
+            public StaticAndInstance() { _ = new int[1]; }
+        }
+
+        public static class RefOverloads
+        {
+            public static object Run(int n) => new object();
+            public static object Run(ref int n) => new int[n];
         }
 
         public static class StaticsMore
@@ -1316,6 +1363,15 @@ public class FindAllocationsToolTests
     }
 
     [Fact]
+    public void Throw_DoesNotReturnRootIsWalkedAsWritten()
+    {
+        // Only a [DoesNotReturn] callee is cold as a whole. The loop keeps the block from ending in a throw on its own.
+        var result = Run("ThrowHelper.ThrowList");
+        Assert.False(Assert.Single(result.Sites, s => s.Type == "System.Text.StringBuilder").InThrowPath);
+        Assert.Equal(1, result.ThrowPathSitesOmitted);
+    }
+
+    [Fact]
     public void Throw_ClosureOverASwitchSectionLocalIsHot()
     {
         // A local declared in a switch section belongs to the whole switch block, so its frame is allocated on entry.
@@ -1717,6 +1773,69 @@ public class FindAllocationsToolTests
         return (loaded, new SymbolResolver(loaded));
     }
 
+    private const string PlatformDefinitionSource = """
+        namespace Targets
+        {
+            public static partial class Platform
+            {
+                public static partial object Run();
+                public static partial object Value { get; }
+            }
+        }
+        """;
+
+    private const string PlatformPartSource = """
+        namespace Targets
+        {
+            public static partial class Platform
+            {
+                public static partial object Run() => new ALLOCATED();
+                public static partial object Value => new ALLOCATED();
+                public static object Own() => new ALLOCATED();
+                public static partial object OwnPartial();
+                public static partial object OwnPartial() => new ALLOCATED();
+            }
+        }
+        """;
+
+    [Theory]
+    [InlineData("Platform.Run")]
+    [InlineData("Platform.Value")]
+    [InlineData("Platform.Own")]
+    [InlineData("Platform.OwnPartial")]
+    public void MultiTarget_AMemberInEachTargetsOwnFileIsWalkedInEach(string symbol)
+    {
+        // A type with a shared file and a file that only one target compiles, as for platform files: a partial member
+        // defined in the shared file, or a member declared only in the target's own file.
+        var (created, _) = RenameTestWorkspace.Create(
+            RenameTestWorkspaceOptions.FrameworkReferences | RenameTestWorkspaceOptions.PreviewLanguage,
+            ("Lib(net8.0)", [
+                ("/src/Lib/Platform.cs", PlatformDefinitionSource),
+                ("/src/Lib/Platform.net8.cs", PlatformPartSource.Replace("ALLOCATED", "System.Text.StringBuilder", StringComparison.Ordinal)),
+            ]),
+            ("Lib(net10.0)", [
+                ("/src/Lib/Platform.cs", PlatformDefinitionSource),
+                ("/src/Lib/Platform.net10.cs", PlatformPartSource.Replace("ALLOCATED", "object", StringComparison.Ordinal)),
+            ]));
+        var solution = created.Solution;
+        foreach (var id in solution.ProjectIds)
+            solution = solution.WithProjectReferences(id, []).WithProjectAssemblyName(id, "Lib");
+        var workspace = Compiled(solution);
+        Assert.Empty(Errors(workspace.Loaded));
+
+        var result = Run(symbol, workspace: workspace);
+        Assert.Equal(["System.Text.StringBuilder", "object"], result.Sites.Select(s => s.Type).Order(StringComparer.Ordinal));
+    }
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) Compiled(Solution solution)
+    {
+        var compilations = new System.Collections.Concurrent.ConcurrentDictionary<ProjectId, Compilation>();
+        foreach (var id in solution.ProjectIds)
+            compilations[id] = solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!;
+        var loaded = new LoadedSolution { Solution = solution, Compilations = compilations };
+        return (loaded, new SymbolResolver(loaded));
+    }
+
     [Theory]
     [InlineData("Lib(net8.0)")]
     [InlineData("Lib(net10.0)")]
@@ -1965,6 +2084,37 @@ public class FindAllocationsToolTests
         var result = Run(symbol, workspace: MoreWorkspace.Value);
         Assert.Equal(types, result.Sites.Select(s => s.Type).Order(StringComparer.Ordinal));
         Assert.Equal(omitted, result.ThrowPathSitesOmitted);
+    }
+
+    [Theory]
+    [InlineData("Handlers.MethodGroupFactory", new[] { "System.Collections.Generic.List<int>" }, 1)]
+    [InlineData("Handlers.DoesNotReturnMethodGroup", new[] { "System.Func<object>" }, 2)]
+    [InlineData("Handlers.ColdLocalMethodGroupFactory", new[] { "System.Collections.Generic.List<int>" }, 1)]
+    [InlineData("Handlers.ColdCallerFactory", new string[0], 2)]
+    public void More_AMethodGroupMadeOnAThrowPathRunsWhereItIsInvoked(string symbol, string[] types, int omitted)
+    {
+        // The delegate made in the handler, or in a cold local function, is on the throw path, but its target may run
+        // after the handler returns, as a lambda's body may. A [DoesNotReturn] target stays cold wherever its delegate
+        // is made, and so does every callee of a method that runs only on throw paths.
+        var result = Run(symbol, transitive: true, workspace: MoreWorkspace.Value);
+        Assert.Equal(types, result.Sites.Select(s => s.Type).Order(StringComparer.Ordinal));
+        Assert.Equal(omitted, result.ThrowPathSitesOmitted);
+    }
+
+    [Theory]
+    [InlineData("More.Bag", new[] { "More.Bag.GetEnumerator()", "More.Bag.IEnumerable.GetEnumerator()" })]
+    [InlineData("More.StaticAndInstance", new[] { "More.StaticAndInstance.StaticAndInstance()", "static More.StaticAndInstance.StaticAndInstance()" })]
+    public void Roots_ExplicitImplementationsAndStaticConstructorsKeepTheirOwnLabels(string scope, string[] roots)
+        => Assert.Equal(roots, Run(scope: scope, workspace: MoreWorkspace.Value).Roots.Order(StringComparer.Ordinal));
+
+    [Fact]
+    public void Roots_OverloadsThatDifferOnlyByRefKeepTheirOwnLabels()
+    {
+        var result = Run("RefOverloads.Run", workspace: MoreWorkspace.Value);
+        Assert.Equal(["More.RefOverloads.Run(int)", "More.RefOverloads.Run(ref int)"], result.Roots.Order(StringComparer.Ordinal));
+        Assert.Equal(
+            ["More.RefOverloads.Run(int)", "More.RefOverloads.Run(ref int)"],
+            result.Sites.Select(s => s.ContainingMethod).Order(StringComparer.Ordinal));
     }
 
     [Fact]

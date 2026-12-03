@@ -37,17 +37,20 @@ public static class FindAllocationsTool
         "local function, which runs where it is invoked; so is a source method whose every call is at such a site, " +
         "a local function never converted to a delegate, called at least once, whose every call other than a " +
         "direct recursive one is at such a site or directly in the cold local function that declares it, and the " +
-        "body of a [DoesNotReturn] method; a [DoesNotReturn] local function follows its calls like any local " +
-        "function. Calls are counted within maxDepth: a method reached normally only beyond it, and on a throw " +
-        "path within it, is on a throw path. " +
+        "body of a [DoesNotReturn] method reached as a callee, not as a root; a [DoesNotReturn] local function " +
+        "follows its calls like any local function. Calls are counted within maxDepth: a method reached normally " +
+        "only beyond it, and on a throw path within it, is on a throw path. " +
         "They are left out and counted in throwPathSitesOmitted unless includeThrowPaths is true. A closure or " +
         "expression tree that captures a local or parameter is not put on a throw path by its own position, " +
         "because its frame is allocated where that variable's scope begins, and neither is an async lambda's state " +
-        "machine; inside a source method, not a local function, that runs only on throw paths they are, as is " +
-        "every lambda and local function in it, although its delegate may run later. " +
+        "machine or a method group's target, which runs where its delegate is invoked; inside a source method, " +
+        "not a local function, that runs only on throw paths they are, as is every lambda and local function in " +
+        "it, although its delegate may run later. " +
         "Limits: compiled code (BCL, NuGet) is not entered, so allocations inside string.Format, List.Add or " +
         "ToString calls are not seen; calls and method groups are followed to their declared target, not through " +
-        "interface, virtual or delegate dispatch; Dispose of a using, static constructors and compiler-generated " +
+        "interface, virtual or delegate dispatch, and function pointers are not followed; with target frameworks " +
+        "that share an assembly name, a symbol is looked up in one of them and reached in the others through the " +
+        "files of its type that they also compile; Dispose of a using, static constructors and compiler-generated " +
         "record members are not followed; an implicit base() call takes the accessible base constructors that need " +
         "no argument, keeps those with the highest overload resolution priority among them when the derived type's " +
         "project is C# 13 or later, and follows the parameterless one, or each of them when none is parameterless; " +
