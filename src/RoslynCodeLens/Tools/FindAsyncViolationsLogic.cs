@@ -87,8 +87,11 @@ public static class FindAsyncViolationsLogic
                 // Patterns 1-3: walk member-access + invocation expressions in the body
                 foreach (var node in body.DescendantNodes())
                 {
+                    // A continuation's antecedent has completed, so reading it does not block.
+                    if (ContinuationAntecedent.IsBlockingReadOfAntecedent(node, semanticModel)) continue;
+
                     if (node is MemberAccessExpressionSyntax memberAccess &&
-                        memberAccess.Name.Identifier.Text == "Result" &&
+                        string.Equals(memberAccess.Name.Identifier.Text, "Result", StringComparison.Ordinal) &&
                         memberAccess.Parent is not InvocationExpressionSyntax)
                     {
                         var receiverType = semanticModel.GetTypeInfo(memberAccess.Expression).Type;
@@ -264,7 +267,7 @@ public static class FindAsyncViolationsLogic
     private static bool IsGetResultOnAwaiter(InvocationExpressionSyntax invocation, IMethodSymbol symbol)
     {
         if (invocation.Expression is not MemberAccessExpressionSyntax memberAccess) return false;
-        if (memberAccess.Name.Identifier.Text != "GetResult") return false;
+        if (!string.Equals(memberAccess.Name.Identifier.Text, "GetResult", StringComparison.Ordinal)) return false;
 
         var containingType = symbol.ContainingType?.OriginalDefinition;
         if (containingType is null) return false;
