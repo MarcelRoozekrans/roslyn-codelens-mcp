@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.22.7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.6...v2.22.7) (2026-12-03)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** don't report fluent calls that return their receiver ([9f33e66](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/9f33e66b6f4ea8371405c9563728149c89b651eb)), closes [#635](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/635)
+* **find_references:** classify a target-typed new as object_creation ([3447d67](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3447d676696d3dddae31b77433ed3060dcadb191)), closes [#644](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/644)
+* **find_unused_symbols:** report an unused nested type once ([dce5d0d](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/dce5d0d2fd1bab7ca3f8fd4bb419b4697cd64635)), closes [#647](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/647)
+* **get_project_health:** report a multi-targeted project as one row ([56c3ae4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/56c3ae46b2b5e877af6b4f6652496bc53db7bb82)), closes [#617](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/617)
+
 ## [2.22.6](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.5...v2.22.6) (2026-12-03)
 
 
