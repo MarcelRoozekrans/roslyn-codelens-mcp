@@ -1,4 +1,4 @@
-﻿using RoslynCodeLens.Models;
+using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
