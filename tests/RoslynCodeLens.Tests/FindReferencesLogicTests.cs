@@ -75,6 +75,32 @@ public class FindReferencesLogicTests
     }
 
     [Fact]
+    public void TargetTypedNew_IsObjectCreation()
+    {
+        // The repro from #644: a target-typed `new(...)` creates the type as much as `new Widget(...)`.
+        const string source = """
+            public class Widget
+            {
+                public Widget(int size) { Size = size; }
+                public int Size { get; }
+            }
+
+            public static class Factory
+            {
+                public static Widget Explicit() => new Widget(1);
+                public static Widget TargetTyped() => new(2);
+                public static Widget[] InArray() => [new(3), new Widget(4)];
+                public static void Local() { Widget w = new(5); }
+            }
+            """;
+
+        var kinds = Find(source, "Widget").Select(r => r.ReferenceKind).ToList();
+
+        Assert.Equal(5, kinds.Count(k => string.Equals(k, "object_creation", StringComparison.Ordinal)));
+        Assert.DoesNotContain("usage", kinds, StringComparer.Ordinal);
+    }
+
+    [Fact]
     public void Column_IsOneBased()
     {
         // "class C { int _x; void M() { _x = 1; } }"
