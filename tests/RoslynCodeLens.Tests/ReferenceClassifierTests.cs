@@ -168,6 +168,43 @@ public class ReferenceClassifierTests
         => Assert.Equal("object_creation", OneKind(Foo + "class C { Foo U() => new Foo(); }", "Foo"));
 
     [Fact]
+    public void TargetTypedNew_IsObjectCreation_ForTheTypeAndItsConstructor()
+    {
+        // A target-typed `new(...)` has no type name: the reference location is the `new`
+        // keyword, so the classifier receives the creation expression itself.
+        const string source = Foo + "class C { Foo U() => new(); }";
+        var (creation, model) = Single<ImplicitObjectCreationExpressionSyntax>(source);
+        var ctor = (IMethodSymbol)model.GetSymbolInfo(creation).Symbol!;
+
+        Assert.Equal("object_creation", ReferenceClassifier.Classify(creation, ctor.ContainingType, () => model));
+        Assert.Equal("object_creation", ReferenceClassifier.Classify(creation, ctor, () => model));
+    }
+
+    [Fact]
+    public void IndexerInsideTargetTypedNew_IsNotObjectCreation()
+    {
+        // Control: an indexer read in the arguments of a `new(...)` has no name either, but it
+        // does not create anything, so it keeps the fallback.
+        const string source =
+            "class Foo { public Foo(int x) { } } " +
+            "class L { public int this[int i] => i; } " +
+            "class C { Foo U(L l) => new(l[0]); }";
+        var (access, model) = Single<ElementAccessExpressionSyntax>(source);
+        var indexer = model.GetSymbolInfo(access).Symbol!;
+
+        Assert.Equal("usage", ReferenceClassifier.Classify(access, indexer, () => model));
+    }
+
+    private static (T Node, SemanticModel Model) Single<T>(string source) where T : SyntaxNode
+    {
+        var tree = CSharpSyntaxTree.ParseText(source);
+        var comp = CSharpCompilation.Create("C", [tree],
+            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        return (tree.GetRoot().DescendantNodes().OfType<T>().Single(), comp.GetSemanticModel(tree));
+    }
+
+    [Fact]
     public void ConstructorSymbol_IsObjectCreation()
     {
         const string source = Foo + "class C { Foo U() => new Foo(); }";
