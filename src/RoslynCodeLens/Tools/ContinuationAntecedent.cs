@@ -14,16 +14,18 @@ namespace RoslynCodeLens.Tools;
 /// <remarks>
 /// <para>
 /// The receiver, through parentheses, casts and <c>!</c>, must be a parameter of type <c>Task</c> or
-/// <c>Task&lt;TResult&gt;</c>, the first parameter of one of:
+/// <c>Task&lt;TResult&gt;</c> that is one of:
 /// </para>
 /// <list type="bullet">
-/// <item>a lambda or anonymous method passed as the continuation of the framework's
-/// <c>Task.ContinueWith</c> or <c>Task&lt;TResult&gt;.ContinueWith</c>, any overload. A lambda nested
-/// in it may read the parameter too, since the antecedent stays complete.</item>
-/// <item>a private method or a local function, not an extension method, referenced at least once,
-/// whose every reference in its containing type is a method group passed as such a continuation,
-/// or a call that passes such a continuation's antecedent as its first argument. Any other
-/// reference, a <c>nameof</c> included, declines it. A method that is not private may be called
+/// <item>the first parameter of a lambda or anonymous method passed as the continuation of the
+/// framework's <c>Task.ContinueWith</c> or <c>Task&lt;TResult&gt;.ContinueWith</c>, any overload. A
+/// lambda nested in it may read the parameter too, since the antecedent stays complete.</item>
+/// <item>a parameter of a private method or a local function, not an extension method nor a member
+/// of a C# 14 extension block, referenced at least once, whose every reference in its containing
+/// type hands that parameter such a continuation's antecedent: a method group passed as such a
+/// continuation, when the parameter is the first, or a call whose argument for that parameter,
+/// named or positional, is the antecedent. An argument left to its default value, and any other
+/// reference, a <c>nameof</c> included, decline it. A method that is not private may be called
 /// from anywhere and is not analysed.</item>
 /// </list>
 /// <para>
@@ -102,7 +104,7 @@ internal static class ContinuationAntecedent
         // The type check comes before the search of a helper's references, so a parameter of any
         // other type with a Result or Wait member never starts one. A parameter of a C# 14
         // extension block belongs to the block, not to a method.
-        if (model.GetSymbolInfo(Unwrap(task)).Symbol is not IParameterSymbol { Ordinal: 0 } parameter ||
+        if (model.GetSymbolInfo(Unwrap(task)).Symbol is not IParameterSymbol parameter ||
             !types.IsTask(parameter.Type) ||
             parameter.ContainingSymbol is not IMethodSymbol method)
             return false;
@@ -116,11 +118,15 @@ internal static class ContinuationAntecedent
     }
 
     /// <summary>
-    /// True when <paramref name="parameter"/>, the first parameter of a lambda or anonymous method,
-    /// is the antecedent of the continuation that lambda is.
+    /// True when <paramref name="parameter"/>, a parameter of a lambda or anonymous method, is the
+    /// antecedent of the continuation that lambda is.
     /// </summary>
     private static bool IsContinuationParameter(IParameterSymbol parameter, SemanticModel model, TaskTypes types)
     {
+        // A continuation is handed the antecedent first; its second parameter, if any, is the state.
+        if (parameter.Ordinal != 0)
+            return false;
+
         // A lambda parameter the code names is declared in source, inside its lambda.
         var lambda = parameter.DeclaringSyntaxReferences[0].GetSyntax().FirstAncestorOrSelf<AnonymousFunctionExpressionSyntax>()!;
         return IsContinuationArgument(model.GetOperation(lambda), types) &&
@@ -139,13 +145,16 @@ internal static class ContinuationAntecedent
 
     /// <summary>
     /// True when <paramref name="method"/> is a private method or a local function whose every
-    /// reference hands <paramref name="parameter"/>, its first parameter, a continuation's
+    /// reference hands <paramref name="parameter"/>, any of its parameters, a continuation's
     /// antecedent. A private member can only be named inside its containing type, so that type's
     /// declarations, every partial part, bound the search.
     /// </summary>
     private static bool IsHelperFedOnlyAntecedents(IParameterSymbol parameter, IMethodSymbol method, SemanticModel model, TaskTypes types)
     {
+        // A private member of a C# 14 extension block can be called from anywhere in the enclosing
+        // static class, outside the block the search below covers, and so can a lifted copy of it.
         if (method.IsExtensionMethod ||
+            method.ContainingType.IsExtension ||
             (method.MethodKind == MethodKind.Ordinary && method.DeclaredAccessibility != Accessibility.Private))
             return false;
 
@@ -167,7 +176,7 @@ internal static class ContinuationAntecedent
                     !SymbolEqualityComparer.Default.Equals(referenced.OriginalDefinition, method.OriginalDefinition))
                     continue;
 
-                if (!FeedsAntecedent(name, typeModel, types))
+                if (!FeedsAntecedent(name, parameter, typeModel, types))
                     return false;
                 references++;
             }
@@ -187,25 +196,32 @@ internal static class ContinuationAntecedent
     }
 
     /// <summary>
-    /// True when the reference <paramref name="name"/> to a helper is a method group passed as a
-    /// continuation, or a call whose first argument is a continuation's antecedent.
+    /// True when the reference <paramref name="name"/> to a helper hands its
+    /// <paramref name="parameter"/> a continuation's antecedent: a method group passed as a
+    /// continuation, when the parameter is the first, or a call whose argument for the parameter
+    /// is the antecedent.
     /// </summary>
-    private static bool FeedsAntecedent(SimpleNameSyntax name, SemanticModel model, TaskTypes types)
+    private static bool FeedsAntecedent(SimpleNameSyntax name, IParameterSymbol parameter, SemanticModel model, TaskTypes types)
     {
         // A name bound to a method is never the left side of a member access, so a member access
         // around it is this.Name or Type.Name.
         var reference = name.Parent as MemberAccessExpressionSyntax ?? (ExpressionSyntax)name;
-        if (IsContinuationArgument(model.GetOperation(reference), types))
-            return true;
 
-        // Arguments are in evaluation order, which named arguments can change, and only an
-        // __arglist argument has no parameter, never ahead of the first one.
+        // ContinueWith hands a method group the antecedent as its first parameter. Its only other
+        // parameter is the object state, and a method group with a Task parameter there does not
+        // convert to the continuation (CS1503), so a read of any other parameter is declined.
+        if (IsContinuationArgument(model.GetOperation(reference), types))
+            return parameter.Ordinal == 0;
+
+        // The call's target is the helper, so its arguments' parameters are the helper's. The
+        // argument is found by its parameter, not its position, so named arguments in any order
+        // count. An __arglist argument has no parameter. An argument left to its default value has
+        // the call, not an argument, as its syntax, and declines.
         return reference.Parent is InvocationExpressionSyntax call &&
                model.GetOperation(call) is IInvocationOperation invocation &&
-               invocation.Arguments.First(a => a.Parameter!.Ordinal == 0).Syntax is ArgumentSyntax first &&
-               model.GetSymbolInfo(Unwrap(first.Expression)).Symbol is IParameterSymbol
+               invocation.Arguments.FirstOrDefault(a => a.Parameter?.Ordinal == parameter.Ordinal)?.Syntax is ArgumentSyntax argument &&
+               model.GetSymbolInfo(Unwrap(argument.Expression)).Symbol is IParameterSymbol
                {
-                   Ordinal: 0,
                    ContainingSymbol: IMethodSymbol { MethodKind: MethodKind.AnonymousFunction },
                } antecedent &&
                IsContinuationParameter(antecedent, model, types);
