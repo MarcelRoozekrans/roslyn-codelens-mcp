@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.22.8](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.7...v2.22.8) (2026-12-03)
+
+
+### Bug Fixes
+
+* **tests:** restore the FilterableSolution fixture before the tests load it ([#678](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/678)) ([710be93](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/710be9343785d435da65ca301de4dc1fa75cf497)), closes [#672](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/672)
+* **tests:** stop the fixture restore from inheriting the MSBuildLocator SDK pin ([#670](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/670)) ([aa3dcb2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/aa3dcb2a90152c4b4fbed7ba098ff8226ad264d2)), closes [#571](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/571)
+
 ## [2.22.7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.6...v2.22.7) (2026-12-03)
 
 
