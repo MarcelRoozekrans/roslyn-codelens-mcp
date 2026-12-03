@@ -6,18 +6,22 @@ namespace RoslynCodeLens.Tools;
 
 /// <summary>
 /// Decides whether an operation runs only when an exception is thrown or handled. The match is conservative: an
-/// operation it cannot place on a throw path counts as a normal one, so its allocation is reported.
+/// operation it cannot place on a throw path counts as a normal one, so its allocation is reported. One instance
+/// serves one operation tree and caches what it found about each block.
 /// </summary>
-internal static class ColdPath
+internal sealed class ColdPath
 {
     private const string DoesNotReturnNamespace = "System.Diagnostics.CodeAnalysis";
     private const string DoesNotReturnName = "DoesNotReturnAttribute";
 
+    private readonly Dictionary<IOperation, bool> _endsInThrow = new(ReferenceEqualityComparer.Instance);
+
     /// <summary>
     /// True when <paramref name="operation"/> is inside a throw, a catch filter or handler, an argument of a call to a
-    /// [DoesNotReturn] method, or a block or switch section that ends in a throw and has no way out before it.
+    /// [DoesNotReturn] method, or a block or switch section that ends in a throw and has no way out before it. Only
+    /// the innermost lambda or local function counts: its body runs where it is invoked, not where it is written.
     /// </summary>
-    public static bool IsCold(IOperation operation)
+    public bool IsCold(IOperation operation)
     {
         var current = operation;
         for (var parent = operation.Parent; parent is not null; current = parent, parent = parent.Parent)
@@ -30,14 +34,28 @@ internal static class ColdPath
                     return true;
                 case IInvocationOperation invocation when current is IArgumentOperation && DoesNotReturn(invocation.TargetMethod):
                     return true;
-                case IBlockOperation block when EndsInThrow(block.Operations):
+                case IBlockOperation block when EndsInThrow(block, block.Operations):
                     return true;
-                case ISwitchCaseOperation switchCase when switchCase.Body.Contains(current) && EndsInThrow(switchCase.Body):
+                case ISwitchCaseOperation switchCase when switchCase.Body.Contains(current) && EndsInThrow(switchCase, switchCase.Body):
                     return true;
+                case IAnonymousFunctionOperation or ILocalFunctionOperation:
+                    return false;
             }
         }
 
         return false;
+    }
+
+    /// <summary>The innermost lambda or local function <paramref name="operation"/> is in, or null for the body itself.</summary>
+    public static IOperation? EnclosingFunction(IOperation operation)
+    {
+        for (var parent = operation.Parent; parent is not null; parent = parent.Parent)
+        {
+            if (parent is IAnonymousFunctionOperation or ILocalFunctionOperation)
+                return parent;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -55,6 +73,14 @@ internal static class ColdPath
         }
 
         return false;
+    }
+
+    /// <summary>Cached per block or switch section: every site inside one asks about it again.</summary>
+    private bool EndsInThrow(IOperation owner, ImmutableArray<IOperation> statements)
+    {
+        if (!_endsInThrow.TryGetValue(owner, out var endsInThrow))
+            _endsInThrow[owner] = endsInThrow = EndsInThrow(statements);
+        return endsInThrow;
     }
 
     private static bool EndsInThrow(ImmutableArray<IOperation> statements)

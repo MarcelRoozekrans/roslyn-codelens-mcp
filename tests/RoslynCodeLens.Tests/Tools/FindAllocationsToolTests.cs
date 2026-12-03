@@ -615,6 +615,146 @@ public class FindAllocationsToolTests
                 IEnumerable<int> I() { yield return 1; }
             }
             public IEnumerable<int> IteratorProperty { get { yield return 1; } }
+            public void WritesRef(RefHolder h) { h.Value = 1; h[0] = 2; }
+            public void WritesLast(Ring r) { r[^1] = 7; }
+            public int ReadsLast(Ring r) => r[^1];
+            public void BumpsLast(Ring r) { r[^1] += 1; }
+            public Ring MakeRing() => new Ring { [^1] = 7 };
+            public ChainedStruct MakeChainedStruct() => new ChainedStruct(1);
+            public ExplicitDefaultStruct MakeExplicitDefaultStruct() => new ExplicitDefaultStruct(1);
+            public ImplicitDerived MakeImplicitDerived() => new ImplicitDerived();
+            public PrimaryDerived MakePrimaryDerived() => new PrimaryDerived(1);
+            public OptionalOnlyDerived MakeOptionalOnlyDerived() => new OptionalOnlyDerived();
+            public PrivateDefaultDerived MakePrivateDefaultDerived() => new PrivateDefaultDerived();
+            public PriorityDerived MakePriorityDerived() => new PriorityDerived();
+        }
+
+        public class RefHolder
+        {
+            private int _v;
+            public ref int Value { get { _ = new object(); return ref _v; } }
+            public ref int this[int i] { get { _ = new int[1]; return ref _v; } }
+        }
+
+        public class Ring
+        {
+            public int Count { get { _ = new long[1]; return 4; } }
+            public int this[int i] { get { _ = new object(); return 0; } set { _ = new int[1]; } }
+        }
+
+        public struct ChainedStruct
+        {
+            public object O = new();
+            public ChainedStruct(int x) : this() { }
+        }
+
+        public struct ExplicitDefaultStruct
+        {
+            public object O = new();
+            public ExplicitDefaultStruct() { _ = new int[1]; }
+            public ExplicitDefaultStruct(int x) : this() { }
+        }
+
+        public class OverloadedBase
+        {
+            public OverloadedBase() { _ = new object(); }
+            public OverloadedBase(int n = 1) { _ = new int[n]; }
+        }
+
+        public class ImplicitDerived : OverloadedBase { }
+        public class PrimaryDerived(int x) : OverloadedBase { public int X => x; }
+        public class OptionalOnlyBase { public OptionalOnlyBase(int n = 1) { _ = new int[n]; } }
+        public class OptionalOnlyDerived : OptionalOnlyBase { }
+
+        public class PrivateDefaultBase
+        {
+            private PrivateDefaultBase() { _ = new object(); }
+            protected PrivateDefaultBase(params int[] xs) { _ = new long[1]; }
+        }
+
+        public class PrivateDefaultDerived : PrivateDefaultBase { }
+
+        public class PriorityBase
+        {
+            public PriorityBase() { _ = new object(); }
+            [OverloadResolutionPriority(1)] public PriorityBase(int n = 1) { _ = new int[n]; }
+        }
+
+        public class PriorityDerived : PriorityBase { }
+
+        public static class Depth
+        {
+            public static void Root(bool fail) { Middle(); if (fail) throw Shared(); }
+            private static void Middle() => Shared();
+            private static Exception Shared() { Leaf(); return new InvalidOperationException(); }
+            private static void Leaf() { _ = new int[1]; }
+        }
+
+        public static class Handlers
+        {
+            private static Func<object>? s_factory;
+            private static string s_last = "";
+
+            public static Func<object> Factory()
+            {
+                try { return s_factory!; }
+                catch (InvalidOperationException e) { s_last = e.Message + "!"; return () => new List<int>(); }
+            }
+
+            public static Func<Task<object>> AsyncFactory()
+            {
+                try { return null!; }
+                catch (InvalidOperationException) { return async () => { await Task.Yield(); return new List<int>(); }; }
+            }
+
+            public static Func<object> LocalFunctionFactory()
+            {
+                try { return s_factory!; }
+                catch (InvalidOperationException) { return Local; }
+                object Local() => new List<int>();
+            }
+
+            public static Func<object> NestedLocalFunctionFactory()
+            {
+                try { return s_factory!; }
+                catch (InvalidOperationException) { return Local; object Local() => new List<int>(); }
+            }
+
+            public static Func<object> ColdLocalFunctionFactory()
+            {
+                try { return s_factory!; }
+                catch (InvalidOperationException) { return Make(); }
+                Func<object> Make() => () => new List<int>();
+            }
+
+            public static Func<object> ThrowingFactory()
+            {
+                try { return s_factory!; }
+                catch (InvalidOperationException) { return () => throw new ArgumentException(); }
+            }
+
+            public static Func<object> NestedInColdLocalFunctionFactory()
+            {
+                try { return s_factory!; }
+                catch (InvalidOperationException) { return Outer(); }
+                Func<object> Outer() { Direct(); return () => Inner(); void Direct() => _ = new object[1]; object Inner() => new List<int>(); }
+            }
+
+            private static Func<Exception>? s_again;
+
+            public static void Rearm(bool fail)
+            {
+                if (fail) throw Make();
+                s_again?.Invoke();
+                Exception Make() { s_again = () => Make(); return new InvalidOperationException(); }
+            }
+
+            public static int Validate(int id)
+            {
+                if (id < 0) throw new ArgumentException(string.Join(",", Values()));
+                return id;
+                IEnumerable<int> Values() { yield return 1; }
+            }
         }
 
         public static class StaticsMore
@@ -1200,7 +1340,7 @@ public class FindAllocationsToolTests
     [Fact]
     public void Throw_LocalFunctionCalledOnlyFromAColdLocalFunctionIsHot()
     {
-        // Stated limit: only a syntactically cold call counts.
+        // Stated limit: a call from a sibling local function counts only by its position there.
         Assert.Equal(["object"], Kinds("ThrowNestedLocalHelpers"));
     }
 
@@ -1484,15 +1624,110 @@ public class FindAllocationsToolTests
     }
 
     [Fact]
-    public void MultiTarget_SameFileInTwoProjectsIsReportedOnce()
+    public void Roots_SameTypeNameInTwoNamespacesStaysDistinct()
     {
-        var (loaded, resolver) = RenameTestWorkspace.Create(
+        var workspace = Load("""
+            namespace First { public static class Worker { public static object Run() => new object(); } }
+            namespace Second { public static class Worker { public static int[] Run() => new int[1]; } }
+            public static class Worker { public static string Run() => new string('a', 2); }
+            """);
+        var result = Run(scope: "*", workspace: workspace);
+        string[] names = ["First.Worker.Run()", "Second.Worker.Run()", "Worker.Run()"];
+        Assert.Equal(names, result.Roots.Order(StringComparer.Ordinal));
+        Assert.Equal(names, result.Sites.Select(s => s.ContainingMethod).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void Roots_TreeWithoutAFilePathIsWalkedOnce()
+    {
+        var workspace = RenameTestWorkspace.WithGeneratedTree(
+            RenameTestWorkspace.Create(RenameTestWorkspaceOptions.FrameworkReferences, ("/src/Alloc/Plain.cs", "namespace Alloc; public static class Plain { }")),
+            "", "namespace Gen; public static class Made { public static object Make() => new object(); }");
+        var result = Run("Made.Make", workspace: workspace);
+        Assert.Equal(1, result.MethodsAnalyzed);
+        Assert.Equal(["object"], result.Sites.Select(s => s.Type));
+    }
+
+    // ---- one project built for two target frameworks ----
+
+    private const string TargetsSource = """
+        namespace Targets;
+
+        public sealed class Widget { }
+
+        public static class Shared
+        {
+            public static object Root()
+            {
+                var shared = new object();
+        #if NET10
+                var only = new System.Text.StringBuilder();
+        #endif
+                return shared;
+            }
+
+            public static string Consumer(bool fail)
+            {
+                if (fail) Consume(new Widget());
+                return "";
+            }
+
+        #if COLD
+            [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+        #endif
+            private static void Consume(object o) => throw new System.InvalidOperationException();
+        }
+        """;
+
+    /// <summary>
+    /// A project with two target frameworks, as MSBuild loads it: two projects with one assembly name, each with its
+    /// own parse of the same file. <paramref name="symbols"/> are defined in the project named
+    /// <paramref name="definedIn"/>. The tests run with each, so whichever target is walked first, it is once the one
+    /// with the symbols and once the other.
+    /// </summary>
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) MultiTarget(string definedIn, params string[] symbols)
+    {
+        var (created, _) = RenameTestWorkspace.Create(
             RenameTestWorkspaceOptions.FrameworkReferences | RenameTestWorkspaceOptions.PreviewLanguage,
-            ("Lib.net8", [("/src/Shared/Cases.cs", Source)]),
-            ("Lib.net10", [("/src/Shared/Cases.cs", Source)]));
-        var result = FindAllocationsLogic.Execute(
-            loaded, resolver, new FindAllocationsOptions("Cases.TransitiveRoot", null, null, true, 5, false, 500))!;
-        Assert.Single(result.Sites);
+            ("Lib(net8.0)", [("/src/Lib/Shared.cs", TargetsSource)]),
+            ("Lib(net10.0)", [("/src/Lib/Shared.cs", TargetsSource)]));
+        var solution = created.Solution;
+        var ids = solution.ProjectIds.ToList();
+        foreach (var id in ids)
+            solution = solution.WithProjectReferences(id, []).WithProjectAssemblyName(id, "Lib");
+        var target = solution.Projects.Single(p => p.Name == definedIn);
+        solution = solution.WithProjectParseOptions(
+            target.Id, ((CSharpParseOptions)target.ParseOptions!).WithPreprocessorSymbols(symbols));
+
+        var compilations = new System.Collections.Concurrent.ConcurrentDictionary<ProjectId, Compilation>();
+        foreach (var id in ids)
+            compilations[id] = solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!;
+        var loaded = new LoadedSolution { Solution = solution, Compilations = compilations };
+        return (loaded, new SymbolResolver(loaded));
+    }
+
+    [Theory]
+    [InlineData("Lib(net8.0)")]
+    [InlineData("Lib(net10.0)")]
+    public void MultiTarget_EachTargetIsWalkedAndASharedSiteIsReportedOnce(string definedIn)
+    {
+        var workspace = MultiTarget(definedIn, "NET10");
+        Assert.Empty(Errors(workspace.Loaded));
+        var result = Run("Shared.Root", workspace: workspace);
+        Assert.Equal(2, result.MethodsAnalyzed);
+        Assert.Equal(["System.Text.StringBuilder", "object"], result.Sites.Select(s => s.Type).Order(StringComparer.Ordinal));
+        Assert.Equal(["Targets.Shared.Root()"], result.Roots);
+    }
+
+    [Theory]
+    [InlineData("Lib(net8.0)")]
+    [InlineData("Lib(net10.0)")]
+    public void MultiTarget_ASiteOnANormalPathInOneTargetIsNormal(string definedIn)
+    {
+        // Consume is [DoesNotReturn] in one target only, so the Widget is on a throw path there and not in the other.
+        var result = Run("Shared.Consumer", includeThrowPaths: true, workspace: MultiTarget(definedIn, "COLD"));
+        var widget = Assert.Single(result.Sites, s => s.Type == "Targets.Widget");
+        Assert.False(widget.InThrowPath);
     }
 
     // ---- callee member kinds, constructor chains and records ----
@@ -1567,6 +1802,66 @@ public class FindAllocationsToolTests
         var site = Assert.Single(MoreSites("Uses.IteratorProperty"));
         Assert.Equal("iterator", site.Kind);
         Assert.StartsWith("get", site.Snippet, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Uses.WritesRef", new[] { "int[]", "object" })]
+    [InlineData("Uses.WritesLast", new[] { "int[]", "long[]" })]
+    [InlineData("Uses.ReadsLast", new[] { "long[]", "object" })]
+    [InlineData("Uses.BumpsLast", new[] { "int[]", "long[]", "object" })]
+    [InlineData("Uses.MakeRing", new[] { "More.Ring", "int[]", "long[]" })]
+    public void More_AccessorFollowsTheUse(string symbol, string[] types)
+        => Assert.Equal(types, MoreSites(symbol).Select(s => s.Type).Order(StringComparer.Ordinal));
+
+    [Theory]
+    [InlineData("Uses.MakeChainedStruct", new[] { "object" })]
+    [InlineData("Uses.MakeImplicitDerived", new[] { "More.ImplicitDerived", "object" })]
+    [InlineData("Uses.MakePrimaryDerived", new[] { "More.PrimaryDerived", "object" })]
+    [InlineData("Uses.MakeOptionalOnlyDerived", new[] { "More.OptionalOnlyDerived", "int[]" })]
+    [InlineData("Uses.MakePrivateDefaultDerived", new[] { "More.PrivateDefaultDerived", "long[]" })]
+    [InlineData("Uses.MakePriorityDerived", new[] { "More.PriorityDerived", "int[]", "object" })]
+    public void More_ConstructorFollowsTheConstructorItChainsTo(string symbol, string[] types)
+        => Assert.Equal(types, MoreSites(symbol).Select(s => s.Type).Order(StringComparer.Ordinal));
+
+    [Fact]
+    public void More_ChainingToAnExplicitParameterlessStructConstructorLeavesItTheInitializers()
+    {
+        var site = Assert.Single(MoreSites("Uses.MakeExplicitDefaultStruct"), s => s.Type == "object");
+        Assert.EndsWith("ExplicitDefaultStruct()", site.ContainingMethod, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void More_ShorterThrowPathExpandsAMethodReachedNormallyAtMaxDepth()
+    {
+        // Root -> Middle -> Shared is normal and ends at maxDepth; Root -> Shared is a throw path, one call shorter.
+        // Throw paths are decided within maxDepth: Leaf also runs through Middle, but one call beyond it.
+        var result = Run("Depth.Root", transitive: true, maxDepth: 2, includeThrowPaths: true, workspace: MoreWorkspace.Value);
+        Assert.False(Assert.Single(result.Sites, s => s.Type == "System.InvalidOperationException").InThrowPath);
+        var leaf = Assert.Single(result.Sites, s => s.Type == "int[]");
+        Assert.True(leaf.InThrowPath);
+        Assert.Equal(3, leaf.CallChain.Count);
+        Assert.Equal(1, Run("Depth.Root", transitive: true, maxDepth: 2, workspace: MoreWorkspace.Value).ThrowPathSitesOmitted);
+    }
+
+    [Theory]
+    [InlineData("Handlers.Factory", new[] { "System.Collections.Generic.List<int>" }, 1)]
+    [InlineData("Handlers.AsyncFactory", new[] { "System.Collections.Generic.List<int>", "System.Threading.Tasks.Task<object>" }, 0)]
+    [InlineData("Handlers.LocalFunctionFactory", new[] { "System.Collections.Generic.List<int>" }, 1)]
+    [InlineData("Handlers.NestedLocalFunctionFactory", new[] { "System.Collections.Generic.List<int>" }, 1)]
+    [InlineData("Handlers.ColdLocalFunctionFactory", new[] { "System.Collections.Generic.List<int>" }, 0)]
+    [InlineData("Handlers.ThrowingFactory", new string[0], 1)]
+    [InlineData("Handlers.NestedInColdLocalFunctionFactory", new[] { "System.Collections.Generic.List<int>" }, 1)]
+    [InlineData("Handlers.Rearm", new[] { "System.InvalidOperationException" }, 0)]
+    [InlineData("Handlers.Validate", new string[0], 2)]
+    public void More_AFunctionWrittenOnAThrowPathRunsWhereItIsInvoked(string symbol, string[] types, int omitted)
+    {
+        // The lambda or local function may be invoked after the handler returns. A throw inside it stays cold, and so
+        // do the allocations made in the handler itself, a local function called directly in the cold one that
+        // declares it, and an iterator local function called only on a throw path. A lambda that calls its own local
+        // function again may run it later on a normal path.
+        var result = Run(symbol, workspace: MoreWorkspace.Value);
+        Assert.Equal(types, result.Sites.Select(s => s.Type).Order(StringComparer.Ordinal));
+        Assert.Equal(omitted, result.ThrowPathSitesOmitted);
     }
 
     [Fact]

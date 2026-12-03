@@ -19,13 +19,23 @@ public class FindAllocationsRetargetingTests(ForwardedTypesSolutionFixture fixtu
         {
             public sealed class Box { }
             public static class Factory { public static Box Make() { return new Box(); } }
+            public class Base
+            {
+                public Base() { Factory.Make(); }
+                protected Base(int n = 1) { _ = new int[n]; }
+            }
+            public sealed class Derived : Base { }
         }
         """;
 
     private const string AppSource = """
         namespace App
         {
-            public static class Entry { public static object Run() { return Lib.Factory.Make(); } }
+            public static class Entry
+            {
+                public static object Run() { return Lib.Factory.Make(); }
+                public static object Create() { return new Lib.Derived(); }
+            }
         }
         """;
 
@@ -90,6 +100,28 @@ public class FindAllocationsRetargetingTests(ForwardedTypesSolutionFixture fixtu
     [Fact]
     public void CalleeInANetStandardLibraryIsFollowed()
     {
+        var loaded = LoadLibraryAndApp();
+        var result = FindAllocationsLogic.Execute(
+            loaded, new SymbolResolver(loaded), new FindAllocationsOptions("Entry.Run", null, null, true, 5, false, 500))!;
+
+        var site = Assert.Single(result.Sites);
+        Assert.Equal("Lib.Box", site.Type);
+        Assert.Equal("Lib", site.Project);
+    }
+
+    [Fact]
+    public void ImplicitConstructorInANetStandardLibraryFollowsItsBaseConstructor()
+    {
+        // The implicit constructor is seen through the retargeted assembly; Base() wins over Base(int n = 1).
+        var loaded = LoadLibraryAndApp();
+        var result = FindAllocationsLogic.Execute(
+            loaded, new SymbolResolver(loaded), new FindAllocationsOptions("Entry.Create", null, null, true, 5, false, 500))!;
+
+        Assert.Equal(["Lib.Box", "Lib.Derived"], result.Sites.Select(s => s.Type).Order(StringComparer.Ordinal));
+    }
+
+    private LoadedSolution LoadLibraryAndApp()
+    {
         var netStandard = fixture.Loaded.Solution.Projects.Single(p => p.Name == "NetStdLib");
         var framework = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
             .Split(Path.PathSeparator)
@@ -116,12 +148,6 @@ public class FindAllocationsRetargetingTests(ForwardedTypesSolutionFixture fixtu
         // The precondition: the app sees the library through another assembly symbol.
         var seenFromApp = compilations[appId].GetTypeByMetadataName("Lib.Factory")!.ContainingAssembly;
         Assert.False(SymbolEqualityComparer.Default.Equals(seenFromApp, compilations[libraryId].Assembly));
-
-        var result = FindAllocationsLogic.Execute(
-            loaded, new SymbolResolver(loaded), new FindAllocationsOptions("Entry.Run", null, null, true, 5, false, 500))!;
-
-        var site = Assert.Single(result.Sites);
-        Assert.Equal("Lib.Box", site.Type);
-        Assert.Equal("Lib", site.Project);
+        return loaded;
     }
 }

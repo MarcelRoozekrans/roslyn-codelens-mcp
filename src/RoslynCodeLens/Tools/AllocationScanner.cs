@@ -90,7 +90,7 @@ internal sealed class AllocationScanner
         List<Callee> callees)
     {
         var context = new BodyContext(model, method, sites, callees,
-            ((CSharpParseOptions)model.SyntaxTree.Options).LanguageVersion);
+            ((CSharpParseOptions)model.SyntaxTree.Options).LanguageVersion, new BodyIndex(body));
         Visit(body, context);
     }
 
@@ -106,8 +106,8 @@ internal sealed class AllocationScanner
             sites.Add(new Site(AllocationKinds.AsyncStateMachine, TypeName(method.ReturnType), declaration, Cold: false));
     }
 
-    /// <param name="ColdScope">
-    /// Set inside a local function that is called only from throw paths: its syntax, inside which everything is cold.
+    /// <param name="InColdFunction">
+    /// Set inside a local function that runs only on throw paths, where everything is cold.
     /// </param>
     private sealed record BodyContext(
         SemanticModel Model,
@@ -115,7 +115,41 @@ internal sealed class AllocationScanner
         List<Site> Sites,
         List<Callee> Callees,
         LanguageVersion LanguageVersion,
-        SyntaxNode? ColdScope = null);
+        BodyIndex Index,
+        bool InColdFunction = false);
+
+    /// <summary>What every context of one body's scan shares: the throw-path cache and the uses of its local functions.</summary>
+    private sealed class BodyIndex(IOperation root)
+    {
+        private Dictionary<IMethodSymbol, List<IOperation>>? _localFunctionUses;
+
+        public ColdPath ColdPath { get; } = new();
+
+        /// <summary>The calls of a local function and its conversions to a delegate, anywhere in the body.</summary>
+        public IReadOnlyList<IOperation> UsesOf(IMethodSymbol localFunction)
+        {
+            if (_localFunctionUses is null)
+            {
+                _localFunctionUses = new Dictionary<IMethodSymbol, List<IOperation>>(SymbolEqualityComparer.Default);
+                foreach (var operation in Descendants(root))
+                {
+                    var target = operation switch
+                    {
+                        IInvocationOperation invocation => invocation.TargetMethod,
+                        IMethodReferenceOperation reference => reference.Method,
+                        _ => null,
+                    };
+                    if (target is not { MethodKind: MethodKind.LocalFunction })
+                        continue;
+                    if (!_localFunctionUses.TryGetValue(target.OriginalDefinition, out var uses))
+                        _localFunctionUses[target.OriginalDefinition] = uses = [];
+                    uses.Add(operation);
+                }
+            }
+
+            return _localFunctionUses.TryGetValue(localFunction.OriginalDefinition, out var found) ? found : [];
+        }
+    }
 
     private void Visit(IOperation operation, BodyContext context)
     {
@@ -123,9 +157,12 @@ internal sealed class AllocationScanner
         if (operation is INameOfOperation)
             return;
 
-        // A local function is scanned where it is declared, but runs where it is called.
-        if (operation is ILocalFunctionOperation localFunction && context.ColdScope is null && IsCalledOnlyOnThrowPaths(localFunction))
-            context = context with { ColdScope = localFunction.Syntax };
+        // A lambda or local function is scanned where it is written, but runs where it is invoked. A lambda's delegate
+        // may be invoked anywhere, so its body is cold only by its own throw paths.
+        if (operation is IAnonymousFunctionOperation)
+            context = context with { InColdFunction = false };
+        else if (operation is ILocalFunctionOperation localFunction)
+            context = context with { InColdFunction = IsColdLocalFunction(localFunction, context) };
 
         // A lambda converted to an expression tree builds Expression objects; its body is data and never runs here.
         // What it captures is hoisted into a frame like a closure's, so the same throw-path rule applies.
@@ -133,7 +170,7 @@ internal sealed class AllocationScanner
         {
             var captured = new List<ISymbol>();
             Captures(treeLambda.Body, treeLambda.Symbol, context.Model, new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default), captured);
-            var cold = captured.Count == 0 && (context.ColdScope is not null || ColdPath.IsCold(tree.Operand));
+            var cold = captured.Count == 0 && (context.InColdFunction || context.Index.ColdPath.IsCold(tree.Operand));
             context.Sites.Add(new Site(AllocationKinds.Object, TypeName(treeType), tree.Operand.Syntax, cold));
             return;
         }
@@ -208,15 +245,17 @@ internal sealed class AllocationScanner
                 InspectDelegateCreation(delegateCreation, context);
                 break;
 
+            // The state machine or iterator is allocated where the function is invoked, not where it is written: a
+            // lambda's is never on a throw path by its position, a local function's only when it runs only on them.
             case IAnonymousFunctionOperation lambda when lambda.Symbol.IsAsync:
-                AddSite(context, AllocationKinds.AsyncStateMachine, lambda.Symbol.ReturnType, lambda);
+                context.Sites.Add(new Site(AllocationKinds.AsyncStateMachine, TypeName(lambda.Symbol.ReturnType), lambda.Syntax, Cold: false));
                 break;
 
             case ILocalFunctionOperation localFunction:
                 if (localFunction.Symbol.IsIterator)
-                    AddSite(context, AllocationKinds.Iterator, localFunction.Symbol.ReturnType, localFunction);
+                    context.Sites.Add(new Site(AllocationKinds.Iterator, TypeName(localFunction.Symbol.ReturnType), localFunction.Syntax, context.InColdFunction));
                 else if (localFunction.Symbol.IsAsync)
-                    AddSite(context, AllocationKinds.AsyncStateMachine, localFunction.Symbol.ReturnType, localFunction);
+                    context.Sites.Add(new Site(AllocationKinds.AsyncStateMachine, TypeName(localFunction.Symbol.ReturnType), localFunction.Syntax, context.InColdFunction));
                 break;
 
             case IBinaryOperation binary:
@@ -342,38 +381,31 @@ internal sealed class AllocationScanner
         => method.ContainingType?.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType or SpecialType.System_Enum;
 
     /// <summary>
-    /// The local function is called or converted at least once in the body that declares it, and every such use
-    /// outside the function itself is on a throw path.
+    /// The local function runs only on throw paths: it is never converted to a delegate, which may be invoked anywhere
+    /// later, it is called at least once other than directly from its own body, and each such call is on a throw
+    /// path, either by its position in the innermost function around it or by being directly in the cold function that
+    /// declares this one. A call from inside another lambda or local function, its own nested ones included, counts
+    /// only by its position there: such a function may run later.
     /// </summary>
-    private static bool IsCalledOnlyOnThrowPaths(ILocalFunctionOperation localFunction)
+    private static bool IsColdLocalFunction(ILocalFunctionOperation localFunction, BodyContext context)
     {
-        IOperation root = localFunction;
-        while (root.Parent is not null)
-            root = root.Parent;
-
-        var symbol = localFunction.Symbol;
-        var used = false;
-        foreach (var operation in Descendants(root))
+        var declaringFunction = ColdPath.EnclosingFunction(localFunction);
+        var called = false;
+        foreach (var use in context.Index.UsesOf(localFunction.Symbol))
         {
-            var target = operation switch
-            {
-                IInvocationOperation invocation => invocation.TargetMethod,
-                IMethodReferenceOperation reference => reference.Method,
-                _ => null,
-            };
-            if (target is null
-                || !SymbolEqualityComparer.Default.Equals(target.OriginalDefinition, symbol)
-                || localFunction.Syntax.Span.Contains(operation.Syntax.Span))
-            {
-                continue;
-            }
-
-            if (!ColdPath.IsCold(operation))
+            if (use is IMethodReferenceOperation)
                 return false;
-            used = true;
+            if (ColdPath.EnclosingFunction(use) == localFunction)
+                continue;
+
+            var cold = context.Index.ColdPath.IsCold(use)
+                       || (context.InColdFunction && ColdPath.EnclosingFunction(use) == declaringFunction);
+            if (!cold)
+                return false;
+            called = true;
         }
 
-        return used;
+        return called;
     }
 
     private void InspectDelegateCreation(IDelegateCreationOperation creation, BodyContext context)
@@ -450,7 +482,7 @@ internal sealed class AllocationScanner
     /// </summary>
     private static void AddClosureSite(BodyContext context, ITypeSymbol delegateType, IOperation creation, List<ISymbol> captured)
     {
-        var cold = captured.Count == 0 && (context.ColdScope is not null || ColdPath.IsCold(creation));
+        var cold = captured.Count == 0 && (context.InColdFunction || context.Index.ColdPath.IsCold(creation));
         context.Sites.Add(new Site(AllocationKinds.Closure, TypeName(delegateType), creation.Syntax, cold));
     }
 
@@ -590,17 +622,24 @@ internal sealed class AllocationScanner
     }
 
     private static void InspectPropertyReference(IPropertyReferenceOperation property, BodyContext context)
+        => AddAccessorCallees(context, property.Property, property);
+
+    /// <summary>
+    /// The accessors a use of a property or indexer calls: the getter to read it, the setter to write it, both for a
+    /// compound assignment. A ref-returning one has only a getter, which returns the storage that is read or written.
+    /// </summary>
+    private static void AddAccessorCallees(BodyContext context, IPropertySymbol property, IOperation reference)
     {
-        var (reads, writes) = PropertyUse(property);
+        var (reads, writes) = property.ReturnsByRef || property.ReturnsByRefReadonly ? (true, false) : PropertyUse(reference);
         if (reads)
-            AddCallee(context, property.Property.GetMethod, property);
+            AddCallee(context, property.GetMethod, reference);
         if (writes)
-            AddCallee(context, property.Property.SetMethod, property);
+            AddCallee(context, property.SetMethod, reference);
     }
 
-    private static (bool Reads, bool Writes) PropertyUse(IPropertyReferenceOperation property)
+    private static (bool Reads, bool Writes) PropertyUse(IOperation reference)
     {
-        IOperation current = property;
+        var current = reference;
         while (current.Parent is ITupleOperation tuple)
             current = tuple;
 
@@ -640,10 +679,11 @@ internal sealed class AllocationScanner
                 AddCallee(context, method, indexer);
                 break;
             case IPropertySymbol property:
-                AddCallee(context, property.GetMethod, indexer);
+                AddAccessorCallees(context, property, indexer);
                 break;
         }
 
+        // Count or Length is read to turn ^i into an index, whether the element is read or written.
         if (indexer.LengthSymbol is IPropertySymbol length)
             AddCallee(context, length.GetMethod, indexer);
     }
@@ -827,13 +867,16 @@ internal sealed class AllocationScanner
         => AddSite(context, kind, TypeName(type), at);
 
     private static void AddSite(BodyContext context, string kind, string type, IOperation at)
-        => context.Sites.Add(new Site(kind, type, at.Syntax, context.ColdScope is not null || ColdPath.IsCold(at)));
+        => context.Sites.Add(new Site(kind, type, at.Syntax, context.InColdFunction || context.Index.ColdPath.IsCold(at)));
 
     /// <summary>A [DoesNotReturn] method only runs on its way to a throw, so the whole callee is cold.</summary>
     private static void AddCallee(BodyContext context, IMethodSymbol? method, IOperation at)
     {
         if (method is not null)
-            context.Callees.Add(new Callee(method, context.ColdScope is not null || ColdPath.IsCold(at) || ColdPath.DoesNotReturn(method)));
+        {
+            context.Callees.Add(new Callee(method,
+                context.InColdFunction || context.Index.ColdPath.IsCold(at) || ColdPath.DoesNotReturn(method)));
+        }
     }
 
     internal static string TypeName(ITypeSymbol type) => type.ToDisplayString();

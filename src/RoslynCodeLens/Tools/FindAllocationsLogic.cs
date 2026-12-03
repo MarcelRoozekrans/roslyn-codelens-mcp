@@ -91,36 +91,54 @@ public static class FindAllocationsLogic
         }
 
         // Each declaration is resolved again in every compilation that holds its file, so each target framework of a
-        // multi-targeted project is walked with its own preprocessor symbols.
+        // multi-targeted project is walked with its own preprocessor symbols. The resolver keeps one type per assembly
+        // name, and each target framework parses the file into its own tree, so another target's member is found by
+        // its documentation id in that target's tree.
         var roots = new List<MethodRef>();
         foreach (var declaredMember in declared)
         {
-            // A partial member's definition has no body; the implementation part is the one that runs.
-            var member = declaredMember switch
-            {
-                IMethodSymbol method => method.PartialImplementationPart ?? method,
-                IPropertySymbol property => property.PartialImplementationPart ?? property,
-                _ => declaredMember,
-            };
+            var member = ImplementationPart(declaredMember);
+            // A member without a documentation id is found in no other parse.
+            var id = DocumentationCommentId.CreateDeclarationId(declaredMember) ?? string.Empty;
             foreach (var reference in member.DeclaringSyntaxReferences)
             {
                 foreach (var compilation in index.CompilationsOf(reference.SyntaxTree))
+                    AddRoot(roots, compilation.GetSemanticModel(reference.SyntaxTree).GetDeclaredSymbol(reference.GetSyntax()), compilation);
+
+                foreach (var (compilation, tree) in index.OtherParsesOf(reference.SyntaxTree))
                 {
-                    var model = compilation.GetSemanticModel(reference.SyntaxTree);
-                    switch (model.GetDeclaredSymbol(reference.GetSyntax()))
+                    foreach (var candidate in DocumentationCommentId.GetSymbolsForDeclarationId(id, compilation))
                     {
-                        case IMethodSymbol method:
-                            roots.Add(new MethodRef(method, compilation));
-                            break;
-                        case IPropertySymbol property:
-                            AddAccessors(roots, property, compilation);
-                            break;
+                        var implementation = ImplementationPart(candidate);
+                        if (implementation.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == tree))
+                            AddRoot(roots, implementation, compilation);
                     }
                 }
             }
         }
 
         return Distinct(roots);
+    }
+
+    /// <summary>A partial member's definition has no body; the implementation part is the one that runs.</summary>
+    private static ISymbol ImplementationPart(ISymbol member) => member switch
+    {
+        IMethodSymbol method => method.PartialImplementationPart ?? method,
+        IPropertySymbol property => property.PartialImplementationPart ?? property,
+        _ => member,
+    };
+
+    private static void AddRoot(List<MethodRef> roots, ISymbol? member, Compilation compilation)
+    {
+        switch (member)
+        {
+            case IMethodSymbol method:
+                roots.Add(new MethodRef(method, compilation));
+                break;
+            case IPropertySymbol property:
+                AddAccessors(roots, property, compilation);
+                break;
+        }
     }
 
     private static List<MethodRef> DeclaredRoots(
@@ -317,12 +335,14 @@ public static class FindAllocationsLogic
 
         /// <summary>
         /// Breadth first, so each method is reached by a shortest chain. Calls on a throw path are followed only after
-        /// every normal path, so a method reached both ways counts as normal.
+        /// every normal path, so a method reached both ways counts as normal. A throw path shorter than the normal one
+        /// still expands the method's callees, with the depth it leaves.
         /// </summary>
         public void Run(List<MethodRef> roots)
         {
             var maxDepth = options.Transitive ? options.MaxDepth : 0;
             var hot = new HashSet<MethodKey>();
+            var expandedAt = new Dictionary<MethodKey, int>();
             // Shallowest first, so a method reached cold from the hot phase deep down is still walked by its shortest
             // chain, with the most depth left for its callees.
             var coldQueue = new PriorityQueue<(MethodRef Method, int Depth, IReadOnlyList<string> Chain), int>();
@@ -340,6 +360,7 @@ public static class FindAllocationsLogic
                 if (scan is null)
                     continue;
                 Visits.Add(new Visit(method, chain, Cold: false));
+                expandedAt[method.Key] = depth;
                 if (depth >= maxDepth)
                     continue;
 
@@ -355,16 +376,19 @@ public static class FindAllocationsLogic
                 }
             }
 
-            var cold = new HashSet<MethodKey>();
             while (coldQueue.Count > 0)
             {
                 var (method, depth, chain) = coldQueue.Dequeue();
-                if (hot.Contains(method.Key) || !cold.Add(method.Key))
+                if (expandedAt.TryGetValue(method.Key, out var expanded) && depth >= expanded)
                     continue;
                 var scan = ScanMethod(method);
                 if (scan is null)
                     continue;
-                Visits.Add(new Visit(method, chain, Cold: true));
+
+                // A method reached normally stays normal; only its callees are reached through this throw path.
+                if (!hot.Contains(method.Key))
+                    Visits.Add(new Visit(method, chain, Cold: true));
+                expandedAt[method.Key] = depth;
                 if (depth >= maxDepth)
                     continue;
 
@@ -427,7 +451,7 @@ public static class FindAllocationsLogic
             if (method.Method.MethodKind == MethodKind.Constructor
                 && (method.Method.IsImplicitlyDeclared || IsPrimaryWithoutBaseArguments(method.Method)))
             {
-                AddImplicitBaseConstructors(method.Method, scan);
+                AddImplicitBaseConstructors(method, scan);
             }
 
             _scans[method.Key] = scan;
@@ -436,8 +460,8 @@ public static class FindAllocationsLogic
 
         /// <summary>
         /// The syntax nodes whose operations make up the method's body. A constructor also runs the instance field and
-        /// property initializers of its type, unless it chains to another constructor with <c>this(...)</c>; a static
-        /// constructor runs the static ones.
+        /// property initializers of its type, unless it chains with <c>this(...)</c> to a constructor that runs them; a
+        /// static constructor runs the static ones.
         /// </summary>
         private IEnumerable<(SyntaxNode Node, SemanticModel Model)> Bodies(MethodRef method)
         {
@@ -461,7 +485,7 @@ public static class FindAllocationsLogic
                 }
             }
 
-            if (symbol.MethodKind is not (MethodKind.Constructor or MethodKind.StaticConstructor) || ChainsToThis(symbol))
+            if (symbol.MethodKind is not (MethodKind.Constructor or MethodKind.StaticConstructor) || ChainsToInitializingConstructor(method))
                 yield break;
 
             // new S() on a struct without a parameterless constructor is initobj: no initializer runs.
@@ -510,21 +534,92 @@ public static class FindAllocationsLogic
                 r.GetSyntax(cancellationToken) is TypeDeclarationSyntax type
                 && type.BaseList?.Types.Any(t => t is PrimaryConstructorBaseTypeSyntax) != true);
 
-        private bool ChainsToThis(IMethodSymbol constructor)
-            => constructor.DeclaringSyntaxReferences.Any(r =>
-                r.GetSyntax(cancellationToken) is ConstructorDeclarationSyntax { Initializer.ThisOrBaseKeyword.Text: "this" });
+        /// <summary>
+        /// The constructor chains with <c>this(...)</c> to a constructor that runs the initializers itself. A struct's
+        /// implicit parameterless constructor doesn't: <c>this()</c> to it zeroes the struct, and the calling
+        /// constructor runs them. A target that doesn't bind counts as one that runs them.
+        /// </summary>
+        private bool ChainsToInitializingConstructor(MethodRef constructor)
+        {
+            foreach (var reference in constructor.Method.DeclaringSyntaxReferences)
+            {
+                if (reference.GetSyntax(cancellationToken) is not ConstructorDeclarationSyntax { Initializer: { } initializer }
+                    || !initializer.IsKind(SyntaxKind.ThisConstructorInitializer))
+                {
+                    continue;
+                }
+
+                var target = constructor.Compilation.ContainsSyntaxTree(reference.SyntaxTree)
+                    ? constructor.Compilation.GetSemanticModel(reference.SyntaxTree).GetSymbolInfo(initializer, cancellationToken).Symbol
+                    : null;
+                return target is not IMethodSymbol { IsImplicitlyDeclared: true, ContainingType.IsValueType: true };
+            }
+
+            return false;
+        }
 
         /// <summary>
-        /// An implicit constructor calls the base constructor that takes no arguments. Rather than redo overload
-        /// resolution, every base constructor that needs no argument is followed.
+        /// An implicit constructor, or a primary one without base arguments, calls <c>base()</c>. Of the accessible
+        /// base constructors that need no argument, a parameterless one wins overload resolution over any that needs a
+        /// default or params argument; without one, or when one of them has an overload resolution priority, each of
+        /// them is followed rather than redoing the rest of overload resolution.
         /// </summary>
-        private static void AddImplicitBaseConstructors(IMethodSymbol constructor, Scan scan)
+        private void AddImplicitBaseConstructors(MethodRef constructor, Scan scan)
         {
-            foreach (var candidate in constructor.ContainingType.BaseType?.InstanceConstructors ?? [])
+            // The accessibility check takes only symbols of the compilation and its references, and a type seen through
+            // a retargeted reference is not one: the compilation's own symbol for the declaration is used. The walk's
+            // compilation always holds it, as CompilationOf picks the compilation by the declaring tree.
+            var type = constructor.Method.ContainingType;
+            foreach (var reference in type.DeclaringSyntaxReferences)
             {
-                if (candidate.Parameters.All(p => p.IsOptional || p.IsParams))
-                    scan.Callees.Add(new AllocationScanner.Callee(candidate, Cold: false));
+                if (constructor.Compilation.ContainsSyntaxTree(reference.SyntaxTree)
+                    && constructor.Compilation.GetSemanticModel(reference.SyntaxTree).GetDeclaredSymbol(reference.GetSyntax(cancellationToken), cancellationToken) is INamedTypeSymbol own)
+                {
+                    type = own;
+                    break;
+                }
             }
+
+            var candidates = new List<IMethodSymbol>();
+            IMethodSymbol? parameterless = null;
+            var hasPriority = false;
+            foreach (var candidate in type.BaseType?.InstanceConstructors ?? [])
+            {
+                if (!constructor.Compilation.IsSymbolAccessibleWithin(candidate, type)
+                    || !candidate.Parameters.All(p => p.IsOptional || p.IsParams))
+                {
+                    continue;
+                }
+
+                candidates.Add(candidate);
+                if (candidate.Parameters.IsEmpty)
+                    parameterless = candidate;
+                hasPriority |= HasOverloadResolutionPriority(candidate);
+            }
+
+            // [OverloadResolutionPriority] filters the candidates before betterness, so with one present the
+            // parameterless constructor may lose: every candidate is followed.
+            if (parameterless is not null && !hasPriority)
+                candidates = [parameterless];
+            foreach (var candidate in candidates)
+                scan.Callees.Add(new AllocationScanner.Callee(candidate, Cold: false));
+        }
+
+        private static bool HasOverloadResolutionPriority(IMethodSymbol method)
+        {
+            foreach (var attribute in method.GetAttributes())
+            {
+                if (attribute.AttributeClass is
+                    {
+                        Name: "OverloadResolutionPriorityAttribute",
+                        ContainingNamespace: { Name: "CompilerServices", ContainingNamespace: { Name: "Runtime", ContainingNamespace: { Name: "System", ContainingNamespace.IsGlobalNamespace: true } } },
+                    })
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 
@@ -532,6 +627,7 @@ public static class FindAllocationsLogic
     private sealed class CompilationIndex
     {
         private readonly Dictionary<SyntaxTree, List<Compilation>> _byTree = [];
+        private readonly Dictionary<string, List<(Compilation Compilation, SyntaxTree Tree)>> _byPath = new(StringComparer.Ordinal);
         private readonly Dictionary<IAssemblySymbol, Compilation> _byAssembly = new(SymbolEqualityComparer.Default);
         private readonly Dictionary<Compilation, ProjectId> _projects = [];
 
@@ -546,12 +642,33 @@ public static class FindAllocationsLogic
                     if (!_byTree.TryGetValue(tree, out var list))
                         _byTree[tree] = list = [];
                     list.Add(compilation);
+
+                    if (string.IsNullOrEmpty(tree.FilePath))
+                        continue;
+                    if (!_byPath.TryGetValue(tree.FilePath, out var parses))
+                        _byPath[tree.FilePath] = parses = [];
+                    parses.Add((compilation, tree));
                 }
             }
         }
 
         public IReadOnlyList<Compilation> CompilationsOf(SyntaxTree tree)
             => _byTree.TryGetValue(tree, out var list) ? list : [];
+
+        /// <summary>
+        /// The other trees of the same file, each in the compilation that holds it: a project with several target
+        /// frameworks parses the file once for each. A tree without a path is not indexed, so it has none.
+        /// </summary>
+        public IEnumerable<(Compilation Compilation, SyntaxTree Tree)> OtherParsesOf(SyntaxTree tree)
+        {
+            if (!_byPath.TryGetValue(tree.FilePath, out var parses))
+                yield break;
+            foreach (var parse in parses)
+            {
+                if (parse.Tree != tree)
+                    yield return parse;
+            }
+        }
 
         public ProjectId? ProjectOf(Compilation compilation) => _projects.GetValueOrDefault(compilation);
 
@@ -587,10 +704,12 @@ public static class FindAllocationsLogic
             {
                 var span = site.Node.GetLocation().GetLineSpan();
                 var key = (span.Path ?? string.Empty, site.Node.SpanStart, site.Node.Span.Length, site.Kind);
-                if (sites.ContainsKey(key))
-                    continue;
-
                 var inThrowPath = visit.Cold || site.Cold;
+
+                // A site seen on a normal path is normal, in whichever order its observations come, such as one per
+                // target framework.
+                if (sites.TryGetValue(key, out var existing) && (inThrowPath || !existing.InThrowPath))
+                    continue;
                 if (inThrowPath && !options.IncludeThrowPaths)
                 {
                     omitted.Add(key);
@@ -613,14 +732,7 @@ public static class FindAllocationsLogic
         // A site omitted on one path and reported on another is reported.
         omitted.ExceptWith(sites.Keys);
 
-        var ordered = sites
-            .OrderBy(p => p.Key.File, StringComparer.Ordinal)
-            .ThenBy(p => p.Key.Position)
-            .ThenBy(p => p.Key.Length)
-            .ThenBy(p => p.Key.Kind, StringComparer.Ordinal)
-            .Select(p => p.Value)
-            .ToList();
-
+        var ordered = InSourceOrder(sites);
         var summary = ordered
             .GroupBy(s => s.Kind, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
@@ -634,7 +746,23 @@ public static class FindAllocationsLogic
             Sites: ordered);
     }
 
-    private static string Display(IMethodSymbol method) => method.ToDisplayString(MethodDisplayFormat);
+    private static List<AllocationSite> InSourceOrder(Dictionary<(string File, int Position, int Length, string Kind), AllocationSite> sites)
+        => sites
+            .OrderBy(p => p.Key.File, StringComparer.Ordinal)
+            .ThenBy(p => p.Key.Position)
+            .ThenBy(p => p.Key.Length)
+            .ThenBy(p => p.Key.Kind, StringComparer.Ordinal)
+            .Select(p => p.Value)
+            .ToList();
+
+    /// <summary>The method with its namespace and containing types; parameter types stay short.</summary>
+    private static string Display(IMethodSymbol method)
+    {
+        var name = method.ToDisplayString(MethodDisplayFormat);
+        return method.ContainingNamespace is { IsGlobalNamespace: false } containing
+            ? containing.ToDisplayString() + "." + name
+            : name;
+    }
 
     private static string Snippet(SyntaxNode node)
     {
