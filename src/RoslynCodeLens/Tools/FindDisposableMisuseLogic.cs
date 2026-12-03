@@ -181,6 +181,12 @@ public static class FindDisposableMisuseLogic
             if (!ImplementsDisposable(typeInfo.Type, idisposable, iasyncDisposable, task))
                 continue;
 
+            // A fluent call returns the instance it was called on, so dropping its result
+            // discards nothing.
+            if (stmt.Expression is InvocationExpressionSyntax discardedCall
+                && FluentCall.ReturnsReceiver(discardedCall, semanticModel))
+                continue;
+
             if (semanticModel.GetOperation(stmt.Expression) is IInvocationOperation invocation
                 && IsInterlockedExchange(invocation, interlocked))
             {
