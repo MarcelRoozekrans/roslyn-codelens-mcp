@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.22.6](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.5...v2.22.6) (2026-12-03)
+
+
+### Bug Fixes
+
+* **find_async_violations:** don't report blocking reads of a continuation's antecedent ([4a400c0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/4a400c0d903f0c468fc8e03d7047deffc69b5d4c)), closes [#636](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/636)
+
+## [2.22.5](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.4...v2.22.5) (2026-12-02)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** report locals of a type parameter constrained to a disposable ([8e931ac](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/8e931acc2a8d3f0cb391ae5b168e667eeb1cb9a6)), closes [#642](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/642)
+
 ## [2.22.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.3...v2.22.4) (2026-12-02)
 
 
