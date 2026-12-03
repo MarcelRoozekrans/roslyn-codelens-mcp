@@ -20,16 +20,25 @@ public static class NamingStyleBridge
     /// <summary>The diagnostic property that holds the violated rule's naming style as XML.</summary>
     public const string NamingStyleProperty = "NamingStyle";
 
+    private const string CSharpFeaturesAssembly = "Microsoft.CodeAnalysis.CSharp.Features";
     private const string AnalyzerType = "Microsoft.CodeAnalysis.CSharp.Diagnostics.NamingStyles.CSharpNamingStyleDiagnosticAnalyzer";
     private const string NamingStyleType = "Microsoft.CodeAnalysis.NamingStyles.NamingStyle";
 
-    private static readonly Lazy<Members> Cached = new(Members.Resolve, LazyThreadSafetyMode.ExecutionAndPublication);
+    private static readonly Lazy<Members> Cached = new(
+        () => Members.Resolve(CSharpFeaturesAssembly, AnalyzerType, NamingStyleType), LazyThreadSafetyMode.ExecutionAndPublication);
 
     /// <summary>Names of every required internal Roslyn member that failed to resolve. Empty means healthy.</summary>
     public static IReadOnlyList<string> Probe() => Cached.Value.Missing;
 
     /// <summary>Every member the probe checked, whether or not it resolved.</summary>
     public static IReadOnlyList<string> ProbedMembers() => Cached.Value.Checked;
+
+    /// <summary>
+    /// What <see cref="Probe"/> would report if the members had these names: lets tests see the bridge's handling of a
+    /// Roslyn build without them, which the real names can't produce.
+    /// </summary>
+    internal static IReadOnlyList<string> ProbeWith(string csharpFeaturesAssembly, string analyzerType, string namingStyleType)
+        => Members.Resolve(csharpFeaturesAssembly, analyzerType, namingStyleType).Missing;
 
     /// <summary>A new instance of Roslyn's C# naming-rule analyzer, which reports <see cref="DiagnosticId"/>.</summary>
     public static DiagnosticAnalyzer CreateAnalyzer()
@@ -54,15 +63,20 @@ public static class NamingStyleBridge
     private static Members EnsureHealthy()
     {
         var m = Cached.Value;
-        if (m.Missing.Count > 0)
+        ThrowIfMissing(m.Missing);
+        return m;
+    }
+
+    /// <summary>Fails the tool, naming every member in <paramref name="missing"/>, when there is any.</summary>
+    internal static void ThrowIfMissing(IReadOnlyList<string> missing)
+    {
+        if (missing.Count > 0)
         {
             throw new McpToolException(
                 ToolErrorCode.Internal,
-                "Roslyn's internal naming-style API is not available in this build: " + string.Join(", ", m.Missing),
-                new { missing = m.Missing });
+                "Roslyn's internal naming-style API is not available in this build: " + string.Join(", ", missing),
+                new { missing });
         }
-
-        return m;
     }
 
     private sealed class Members
@@ -73,26 +87,26 @@ public static class NamingStyleBridge
         public MethodInfo? FromXElement { get; private set; }
         public MethodInfo? MakeCompliant { get; private set; }
 
-        public static Members Resolve()
+        public static Members Resolve(string csharpFeaturesAssembly, string analyzerType, string namingStyleType)
         {
             var m = new Members();
             const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
             const BindingFlags anyInstance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
 
-            var csharpFeatures = m.LoadAssembly("Microsoft.CodeAnalysis.CSharp.Features");
-            var analyzer = csharpFeatures is null ? null : m.FindType(csharpFeatures, AnalyzerType);
+            var csharpFeatures = m.LoadAssembly(csharpFeaturesAssembly);
+            var analyzer = csharpFeatures is null ? null : m.FindType(csharpFeatures, analyzerType);
             m.AnalyzerCtor = m.Record(
-                $"{AnalyzerType}..ctor()",
+                $"{analyzerType}..ctor()",
                 analyzer?.GetConstructor(anyInstance, binder: null, Type.EmptyTypes, modifiers: null));
 
             // NamingStyle lives in the Workspaces assembly, which the server references directly.
-            var namingStyle = m.FindType(typeof(Workspace).Assembly, NamingStyleType);
+            var namingStyle = m.FindType(typeof(Workspace).Assembly, namingStyleType);
             m.FromXElement = m.Record(
-                $"{NamingStyleType}.FromXElement(XElement) returning NamingStyle",
+                $"{namingStyleType}.FromXElement(XElement) returning NamingStyle",
                 namingStyle?.GetMethod("FromXElement", anyStatic, binder: null, [typeof(XElement)], modifiers: null) is { } from
                     && from.ReturnType == namingStyle ? from : null);
             m.MakeCompliant = m.Record(
-                $"{NamingStyleType}.MakeCompliant(String) returning IEnumerable<String>",
+                $"{namingStyleType}.MakeCompliant(String) returning IEnumerable<String>",
                 namingStyle?.GetMethod("MakeCompliant", anyInstance, binder: null, [typeof(string)], modifiers: null) is { } make
                     && typeof(IEnumerable<string>).IsAssignableFrom(make.ReturnType) ? make : null);
 

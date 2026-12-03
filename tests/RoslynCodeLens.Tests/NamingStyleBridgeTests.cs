@@ -1,4 +1,5 @@
 using RoslynCodeLens.Analysis;
+using RoslynCodeLens.Models;
 
 namespace RoslynCodeLens.Tests;
 
@@ -25,6 +26,40 @@ public class NamingStyleBridgeTests
             name.Contains("NamingStyle.MakeCompliant(String)", StringComparison.Ordinal)
             && name.Contains("IEnumerable<String>", StringComparison.Ordinal));
         Assert.All(NamingStyleBridge.Probe(), missing => Assert.Contains(missing, probed));
+    }
+
+    [Fact]
+    public void Resolve_WithAMissingAssembly_RecordsTheAssemblyAndTheAnalyzerConstructor()
+    {
+        var missing = NamingStyleBridge.ProbeWith("No.Such.Assembly", "No.Such.Analyzer", "Microsoft.CodeAnalysis.NamingStyles.NamingStyle");
+
+        Assert.Equal(["assembly No.Such.Assembly", "No.Such.Analyzer..ctor()"], missing);
+    }
+
+    [Fact]
+    public void Resolve_WithMissingTypes_RecordsEveryMemberThatDependsOnThem()
+    {
+        var missing = NamingStyleBridge.ProbeWith("Microsoft.CodeAnalysis.CSharp.Features", "No.Such.Analyzer", "No.Such.NamingStyle");
+
+        Assert.Equal(
+            [
+                "No.Such.Analyzer",
+                "No.Such.Analyzer..ctor()",
+                "No.Such.NamingStyle",
+                "No.Such.NamingStyle.FromXElement(XElement) returning NamingStyle",
+                "No.Such.NamingStyle.MakeCompliant(String) returning IEnumerable<String>",
+            ],
+            missing);
+    }
+
+    [Fact]
+    public void ThrowIfMissing_NamesEveryMissingMember()
+    {
+        NamingStyleBridge.ThrowIfMissing([]);
+        var ex = Assert.Throws<McpToolException>(() => NamingStyleBridge.ThrowIfMissing(["A..ctor()", "B.M()"]));
+
+        Assert.Equal(ToolErrorCode.Internal, ex.Code);
+        Assert.Contains("A..ctor(), B.M()", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

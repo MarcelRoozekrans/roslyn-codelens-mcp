@@ -315,6 +315,49 @@ public class FindNamingViolationsRulesTests
     }
 
     [Fact]
+    public void EditorConfig_SameFileInTwoProjects_StylesOfOneNameWithDifferentPrefixes_AreEachReported()
+    {
+        // A style's name doesn't identify it: two projects can each define `camel`, with different prefixes. The two
+        // diagnostics on one field are different constraints, so neither may be dropped as the other's duplicate.
+        const string shared = "namespace Demo; public class Twice { private int count; public int G() => count; }";
+        static string Config(string prefix) => "is_global = true\n"
+            + PrivateFieldsCamelOnly.Replace("root = true\n[*.cs]\n", "", StringComparison.Ordinal)
+            + $"\ndotnet_naming_style.camel.required_prefix = {prefix}\n";
+        var (loaded, resolver) = BuildProjects(
+            [
+                ("Alpha", [("shared/Twice.cs", shared)]),
+                ("Beta", [("shared/Twice.cs", shared)]),
+            ],
+            configs: [("Alpha", "alpha/.globalconfig", Config("a_")), ("Beta", "beta/.globalconfig", Config("b_"))],
+            referenceEarlier: false);
+
+        var results = FindNamingViolationsLogic.Execute(loaded, resolver, null);
+
+        Assert.Equal(
+            [("Alpha", "a_count"), ("Beta", "b_count")],
+            results.Select(r => (r.Project, r.Suggestion)).OrderBy(r => r.Project, StringComparer.Ordinal));
+        Assert.All(results, r => Assert.Equal(("count", "editorconfig", "Names must match the naming style 'camel'"), (r.SymbolName, r.Source, r.Rule)));
+    }
+
+    [Fact]
+    public void AnalyzerFailure_FailsTheToolInsteadOfReturningNoViolations()
+    {
+        // IDE1006 crashing comes back as AD0001. Without the check its configured files would silently be clean.
+        var crash = Diagnostic.Create(
+            new DiagnosticDescriptor("AD0001", "Analyzer failed", "Analyzer '{0}' threw", "Compiler", DiagnosticSeverity.Warning, isEnabledByDefault: true),
+            Location.None, "NamingStyleAnalyzer");
+        var naming = Diagnostic.Create(
+            new DiagnosticDescriptor("IDE1006", "Naming", "Naming rule violation", "Style", DiagnosticSeverity.Warning, isEnabledByDefault: true),
+            Location.None);
+
+        FindNamingViolationsLogic.ThrowIfAnalyzerFailed([naming]);
+        var ex = Assert.Throws<McpToolException>(() => FindNamingViolationsLogic.ThrowIfAnalyzerFailed([naming, crash]));
+
+        Assert.Equal(ToolErrorCode.Internal, ex.Code);
+        Assert.Contains("NamingStyleAnalyzer", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void EditorConfig_SilentRule_IsNotReported()
     {
         // `silent` asks the IDE to apply the style without flagging names that break it.
@@ -357,11 +400,14 @@ public class FindNamingViolationsRulesTests
         Assert.Contains("pascal\\u0027\":2", json, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void EditorConfig_LinkedFileConfiguredInOneProjectOnly_OnlyThatProjectsRulesApply()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EditorConfig_LinkedFileConfiguredInOneProjectOnly_EachProjectGetsItsOwnRules(bool betaReferencesAlpha)
     {
-        // The same file in two projects; only Alpha's global config sets naming rules. Beta's compilation of it would
-        // get Roslyn's default rules, which report the lowercase class.
+        // The same file in two projects; only Alpha's global config sets naming rules. Alpha's compilation of it gets
+        // those rules, Beta's gets the built-in rules, which stand in for Roslyn's defaults and report the lowercase
+        // class. A project reference from Beta to Alpha must not change which rules each compilation gets.
         const string linked = "namespace Demo; public class foo { private int _x; public int G() => _x; }";
         var (loaded, resolver) = BuildProjects(
             [
@@ -369,12 +415,19 @@ public class FindNamingViolationsRulesTests
                 ("Beta", [("shared/Linked.cs", linked)]),
             ],
             configs: [("Alpha", "alpha/.globalconfig", "is_global = true\n" + PrivateFieldsCamelOnly.Replace("root = true\n[*.cs]\n", "", StringComparison.Ordinal))],
-            referenceEarlier: false);
+            referenceEarlier: betaReferencesAlpha);
 
         var results = FindNamingViolationsLogic.Execute(loaded, resolver, null);
 
-        var only = Assert.Single(results);
-        Assert.Equal(("_x", "editorconfig", "Alpha"), (only.SymbolName, only.Source, only.Project));
+        Assert.Equal(
+            [("_x", "editorconfig"), ("foo", "built-in")],
+            results.Select(r => (r.SymbolName, r.Source)).OrderBy(r => r.SymbolName, StringComparer.Ordinal));
+        Assert.Equal("Alpha", results.Single(r => r.Source == "editorconfig").Project);
+        Assert.Equal("Beta", results.Single(r => r.Source == "built-in").Project);
+
+        // Filtered to Alpha, only Alpha's rules apply.
+        var alpha = FindNamingViolationsLogic.Execute(loaded, resolver, "Alpha");
+        Assert.Equal([("_x", "editorconfig", "Alpha")], alpha.Select(r => (r.SymbolName, r.Source, r.Project)));
 
         // Filtered to Beta, which configures nothing, the file gets the built-in rules.
         var beta = FindNamingViolationsLogic.Execute(loaded, resolver, "Beta");

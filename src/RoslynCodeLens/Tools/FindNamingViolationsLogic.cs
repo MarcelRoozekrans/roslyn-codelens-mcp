@@ -12,7 +12,8 @@ namespace RoslynCodeLens.Tools;
 /// Naming violations from one of two sources, chosen per file. A file whose analyzer config (.editorconfig or a global
 /// config) sets any <c>dotnet_naming_rule.*</c> key gets Roslyn's own IDE1006 analysis with those rules
 /// (<see cref="EditorConfigSource"/>). Every other file gets the built-in .NET conventions (<see cref="BuiltInSource"/>).
-/// A symbol is judged by the file of its first source location, which is where IDE1006 reports it.
+/// A symbol is judged by the file of its first source location, which is where IDE1006 reports it, as compiled in its
+/// own project: a file linked into several projects can be configured in one and not in another.
 /// </summary>
 public static class FindNamingViolationsLogic
 {
@@ -24,10 +25,10 @@ public static class FindNamingViolationsLogic
     public static IReadOnlyList<NamingViolation> Execute(LoadedSolution loaded, SymbolResolver resolver, string? project)
     {
         var configuredByProject = FindConfiguredFiles(loaded, resolver, project);
-        var configuredFiles = configuredByProject.Values.SelectMany(files => files).ToHashSet(StringComparer.Ordinal);
+        var configuredByAssembly = ByAssemblyName(loaded, configuredByProject);
         var results = new List<NamingViolation>();
 
-        if (configuredFiles.Count > 0)
+        if (configuredByProject.Count > 0)
             AddEditorConfigViolations(loaded, resolver, configuredByProject, results);
 
         foreach (var type in resolver.AllTypes)
@@ -36,6 +37,10 @@ public static class FindNamingViolationsLogic
                 continue;
 
             var projectName = resolver.GetProjectName(type);
+            var configuredFiles = type.ContainingAssembly is { } assembly
+                && configuredByAssembly.TryGetValue(assembly.Name, out var files)
+                    ? files
+                    : NoFiles;
 
             if (project != null &&
                 !projectName.Contains(project, StringComparison.OrdinalIgnoreCase))
@@ -51,6 +56,8 @@ public static class FindNamingViolationsLogic
 
         return results;
     }
+
+    private static readonly HashSet<string> NoFiles = [];
 
     // ---- .editorconfig: Roslyn's IDE1006 ---------------------------------------------------------------------------
 
@@ -82,6 +89,27 @@ public static class FindNamingViolationsLogic
     }
 
     /// <summary>
+    /// The configured files per assembly name, for the built-in rules to skip in the compilation that declares a symbol.
+    /// By name, not by assembly symbol, because a type reached through a project reference can carry another instance of
+    /// its assembly. The target frameworks of one project share the name, and their files.
+    /// </summary>
+    private static Dictionary<string, HashSet<string>> ByAssemblyName(
+        LoadedSolution loaded, Dictionary<Project, HashSet<string>> configuredByProject)
+    {
+        var byName = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var (project, files) in configuredByProject)
+        {
+            var name = loaded.Compilations[project.Id].AssemblyName ?? string.Empty;
+            if (byName.TryGetValue(name, out var existing))
+                existing.UnionWith(files);
+            else
+                byName[name] = new HashSet<string>(files, StringComparer.Ordinal);
+        }
+
+        return byName;
+    }
+
+    /// <summary>
     /// The compilations ordered by project path, then name, as SymbolResolver orders them: a file compiled in several
     /// projects is attributed to the same one on every load, not to whichever the dictionary lists first.
     /// </summary>
@@ -107,8 +135,9 @@ public static class FindNamingViolationsLogic
     {
         var analyzers = ImmutableArray.Create(NamingStyleBridge.CreateAnalyzer());
 
-        // A file compiled more than once, for each target framework of a project or as a linked file, is reported once.
-        var seen = new HashSet<(string File, int Start, string Rule)>();
+        // A file compiled more than once, for each target framework of a project or as a linked file, is reported once
+        // per naming style. A style is its definition, not its name: two projects can define `camel` differently.
+        var seen = new HashSet<(string File, int Start, string Style)>();
 
         foreach (var (roslynProject, compilation) in CompilationsInStableOrder(loaded))
         {
@@ -124,10 +153,7 @@ public static class FindNamingViolationsLogic
                 .GetAnalyzerDiagnosticsAsync()
                 .GetAwaiter().GetResult();
 
-            // An exception in the analyzer comes back as AD0001. Without this its files would silently have no
-            // violations: the built-in rules don't check configured files.
-            if (diagnostics.FirstOrDefault(d => d.Id == "AD0001") is { } crash)
-                throw new McpToolException(ToolErrorCode.Internal, "Roslyn's naming-rule analyzer failed: " + crash.GetMessage(CultureInfo.InvariantCulture));
+            ThrowIfAnalyzerFailed(diagnostics);
 
             foreach (var diagnostic in diagnostics)
             {
@@ -141,8 +167,9 @@ public static class FindNamingViolationsLogic
                 // IDE1006 always attaches the violated style; a test pins the property name. The rule names the style,
                 // not Roslyn's message, which repeats the symbol's words and would give every violation its own byRule key.
                 var style = diagnostic.Properties[NamingStyleBridge.NamingStyleProperty]!;
-                var rule = $"Names must match the naming style '{(string?)XElement.Parse(style).Attribute("Name")}'";
-                if (!seen.Add((tree.FilePath, diagnostic.Location.SourceSpan.Start, rule)))
+                var styleElement = XElement.Parse(style);
+                var rule = $"Names must match the naming style '{(string?)styleElement.Attribute("Name")}'";
+                if (!seen.Add((tree.FilePath, diagnostic.Location.SourceSpan.Start, StyleDefinition(styleElement))))
                     continue;
 
                 var name = tree.GetText().ToString(diagnostic.Location.SourceSpan);
@@ -154,6 +181,28 @@ public static class FindNamingViolationsLogic
                     lineSpan.Path, lineSpan.StartLinePosition.Line + 1, projectName, EditorConfigSource));
             }
         }
+    }
+
+    /// <summary>
+    /// What a naming style requires: every attribute but its ID, which identifies one parse of the configuration, so the
+    /// same style read for two compilations is still one style.
+    /// </summary>
+    private static string StyleDefinition(XElement style)
+        => string.Join(
+            "\n",
+            style.Attributes()
+                .Where(a => a.Name.LocalName != "ID")
+                .Select(a => a.Name.LocalName + "=" + a.Value)
+                .Order(StringComparer.Ordinal));
+
+    /// <summary>
+    /// An exception in the analyzer comes back as AD0001. Without this its files would silently have no violations:
+    /// the built-in rules don't check configured files.
+    /// </summary>
+    internal static void ThrowIfAnalyzerFailed(ImmutableArray<Diagnostic> diagnostics)
+    {
+        if (diagnostics.FirstOrDefault(d => d.Id == "AD0001") is { } crash)
+            throw new McpToolException(ToolErrorCode.Internal, "Roslyn's naming-rule analyzer failed: " + crash.GetMessage(CultureInfo.InvariantCulture));
     }
 
     /// <summary>The symbol declared at an IDE1006 location: the identifier of a declaration.</summary>
