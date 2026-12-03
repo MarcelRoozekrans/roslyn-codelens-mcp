@@ -1,0 +1,6 @@
+root = true
+
+# Editors write new and changed files the way .gitattributes stores them.
+[*]
+charset = utf-8
+end_of_line = lf
