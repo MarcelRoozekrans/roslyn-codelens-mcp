@@ -181,6 +181,19 @@ public class ReferenceClassifierTests
     }
 
     [Fact]
+    public void TargetTypedNew_WithAnotherSymbol_KeepsTheFallback()
+    {
+        // Control: only a type or its constructor is created by a `new(...)`. Any other symbol
+        // handed in with that node keeps the fallback.
+        const string source = "class Foo { public Foo(int x) { } } class C { Foo U(int size) => new(size); }";
+        var (creation, model) = Single<ImplicitObjectCreationExpressionSyntax>(source);
+        var parameter = model.GetDeclaredSymbol(
+            creation.SyntaxTree.GetRoot().DescendantNodes().OfType<ParameterSyntax>().Last())!;
+
+        Assert.Equal("usage", ReferenceClassifier.Classify(creation, parameter, () => model));
+    }
+
+    [Fact]
     public void IndexerInsideTargetTypedNew_IsNotObjectCreation()
     {
         // Control: an indexer read in the arguments of a `new(...)` has no name either, but it
