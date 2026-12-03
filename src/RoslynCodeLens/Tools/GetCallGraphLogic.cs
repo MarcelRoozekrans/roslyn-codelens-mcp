@@ -23,6 +23,7 @@ public static class GetCallGraphLogic
         string direction,
         int maxDepth,
         int maxNodes,
+        bool expandDispatch = false,
         CancellationToken cancellationToken = default)
     {
         if (direction is not ("callees" or "callers" or "both"))
@@ -46,7 +47,9 @@ public static class GetCallGraphLogic
         var truncated = false;
 
         if (direction is "callees" or "both")
-            truncated |= WalkCallees(loaded, treeToCompilation, resolver, root, rootFqn, maxDepth, maxNodes, cancellationToken, callees, callers);
+            truncated |= await WalkCalleesAsync(
+                loaded, treeToCompilation, resolver, root, rootFqn, maxDepth, maxNodes, expandDispatch,
+                callees, callers, cancellationToken).ConfigureAwait(false);
 
         if (direction is "callers" or "both")
             truncated |= await WalkCallersAsync(loaded, resolver, root, rootFqn, maxDepth, maxNodes, callers, callees, cancellationToken).ConfigureAwait(false);
@@ -60,7 +63,7 @@ public static class GetCallGraphLogic
             Callers: callers);
     }
 
-    private static bool WalkCallees(
+    private static async Task<bool> WalkCalleesAsync(
         LoadedSolution loaded,
         IReadOnlyDictionary<SyntaxTree, Compilation> treeToCompilation,
         SymbolResolver resolver,
@@ -68,15 +71,26 @@ public static class GetCallGraphLogic
         string rootFqn,
         int maxDepth,
         int maxNodes,
-        CancellationToken cancellationToken,
+        bool expandDispatch,
         Dictionary<string, CallGraphNode> map,
-        Dictionary<string, CallGraphNode> otherMap)
+        Dictionary<string, CallGraphNode> otherMap,
+        CancellationToken cancellationToken)
     {
         var queue = new Queue<(IMethodSymbol Sym, int Depth)>();
         queue.Enqueue((root, 0));
         map[rootFqn] = BuildNode(resolver, root, edges: []);
 
         var truncated = false;
+        var dispatch = expandDispatch
+            ? new DispatchExpander(loaded.Solution, resolver, maxNodes, map, otherMap, queue)
+            : null;
+
+        // The root counts as a call to it.
+        if (dispatch is not null)
+        {
+            dispatch.Added(rootFqn, 0);
+            truncated |= await dispatch.ExpandAsync(root, rootFqn, cancellationToken).ConfigureAwait(false);
+        }
 
         while (queue.Count > 0)
         {
@@ -88,7 +102,7 @@ public static class GetCallGraphLogic
             var currentFqn = Fqn(current);
             var edges = new List<CallGraphEdge>();
 
-            foreach (var (callee, edgeKind) in EnumerateOutgoingCalls(treeToCompilation, current, cancellationToken))
+            foreach (var (callee, edgeKind, dispatches) in DistinctOutgoingCalls(treeToCompilation, current, cancellationToken))
             {
                 var calleeFqn = Fqn(callee);
 
@@ -103,6 +117,7 @@ public static class GetCallGraphLogic
                     {
                         var isExternal = !callee.Locations.Any(l => l.IsInSource);
                         map[calleeFqn] = BuildNode(resolver, callee, edges: [], forceExternal: isExternal);
+                        dispatch?.Added(calleeFqn, depth + 1);
 
                         if (!isExternal)
                             queue.Enqueue((callee, depth + 1));
@@ -110,13 +125,223 @@ public static class GetCallGraphLogic
                 }
 
                 edges.Add(new CallGraphEdge(calleeFqn, edgeKind));
+
+                if (dispatch is not null && dispatches && map.ContainsKey(calleeFqn))
+                    truncated |= await dispatch.ExpandAsync(callee, calleeFqn, cancellationToken).ConfigureAwait(false);
             }
 
-            map[currentFqn] = map[currentFqn] with { Edges = edges };
+            // Dispatch edges the node already has stay after its call edges.
+            map[currentFqn] = map[currentFqn] with { Edges = [.. edges, .. map[currentFqn].Edges] };
         }
 
         return truncated;
     }
+
+    /// <summary>
+    /// Adds the Dispatch edges of the callees walk. A node is expanded when it is first reached by
+    /// a call that dispatches, which can be after it was walked, so its Dispatch edges are appended
+    /// to whatever edges it has.
+    /// </summary>
+    private sealed class DispatchExpander(
+        Solution solution,
+        SymbolResolver resolver,
+        int maxNodes,
+        Dictionary<string, CallGraphNode> map,
+        Dictionary<string, CallGraphNode> otherMap,
+        Queue<(IMethodSymbol Sym, int Depth)> queue)
+    {
+        private readonly Dictionary<string, int> _depthOf = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _expanded = new(StringComparer.Ordinal);
+
+        public void Added(string fqn, int depth) => _depthOf[fqn] = depth;
+
+        /// <summary>
+        /// Adds a Dispatch edge from the member to each implementation and override in source, and
+        /// returns whether maxNodes kept a target out. A target sits at the member's depth: the edge
+        /// is not a call, so it does not count toward maxDepth. Members declared outside the
+        /// solution, such as object.ToString or IDisposable.Dispose, stay leaves.
+        /// </summary>
+        public async Task<bool> ExpandAsync(IMethodSymbol member, string memberFqn, CancellationToken cancellationToken)
+        {
+            if (!_expanded.Add(memberFqn)
+                || map[memberFqn].IsExternal
+                || !(member.IsAbstract || member.IsVirtual || member.IsOverride))
+            {
+                return false;
+            }
+
+            var memberDepth = _depthOf[memberFqn];
+            var capped = false;
+            var edges = new List<CallGraphEdge>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var target in await FindDispatchTargetsAsync(solution, member, cancellationToken).ConfigureAwait(false))
+            {
+                var targetFqn = Fqn(target);
+                if (!seen.Add(targetFqn)) continue;
+
+                if (!map.ContainsKey(targetFqn))
+                {
+                    if (map.Count + otherMap.Count >= maxNodes)
+                    {
+                        capped = true;
+                        // edge to truncated target still recorded below
+                    }
+                    else
+                    {
+                        map[targetFqn] = BuildNode(resolver, target, edges: []);
+                        _depthOf[targetFqn] = memberDepth;
+                        queue.Enqueue((target, memberDepth));
+                    }
+                }
+
+                edges.Add(new CallGraphEdge(targetFqn, CallGraphEdgeKind.Dispatch));
+            }
+
+            map[memberFqn] = map[memberFqn] with { Edges = [.. map[memberFqn].Edges, .. edges] };
+            return capped;
+        }
+    }
+
+    /// <summary>
+    /// The non-abstract source implementations and overrides of <paramref name="member"/>, ordered
+    /// by name so that maxNodes keeps the same ones on every run.
+    /// <c>FindOverridesAsync</c> returns overrides at every level, but <c>FindImplementationsAsync</c>
+    /// returns only the direct implementations of an interface member, so the overrides of each
+    /// implementation are added: <c>IReader.Read</c> implemented by an abstract
+    /// <c>ReaderBase.Read</c> reaches <c>FileReader.Read</c> that way. Both search from the generic
+    /// definition, so <see cref="CanRunFor"/> drops the targets of other constructions.
+    /// </summary>
+    private static async Task<IEnumerable<IMethodSymbol>> FindDispatchTargetsAsync(
+        Solution solution, IMethodSymbol member, CancellationToken cancellationToken)
+    {
+        var definition = member.OriginalDefinition;
+        var found = new List<ISymbol>(
+            await SymbolFinder.FindOverridesAsync(definition, solution, projects: null, cancellationToken)
+                .ConfigureAwait(false));
+
+        // An implementation can come from a base class that doesn't list the interface, for the
+        // derived type that does. An override of it then runs for the interface only in a type
+        // that implements the interface.
+        var interfaceKey = TypeKey(definition.ContainingType);
+        foreach (var implementation in await SymbolFinder.FindImplementationsAsync(
+                     definition, solution, projects: null, cancellationToken).ConfigureAwait(false))
+        {
+            found.Add(implementation);
+            foreach (var implementationOverride in await SymbolFinder.FindOverridesAsync(
+                         implementation, solution, projects: null, cancellationToken).ConfigureAwait(false))
+            {
+                if (ListsInterface(implementationOverride.ContainingType, interfaceKey))
+                    found.Add(implementationOverride);
+            }
+        }
+
+        return found
+            .OfType<IMethodSymbol>()
+            .Where(m => !m.IsAbstract && m.Locations.Any(l => l.IsInSource) && CanRunFor(member, m))
+            .OrderBy(Fqn, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="target"/> can run for a call bound to <paramref name="member"/>. A
+    /// call on a closed construction such as <c>IRepo&lt;int&gt;</c> reaches a type only through
+    /// that type's own construction of the same generic type, when it is the same one or still has
+    /// type parameters: <c>IntRepo</c> and <c>AnyRepo&lt;T&gt;</c>, not <c>StringRepo</c>. A
+    /// construction <see cref="IsOpenOrAmbiguous"/> can't decide is kept. For an
+    /// interface, the implementation of that construction's member must be the target or be
+    /// overridden by it, because one type can implement <c>IHandle&lt;Order&gt;</c> and
+    /// <c>IHandle&lt;Invoice&gt;</c>. A target whose type lists no construction of the interface is
+    /// kept: it is a base class member that implements it for a derived type, whose construction
+    /// is not known here. Types are compared by display string, because the call and the target
+    /// can come from different compilations.
+    /// </summary>
+    private static bool CanRunFor(IMethodSymbol member, IMethodSymbol target)
+    {
+        var bound = member.ContainingType;
+        if (SymbolEqualityComparer.Default.Equals(bound, bound.OriginalDefinition) || IsOpenOrAmbiguous(bound))
+            return true;
+
+        var definitionKey = TypeKey(bound.OriginalDefinition);
+        var boundKey = TypeKey(bound);
+        var type = target.ContainingType;
+
+        if (bound.TypeKind != TypeKind.Interface)
+            return BaseTypes(type).Any(Reaches);
+
+        var memberKey = Fqn(member.OriginalDefinition);
+        var listed = false;
+        foreach (var construction in type.AllInterfaces)
+        {
+            if (!string.Equals(TypeKey(construction.OriginalDefinition), definitionKey, StringComparison.Ordinal))
+                continue;
+
+            listed = true;
+            if (!Matches(construction)) continue;
+
+            foreach (var interfaceMember in construction.GetMembers(member.Name))
+            {
+                if (string.Equals(Fqn(interfaceMember.OriginalDefinition), memberKey, StringComparison.Ordinal)
+                    && type.FindImplementationForInterfaceMember(interfaceMember) is IMethodSymbol implementation
+                    && IsOrOverrides(target, implementation))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return !listed;
+
+        bool Reaches(INamedTypeSymbol construction)
+            => string.Equals(TypeKey(construction.OriginalDefinition), definitionKey, StringComparison.Ordinal)
+               && Matches(construction);
+
+        bool Matches(INamedTypeSymbol construction)
+            => string.Equals(TypeKey(construction), boundKey, StringComparison.Ordinal) || IsOpenOrAmbiguous(construction);
+    }
+
+    private static bool ListsInterface(INamedTypeSymbol type, string interfaceKey)
+        => type.AllInterfaces.Any(i => string.Equals(TypeKey(i.OriginalDefinition), interfaceKey, StringComparison.Ordinal));
+
+    private static IEnumerable<INamedTypeSymbol> BaseTypes(INamedTypeSymbol type)
+    {
+        for (var current = type.BaseType; current is not null; current = current.BaseType)
+            yield return current;
+    }
+
+    private static bool IsOrOverrides(IMethodSymbol method, IMethodSymbol other)
+    {
+        for (var current = method; current is not null; current = current.OverriddenMethod)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current, other))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether a construction can't be told apart from another by its display string: it still
+    /// has a type parameter, or it has a type that another spelling also names. <c>dynamic</c> is
+    /// <c>object</c>; tuple element names don't make another type; <c>nint</c> displays as
+    /// <c>IntPtr</c> only where the runtime has numeric IntPtr, before .NET 7 it does not. Such a
+    /// construction is treated as one that can match, and so is a function pointer type.
+    /// </summary>
+    private static bool IsOpenOrAmbiguous(ITypeSymbol type)
+        => type switch
+        {
+            IArrayTypeSymbol array => IsOpenOrAmbiguous(array.ElementType),
+            // A pointer only as an array element: a type argument can't be a pointer, CS0306.
+            IPointerTypeSymbol pointer => IsOpenOrAmbiguous(pointer.PointedAtType),
+            // nint and nuint have the SpecialType of IntPtr and UIntPtr.
+            INamedTypeSymbol named => named.IsTupleType
+                                      || named.SpecialType is SpecialType.System_IntPtr or SpecialType.System_UIntPtr
+                                      || named.TypeArguments.Any(IsOpenOrAmbiguous)
+                                      || (named.ContainingType is { } containing && IsOpenOrAmbiguous(containing)),
+            // A type parameter, dynamic or a function pointer type.
+            _ => true
+        };
+
+    private static string TypeKey(ITypeSymbol type) => type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
 
     private static async Task<bool> WalkCallersAsync(
         LoadedSolution loaded,
@@ -176,7 +401,35 @@ public static class GetCallGraphLogic
         return truncated;
     }
 
-    private static IEnumerable<(IMethodSymbol Callee, CallGraphEdgeKind EdgeKind)> EnumerateOutgoingCalls(
+    /// <summary>
+    /// The calls in <paramref name="method"/>, one per target and edge kind. <c>Dispatches</c> is
+    /// false when every call to that target goes through <c>base</c>, which calls the member itself.
+    /// </summary>
+    private static List<(IMethodSymbol Callee, CallGraphEdgeKind EdgeKind, bool Dispatches)> DistinctOutgoingCalls(
+        IReadOnlyDictionary<SyntaxTree, Compilation> treeToCompilation,
+        IMethodSymbol method,
+        CancellationToken cancellationToken)
+    {
+        var calls = new List<(IMethodSymbol Callee, CallGraphEdgeKind EdgeKind, bool Dispatches)>();
+        var indexOf = new Dictionary<(string, CallGraphEdgeKind), int>();
+
+        foreach (var (called, kind, dispatches) in EnumerateOutgoingCalls(treeToCompilation, method, cancellationToken))
+        {
+            var key = (Fqn(called), kind);
+            if (indexOf.TryGetValue(key, out var index))
+            {
+                if (dispatches) calls[index] = calls[index] with { Dispatches = true };
+                continue;
+            }
+
+            indexOf[key] = calls.Count;
+            calls.Add((called, kind, dispatches));
+        }
+
+        return calls;
+    }
+
+    private static IEnumerable<(IMethodSymbol Callee, CallGraphEdgeKind EdgeKind, bool Dispatches)> EnumerateOutgoingCalls(
         IReadOnlyDictionary<SyntaxTree, Compilation> treeToCompilation,
         IMethodSymbol method,
         CancellationToken cancellationToken)
@@ -190,12 +443,11 @@ public static class GetCallGraphLogic
         var semanticModel = compilation.GetSemanticModel(location.SourceTree);
         var bodyNode = location.SourceTree.GetRoot().FindNode(location.SourceSpan);
 
-        var seen = new HashSet<(string, CallGraphEdgeKind)>();
-
         foreach (var node in bodyNode.DescendantNodesAndSelf())
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            ExpressionSyntax? receiver = null;
             IMethodSymbol? called = null;
             CallGraphEdgeKind kind = CallGraphEdgeKind.Method;
 
@@ -208,6 +460,7 @@ public static class GetCallGraphLogic
                         kind = m.MethodKind == MethodKind.UserDefinedOperator
                             ? CallGraphEdgeKind.Operator
                             : CallGraphEdgeKind.Method;
+                        receiver = ReceiverOf(inv.Expression);
                     }
                     break;
 
@@ -241,6 +494,7 @@ public static class GetCallGraphLogic
                     {
                         called = setter;
                         kind = CallGraphEdgeKind.PropertySet;
+                        receiver = ReceiverOf(asg.Left);
                     }
                     break;
 
@@ -251,6 +505,7 @@ public static class GetCallGraphLogic
                     {
                         called = getter;
                         kind = CallGraphEdgeKind.PropertyGet;
+                        receiver = ma.Expression;
                     }
                     break;
 
@@ -265,10 +520,29 @@ public static class GetCallGraphLogic
             }
 
             if (called is null) continue;
-            var dedupKey = (Fqn(called), kind);
-            if (!seen.Add(dedupKey)) continue;
-            yield return (called, kind);
+
+            // `base.M()`, `base.P` and `base[i]` call the member itself, also in parentheses: `(base.M)()`.
+            // `base` itself can only be the receiver of a member access: `(base).M()` and
+            // `base?.M()` are CS0175.
+            yield return (called, kind, receiver is not BaseExpressionSyntax);
         }
+    }
+
+    /// <summary>
+    /// The receiver of a member or element access, through parentheses: <c>(base.Draw)()</c>,
+    /// <c>base[i] = v</c>.
+    /// </summary>
+    private static ExpressionSyntax? ReceiverOf(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax parenthesized)
+            expression = parenthesized.Expression;
+
+        return expression switch
+        {
+            MemberAccessExpressionSyntax access => access.Expression,
+            ElementAccessExpressionSyntax element => element.Expression,
+            _ => null
+        };
     }
 
     private static bool IsPropertyWriteContext(MemberAccessExpressionSyntax ma)
