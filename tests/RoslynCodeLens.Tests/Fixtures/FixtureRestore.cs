@@ -42,32 +42,43 @@ internal static class FixtureRestore
         using var process = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to start 'dotnet restore' for the {label}.");
 
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        using var cts = new CancellationTokenSource(s_timeout);
+        // Reading StandardOutput and StandardError directly puts them in synchronous mode, and
+        // disposing the Process does not close streams in that mode. Release them here, so a
+        // descendant holding a pipe open does not keep the readers alive after this method ends.
         try
         {
-            await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            using var cts = new CancellationTokenSource(s_timeout);
+            try
+            {
+                await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Kill it before the lock is released, or the next host restores next to a live restore.
+                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+
+                // Kill returns before the process is gone, so wait for it before the lock is released.
+                using var reaped = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                try { await process.WaitForExitAsync(reaped.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+
+                throw new TimeoutException($"'dotnet restore' for the {label} did not finish within {s_timeout}.");
+            }
+
+            if (process.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"'dotnet restore' for the {label} failed (exit {process.ExitCode}):\n" +
+                    $"{await ReadWithinAsync(stdout, s_drainTimeout).ConfigureAwait(false)}\n" +
+                    $"{await ReadWithinAsync(stderr, s_drainTimeout).ConfigureAwait(false)}");
+            }
         }
-        catch (OperationCanceledException)
+        finally
         {
-            // Kill it before the lock is released, or the next host restores next to a live restore.
-            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-
-            // Kill returns before the process is gone, so wait for it before the lock is released.
-            using var reaped = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            try { await process.WaitForExitAsync(reaped.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
-
-            throw new TimeoutException($"'dotnet restore' for the {label} did not finish within {s_timeout}.");
-        }
-
-        if (process.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                $"'dotnet restore' for the {label} failed (exit {process.ExitCode}):\n" +
-                $"{await ReadWithinAsync(stdout, s_drainTimeout).ConfigureAwait(false)}\n" +
-                $"{await ReadWithinAsync(stderr, s_drainTimeout).ConfigureAwait(false)}");
+            process.StandardOutput.Dispose();
+            process.StandardError.Dispose();
         }
     }
 
