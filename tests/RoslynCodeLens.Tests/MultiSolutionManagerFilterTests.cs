@@ -1,27 +1,23 @@
 using RoslynCodeLens;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests;
 
-public class MultiSolutionManagerFilterTests
+public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionFixture>
 {
-    private static string Slnx()
-    {
-        var path = Path.Combine(
-            AppContext.BaseDirectory, "..", "..", "..",
-            "Fixtures", "FilterableSolution", "FilterableSolution.slnx");
-        return Path.GetFullPath(path);
-    }
+    private readonly string _slnx;
+
+    public MultiSolutionManagerFilterTests(FilterableSolutionFixture fixture) => _slnx = fixture.SolutionPath;
 
     [Fact]
     public async Task LoadSolutionAsync_RepeatedCallWithDifferentFilter_ReplacesPreviousLoad()
     {
         using var manager = MultiSolutionManager.CreateEmpty();
-        var slnx = Slnx();
 
-        await manager.LoadSolutionAsync(slnx, new ProjectFilter(new[] { "App.*" }, Array.Empty<string>()));
+        await manager.LoadSolutionAsync(_slnx, new ProjectFilter(new[] { "App.*" }, Array.Empty<string>()));
         var firstActiveCount = manager.Resolve(null).GetLoadedSolution().Solution.Projects.Count();
 
-        await manager.LoadSolutionAsync(slnx, new ProjectFilter(Array.Empty<string>(), new[] { "Sample.Unrelated" }));
+        await manager.LoadSolutionAsync(_slnx, new ProjectFilter(Array.Empty<string>(), new[] { "Sample.Unrelated" }));
         var secondActiveCount = manager.Resolve(null).GetLoadedSolution().Solution.Projects.Count();
 
         Assert.Equal(5, firstActiveCount);
