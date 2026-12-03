@@ -15,6 +15,17 @@ namespace RoslynCodeLens.Tests.Fixtures;
 internal static class FixtureRestore
 {
     private static readonly TimeSpan s_timeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan s_drainTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The variables <c>MSBuildLocator.RegisterDefaults</c> sets in this process, pinned to the SDK that
+    /// matches the test host's runtime. A child <c>dotnet restore</c> resolves its own SDK, which can be a
+    /// different one when several are installed and no global.json pins it. With
+    /// <c>MSBUILD_EXE_PATH</c> inherited, that restore starts its worker nodes from the other SDK's
+    /// MSBuild.dll, the node handshake fails, and the restore exits 1 with no output while the orphaned
+    /// nodes wait out their connection timeout holding the redirected output pipes open (#571).
+    /// </summary>
+    internal static readonly string[] LocatorVariables = ["MSBUILD_EXE_PATH", "MSBuildExtensionsPath", "MSBuildSDKsPath"];
 
     public static async Task EnsureAsync(string solutionPath, string label, Func<bool> isRestored)
     {
@@ -26,13 +37,7 @@ internal static class FixtureRestore
         if (isRestored())
             return;
 
-        var psi = new ProcessStartInfo("dotnet", $"restore \"{solutionPath}\"")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
+        var psi = CreateStartInfo(solutionPath);
 
         using var process = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to start 'dotnet restore' for the {label}.");
@@ -61,7 +66,45 @@ internal static class FixtureRestore
         {
             throw new InvalidOperationException(
                 $"'dotnet restore' for the {label} failed (exit {process.ExitCode}):\n" +
-                $"{await stdout.ConfigureAwait(false)}\n{await stderr.ConfigureAwait(false)}");
+                $"{await ReadWithinAsync(stdout, s_drainTimeout).ConfigureAwait(false)}\n" +
+                $"{await ReadWithinAsync(stderr, s_drainTimeout).ConfigureAwait(false)}");
+        }
+    }
+
+    internal static ProcessStartInfo CreateStartInfo(string solutionPath)
+    {
+        var psi = new ProcessStartInfo("dotnet")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("restore");
+        psi.ArgumentList.Add(solutionPath);
+        // No node or build server may outlive the restore: it would inherit the output pipes.
+        psi.ArgumentList.Add("--disable-build-servers");
+
+        foreach (var name in LocatorVariables)
+            psi.Environment.Remove(name);
+
+        return psi;
+    }
+
+    /// <summary>
+    /// Reads the rest of a redirected stream, but gives up once <paramref name="timeout"/> passes. The read
+    /// ends only when every process holding the pipe's write end has closed it, and a descendant of the
+    /// restore can outlive it; the restore's exit code is reported either way.
+    /// </summary>
+    internal static async Task<string> ReadWithinAsync(Task<string> read, TimeSpan timeout)
+    {
+        try
+        {
+            return await read.WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return $"<output unavailable: the pipe was still held open {timeout.TotalSeconds:0.#} s after the restore exited>";
         }
     }
 
