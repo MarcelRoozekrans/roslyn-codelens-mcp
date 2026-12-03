@@ -352,6 +352,15 @@ namespace TestLib.FilterFixtures
         }
     }
 
+    // Its factory references it, so its members are walked. The unused nested class is reported
+    // once, as a type, and not a second time as a member of the host.
+    public class ReferencedNestedHost
+    {
+        public static ReferencedNestedHost Create() => new ReferencedNestedHost();
+
+        public class UnusedNested { }
+    }
+
     // Control: a class that groups only ordinary nested classes is still reported.
     public class PlainGroup
     {
