@@ -1,0 +1,7 @@
+# Store and check out text files with LF on every platform, regardless of core.autocrlf.
+# Without this, Windows clones get CRLF while tools that write LF produce files with mixed line endings.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.ico binary
