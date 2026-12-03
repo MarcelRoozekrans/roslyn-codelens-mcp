@@ -560,9 +560,10 @@ public static class FindAllocationsLogic
 
         /// <summary>
         /// An implicit constructor, or a primary one without base arguments, calls <c>base()</c>. Of the accessible
-        /// base constructors that need no argument, a parameterless one wins overload resolution over any that needs a
-        /// default or params argument; without one, or when one of them has an overload resolution priority, each of
-        /// them is followed rather than redoing the rest of overload resolution.
+        /// base constructors that need no argument, overload resolution keeps those of the highest
+        /// [OverloadResolutionPriority] among them before comparing them, when the derived type's compilation is C# 13 or
+        /// later, and among those a parameterless one wins over any that needs a default or params argument; without one,
+        /// each of them is followed rather than redoing the rest of overload resolution.
         /// </summary>
         private void AddImplicitBaseConstructors(MethodRef constructor, Scan scan)
         {
@@ -580,9 +581,12 @@ public static class FindAllocationsLogic
                 }
             }
 
+            // OverloadResolution.RemoveLowerPriorityMembers skips the priorities below C# 13, by the language version of
+            // the compilation binding the call, also for a base constructor from a newer library. Every compilation here
+            // is C#: the server loads no Visual Basic language services.
+            var usesPriority = ((CSharpCompilation)constructor.Compilation).LanguageVersion >= LanguageVersion.CSharp13;
             var candidates = new List<IMethodSymbol>();
-            IMethodSymbol? parameterless = null;
-            var hasPriority = false;
+            var highest = int.MinValue;
             foreach (var candidate in type.BaseType?.InstanceConstructors ?? [])
             {
                 if (!constructor.Compilation.IsSymbolAccessibleWithin(candidate, type)
@@ -591,35 +595,49 @@ public static class FindAllocationsLogic
                     continue;
                 }
 
+                var priority = usesPriority ? OverloadResolutionPriority(candidate) : 0;
+                if (priority < highest)
+                    continue;
+                if (priority > highest)
+                {
+                    candidates.Clear();
+                    highest = priority;
+                }
+
                 candidates.Add(candidate);
-                if (candidate.Parameters.IsEmpty)
-                    parameterless = candidate;
-                hasPriority |= HasOverloadResolutionPriority(candidate);
             }
 
-            // [OverloadResolutionPriority] filters the candidates before betterness, so with one present the
-            // parameterless constructor may lose: every candidate is followed.
-            if (parameterless is not null && !hasPriority)
+            if (candidates.Find(c => c.Parameters.IsEmpty) is { } parameterless)
                 candidates = [parameterless];
             foreach (var candidate in candidates)
                 scan.Callees.Add(new AllocationScanner.Callee(candidate, Cold: false));
         }
 
-        private static bool HasOverloadResolutionPriority(IMethodSymbol method)
+        /// <summary>
+        /// The method's [OverloadResolutionPriority], matched by full name and an int argument as the compiler does; 0
+        /// without one. A polyfill may allow it more than once, and each one overwrites the compiler's value, so the last
+        /// one counts.
+        /// </summary>
+        private static int OverloadResolutionPriority(IMethodSymbol method)
         {
+            var result = 0;
             foreach (var attribute in method.GetAttributes())
             {
-                if (attribute.AttributeClass is
+                if (attribute is
                     {
-                        Name: "OverloadResolutionPriorityAttribute",
-                        ContainingNamespace: { Name: "CompilerServices", ContainingNamespace: { Name: "Runtime", ContainingNamespace: { Name: "System", ContainingNamespace.IsGlobalNamespace: true } } },
+                        AttributeClass:
+                        {
+                            Name: "OverloadResolutionPriorityAttribute",
+                            ContainingNamespace: { Name: "CompilerServices", ContainingNamespace: { Name: "Runtime", ContainingNamespace: { Name: "System", ContainingNamespace.IsGlobalNamespace: true } } },
+                        },
+                        ConstructorArguments: [{ Value: int priority }],
                     })
                 {
-                    return true;
+                    result = priority;
                 }
             }
 
-            return false;
+            return result;
         }
     }
 

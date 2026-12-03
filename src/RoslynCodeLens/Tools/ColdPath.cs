@@ -5,9 +5,11 @@ using Microsoft.CodeAnalysis.Operations;
 namespace RoslynCodeLens.Tools;
 
 /// <summary>
-/// Decides whether an operation runs only when an exception is thrown or handled. The match is conservative: an
-/// operation it cannot place on a throw path counts as a normal one, so its allocation is reported. One instance
-/// serves one operation tree and caches what it found about each block.
+/// Classifies an operation as on a throw path: inside a throw, a catch, an argument of a [DoesNotReturn] call, or a
+/// block or switch section that ends in a throw. This is the analysis's classification, not a runtime guarantee: a
+/// [DoesNotReturn] method may end the process without throwing. The match is conservative: an operation it cannot
+/// place on a throw path counts as a normal one, so its allocation is reported. One instance serves one operation tree
+/// and caches what it found about each block.
 /// </summary>
 internal sealed class ColdPath
 {

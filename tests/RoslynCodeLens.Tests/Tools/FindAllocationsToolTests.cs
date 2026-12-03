@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Operations;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
@@ -627,6 +628,7 @@ public class FindAllocationsToolTests
             public OptionalOnlyDerived MakeOptionalOnlyDerived() => new OptionalOnlyDerived();
             public PrivateDefaultDerived MakePrivateDefaultDerived() => new PrivateDefaultDerived();
             public PriorityDerived MakePriorityDerived() => new PriorityDerived();
+            public LowPriorityDerived MakeLowPriorityDerived() => new LowPriorityDerived();
         }
 
         public class RefHolder
@@ -681,6 +683,15 @@ public class FindAllocationsToolTests
         }
 
         public class PriorityDerived : PriorityBase { }
+
+        public class LowPriorityBase
+        {
+            [OverloadResolutionPriority(-1)] public LowPriorityBase() { _ = new object(); }
+            public LowPriorityBase(int n = 1) { _ = new int[n]; }
+            public LowPriorityBase(params long[] xs) { _ = new long[1]; }
+        }
+
+        public class LowPriorityDerived : LowPriorityBase { }
 
         public static class Depth
         {
@@ -1819,7 +1830,8 @@ public class FindAllocationsToolTests
     [InlineData("Uses.MakePrimaryDerived", new[] { "More.PrimaryDerived", "object" })]
     [InlineData("Uses.MakeOptionalOnlyDerived", new[] { "More.OptionalOnlyDerived", "int[]" })]
     [InlineData("Uses.MakePrivateDefaultDerived", new[] { "More.PrivateDefaultDerived", "long[]" })]
-    [InlineData("Uses.MakePriorityDerived", new[] { "More.PriorityDerived", "int[]", "object" })]
+    [InlineData("Uses.MakePriorityDerived", new[] { "More.PriorityDerived", "int[]" })]
+    [InlineData("Uses.MakeLowPriorityDerived", new[] { "More.LowPriorityDerived", "int[]", "long[]" })]
     public void More_ConstructorFollowsTheConstructorItChainsTo(string symbol, string[] types)
         => Assert.Equal(types, MoreSites(symbol).Select(s => s.Type).Order(StringComparer.Ordinal));
 
@@ -1828,6 +1840,97 @@ public class FindAllocationsToolTests
     {
         var site = Assert.Single(MoreSites("Uses.MakeExplicitDefaultStruct"), s => s.Type == "object");
         Assert.EndsWith("ExplicitDefaultStruct()", site.ContainingMethod, StringComparison.Ordinal);
+    }
+
+    private const string PriorityLibrarySource = """
+        using System.Runtime.CompilerServices;
+        namespace Lib
+        {
+            public sealed class Box { }
+            public class Base
+            {
+                [OverloadResolutionPriority(1)] public Base(int n = 1) { _ = new int[n]; }
+                public Base() { _ = new Box(); }
+            }
+        }
+        """;
+
+    private const string PriorityAppSource = """
+        namespace App
+        {
+            public sealed class Derived : Lib.Base { }
+            public sealed class Explicit : Lib.Base { public Explicit() { } }
+            public static class Entry { public static object Create() { return new Derived(); } }
+        }
+        """;
+
+    [Theory]
+    [InlineData(LanguageVersion.CSharp12, "Lib.Base.Base()", new[] { "App.Derived", "Lib.Box" })]
+    [InlineData(LanguageVersion.CSharp13, "Lib.Base.Base(int)", new[] { "App.Derived", "int[]" })]
+    public void Roots_ImplicitBaseCallAppliesOverloadResolutionPriorityFromCSharp13(
+        LanguageVersion appVersion, string bound, string[] types)
+    {
+        // The compiler ignores [OverloadResolutionPriority] below C# 13, by the language version of the derived type's
+        // compilation, also on a base constructor in a C# 13 library.
+        var (created, _) = RenameTestWorkspace.Create(
+            RenameTestWorkspaceOptions.FrameworkReferences | RenameTestWorkspaceOptions.PreviewLanguage,
+            ("Lib", [("/src/Lib/Base.cs", PriorityLibrarySource)]),
+            ("App", [("/src/App/App.cs", PriorityAppSource)]));
+        var app = created.Solution.Projects.Single(p => p.Name == "App");
+        var solution = app.WithParseOptions(((CSharpParseOptions)app.ParseOptions!).WithLanguageVersion(appVersion)).Solution;
+        var compilations = new System.Collections.Concurrent.ConcurrentDictionary<ProjectId, Compilation>();
+        foreach (var id in solution.ProjectIds)
+            compilations[id] = solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!;
+        var loaded = new LoadedSolution { Solution = solution, Compilations = compilations };
+        Assert.Empty(Errors(loaded));
+        Assert.Equal(bound, BoundBaseConstructor(compilations[app.Id], "App.Explicit"));
+
+        var result = Run("Entry.Create", transitive: true, workspace: (loaded, new SymbolResolver(loaded)));
+        Assert.Equal(types, result.Sites.Select(s => s.Type).Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>The compiler's own pick for the implicit base() call of the type's one explicit constructor.</summary>
+    private static string BoundBaseConstructor(Compilation compilation, string type)
+    {
+        var ctor = compilation.GetTypeByMetadataName(type)!.InstanceConstructors.Single().DeclaringSyntaxReferences.Single().GetSyntax();
+        var body = (IConstructorBodyOperation)compilation.GetSemanticModel(ctor.SyntaxTree).GetOperation(ctor)!;
+        return body.Initializer!.DescendantsAndSelf().OfType<IInvocationOperation>().Single().TargetMethod.ToDisplayString();
+    }
+
+    [Theory]
+    [InlineData("2", "-2", "Polyfill.Base.Base()", "object")]
+    [InlineData("-2", "2", "Polyfill.Base.Base(int)", "int[]")]
+    public void Roots_ImplicitBaseCallUsesTheLastOverloadResolutionPriorityAttribute(string first, string last, string bound, string type)
+    {
+        // A polyfill may allow the attribute more than once; the compiler keeps the last one, as each overwrites it.
+        var source = """
+            namespace System.Runtime.CompilerServices
+            {
+                [AttributeUsage(AttributeTargets.Constructor | AttributeTargets.Method, AllowMultiple = true)]
+                public sealed class OverloadResolutionPriorityAttribute(int priority) : Attribute
+                {
+                    public int Priority { get; } = priority;
+                }
+            }
+            namespace Polyfill
+            {
+                using System.Runtime.CompilerServices;
+                public class Base
+                {
+                    public Base() { _ = new object(); }
+                    [OverloadResolutionPriority(FIRST)][OverloadResolutionPriority(LAST)] public Base(int n = 1) { _ = new int[n]; }
+                }
+                public sealed class Derived : Base { }
+                public sealed class Explicit : Base { public Explicit() { } }
+                public static class Entry { public static object Create() { return new Derived(); } }
+            }
+            """.Replace("FIRST", first, StringComparison.Ordinal).Replace("LAST", last, StringComparison.Ordinal);
+        var workspace = Load(source);
+        Assert.Empty(Errors(workspace.Loaded));
+        Assert.Equal(bound, BoundBaseConstructor(workspace.Loaded.Compilations.Values.Single(), "Polyfill.Explicit"));
+
+        var result = Run("Entry.Create", transitive: true, workspace: workspace);
+        Assert.Equal(["Polyfill.Derived", type], result.Sites.Select(s => s.Type).Order(StringComparer.Ordinal));
     }
 
     [Fact]

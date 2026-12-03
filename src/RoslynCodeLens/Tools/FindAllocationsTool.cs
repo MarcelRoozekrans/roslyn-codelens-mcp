@@ -48,9 +48,10 @@ public static class FindAllocationsTool
         "Limits: compiled code (BCL, NuGet) is not entered, so allocations inside string.Format, List.Add or " +
         "ToString calls are not seen; calls and method groups are followed to their declared target, not through " +
         "interface, virtual or delegate dispatch; Dispose of a using, static constructors and compiler-generated " +
-        "record members are not followed; an implicit base() call follows the accessible parameterless base " +
-        "constructor, or every accessible one that needs no argument when there is none or one has an overload " +
-        "resolution priority; boxing by a type pattern such as `x is IFoo f` is not reported; an " +
+        "record members are not followed; an implicit base() call takes the accessible base constructors that need " +
+        "no argument, keeps those with the highest overload resolution priority among them when the derived type's " +
+        "project is C# 13 or later, and follows the parameterless one, or each of them when none is parameterless; " +
+        "boxing by a type pattern such as `x is IFoo f` is not reported; an " +
         "interpolated string converted to FormattableString or IFormattable, or built by string.Format where " +
         "DefaultInterpolatedStringHandler is missing, as on netstandard2.0, also boxes its value-type holes, and " +
         "only the string is reported; foreach directly over Take, or over Skip or " +
