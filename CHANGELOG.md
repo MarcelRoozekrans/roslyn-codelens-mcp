@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.5](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.4...v2.22.5) (2026-12-02)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** report locals of a type parameter constrained to a disposable ([8e931ac](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/8e931acc2a8d3f0cb391ae5b168e667eeb1cb9a6)), closes [#642](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/642)
+
 ## [2.22.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.3...v2.22.4) (2026-12-02)
 
 
