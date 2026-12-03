@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests;
 
@@ -10,15 +11,11 @@ namespace RoslynCodeLens.Tests;
 /// the behaviour that is new and risky: the references survive being re-stitched out
 /// of N isolated worker workspaces into one.
 /// </summary>
-public class ParallelLoaderTests
+public class ParallelLoaderTests : IClassFixture<FilterableSolutionFixture>
 {
-    private static string Slnx()
-    {
-        var path = Path.Combine(
-            AppContext.BaseDirectory, "..", "..", "..",
-            "Fixtures", "FilterableSolution", "FilterableSolution.slnx");
-        return Path.GetFullPath(path);
-    }
+    private readonly string _slnx;
+
+    public ParallelLoaderTests(FilterableSolutionFixture fixture) => _slnx = fixture.SolutionPath;
 
     [Fact]
     public async Task OpenAsync_RestitchedSolution_PreservesProjectReferenceEdges()
@@ -26,7 +23,7 @@ public class ParallelLoaderTests
         var loader = new SolutionLoader();
         var filter = new ProjectFilter(Include: Array.Empty<string>(), RootProjects: new[] { "App.Api" });
 
-        var (solution, workspace, _) = await loader.OpenAsync(Slnx(), filter);
+        var (solution, workspace, _) = await loader.OpenAsync(_slnx, filter);
         using var _ws = workspace;
 
         var api = solution.Projects.Single(p => p.Name == "App.Api");
@@ -48,7 +45,7 @@ public class ParallelLoaderTests
         var loader = new SolutionLoader();
         var filter = new ProjectFilter(Include: Array.Empty<string>(), RootProjects: new[] { "App.Api" });
 
-        var (solution, workspace, _) = await loader.OpenAsync(Slnx(), filter);
+        var (solution, workspace, _) = await loader.OpenAsync(_slnx, filter);
         using var _ws = workspace;
 
         var api = solution.Projects.Single(p => p.Name == "App.Api");
@@ -84,14 +81,14 @@ public class ParallelLoaderTests
             singleNames);
     }
 
-    private static async Task<string[]> LoadNamesAsync(SolutionLoader loader, ProjectFilter filter, string? parallelism)
+    private async Task<string[]> LoadNamesAsync(SolutionLoader loader, ProjectFilter filter, string? parallelism)
     {
         const string Key = "ROSLYN_CODELENS_LOAD_PARALLELISM";
         var previous = Environment.GetEnvironmentVariable(Key);
         Environment.SetEnvironmentVariable(Key, parallelism);
         try
         {
-            var (solution, workspace, _) = await loader.OpenAsync(Slnx(), filter);
+            var (solution, workspace, _) = await loader.OpenAsync(_slnx, filter);
             using var _ws = workspace;
             return solution.Projects.Select(p => p.Name).OrderBy(n => n).ToArray();
         }
