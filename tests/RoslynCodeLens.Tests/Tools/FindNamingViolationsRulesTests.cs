@@ -401,38 +401,39 @@ public class FindNamingViolationsRulesTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void EditorConfig_LinkedFileConfiguredInOneProjectOnly_EachProjectGetsItsOwnRules(bool betaReferencesAlpha)
+    [InlineData("Alpha", "Beta", false)]
+    [InlineData("Beta", "Alpha", false)]
+    [InlineData("Alpha", "Beta", true)]
+    [InlineData("Beta", "Alpha", true)]
+    public void EditorConfig_LinkedFileConfiguredInOneProjectOnly_EachProjectGetsItsOwnRules(
+        string configured, string unconfigured, bool alphaReferencesBeta)
     {
-        // The same file in two projects; only Alpha's global config sets naming rules. Alpha's compilation of it gets
-        // those rules, Beta's gets the built-in rules, which stand in for Roslyn's defaults and report the lowercase
-        // class. A project reference from Beta to Alpha must not change which rules each compilation gets.
+        // The same file in two projects; only one project's global config sets naming rules. Its compilation of the
+        // file gets those rules, the other's gets the built-in rules, which stand in for Roslyn's defaults and report
+        // the lowercase class. Each result names the project whose compilation produced it, whichever project the
+        // file's path is mapped to. When Alpha, which sorts first, references Beta, the type index reaches Beta's
+        // type through Alpha's compilation; that must not change which rules it gets either.
         const string linked = "namespace Demo; public class foo { private int _x; public int G() => _x; }";
+        (string, (string, string)[]) alpha = ("Alpha", [("shared/Linked.cs", linked)]);
+        (string, (string, string)[]) beta = ("Beta", [("shared/Linked.cs", linked)]);
         var (loaded, resolver) = BuildProjects(
-            [
-                ("Alpha", [("shared/Linked.cs", linked)]),
-                ("Beta", [("shared/Linked.cs", linked)]),
-            ],
-            configs: [("Alpha", "alpha/.globalconfig", "is_global = true\n" + PrivateFieldsCamelOnly.Replace("root = true\n[*.cs]\n", "", StringComparison.Ordinal))],
-            referenceEarlier: betaReferencesAlpha);
+            alphaReferencesBeta ? [beta, alpha] : [alpha, beta],
+            configs: [(configured, "config/.globalconfig", "is_global = true\n" + PrivateFieldsCamelOnly.Replace("root = true\n[*.cs]\n", "", StringComparison.Ordinal))],
+            referenceEarlier: alphaReferencesBeta);
 
         var results = FindNamingViolationsLogic.Execute(loaded, resolver, null);
 
         Assert.Equal(
-            [("_x", "editorconfig"), ("foo", "built-in")],
-            results.Select(r => (r.SymbolName, r.Source)).OrderBy(r => r.SymbolName, StringComparer.Ordinal));
-        Assert.Equal("Alpha", results.Single(r => r.Source == "editorconfig").Project);
-        Assert.Equal("Beta", results.Single(r => r.Source == "built-in").Project);
+            [("_x", "editorconfig", configured), ("foo", "built-in", unconfigured)],
+            results.Select(r => (r.SymbolName, r.Source, r.Project)).OrderBy(r => r.SymbolName, StringComparer.Ordinal));
 
-        // Filtered to Alpha, only Alpha's rules apply.
-        var alpha = FindNamingViolationsLogic.Execute(loaded, resolver, "Alpha");
-        Assert.Equal([("_x", "editorconfig", "Alpha")], alpha.Select(r => (r.SymbolName, r.Source, r.Project)));
-
-        // Filtered to Beta, which configures nothing, the file gets the built-in rules.
-        var beta = FindNamingViolationsLogic.Execute(loaded, resolver, "Beta");
-        Assert.Contains(beta, r => (r.SymbolName, r.Source) == ("foo", "built-in"));
-        Assert.DoesNotContain(beta, r => r.Source == "editorconfig");
+        // Filtered to one project, only that project's rules apply.
+        Assert.Equal(
+            [("_x", "editorconfig", configured)],
+            FindNamingViolationsLogic.Execute(loaded, resolver, configured).Select(r => (r.SymbolName, r.Source, r.Project)));
+        Assert.Equal(
+            [("foo", "built-in", unconfigured)],
+            FindNamingViolationsLogic.Execute(loaded, resolver, unconfigured).Select(r => (r.SymbolName, r.Source, r.Project)));
     }
 
     // ---- built-in rules ------------------------------------------------------------------------------------------

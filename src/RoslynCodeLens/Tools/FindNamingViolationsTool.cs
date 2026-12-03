@@ -10,9 +10,9 @@ public static class FindNamingViolationsTool
     private const int DefaultLimit = 500;
 
     [McpServerTool(Name = "find_naming_violations"),
-     Description("Check .NET naming convention compliance. A file whose .editorconfig or global analyzer config sets dotnet_naming_rule.* keys is checked " +
-                 "with those rules by Roslyn's own IDE1006 analyzer, and only those rules apply to it (source 'editorconfig'); a rule with severity silent " +
-                 "or none reports nothing. Every other file gets the " +
+     Description("Check .NET naming convention compliance. A file whose .editorconfig or global analyzer config in a project sets dotnet_naming_rule.* keys " +
+                 "is checked in that project with those rules by Roslyn's own IDE1006 analyzer, and only those rules apply to it there (source 'editorconfig'); " +
+                 "a rule with severity silent or none reports nothing. Every other file, and a linked file in a project that doesn't configure it, gets the " +
                  "built-in conventions (source 'built-in'): PascalCase types/methods/properties, camelCase parameters, I-prefix interfaces, '_' prefix for " +
                  "private instance fields, 's_', 't_' or '_' for private static fields; constants and extern methods are not checked. " +
                  "Returns an envelope with items, totalCount, truncated, limit (default 500), and byRule and bySource summaries.")]

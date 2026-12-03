@@ -36,7 +36,11 @@ public static class FindNamingViolationsLogic
             if (type.IsImplicitlyDeclared)
                 continue;
 
-            var projectName = resolver.GetProjectName(type);
+            // The project of this instance of the type, not of the file: a linked file is in several projects, and each
+            // compiles it under its own rules. A type without a declaring project falls back to the file's.
+            var projectName = resolver.GetDeclaringProjectName(type) is { Length: > 0 } declaring
+                ? declaring
+                : resolver.GetProjectName(type);
             var configuredFiles = type.ContainingAssembly is { } assembly
                 && configuredByAssembly.TryGetValue(assembly.Name, out var files)
                     ? files
@@ -99,7 +103,7 @@ public static class FindNamingViolationsLogic
         var byName = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var (project, files) in configuredByProject)
         {
-            var name = loaded.Compilations[project.Id].AssemblyName ?? string.Empty;
+            var name = loaded.Compilations[project.Id].Assembly.Name;
             if (byName.TryGetValue(name, out var existing))
                 existing.UnionWith(files);
             else
@@ -184,8 +188,8 @@ public static class FindNamingViolationsLogic
     }
 
     /// <summary>
-    /// What a naming style requires: every attribute but its ID, which identifies one parse of the configuration, so the
-    /// same style read for two compilations is still one style.
+    /// A naming style's name and requirements: every attribute but its ID, which identifies one parse of the
+    /// configuration, so the same style read for two compilations is still one style.
     /// </summary>
     private static string StyleDefinition(XElement style)
         => string.Join(
