@@ -356,6 +356,19 @@ public class FindUnusedSymbolsToolTests
         Assert.Contains(items, i => string.Equals(i.SymbolName, "TestLib.FilterFixtures." + type, StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void UnusedNestedTypeOfAReferencedType_IsReportedOnceAsAType()
+    {
+        // The type loop reports the nested class. Walking the referenced host's members must not
+        // report it again with kind NamedType.
+        var (items, _) = FindUnusedSymbolsLogic.Execute(_loaded, _resolver, "TestLib", false);
+
+        var nested = Assert.Single(items, i => string.Equals(
+            i.SymbolName, "TestLib.FilterFixtures.ReferencedNestedHost.UnusedNested", StringComparison.Ordinal));
+        Assert.Equal("Class", nested.SymbolKind);
+        Assert.DoesNotContain(items, i => string.Equals(i.SymbolKind, "NamedType", StringComparison.Ordinal));
+    }
+
     private static IReadOnlyDictionary<string, int> EmptyCounts()
         => new Dictionary<string, int>(StringComparer.Ordinal)
         {
