@@ -497,10 +497,19 @@ public sealed class SolutionManager : IDisposable
     /// </summary>
     internal void SimulateFileChangeForTest(string fullPath) => _tracker?.NotifyChangedPathForTest(fullPath);
 
-    /// <summary>Installs a tracker on a manager made with <see cref="CreateFromLoaded"/>, which has none.</summary>
+    /// <summary>
+    /// Installs a tracker in place of the one warm-up built, or on a manager made with
+    /// <see cref="CreateFromLoaded"/>, which has none. The replaced tracker is disposed.
+    /// </summary>
     internal void AttachTrackerForTest(FileChangeTracker tracker)
     {
-        lock (_lock) _tracker = tracker;
+        FileChangeTracker? previous;
+        lock (_lock)
+        {
+            previous = _tracker;
+            _tracker = tracker;
+        }
+        previous?.Dispose();
     }
 
     /// <summary>

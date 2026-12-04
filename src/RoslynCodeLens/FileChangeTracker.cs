@@ -115,8 +115,9 @@ public sealed class FileChangeTracker : IDisposable
             failure = null;
             return watchers.ToArray();
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or ArgumentException)
         {
+            // ArgumentException: the solution folder no longer exists, so there is nothing to watch.
             foreach (var watcher in watchers)
                 watcher.Dispose();
 

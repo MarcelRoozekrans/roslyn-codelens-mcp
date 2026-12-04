@@ -39,6 +39,24 @@ public class FileChangeTrackerWatchFailureTests
     }
 
     [Fact]
+    public void SolutionFolderRemoved_RetryRecordsTheFailureInsteadOfThrowing()
+    {
+        var dir = Directory.CreateTempSubdirectory("codelens-671-");
+        var limitReached = true;
+        using var tracker = new FileChangeTracker(LoadedSolution.Empty, Path.Combine(dir.FullName, "Gone.slnx"), _ =>
+        {
+            if (limitReached)
+                throw new IOException("no inotify instance left");
+        });
+        dir.Delete(recursive: true);
+        limitReached = false;
+
+        Assert.False(tracker.RetryWatching());
+        Assert.False(tracker.IsWatching);
+        Assert.NotNull(tracker.WatchFailure);
+    }
+
+    [Fact]
     public void WatcherStartFails_TrackerStillClassifiesChanges()
     {
         using var tracker = new FileChangeTracker(LoadedSolution.Empty, SolutionPath,
