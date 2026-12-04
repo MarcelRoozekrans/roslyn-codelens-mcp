@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens;
 
 namespace RoslynCodeLens.Tests;
@@ -78,6 +81,103 @@ public class FileChangeTrackerWatchFailureTests
 
         Assert.True(tracker.RetryWatching());
         Assert.Equal(5, started);
+    }
+
+    [Fact]
+    public void RetryWatching_DisposedWhileStarting_ReleasesTheNewWatchers()
+    {
+        var limitReached = true;
+        FileChangeTracker? tracker = null;
+        var started = new List<FileSystemWatcher>();
+        var disposed = new List<FileSystemWatcher>();
+        void Start(FileSystemWatcher watcher)
+        {
+            if (limitReached)
+                throw new IOException("no inotify instance left");
+            started.Add(watcher);
+            watcher.Disposed += (_, _) => disposed.Add(watcher);
+            // The solution is unloaded while the retry is still starting watchers.
+            if (started.Count == 2)
+                tracker!.Dispose();
+        }
+
+        tracker = new FileChangeTracker(LoadedSolution.Empty, SolutionPath, Start);
+        limitReached = false;
+
+        Assert.False(tracker.RetryWatching());
+        Assert.Equal(5, started.Count);
+        Assert.Equal(started, disposed);
+    }
+
+    [Fact]
+    public void RetryWatching_AfterDispose_StartsNothing()
+    {
+        var limitReached = true;
+        var started = 0;
+        var tracker = new FileChangeTracker(LoadedSolution.Empty, SolutionPath, _ =>
+        {
+            if (limitReached)
+                throw new IOException("no inotify instance left");
+            started++;
+        });
+        tracker.Dispose();
+        limitReached = false;
+
+        Assert.False(tracker.RetryWatching());
+        Assert.Equal(0, started);
+    }
+
+    [Fact]
+    public void RemapStale_ResolvesAChangeMadeDuringAReloadAgainstTheNewSolution()
+    {
+        var docPath = Path.Combine(Path.GetTempPath(), "Remap", "Greeter.cs");
+        var before = SolutionWithDocument(docPath, out var oldProject);
+        var after = SolutionWithDocument(docPath, out var newProject);
+        using var tracker = new FileChangeTracker(before, SolutionPath, _ => { });
+
+        // Saved while the reload ran: recorded against the old solution's project id.
+        tracker.NotifyChangedPathForTest(docPath);
+        tracker.UpdateMappings(after);
+        tracker.RemapStale();
+
+        var snapshot = tracker.DrainStale();
+        Assert.Equal(new[] { newProject }, snapshot.StaleProjectIds);
+        Assert.DoesNotContain(oldProject, snapshot.StaleProjectIds);
+        Assert.Equal(new[] { docPath }, snapshot.ChangedDocumentPaths);
+        Assert.False(snapshot.RequiresFullReload);
+    }
+
+    [Fact]
+    public void RemapStale_KeepsAStructuralChangeAsAFullReload()
+    {
+        var docPath = Path.Combine(Path.GetTempPath(), "Remap", "Greeter.cs");
+        var before = SolutionWithDocument(docPath, out _);
+        var after = SolutionWithDocument(docPath, out var newProject);
+        using var tracker = new FileChangeTracker(before, SolutionPath, _ => { });
+
+        tracker.NotifyChangedPathForTest(Path.Combine(Path.GetTempPath(), "Remap", "Directory.Build.props"));
+        tracker.UpdateMappings(after);
+        tracker.RemapStale();
+
+        var snapshot = tracker.DrainStale();
+        Assert.True(snapshot.RequiresFullReload);
+        Assert.Equal(new[] { newProject }, snapshot.StaleProjectIds);
+    }
+
+    private static LoadedSolution SolutionWithDocument(string docPath, out ProjectId projectId)
+    {
+        var workspace = new AdhocWorkspace();
+        var project = workspace.AddProject("Remap", LanguageNames.CSharp);
+        workspace.AddDocument(DocumentInfo.Create(
+            DocumentId.CreateNewId(project.Id), "Greeter.cs",
+            loader: TextLoader.From(TextAndVersion.Create(SourceText.From("class Greeter { }"), VersionStamp.Create())),
+            filePath: docPath));
+        projectId = project.Id;
+        return new LoadedSolution
+        {
+            Solution = workspace.CurrentSolution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(),
+        };
     }
 
     [Fact]

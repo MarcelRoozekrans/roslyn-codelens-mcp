@@ -12,6 +12,7 @@ public sealed class FileChangeTracker : IDisposable
     private bool _requiresFullReload;
     private FileSystemWatcher[] _watchers;
     private string? _watchFailure;
+    private bool _disposed;
     private readonly string _solutionDir;
     private readonly Action<FileSystemWatcher> _startWatcher;
     private readonly Lock _lock = new();
@@ -55,23 +56,35 @@ public sealed class FileChangeTracker : IDisposable
     /// <summary>
     /// Tries again to start the watchers when an earlier start failed, for example after the
     /// inotify limit was raised. Does nothing while the tracker is watching. Returns whether it is
-    /// watching afterwards.
+    /// watching afterwards; false once the tracker is disposed.
     /// </summary>
     public bool RetryWatching()
     {
         lock (_lock)
         {
+            if (_disposed)
+                return false;
             if (_watchFailure is null)
                 return true;
         }
 
+        // Started outside the lock: a watcher's events take it.
         var watchers = StartWatchers(out var failure);
         lock (_lock)
         {
-            _watchers = watchers;
-            _watchFailure = failure;
+            if (!_disposed)
+            {
+                _watchers = watchers;
+                _watchFailure = failure;
+                return failure is null;
+            }
         }
-        return failure is null;
+
+        // Disposed while the watchers started: Dispose released only the watchers it saw, so release
+        // these here, or they would hold their inotify instances for the life of the process.
+        foreach (var watcher in watchers)
+            watcher.Dispose();
+        return false;
     }
 
     /// <summary>
@@ -234,6 +247,34 @@ public sealed class FileChangeTracker : IDisposable
         }
     }
 
+    /// <summary>
+    /// Re-resolves the stale state against the current mappings, after <see cref="UpdateMappings"/>
+    /// installed a solution with new project ids. A full reload opens the solution again, so a change
+    /// recorded while it ran names a project of the superseded solution. Each changed document is
+    /// classified again, and a structural change still forces a full reload of the new solution.
+    /// </summary>
+    public void RemapStale()
+    {
+        lock (_lock)
+        {
+            var changedPaths = _changedDocumentPaths.ToList();
+            var requiresFullReload = _requiresFullReload;
+            _staleProjects.Clear();
+            _changedDocumentPaths.Clear();
+            _requiresFullReload = false;
+
+            foreach (var path in changedPaths)
+                ClassifyChange(path);
+
+            if (requiresFullReload)
+            {
+                _requiresFullReload = true;
+                foreach (var projectId in _fileToProject.Values)
+                    _staleProjects.Add(projectId);
+            }
+        }
+    }
+
     public void UpdateMappings(LoadedSolution loaded)
     {
         lock (_lock)
@@ -327,6 +368,8 @@ public sealed class FileChangeTracker : IDisposable
 
         lock (_lock)
         {
+            if (_disposed)
+                return; // a late event must not start a timer that nothing disposes
             _pendingChanges.Add(fullPath);
             _debounceTimer?.Dispose();
             _debounceTimer = new Timer(ProcessPendingChanges, null, 200, Timeout.Infinite);
@@ -359,9 +402,16 @@ public sealed class FileChangeTracker : IDisposable
 
     public void Dispose()
     {
-        _debounceTimer?.Dispose();
         FileSystemWatcher[] watchers;
-        lock (_lock) watchers = _watchers;
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            watchers = _watchers;
+            _watchers = [];
+            _debounceTimer?.Dispose();
+        }
         foreach (var watcher in watchers)
             watcher.Dispose();
     }

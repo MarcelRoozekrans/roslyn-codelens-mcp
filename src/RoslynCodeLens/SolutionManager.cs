@@ -454,7 +454,9 @@ public sealed class SolutionManager : IDisposable
             _workspace = workspace;
         }
 
+        // The reload minted new project ids, so re-resolve what went stale while it ran.
         _tracker!.UpdateMappings(newLoaded);
+        _tracker.RemapStale();
 
         // Dispose the previous workspace AFTER the swap (fixes a pre-existing leak: each stale rebuild
         // otherwise leaks a workspace + its out-of-process BuildHost). The analyzer loader is REUSED, not disposed.
@@ -559,7 +561,32 @@ public sealed class SolutionManager : IDisposable
     internal async Task<(int ProjectCount, TimeSpan Elapsed)> ReloadAndSwapAsync()
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        var tracker = _tracker;
 
+        // An explicit rebuild is what the file-watch warning points the caller to, so it is also where
+        // watching resumes once the host has a watch handle free again (#671). Started before the
+        // solution is read, so a save made during the reload reaches the tracker.
+        if (tracker is { IsWatching: false } && tracker.RetryWatching())
+            await Console.Error.WriteLineAsync("[roslyn-codelens] File watching resumed.").ConfigureAwait(false);
+
+        // Everything stale so far is covered by the reload below. Taken now rather than cleared after
+        // the swap, so changes made while the reload runs stay stale; put back if the reload fails.
+        var staleBefore = tracker?.DrainStale();
+        try
+        {
+            return await ReloadAndSwapCoreAsync(sw, tracker).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (staleBefore is { } stale)
+                tracker!.RestoreStale(stale);
+            throw;
+        }
+    }
+
+    private async Task<(int ProjectCount, TimeSpan Elapsed)> ReloadAndSwapCoreAsync(
+        System.Diagnostics.Stopwatch sw, FileChangeTracker? tracker)
+    {
         var solutionLoader = new SolutionLoader();
         var analyzerLoader = new ShadowCopyAnalyzerAssemblyLoader(SharedCache);
         SolutionLoader.SolutionOpen open;
@@ -595,13 +622,9 @@ public sealed class SolutionManager : IDisposable
             throw new ObjectDisposedException(nameof(SolutionManager), "The solution was unloaded while it was being rebuilt.");
         }
 
-        _tracker?.UpdateMappings(newLoaded);
-        _tracker?.ClearStale();
-
-        // An explicit rebuild is what the file-watch warning points the caller to, so it is also
-        // where watching resumes once the host has a watch handle free again (#671).
-        if (_tracker is { IsWatching: false } tracker && tracker.RetryWatching())
-            await Console.Error.WriteLineAsync("[roslyn-codelens] File watching resumed.").ConfigureAwait(false);
+        // The reload minted new project ids, so re-resolve what went stale while it ran.
+        tracker?.UpdateMappings(newLoaded);
+        tracker?.RemapStale();
 
         // Dispose the previous workspace/loader AFTER the state swap so nothing in-flight uses them.
         oldWorkspace?.Dispose();
