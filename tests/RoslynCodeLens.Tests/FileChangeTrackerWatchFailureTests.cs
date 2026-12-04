@@ -164,6 +164,20 @@ public class FileChangeTrackerWatchFailureTests
         Assert.Equal(new[] { newProject }, snapshot.StaleProjectIds);
     }
 
+    [Fact]
+    public void RequireFullReload_MarksEveryProjectStaleForAFullReload()
+    {
+        var docPath = Path.Combine(Path.GetTempPath(), "Remap", "Greeter.cs");
+        var loaded = SolutionWithDocument(docPath, out var project);
+        using var tracker = new FileChangeTracker(loaded, SolutionPath, _ => { });
+
+        tracker.RequireFullReload();
+
+        var snapshot = tracker.DrainStale();
+        Assert.True(snapshot.RequiresFullReload);
+        Assert.Equal(new[] { project }, snapshot.StaleProjectIds);
+    }
+
     private static LoadedSolution SolutionWithDocument(string docPath, out ProjectId projectId)
     {
         var workspace = new AdhocWorkspace();

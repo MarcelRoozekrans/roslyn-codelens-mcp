@@ -536,6 +536,11 @@ public sealed class SolutionManager : IDisposable
         if (_solutionPath == null)
             throw new InvalidOperationException("No solution path configured. Cannot reload.");
 
+        // Warm-up installs the first loaded state and the tracker. A reload that ran alongside it would
+        // read no tracker, so the tracker would keep the old project ids, and warm-up could swap its
+        // older state in over the reload's. A background rebuild_solution can start that early.
+        await WaitForWarmupAsync().ConfigureAwait(false);
+
         // Hold the rebuild gate for the whole reload: wait for any in-progress auto-rebuild to
         // finish, then keep it out (auto-rebuilds skip and serve current data) so none can clobber
         // our swap or dispose a workspace we still reference.
@@ -566,7 +571,8 @@ public sealed class SolutionManager : IDisposable
         // An explicit rebuild is what the file-watch warning points the caller to, so it is also where
         // watching resumes once the host has a watch handle free again (#671). Started before the
         // solution is read, so a save made during the reload reaches the tracker.
-        if (tracker is { IsWatching: false } && tracker.RetryWatching())
+        var resumedWatching = tracker is { IsWatching: false } && tracker.RetryWatching();
+        if (resumedWatching)
             await Console.Error.WriteLineAsync("[roslyn-codelens] File watching resumed.").ConfigureAwait(false);
 
         // Everything stale so far is covered by the reload below. Taken now rather than cleared after
@@ -580,6 +586,10 @@ public sealed class SolutionManager : IDisposable
         {
             if (staleBefore is { } stale)
                 tracker!.RestoreStale(stale);
+            // Edits made while nothing watched were never recorded, and the warning is gone now that
+            // watching resumed. Until a reload succeeds, the loaded state may be behind the disk.
+            if (resumedWatching)
+                tracker!.RequireFullReload();
             throw;
         }
     }

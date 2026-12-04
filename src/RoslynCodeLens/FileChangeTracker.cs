@@ -275,6 +275,20 @@ public sealed class FileChangeTracker : IDisposable
         }
     }
 
+    /// <summary>
+    /// Marks every project stale and requires a full reload, for when files may have changed without
+    /// the tracker seeing it, such as while it was not watching.
+    /// </summary>
+    public void RequireFullReload()
+    {
+        lock (_lock)
+        {
+            _requiresFullReload = true;
+            foreach (var projectId in _fileToProject.Values)
+                _staleProjects.Add(projectId);
+        }
+    }
+
     public void UpdateMappings(LoadedSolution loaded)
     {
         lock (_lock)
