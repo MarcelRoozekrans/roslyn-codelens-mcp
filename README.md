@@ -378,6 +378,8 @@ All type lookups use pre-built reverse inheritance maps, member indexes, and att
 
 The server watches `.cs`, `.csproj`, `.props`, and `.targets` files for changes. When a change is detected, affected projects are lazily re-compiled on the next tool query — only stale projects and their downstream dependents are re-compiled, not the full solution.
 
+If the host has no file-watch handle left, for example when the Linux inotify instance limit (`fs.inotify.max_user_instances`) is reached, the solution still loads without watching. `load_solution` and `list_solutions` then report a `fileWatchWarning`, and edits on disk are picked up only after `rebuild_solution`. Raise the limit to restore automatic reloading.
+
 Location-returning tools include an `IsGenerated` flag to distinguish source-generator output from hand-written code.
 
 ## Requirements

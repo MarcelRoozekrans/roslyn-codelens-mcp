@@ -21,36 +21,89 @@ public sealed class FileChangeTracker : IDisposable
     public Action<string>? OnDllChanged { get; set; }
 
     public FileChangeTracker(LoadedSolution loaded, string solutionPath)
+        : this(loaded, solutionPath, static watcher => watcher.EnableRaisingEvents = true)
+    {
+    }
+
+    /// <param name="startWatcher">Starts one configured watcher. Injected by tests, so they can simulate
+    /// a host that has no file-watch handle left without using one.</param>
+    internal FileChangeTracker(LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher)
     {
         _fileToProject = new Dictionary<string, ProjectId>(StringComparer.OrdinalIgnoreCase);
         _reverseDeps = new Dictionary<ProjectId, List<ProjectId>>();
         PopulateMappings(loaded);
 
-        // Start file watchers
-        var fullSolutionPath = Path.GetFullPath(solutionPath);
-        var solutionDir = Path.GetDirectoryName(fullSolutionPath)!;
-        _watchers = WatchedExtensions.Select(ext =>
+        var solutionDir = Path.GetDirectoryName(Path.GetFullPath(solutionPath))!;
+        _watchers = StartWatchers(solutionDir, startWatcher, out var failure);
+        WatchFailure = failure;
+    }
+
+    /// <summary>
+    /// Why the tracker is not watching the solution folder, or <c>null</c> while it is. Without
+    /// watching, edits on disk are not picked up until the solution is rebuilt explicitly.
+    /// </summary>
+    public string? WatchFailure { get; }
+
+    public bool IsWatching => WatchFailure is null;
+
+    /// <summary>
+    /// The message a tool shows when <see cref="WatchFailure"/> is set.
+    /// </summary>
+    public static string DescribeWatchFailure(string failure) =>
+        $"File watching is unavailable ({failure}), so edits on disk are not picked up automatically. " +
+        "Call rebuild_solution after changing files.";
+
+    /// <summary>
+    /// Starts one watcher per watched extension. Starting one throws <see cref="IOException"/> when the
+    /// host has no file-watch handle left, on Linux once the inotify instance limit is reached (#671).
+    /// The loaded solution is still usable then, so the tracker releases the watchers it already
+    /// started and carries on without watching instead of failing the load.
+    /// </summary>
+    private FileSystemWatcher[] StartWatchers(string solutionDir, Action<FileSystemWatcher> startWatcher, out string? failure)
+    {
+        var watchers = new List<FileSystemWatcher>(WatchedExtensions.Length);
+        try
         {
-            var watcher = new FileSystemWatcher(solutionDir)
+            foreach (var ext in WatchedExtensions)
             {
-                Filter = $"*{ext}",
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.CreationTime
-            };
+                var watcher = CreateWatcher(solutionDir, ext);
+                watchers.Add(watcher);
+                startWatcher(watcher);
+            }
 
-            watcher.Changed += OnFileChanged;
-            watcher.Created += OnFileChanged;
-            watcher.Deleted += OnFileChanged;
-            watcher.Renamed += (s, e) =>
-            {
-                OnFileChanged(s, e);
-                if (e.OldFullPath != null)
-                    OnFileChangedPath(e.OldFullPath);
-            };
+            failure = null;
+            return watchers.ToArray();
+        }
+        catch (IOException ex)
+        {
+            foreach (var watcher in watchers)
+                watcher.Dispose();
 
-            watcher.EnableRaisingEvents = true;
-            return watcher;
-        }).ToArray();
+            failure = ex.Message;
+            return [];
+        }
+    }
+
+    private FileSystemWatcher CreateWatcher(string solutionDir, string ext)
+    {
+        var watcher = new FileSystemWatcher(solutionDir)
+        {
+            Filter = $"*{ext}",
+            IncludeSubdirectories = true,
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.CreationTime
+        };
+
+        watcher.Changed += OnFileChanged;
+        watcher.Created += OnFileChanged;
+        watcher.Deleted += OnFileChanged;
+        watcher.Renamed += (s, e) =>
+        {
+            OnFileChanged(s, e);
+            if (e.OldFullPath != null)
+                OnFileChangedPath(e.OldFullPath);
+        };
+
+        return watcher;
     }
 
     public bool HasStaleProjects

@@ -133,6 +133,10 @@ public sealed class SolutionManager : IDisposable
                 }
             }
 
+            var watchFailure = FileWatchFailure;
+            if (watchFailure != null)
+                await Console.Error.WriteLineAsync($"[roslyn-codelens] {FileChangeTracker.DescribeWatchFailure(watchFailure)}").ConfigureAwait(false);
+
             await Console.Error.WriteLineAsync($"[roslyn-codelens] Background compilation complete. {compilations.Count} project(s) compiled.").ConfigureAwait(false);
             _warmupTask = null;
         }
@@ -490,6 +494,21 @@ public sealed class SolutionManager : IDisposable
     /// debounce) so the incremental rebuild path can be exercised deterministically.
     /// </summary>
     internal void SimulateFileChangeForTest(string fullPath) => _tracker?.NotifyChangedPathForTest(fullPath);
+
+    /// <summary>Installs a tracker on a manager made with <see cref="CreateFromLoaded"/>, which has none.</summary>
+    internal void AttachTrackerForTest(FileChangeTracker tracker)
+    {
+        lock (_lock) _tracker = tracker;
+    }
+
+    /// <summary>
+    /// Why this solution's files are not being watched, or <c>null</c> while they are or while no
+    /// tracker exists yet. See <see cref="FileChangeTracker.WatchFailure"/>.
+    /// </summary>
+    public string? FileWatchFailure
+    {
+        get { lock (_lock) return _tracker?.WatchFailure; }
+    }
 
     /// <summary>
     /// Rebuilds if stale, then snapshots the loaded solution and both resolvers under one lock
