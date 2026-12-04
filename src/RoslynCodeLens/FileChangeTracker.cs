@@ -10,7 +10,10 @@ public sealed class FileChangeTracker : IDisposable
     private readonly HashSet<ProjectId> _staleProjects = new();
     private readonly HashSet<string> _changedDocumentPaths = new(StringComparer.OrdinalIgnoreCase);
     private bool _requiresFullReload;
-    private readonly FileSystemWatcher[] _watchers;
+    private FileSystemWatcher[] _watchers;
+    private string? _watchFailure;
+    private readonly string _solutionDir;
+    private readonly Action<FileSystemWatcher> _startWatcher;
     private readonly Lock _lock = new();
     private Timer? _debounceTimer;
     private readonly HashSet<string> _pendingChanges = new(StringComparer.OrdinalIgnoreCase);
@@ -33,25 +36,50 @@ public sealed class FileChangeTracker : IDisposable
         _reverseDeps = new Dictionary<ProjectId, List<ProjectId>>();
         PopulateMappings(loaded);
 
-        var solutionDir = Path.GetDirectoryName(Path.GetFullPath(solutionPath))!;
-        _watchers = StartWatchers(solutionDir, startWatcher, out var failure);
-        WatchFailure = failure;
+        _solutionDir = Path.GetDirectoryName(Path.GetFullPath(solutionPath))!;
+        _startWatcher = startWatcher;
+        _watchers = StartWatchers(out _watchFailure);
     }
 
     /// <summary>
     /// Why the tracker is not watching the solution folder, or <c>null</c> while it is. Without
     /// watching, edits on disk are not picked up until the solution is rebuilt explicitly.
     /// </summary>
-    public string? WatchFailure { get; }
+    public string? WatchFailure
+    {
+        get { lock (_lock) return _watchFailure; }
+    }
 
     public bool IsWatching => WatchFailure is null;
+
+    /// <summary>
+    /// Tries again to start the watchers when an earlier start failed, for example after the
+    /// inotify limit was raised. Does nothing while the tracker is watching. Returns whether it is
+    /// watching afterwards.
+    /// </summary>
+    public bool RetryWatching()
+    {
+        lock (_lock)
+        {
+            if (_watchFailure is null)
+                return true;
+        }
+
+        var watchers = StartWatchers(out var failure);
+        lock (_lock)
+        {
+            _watchers = watchers;
+            _watchFailure = failure;
+        }
+        return failure is null;
+    }
 
     /// <summary>
     /// The message a tool shows when <see cref="WatchFailure"/> is set.
     /// </summary>
     public static string DescribeWatchFailure(string failure) =>
         $"File watching is unavailable ({failure}), so edits on disk are not picked up automatically. " +
-        "Call rebuild_solution after changing files.";
+        "Call rebuild_solution after changing files; it also retries the watchers.";
 
     /// <summary>
     /// Starts one watcher per watched extension. Starting one throws <see cref="IOException"/> when the
@@ -59,16 +87,16 @@ public sealed class FileChangeTracker : IDisposable
     /// The loaded solution is still usable then, so the tracker releases the watchers it already
     /// started and carries on without watching instead of failing the load.
     /// </summary>
-    private FileSystemWatcher[] StartWatchers(string solutionDir, Action<FileSystemWatcher> startWatcher, out string? failure)
+    private FileSystemWatcher[] StartWatchers(out string? failure)
     {
         var watchers = new List<FileSystemWatcher>(WatchedExtensions.Length);
         try
         {
             foreach (var ext in WatchedExtensions)
             {
-                var watcher = CreateWatcher(solutionDir, ext);
+                var watcher = CreateWatcher(_solutionDir, ext);
                 watchers.Add(watcher);
-                startWatcher(watcher);
+                _startWatcher(watcher);
             }
 
             failure = null;
@@ -332,7 +360,9 @@ public sealed class FileChangeTracker : IDisposable
     public void Dispose()
     {
         _debounceTimer?.Dispose();
-        foreach (var watcher in _watchers)
+        FileSystemWatcher[] watchers;
+        lock (_lock) watchers = _watchers;
+        foreach (var watcher in watchers)
             watcher.Dispose();
     }
 }

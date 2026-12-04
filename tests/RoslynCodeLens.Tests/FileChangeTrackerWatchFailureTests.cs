@@ -47,6 +47,40 @@ public class FileChangeTrackerWatchFailureTests
     }
 
     [Fact]
+    public void RetryWatching_AfterTheLimitIsRaised_StartsWatching()
+    {
+        var limitReached = true;
+        var started = 0;
+        void Start(FileSystemWatcher _)
+        {
+            if (limitReached)
+                throw new IOException("no inotify instance left");
+            started++;
+        }
+
+        using var tracker = new FileChangeTracker(LoadedSolution.Empty, SolutionPath, Start);
+        Assert.False(tracker.RetryWatching());
+        Assert.False(tracker.IsWatching);
+
+        limitReached = false;
+
+        Assert.True(tracker.RetryWatching());
+        Assert.True(tracker.IsWatching);
+        Assert.Null(tracker.WatchFailure);
+        Assert.Equal(5, started);
+    }
+
+    [Fact]
+    public void RetryWatching_WhileWatching_StartsNothingNew()
+    {
+        var started = 0;
+        using var tracker = new FileChangeTracker(LoadedSolution.Empty, SolutionPath, _ => started++);
+
+        Assert.True(tracker.RetryWatching());
+        Assert.Equal(5, started);
+    }
+
+    [Fact]
     public void AllWatchersStart_TrackerIsWatching()
     {
         var started = 0;

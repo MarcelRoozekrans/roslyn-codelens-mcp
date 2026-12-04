@@ -16,7 +16,7 @@ Yes. Use `list_solutions`, `set_active_solution`, `load_solution`, and `unload_s
 
 The server runs a `FileChangeTracker` that watches for file system changes. Saving a `.cs` file updates the Roslyn workspace automatically — no `sync_documents` call needed.
 
-On Linux the watcher needs inotify instances. When none is left (`fs.inotify.max_user_instances`, 128 by default), the solution still loads, but `load_solution` and `list_solutions` show a `fileWatchWarning` and edits are only picked up after `rebuild_solution`. Raise the limit, for example with `sysctl fs.inotify.max_user_instances=512`, to get automatic reloading back.
+On Linux the watcher needs inotify instances. When none is left (`fs.inotify.max_user_instances`, 128 by default), the solution still loads, but edits are only picked up after `rebuild_solution`. A synchronous `load_solution` adds a warning to its result text, while `list_solutions` and a background `load_solution` return it in a `fileWatchWarning` field. To get automatic reloading back, raise the limit, for example with `sysctl fs.inotify.max_user_instances=512`, and call `rebuild_solution`, which starts the watchers again.
 
 ## Why does `find_references` return nothing for an external type?
 

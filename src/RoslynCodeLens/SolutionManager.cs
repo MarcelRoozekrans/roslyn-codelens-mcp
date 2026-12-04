@@ -598,6 +598,11 @@ public sealed class SolutionManager : IDisposable
         _tracker?.UpdateMappings(newLoaded);
         _tracker?.ClearStale();
 
+        // An explicit rebuild is what the file-watch warning points the caller to, so it is also
+        // where watching resumes once the host has a watch handle free again (#671).
+        if (_tracker is { IsWatching: false } tracker && tracker.RetryWatching())
+            await Console.Error.WriteLineAsync("[roslyn-codelens] File watching resumed.").ConfigureAwait(false);
+
         // Dispose the previous workspace/loader AFTER the state swap so nothing in-flight uses them.
         oldWorkspace?.Dispose();
         oldLoader?.Dispose();
