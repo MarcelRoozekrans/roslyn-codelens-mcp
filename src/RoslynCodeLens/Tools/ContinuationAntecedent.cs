@@ -14,7 +14,9 @@ namespace RoslynCodeLens.Tools;
 /// <remarks>
 /// <para>
 /// The receiver, through parentheses, casts and <c>!</c>, must be a parameter of type <c>Task</c> or
-/// <c>Task&lt;TResult&gt;</c> that is one of:
+/// <c>Task&lt;TResult&gt;</c> that is one of the following. A cast that calls a user-defined
+/// conversion may return another task, so neither the receiver nor a helper's argument is followed
+/// through one.
 /// </para>
 /// <list type="bullet">
 /// <item>the first parameter of a lambda or anonymous method passed as the continuation of the
@@ -76,20 +78,25 @@ internal static class ContinuationAntecedent
     // awaiter, so the method is matched by the type that declares it.
     private static ExpressionSyntax? FrameworkCallReceiver(
         ExpressionSyntax expression, string methodName, Func<ITypeSymbol, bool> isDeclaringType, SemanticModel model) =>
-        Unwrap(expression) is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax member } call &&
+        Unwrap(expression, model) is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax member } call &&
         string.Equals(member.Name.Identifier.ValueText, methodName, StringComparison.Ordinal) &&
         model.GetSymbolInfo(call).Symbol is IMethodSymbol method &&
         isDeclaringType(method.ContainingType!)
             ? member.Expression
             : null;
 
-    private static ExpressionSyntax Unwrap(ExpressionSyntax expression)
+    // A cast that calls a user-defined conversion operator yields whatever the operator returns,
+    // which may be another task, so unwrapping stops there and the cast binds to the operator, not
+    // to the parameter inside it. Identity, reference and unboxing casts keep the same object.
+    private static ExpressionSyntax Unwrap(ExpressionSyntax expression, SemanticModel model)
     {
         while (true)
         {
             switch (expression)
             {
                 case ParenthesizedExpressionSyntax parens: expression = parens.Expression; break;
+                case CastExpressionSyntax cast when CallsConversionOperator(cast, model):
+                    return expression;
                 case CastExpressionSyntax cast: expression = cast.Expression; break;
                 case PostfixUnaryExpressionSyntax postfix when postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression):
                     expression = postfix.Operand;
@@ -99,12 +106,27 @@ internal static class ContinuationAntecedent
         }
     }
 
+    // A user-defined conversion followed by another conversion, such as a downcast from the
+    // operator's return type to the cast's type, is a chain of conversions that all carry the
+    // cast's syntax, with the operator below the top one.
+    private static bool CallsConversionOperator(CastExpressionSyntax cast, SemanticModel model)
+    {
+        for (var operation = model.GetOperation(cast);
+             operation is IConversionOperation conversion && conversion.Syntax == cast;
+             operation = conversion.Operand)
+        {
+            if (conversion.OperatorMethod is not null)
+                return true;
+        }
+        return false;
+    }
+
     private static bool IsAntecedent(ExpressionSyntax task, SemanticModel model, TaskTypes types)
     {
         // The type check comes before the search of a helper's references, so a parameter of any
         // other type with a Result or Wait member never starts one. A parameter of a C# 14
         // extension block belongs to the block, not to a method.
-        if (model.GetSymbolInfo(Unwrap(task)).Symbol is not IParameterSymbol parameter ||
+        if (model.GetSymbolInfo(Unwrap(task, model)).Symbol is not IParameterSymbol parameter ||
             !types.IsTask(parameter.Type) ||
             parameter.ContainingSymbol is not IMethodSymbol method)
             return false;
@@ -220,7 +242,7 @@ internal static class ContinuationAntecedent
         return reference.Parent is InvocationExpressionSyntax call &&
                model.GetOperation(call) is IInvocationOperation invocation &&
                invocation.Arguments.FirstOrDefault(a => a.Parameter?.Ordinal == parameter.Ordinal)?.Syntax is ArgumentSyntax argument &&
-               model.GetSymbolInfo(Unwrap(argument.Expression)).Symbol is IParameterSymbol
+               model.GetSymbolInfo(Unwrap(argument.Expression, model)).Symbol is IParameterSymbol
                {
                    ContainingSymbol: IMethodSymbol { MethodKind: MethodKind.AnonymousFunction },
                } antecedent &&

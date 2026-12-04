@@ -328,6 +328,40 @@ public class ContinuationAntecedents
         run.Wait();
     }
 
+    // A user-defined conversion can return another task, so a cast through one is not the
+    // antecedent: as a helper's argument, second or first, and as the receiver of the read.
+    public Task BlockingConvertedSecondArgumentTrack(Task run) =>
+        run.ContinueWith(t => BlockingConvertedSecondArgument(0, (Redirect)t));
+
+    private static void BlockingConvertedSecondArgument(long id, Task run) => run.Wait();
+
+    public Task BlockingConvertedFirstArgumentTrack(Task run) =>
+        run.ContinueWith(t => BlockingConvertedFirstArgument((Redirect)t));
+
+    private static void BlockingConvertedFirstArgument(Task run) => run.Wait();
+
+    public Task BlockingConvertedReceiver(Task run) =>
+        run.ContinueWith(t => ((Task)(Redirect)t).Wait());
+
+    public Task BlockingConvertedAwaiter(Task run) =>
+        run.ContinueWith(t => ((Task)(Redirect)t).GetAwaiter().GetResult());
+
+    // The operator is declared on a base of the cast's type, so a downcast follows it, as a
+    // helper's argument and as the receiver of the read.
+    public Task BlockingConvertedThroughBaseTrack(Task run) =>
+        run.ContinueWith(t => BlockingConvertedThroughBase(0, (DerivedRedirect)t));
+
+    private static void BlockingConvertedThroughBase(long id, Task run) => run.Wait();
+
+    public Task BlockingConvertedThroughBaseReceiver(Task run) =>
+        run.ContinueWith(t => ((Task)(DerivedRedirect)t).Wait());
+
+    // A reference conversion keeps the antecedent, also as a helper's second argument.
+    public Task AntecedentCastSecondArgumentTrack(Task<int> run) =>
+        run.ContinueWith(t => AntecedentCastSecondArgument(0, (Task)t));
+
+    private static void AntecedentCastSecondArgument(long id, Task run) => run.Wait();
+
     // An explicit interface implementation can be called through the interface from anywhere.
     public sealed class BlockingExplicitImplementation : IProgress<Task>
     {
@@ -335,6 +369,25 @@ public class ContinuationAntecedents
 
         void IProgress<Task>.Report(Task t) => t.Wait();
     }
+}
+
+// Converts from a task and back to another one.
+public sealed class Redirect
+{
+    public static explicit operator Redirect(Task task) => new();
+
+    public static implicit operator Task(Redirect redirect) => Task.Delay(10);
+}
+
+// Converts from a task to a base type, which a cast to the derived type then downcasts.
+public class BaseRedirect
+{
+    public static explicit operator BaseRedirect(Task task) => new DerivedRedirect();
+}
+
+public sealed class DerivedRedirect : BaseRedirect
+{
+    public static implicit operator Task(DerivedRedirect redirect) => Task.Delay(10);
 }
 
 // Its continuation takes a Task first, like the framework's, but it is not Task.ContinueWith.

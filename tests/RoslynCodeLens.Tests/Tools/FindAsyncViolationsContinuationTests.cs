@@ -45,6 +45,7 @@ public class FindAsyncViolationsContinuationTests
     [InlineData("ContinuationAntecedents.AntecedentSecondParameter")]
     [InlineData("ContinuationAntecedents.AntecedentNamedSecondParameter")]
     [InlineData("ContinuationAntecedents.AntecedentLocalSecondParameter")]
+    [InlineData("ContinuationAntecedents.AntecedentCastSecondArgument")]
     [InlineData("PartialAntecedents.AntecedentPartialHelper")]
     public void SkipsBlockingReadOfAntecedent(string containingMethod)
     {
@@ -75,6 +76,12 @@ public class FindAsyncViolationsContinuationTests
     [InlineData("ContinuationAntecedents.BlockingOptionalHelper", AsyncViolationPattern.SyncOverAsyncWait)]
     [InlineData("ContinuationAntecedents.BlockingOptionalAfterAntecedent", AsyncViolationPattern.SyncOverAsyncWait)]
     [InlineData("ContinuationAntecedents.BlockingHelperWritesThroughRefLocal", AsyncViolationPattern.SyncOverAsyncWait)]
+    [InlineData("ContinuationAntecedents.BlockingConvertedSecondArgument", AsyncViolationPattern.SyncOverAsyncWait)]
+    [InlineData("ContinuationAntecedents.BlockingConvertedFirstArgument", AsyncViolationPattern.SyncOverAsyncWait)]
+    [InlineData("ContinuationAntecedents.BlockingConvertedReceiver", AsyncViolationPattern.SyncOverAsyncWait)]
+    [InlineData("ContinuationAntecedents.BlockingConvertedAwaiter", AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult)]
+    [InlineData("ContinuationAntecedents.BlockingConvertedThroughBase", AsyncViolationPattern.SyncOverAsyncWait)]
+    [InlineData("ContinuationAntecedents.BlockingConvertedThroughBaseReceiver", AsyncViolationPattern.SyncOverAsyncWait)]
     [InlineData("ContinuationAntecedents.BlockingAntecedentToOther", AsyncViolationPattern.SyncOverAsyncWait)]
     [InlineData("ContinuationAntecedents.BlockingNamedSwap", AsyncViolationPattern.SyncOverAsyncWait)]
     [InlineData("ContinuationAntecedents.BlockingOptionalSecond", AsyncViolationPattern.SyncOverAsyncWait)]
