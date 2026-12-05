@@ -26,6 +26,7 @@ public class DiFrameworkRegistrationScannerTests
 
             public static class FrameworkExtensions
             {
+                public static IServiceCollection AddSingleton<TService, TImpl>(this IServiceCollection s) where TImpl : TService => s;
                 public static IHttpClientBuilder AddHttpClient<TClient>(this IServiceCollection s) where TClient : class => null!;
                 public static IHttpClientBuilder AddHttpClient<TClient, TImpl>(this IServiceCollection s) where TClient : class where TImpl : class, TClient => null!;
                 public static IHttpClientBuilder AddHttpClient(this IServiceCollection s, string name) => null!;
@@ -44,6 +45,9 @@ public class DiFrameworkRegistrationScannerTests
         public class AppDbContext {}
         public interface IAppDb {}
         public class AppDb : IAppDb {}
+        public interface IRepo<T> {}
+        public class Item {}
+        public class Repo<T> : IRepo<T> {}
         """;
 
     private static IReadOnlyList<DiRegistration> Scan(string startupBody, string symbol, string extra = "")
@@ -152,5 +156,27 @@ public class DiFrameworkRegistrationScannerTests
     public void Non_generic_AddHttpClient_by_name_is_not_a_typed_registration()
     {
         Assert.Empty(Scan("s.AddHttpClient(\"api\");", "ApiClient"));
+    }
+
+    [Fact]
+    public void Generic_service_is_found_by_its_simple_name()
+    {
+        var r = Assert.Single(Scan("s.AddSingleton<IRepo<Item>, Repo<Item>>();", "IRepo"));
+        Assert.Equal("Demo.IRepo<Demo.Item>", r.Service);
+    }
+
+    [Fact]
+    public void Generic_service_with_nested_generic_argument_is_found_by_its_simple_name()
+    {
+        var r = Assert.Single(Scan(
+            "s.AddSingleton<IRepo<System.Collections.Generic.List<Item>>, Repo<System.Collections.Generic.List<Item>>>();",
+            "IRepo"));
+        Assert.Equal("Demo.IRepo<System.Collections.Generic.List<Demo.Item>>", r.Service);
+    }
+
+    [Fact]
+    public void Generic_service_is_found_by_its_fully_qualified_name()
+    {
+        Assert.Single(Scan("s.AddSingleton<IRepo<Item>, Repo<Item>>();", "Demo.IRepo<Demo.Item>"));
     }
 }

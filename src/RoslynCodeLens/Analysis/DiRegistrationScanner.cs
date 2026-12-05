@@ -272,11 +272,14 @@ public static class DiRegistrationScanner
         if (symbol.Contains('.', StringComparison.Ordinal))
             return string.Equals(fullName, symbol, StringComparison.Ordinal);
 
-        var lastDot = fullName.LastIndexOf('.');
-        if (lastDot >= 0)
-            return string.Compare(fullName, lastDot + 1, symbol, 0, symbol.Length, StringComparison.Ordinal) == 0
-                   && fullName.Length - lastDot - 1 == symbol.Length;
-        return string.Equals(fullName, symbol, StringComparison.Ordinal);
+        // A simple name is compared against the type's own name, generic arguments removed first:
+        // the last dot of `Demo.IRepo<Demo.Item>` sits inside the argument list, so splitting
+        // before stripping would compare against `Item>`.
+        var genericStart = fullName.IndexOf('<', StringComparison.Ordinal);
+        var nameEnd = genericStart >= 0 ? genericStart : fullName.Length;
+        var nameStart = fullName.LastIndexOf('.', nameEnd - 1) + 1;
+        return nameEnd - nameStart == symbol.Length
+               && string.Compare(fullName, nameStart, symbol, 0, symbol.Length, StringComparison.Ordinal) == 0;
     }
 
     private static string ExtractLifetime(string methodName)
