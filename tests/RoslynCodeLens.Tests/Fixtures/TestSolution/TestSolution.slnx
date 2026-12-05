@@ -6,4 +6,5 @@
   <Project Path="XUnitFixture/XUnitFixture.csproj" />
   <Project Path="AsyncFixture/AsyncFixture.csproj" />
   <Project Path="DisposableFixture/DisposableFixture.csproj" />
+  <Project Path="AnalyzerOptionsFixture/AnalyzerOptionsFixture.csproj" />
 </Solution>
