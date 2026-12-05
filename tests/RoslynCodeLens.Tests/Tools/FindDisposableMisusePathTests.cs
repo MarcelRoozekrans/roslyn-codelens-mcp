@@ -17,6 +17,7 @@ public class FindDisposableMisusePathTests
         using System;
         using System.Collections.Generic;
         using System.IO;
+        using System.Runtime.InteropServices;
         using System.Threading.Tasks;
 
         namespace Paths;
@@ -315,6 +316,14 @@ public class FindDisposableMisusePathTests
                 var s = new MemoryStream();
                 var t = s;
                 if (k) _stream = t; else s.Dispose();
+            }
+
+            // The same with the alias initialised from a parenthesized read.
+            public void ParenthesizedAliasStoredOrNullGuardedAliasDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                Stream? t = (s);
+                if (k) _stream = s; else if (t != null) t.Dispose();
             }
 
             // Control: the same with the alias assigned, not initialised.
@@ -998,6 +1007,15 @@ public class FindDisposableMisusePathTests
 
             private static void Reset(ref Stream[] a) => a = [];
 
+            // A span over the list can replace its elements before the list is stored.
+            public void ListSpannedThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var list = new List<Stream> { s };
+                CollectionsMarshal.AsSpan(list)[0] = Stream.Null;
+                if (keep) _streams = list; else s.Dispose();
+            }
+
             // The first catch surely takes the throw and throws again, so the empty catch after
             // it never runs and no path completes normally without the value.
             public void StoredOrClearedThenThrowPastCatchThatThrowsBeforeEmptyCatch(bool keep)
@@ -1314,6 +1332,7 @@ public class FindDisposableMisusePathTests
     [InlineData("AliasOfAliasReturnedAfterLocalCleared")]
     [InlineData("DisposingDelegateStoredOrDisposed")]
     [InlineData("AliasStoredOrNullGuardedAliasDisposed")]
+    [InlineData("ParenthesizedAliasStoredOrNullGuardedAliasDisposed")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
@@ -1421,6 +1440,7 @@ public class FindDisposableMisusePathTests
     [InlineData("StoredOrClearedThenThrowIntoEmptyCatchBeforeThrowingCatch", "s = new MemoryStream()")]
     [InlineData("TupleItemClearedThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("ArrayResetByRefThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("ListSpannedThenStoredOrValueDisposed", "s = new MemoryStream()")]
     public void ReviewShape_Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));

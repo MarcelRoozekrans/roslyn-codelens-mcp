@@ -60,6 +60,17 @@ public class HandOffPathsTests
                 finally { _f = s; }
             }
 
+            public void ThrowInFinallyBeforeStore(bool k)
+            {
+                var s = Make();
+                try { Init(s); }
+                finally
+                {
+                    if (k) throw new InvalidOperationException();
+                    _f = s;
+                }
+            }
+
             public void StoreInNestedFinally()
             {
                 var s = Make();
@@ -723,6 +734,12 @@ public class HandOffPathsTests
 
         Assert.Null(new HandOffPaths(model, budget: 2).WorstPath(local, declarator, marks));
     }
+
+    // A throw in the finally while the local still holds the value is an exception path, which
+    // the search does not follow; the other path stores.
+    [Fact]
+    public void ThrowInFinallyBeforeStore_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("ThrowInFinallyBeforeStore", ("_f = s", PathMarkKind.FullRelease)));
 
     // The release in a finally nested in a finally ends the path through the outer one.
     [Fact]
