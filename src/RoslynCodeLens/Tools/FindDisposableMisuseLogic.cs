@@ -1323,9 +1323,9 @@ public static class FindDisposableMisuseLogic
 
         // Whether the contents of `container`, a local that holds the value in an array,
         // collection or tuple, change after `start` in a way this method shows: an element or
-        // member of it is written or taken by ref, it is passed by ref or out, or a known
-        // mutating method gets it, see IsKnownMutation. A release of the container then may not
-        // release the value.
+        // member of it is written or taken by ref, it is passed by ref or out, or a method known
+        // to drop or overwrite an element gets it, see IsKnownMutation. A release of the
+        // container then may not release the value.
         //
         // Known limit: a change the method cannot see, inside another call such as
         // `Mutate(items)`, a call on it that is not known to mutate, or a lambda or local function
@@ -1357,21 +1357,29 @@ public static class FindDisposableMisuseLogic
             return false;
         }
 
-        // Whether `call` changes the collection it gets as its receiver, or as the argument for
-        // `parameter`: a mutating method of a collection, one of Array's mutating statics, a
-        // call that gives a span over it, or CopyTo into it.
+        // Whether `call` can drop or overwrite an element of the collection it gets as its
+        // receiver, or as the argument for `parameter`: a removing method of a collection or
+        // set, `Fill`, `Resize`, Array's `Clear`, `Fill`, `Resize`, `Copy` or `ConstrainedCopy`
+        // into it, `CopyTo` into it, or a call that gives a span or memory over it, such as
+        // `AsSpan` or `CollectionsMarshal.AsSpan`. A call that only adds or reorders, as `Add`,
+        // `Insert` or `Sort` do, keeps the value in it. A queue or stack cannot be built by an
+        // initializer or collection expression, so `Dequeue` and `Pop` are not listed.
         private static bool IsKnownMutation(IInvocationOperation call, IParameterSymbol? parameter)
         {
             var method = call.TargetMethod;
             var asReceiver = parameter is null || method.IsExtensionMethod && parameter.Ordinal == 0;
-            if (method.Name is "CopyTo")
-                return !asReceiver;
             if (method.ReturnType.OriginalDefinition is INamedTypeSymbol { Name: "Span" or "Memory", ContainingNamespace.Name: "System" })
-                return asReceiver;
-            if (method.IsStatic && !method.IsExtensionMethod && method.ContainingType.SpecialType == SpecialType.System_Array)
-                return method.Name is "Clear" or "Fill" or "Resize" or "Reverse" or "Sort";
-            return asReceiver && method.Name is "Clear" or "Remove" or "RemoveAt" or "RemoveAll" or "RemoveRange"
-                or "Insert" or "InsertRange" or "Add" or "AddRange" or "Reverse" or "Sort" or "Fill" or "Resize";
+                return asReceiver || method.ContainingType.Name is "CollectionsMarshal";
+            if (!asReceiver)
+            {
+                return method.Name is "CopyTo"
+                       || method.IsStatic && method.ContainingType.SpecialType == SpecialType.System_Array
+                          && (method.Name is "Clear" or "Fill" or "Resize"
+                              || method.Name is "Copy" or "ConstrainedCopy" && parameter?.Name is "destinationArray");
+            }
+
+            return method.Name is "Clear" or "Remove" or "RemoveAt" or "RemoveAll" or "RemoveRange" or "RemoveWhere"
+                or "ExceptWith" or "IntersectWith" or "SymmetricExceptWith" or "TryTake" or "Take" or "Fill" or "Resize";
         }
 
         // Whether `location` is written, incremented, or passed or taken by ref.

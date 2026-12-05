@@ -54,6 +54,7 @@ public class FindDisposableMisusePathTests
         {
             private Stream[]? _items;
             private Ticket? _ticket;
+            private HashSet<Stream>? _set;
             private List<Widget> _widgets = new();
             private List<Stream> _streams = new();
             private Pack? _pack;
@@ -932,6 +933,33 @@ public class FindDisposableMisusePathTests
 
             private static void Touch(Stream[] a) { }
 
+            // Control: adding to the list cannot drop the value.
+            public void ListAddedToThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var list = new List<Stream> { s };
+                list.Add(Stream.Null);
+                if (keep) _streams = list; else s.Dispose();
+            }
+
+            // The set may drop the value before it is stored.
+            public void SetFilteredThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var set = new HashSet<Stream> { s };
+                set.RemoveWhere(x => x.CanRead);
+                if (keep) _set = set; else s.Dispose();
+            }
+
+            // Array.Copy overwrites the value in the array before it is stored.
+            public void ArrayCopiedIntoThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                Array.Copy(new[] { Stream.Null }, items, 1);
+                if (keep) _items = items; else s.Dispose();
+            }
+
             // Control: the list is only searched before it is stored.
             public void ListSearchedThenStoredOrValueDisposed(bool keep)
             {
@@ -1085,6 +1113,7 @@ public class FindDisposableMisusePathTests
     [InlineData("ArrayReadByCallThenStoredOrValueDisposed")]
     [InlineData("ListSearchedThenStoredOrValueDisposed")]
     [InlineData("ArrayPassedOnThenStoredOrValueDisposed")]
+    [InlineData("ListAddedToThenStoredOrValueDisposed")]
     public void ReviewShape_Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     // Shapes from the review of #691 that leak the value on one normal path.
@@ -1101,6 +1130,8 @@ public class FindDisposableMisusePathTests
     [InlineData("ConditionalStoreBesideLabelledLocalFunction", "s = new MemoryStream()")]
     [InlineData("ArrayElementReplacedThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("ListClearedThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("SetFilteredThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("ArrayCopiedIntoThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("StoredOrClearedThenCaughtThrow", "s = new MemoryStream()")]
     [InlineData("StoredOrClearedThenCaughtThrowInFinally", "s = new MemoryStream()")]
     [InlineData("StoredOrClearedThenNotNullTestedThrow", "s = new MemoryStream()")]
