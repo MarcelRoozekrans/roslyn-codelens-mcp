@@ -317,6 +317,46 @@ public class FindDisposableMisusePathTests
                 if (k) _stream = s; else s.Dispose();
             }
 
+            // Control: the alias keeps the first value after the local gets a new one, and the
+            // alias is stored.
+            public void AliasStoredAfterValueReplaced()
+            {
+                Stream s = new MemoryStream();
+                var t = s;
+                s = new MemoryStream();
+                _stream = t;
+                s.Dispose();
+            }
+
+            // Control: the alias is cleared only after one branch stored it and the other
+            // disposed the value.
+            public void AliasStoredOrValueDisposedThenCleared(bool k)
+            {
+                var s = new MemoryStream();
+                Stream? t = s;
+                if (k) _stream = t; else s.Dispose();
+                t = null;
+            }
+
+            // An alias that is only made hands nothing on, and the throw skips the disposal.
+            public void AliasMadeThenThrowBeforeDispose(bool bad)
+            {
+                var s = new MemoryStream();
+                var t = s;
+                if (bad) throw new InvalidOperationException();
+                s.Dispose();
+            }
+
+            // The alias gets the value on one branch only, so storing it does not store the
+            // value when `k` is false.
+            public void AliasAssignedOnOneBranchThenStored(bool k, Stream other)
+            {
+                var s = new MemoryStream();
+                Stream t = other;
+                if (k) t = s;
+                _stream = t;
+            }
+
             // Control: the early return releases the value before the wrap, and the wrapper that
             // replaces it is returned on the other path.
             public Stream ReturnedThenWrappedInItselfAndReturned(bool k)
@@ -426,6 +466,8 @@ public class FindDisposableMisusePathTests
     [InlineData("AliasStoredOrValueDisposed")]
     [InlineData("AliasAssignedThenStoredOrValueDisposed")]
     [InlineData("AliasClearedThenStoredOrValueDisposed")]
+    [InlineData("AliasStoredAfterValueReplaced")]
+    [InlineData("AliasStoredOrValueDisposedThenCleared")]
     [InlineData("ReturnedThenWrappedInItselfAndReturned")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
@@ -445,6 +487,8 @@ public class FindDisposableMisusePathTests
     [InlineData("CallResultInLocalStoredConditionally", "s = new MemoryStream()")]
     [InlineData("StoredThenReplacedInDoLoop", "s = new MemoryStream()")]
     [InlineData("AliasThroughConditionalStored", "s = new MemoryStream()")]
+    [InlineData("AliasMadeThenThrowBeforeDispose", "s = new MemoryStream()")]
+    [InlineData("AliasAssignedOnOneBranchThenStored", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));

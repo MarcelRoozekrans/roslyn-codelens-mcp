@@ -1029,7 +1029,10 @@ public static class FindDisposableMisuseLogic
         // reference on the back edge of a loop that writes the local, see IsOnBackEdgeOfWrite,
         // is not marked: on its first pass it releases the declared value and ends the path,
         // and the value the last pass writes would then go unreported.
-        private LocalMarks? MarksOf(ILocalSymbol local, SyntaxNode start)
+        private LocalMarks? MarksOf(ILocalSymbol local, SyntaxNode start) => MarksOf(local, start, until: int.MaxValue);
+
+        // As above, from the references before the source position `until` only.
+        private LocalMarks? MarksOf(ILocalSymbol local, SyntaxNode start, int until)
         {
             var references = ReferencesOf(local);
             if (IsWrittenOutOfOrder(local, references))
@@ -1045,6 +1048,8 @@ public static class FindDisposableMisuseLogic
                 {
                     if (position <= start.Span.End)
                         continue;
+                    if (position >= until)
+                        break;
 
                     if (write is not null)
                     {
@@ -1059,7 +1064,7 @@ public static class FindDisposableMisuseLogic
                         continue;
                     }
 
-                    var (handOff, releases) = AddMarks(reference, local, start, marks);
+                    var (handOff, releases) = AddMarks(reference, position, local, start, marks);
                     hasHandOff |= handOff;
                     if (releases)
                         firstRelease = Math.Min(firstRelease, position);
@@ -1075,12 +1080,15 @@ public static class FindDisposableMisuseLogic
 
         // Adds the marks for one reference that reads the value, and says whether they hold a
         // hand-off and whether the reference releases the value itself, not through a wrapper.
-        private (bool HandOff, bool Releases) AddMarks(IOperation reference, ILocalSymbol local, SyntaxNode start, List<PathMark> marks)
+        // An alias that only disposes the value adds a disposal, not a hand-off, and one that
+        // adds no mark at all hands nothing on.
+        private (bool HandOff, bool Releases) AddMarks(
+            IOperation reference, int position, ILocalSymbol local, SyntaxNode start, List<PathMark> marks)
         {
-            if (Folded(reference, local) is { } folded)
+            if (Folded(reference, position, local) is { } folded)
             {
                 marks.AddRange(folded.Marks);
-                return (true, !folded.Wrapped);
+                return (folded.HandOff, folded.Marks.Exists(m => m.Kind == PathMarkKind.FullRelease));
             }
 
             if (ResultConsumerOf(reference).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation })
@@ -1104,33 +1112,57 @@ public static class FindDisposableMisuseLogic
             return (true, true);
         }
 
-        // The marks of the other local that the value `reference` reads goes into, as marks for
-        // `local`. A full release of a local that holds the value itself is a full release of
-        // `local`. One of a local that holds a wrapper of it, `var h = new Holder(s);`, is a
-        // wrapper hand-off, and so is a wrapper hand-off of either. Null, so that the caller
-        // keeps whether that local's value leaves, when the value does not go into a local, or
-        // goes into `local` itself, a using local, a local of another function, or a local
-        // already being followed. Null too when the other local is written after it gets the
-        // value: that drops the value from the other local only, while `local` may still hold
-        // it. Last, null for an assignment that does not run before every later reference of the
-        // other local, see IsReachedOnlyThrough, since such a reference may read another value.
-        private (List<PathMark> Marks, bool Wrapped)? Folded(IOperation reference, ILocalSymbol local)
+        // The marks of the other local that the value `reference`, at source position
+        // `position`, reads goes into, as marks for `local`, and whether they hand the value on.
+        // A full release of a local that holds the value itself is a full release of `local`.
+        // One of a local that holds a wrapper of it, `var h = new Holder(s);`, is a wrapper
+        // hand-off, and so is a wrapper hand-off of either.
+        //
+        // Both locals must still hold the value where the other local's marks count. Only the
+        // other local's references before its first write that replaces the value are taken,
+        // see FirstReplacingWrite, and its writes are not marks: clearing it drops the value
+        // from it alone, while `local` still holds it. A reference before that write in source
+        // order runs after the write only through a back edge, and MarksOf does not mark those.
+        // When `local` itself is written after `reference`, the other local's releases would come
+        // after that write on the path and count as lost, so there is no fold.
+        //
+        // Null, so that the caller keeps whether the other local's value leaves, when the value
+        // does not go into a local, or goes into `local` itself, a using local, a local of
+        // another function, or a local already being followed, when `local` is written after
+        // `reference`, and for an assignment that does not run before every later reference of
+        // the other local, see IsReachedOnlyThrough, since such a reference may read another
+        // value.
+        private (List<PathMark> Marks, bool HandOff)? Folded(IOperation reference, int position, ILocalSymbol local)
         {
             if (TargetOf(reference, wrapped: false) is not { } target
                 || SymbolEqualityComparer.Default.Equals(target.Local, local)
                 || !SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, local.ContainingSymbol)
                 || _folding.Exists(f => SymbolEqualityComparer.Default.Equals(f.Local, target.Local) && ReferenceEquals(f.Start, target.Start))
+                || FirstReplacingWrite(local, position) != int.MaxValue
                 || !IsReachedOnlyThrough(target.Local, target.Start)
-                || MarksOf(target.Local, target.Start) is not { } inner
-                || inner.Marks.Exists(m => m.Kind == PathMarkKind.Write))
+                || MarksOf(target.Local, target.Start, FirstReplacingWrite(target.Local, target.Start.Span.End)) is not { } inner)
             {
                 return null;
             }
 
-            var marks = target.Wrapped
-                ? inner.Marks.ConvertAll(m => m with { Kind = PathMarkKind.WrapperHandOff })
-                : inner.Marks;
-            return (marks, target.Wrapped);
+            if (!target.Wrapped)
+                return (inner.Marks, inner.HasHandOff);
+
+            var marks = inner.Marks.ConvertAll(m => m with { Kind = PathMarkKind.WrapperHandOff });
+            return (marks, marks.Count > 0);
+        }
+
+        // The source position of the first write to the local after `after` that replaces its
+        // value, not one that wraps the value in itself, or int.MaxValue when there is none.
+        private int FirstReplacingWrite(ILocalSymbol local, int after)
+        {
+            foreach (var (_, write, position) in ReferencesOf(local))
+            {
+                if (position > after && write is not null && !IsWrapOfItself(write, local))
+                    return position;
+            }
+
+            return int.MaxValue;
         }
 
         // Through a conditional, `??` or switch arm the value may not be what the local gets, so
