@@ -1,0 +1,8 @@
+#nullable enable
+AnalyzerOptionsFixture.Widget
+AnalyzerOptionsFixture.Widget.Widget() -> void
+AnalyzerOptionsFixture.Widget.Run() -> System.DateTime
+AnalyzerOptionsFixture.Salutation
+AnalyzerOptionsFixture.Salutation.Salutation() -> void
+AnalyzerOptionsFixture.Salutation.Text() -> string!
+static readonly AnalyzerOptionsFixture.Salutation.Default -> string!
