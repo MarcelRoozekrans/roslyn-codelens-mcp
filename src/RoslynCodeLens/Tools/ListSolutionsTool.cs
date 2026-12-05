@@ -13,6 +13,8 @@ public static class ListSolutionsTool
      Description("List all solutions loaded by this server, showing which one is currently active. " +
                  "Each entry includes any projects that were skipped during load (e.g. legacy non-SDK-style projects), " +
                  "with the kind and reason for each skip. " +
+                 "fileWatchWarning is set when the server cannot watch that solution's files, so edits on disk are " +
+                 "not picked up until rebuild_solution is called. " +
                  "Returns an envelope with items sorted by solution path, totalCount, truncated, and limit (default 50).")]
     public static ToolListResult<SolutionInfo> Execute(
         MultiSolutionManager manager,

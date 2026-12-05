@@ -136,7 +136,8 @@ public sealed class MultiSolutionManager : IDisposable
                         status = "unknown";
                     }
                 }
-                return new SolutionInfo(kvp.Key, string.Equals(kvp.Key, activeKey, StringComparison.Ordinal), projectCount, status, skipped);
+                return new SolutionInfo(kvp.Key, string.Equals(kvp.Key, activeKey, StringComparison.Ordinal), projectCount, status, skipped,
+                    DescribeWatchFailure(m));
             })
             .ToList();
     }
@@ -168,6 +169,15 @@ public sealed class MultiSolutionManager : IDisposable
             return Array.Empty<string>();
         }
     }
+
+    /// <summary>
+    /// The warning to show when the given solution's files are not being watched (see <see cref="Resolve"/>),
+    /// or <c>null</c> while they are.
+    /// </summary>
+    public string? GetFileWatchWarning(string? solution) => DescribeWatchFailure(Resolve(solution));
+
+    private static string? DescribeWatchFailure(SolutionManager manager) =>
+        manager.FileWatchFailure is { } failure ? FileChangeTracker.DescribeWatchFailure(failure) : null;
 
     public string SetActiveSolution(string name)
     {

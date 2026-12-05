@@ -133,6 +133,10 @@ public sealed class SolutionManager : IDisposable
                 }
             }
 
+            var watchFailure = FileWatchFailure;
+            if (watchFailure != null)
+                await Console.Error.WriteLineAsync($"[roslyn-codelens] {FileChangeTracker.DescribeWatchFailure(watchFailure)}").ConfigureAwait(false);
+
             await Console.Error.WriteLineAsync($"[roslyn-codelens] Background compilation complete. {compilations.Count} project(s) compiled.").ConfigureAwait(false);
             _warmupTask = null;
         }
@@ -450,7 +454,9 @@ public sealed class SolutionManager : IDisposable
             _workspace = workspace;
         }
 
+        // The reload minted new project ids, so re-resolve what went stale while it ran.
         _tracker!.UpdateMappings(newLoaded);
+        _tracker.RemapStale();
 
         // Dispose the previous workspace AFTER the swap (fixes a pre-existing leak: each stale rebuild
         // otherwise leaks a workspace + its out-of-process BuildHost). The analyzer loader is REUSED, not disposed.
@@ -492,6 +498,30 @@ public sealed class SolutionManager : IDisposable
     internal void SimulateFileChangeForTest(string fullPath) => _tracker?.NotifyChangedPathForTest(fullPath);
 
     /// <summary>
+    /// Installs a tracker in place of the one warm-up built, or on a manager made with
+    /// <see cref="CreateFromLoaded"/>, which has none. The replaced tracker is disposed.
+    /// </summary>
+    internal void AttachTrackerForTest(FileChangeTracker tracker)
+    {
+        FileChangeTracker? previous;
+        lock (_lock)
+        {
+            previous = _tracker;
+            _tracker = tracker;
+        }
+        previous?.Dispose();
+    }
+
+    /// <summary>
+    /// Why this solution's files are not being watched, or <c>null</c> while they are or while no
+    /// tracker exists yet. See <see cref="FileChangeTracker.WatchFailure"/>.
+    /// </summary>
+    public string? FileWatchFailure
+    {
+        get { lock (_lock) return _tracker?.WatchFailure; }
+    }
+
+    /// <summary>
     /// Rebuilds if stale, then snapshots the loaded solution and both resolvers under one lock
     /// so they are guaranteed to come from the same swap. Tools that need more than one of these
     /// must use this instead of the individual getters: each getter rebuilds independently, so a
@@ -514,6 +544,11 @@ public sealed class SolutionManager : IDisposable
     {
         if (_solutionPath == null)
             throw new InvalidOperationException("No solution path configured. Cannot reload.");
+
+        // Warm-up installs the first loaded state and the tracker. A reload that ran alongside it would
+        // read no tracker, so the tracker would keep the old project ids, and warm-up could swap its
+        // older state in over the reload's. A background rebuild_solution can start that early.
+        await WaitForWarmupAsync().ConfigureAwait(false);
 
         // Hold the rebuild gate for the whole reload: wait for any in-progress auto-rebuild to
         // finish, then keep it out (auto-rebuilds skip and serve current data) so none can clobber
@@ -540,7 +575,37 @@ public sealed class SolutionManager : IDisposable
     internal async Task<(int ProjectCount, TimeSpan Elapsed)> ReloadAndSwapAsync()
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        var tracker = _tracker;
 
+        // An explicit rebuild is what the file-watch warning points the caller to, so it is also where
+        // watching resumes once the host has a watch handle free again (#671). Started before the
+        // solution is read, so a save made during the reload reaches the tracker.
+        var resumedWatching = tracker is { IsWatching: false } && tracker.RetryWatching();
+        if (resumedWatching)
+            await Console.Error.WriteLineAsync("[roslyn-codelens] File watching resumed.").ConfigureAwait(false);
+
+        // Everything stale so far is covered by the reload below. Taken now rather than cleared after
+        // the swap, so changes made while the reload runs stay stale; put back if the reload fails.
+        var staleBefore = tracker?.DrainStale();
+        try
+        {
+            return await ReloadAndSwapCoreAsync(sw, tracker).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (staleBefore is { } stale)
+                tracker!.RestoreStale(stale);
+            // Edits made while nothing watched were never recorded, and the warning is gone now that
+            // watching resumed. Until a reload succeeds, the loaded state may be behind the disk.
+            if (resumedWatching)
+                tracker!.RequireFullReload();
+            throw;
+        }
+    }
+
+    private async Task<(int ProjectCount, TimeSpan Elapsed)> ReloadAndSwapCoreAsync(
+        System.Diagnostics.Stopwatch sw, FileChangeTracker? tracker)
+    {
         var solutionLoader = new SolutionLoader();
         var analyzerLoader = new ShadowCopyAnalyzerAssemblyLoader(SharedCache);
         SolutionLoader.SolutionOpen open;
@@ -576,8 +641,9 @@ public sealed class SolutionManager : IDisposable
             throw new ObjectDisposedException(nameof(SolutionManager), "The solution was unloaded while it was being rebuilt.");
         }
 
-        _tracker?.UpdateMappings(newLoaded);
-        _tracker?.ClearStale();
+        // The reload minted new project ids, so re-resolve what went stale while it ran.
+        tracker?.UpdateMappings(newLoaded);
+        tracker?.RemapStale();
 
         // Dispose the previous workspace/loader AFTER the state swap so nothing in-flight uses them.
         oldWorkspace?.Dispose();
