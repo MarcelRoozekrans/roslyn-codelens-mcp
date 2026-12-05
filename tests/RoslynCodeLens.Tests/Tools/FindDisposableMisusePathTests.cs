@@ -338,6 +338,36 @@ public class FindDisposableMisusePathTests
                 t = null;
             }
 
+            // Control: the local is cleared only after one branch stored the alias and the other
+            // disposed the value.
+            public void AliasStoredOrValueDisposedThenLocalCleared(bool k)
+            {
+                Stream? s = new MemoryStream();
+                var t = s;
+                if (k) _stream = t; else s.Dispose();
+                s = null;
+            }
+
+            // Control: the alias is stored and the local cleared, and the finally disposes what
+            // the local still holds.
+            public void AliasStoredThenLocalClearedNullConditionalDisposeInFinally(bool k)
+            {
+                Stream? s = new MemoryStream();
+                var t = s;
+                try
+                {
+                    if (k)
+                    {
+                        _stream = t;
+                        s = null;
+                    }
+                }
+                finally
+                {
+                    s?.Dispose();
+                }
+            }
+
             // An alias that is only made hands nothing on, and the throw skips the disposal.
             public void AliasMadeThenThrowBeforeDispose(bool bad)
             {
@@ -468,6 +498,8 @@ public class FindDisposableMisusePathTests
     [InlineData("AliasClearedThenStoredOrValueDisposed")]
     [InlineData("AliasStoredAfterValueReplaced")]
     [InlineData("AliasStoredOrValueDisposedThenCleared")]
+    [InlineData("AliasStoredOrValueDisposedThenLocalCleared")]
+    [InlineData("AliasStoredThenLocalClearedNullConditionalDisposeInFinally")]
     [InlineData("ReturnedThenWrappedInItselfAndReturned")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 

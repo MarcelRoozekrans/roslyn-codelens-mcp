@@ -1119,28 +1119,32 @@ public static class FindDisposableMisuseLogic
         // hand-off, and so is a wrapper hand-off of either.
         //
         // Both locals must still hold the value where the other local's marks count. Only the
-        // other local's references before its first write that replaces the value are taken,
-        // see FirstReplacingWrite, and its writes are not marks: clearing it drops the value
-        // from it alone, while `local` still holds it. A reference before that write in source
-        // order runs after the write only through a back edge, and MarksOf does not mark those.
-        // When `local` itself is written after `reference`, the other local's releases would come
-        // after that write on the path and count as lost, so there is no fold.
+        // other local's references before the first write that replaces the value in either
+        // local are taken, see FirstReplacingWrite, and the other local's writes are not marks:
+        // clearing it drops the value from it alone, while `local` still holds it. A release of
+        // the other local after a write to `local` would follow that write on the path, where
+        // the value already counts as lost, so it is left out too. A reference before such a
+        // write in source order runs after it only through a back edge, which MarksOf does not
+        // mark, and where `local`'s own write has already ended the path. So the cap only drops
+        // marks and cannot hide a leak. In `var t = s; if (k) _f = t; else s.Dispose(); s =
+        // null;` the store of the alias still counts.
         //
         // Null, so that the caller keeps whether the other local's value leaves, when the value
         // does not go into a local, or goes into `local` itself, a using local, a local of
-        // another function, or a local already being followed, when `local` is written after
-        // `reference`, and for an assignment that does not run before every later reference of
-        // the other local, see IsReachedOnlyThrough, since such a reference may read another
-        // value.
+        // another function, or a local already being followed, and for an assignment that does
+        // not run before every later reference of the other local, see IsReachedOnlyThrough,
+        // since such a reference may read another value.
         private (List<PathMark> Marks, bool HandOff)? Folded(IOperation reference, int position, ILocalSymbol local)
         {
             if (TargetOf(reference, wrapped: false) is not { } target
                 || SymbolEqualityComparer.Default.Equals(target.Local, local)
                 || !SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, local.ContainingSymbol)
                 || _folding.Exists(f => SymbolEqualityComparer.Default.Equals(f.Local, target.Local) && ReferenceEquals(f.Start, target.Start))
-                || FirstReplacingWrite(local, position) != int.MaxValue
                 || !IsReachedOnlyThrough(target.Local, target.Start)
-                || MarksOf(target.Local, target.Start, FirstReplacingWrite(target.Local, target.Start.Span.End)) is not { } inner)
+                || MarksOf(
+                    target.Local,
+                    target.Start,
+                    Math.Min(FirstReplacingWrite(target.Local, target.Start.Span.End), FirstReplacingWrite(local, position))) is not { } inner)
             {
                 return null;
             }
