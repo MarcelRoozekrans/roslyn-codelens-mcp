@@ -1612,8 +1612,9 @@ public static class FindDisposableMisuseLogic
         // LeavesInSourceOrder. With it, the rule of Classify applies, see PathOutcomeFrom: a
         // disposal on every path that the source order proves releases the value, and otherwise,
         // when a reference hands the value on, the graph search decides, and the value leaves
-        // only when no path loses it. Only a Leaked outcome counts as not owned. A path that passes only a wrapper
-        // hand-off counts as leaving, as it does today: in IsOwned(IOperation) a constructor
+        // only when no path loses it. Only a Leaked outcome counts as not owned. A path that
+        // passes only a wrapper hand-off counts as leaving, as it does today: in
+        // IsOwned(IOperation) a constructor
         // argument is owned when its creation is, so in `var b = new BufferedStream(s); return
         // new StreamReader(b);` the source order already counts `b` as leaving, and both `s`
         // and `b` are transferred. When the graph cannot place `start` or a release, the source

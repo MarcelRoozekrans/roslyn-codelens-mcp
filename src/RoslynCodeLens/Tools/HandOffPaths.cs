@@ -381,8 +381,9 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         }
 
         // The value of `condition` when the local is null, or null when it is not a null test of
-        // the local or one of its aliases: `s == null`, `s != null`, `s is null`, `s is not null`, `s is { }`, or the
-        // null check the graph makes for `?.` and `??` on a capture of the local.
+        // the local or one of its aliases: `s == null`, `s != null`, `s is null`,
+        // `s is not null`, `s is { }`, or the null check the graph makes for `?.` and `??` on a
+        // capture of the local.
         private bool? NullWhen(IOperation condition) => WithoutConversions(condition) switch
         {
             IIsNullOperation test when IsLocal(test.Operand) => true,
