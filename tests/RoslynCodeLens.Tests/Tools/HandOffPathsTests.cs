@@ -124,6 +124,19 @@ public class HandOffPathsTests
                 s.Dispose();
             }
 
+            public void WriteInFinallyThenDispose(bool k)
+            {
+                Stream? s = Make();
+                try { if (k) _f = s; } finally { s = null; }
+                s?.Dispose();
+            }
+
+            public void ReleasingFinallyOnOneBranchWriteOnOther(bool k)
+            {
+                var s = Make();
+                try { if (k) s = Other(); } finally { s.Dispose(); }
+            }
+
             public Action LocalInLambda(bool k)
             {
                 Action a = () => { var s = Make(); if (k) _f = s; };
@@ -215,6 +228,20 @@ public class HandOffPathsTests
     [Fact]
     public void LocalInLambda_ConditionalStore_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("LocalInLambda", ("_f = s", PathMarkKind.FullRelease)));
+
+    // The write in the finally replaces the value on the path that skipped the store, so the
+    // later disposal releases the new value, not the old one.
+    [Fact]
+    public void WriteInFinally_BeforeLaterDispose_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("WriteInFinallyThenDispose",
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write), ("s?.Dispose()", PathMarkKind.FullRelease)));
+
+    // The condition block has two branches: one leaves the try through the releasing finally,
+    // the other goes on to the write. The released branch must not end the other one.
+    [Fact]
+    public void ReleasingFinallyOnOneBranch_DoesNotEndTheOther_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("ReleasingFinallyOnOneBranchWriteOnOther",
+            ("s = Other()", PathMarkKind.Write), ("s.Dispose()", PathMarkKind.FullRelease)));
 
     [Fact]
     public void UnmappableMark_IsNull()

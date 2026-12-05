@@ -137,7 +137,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         (int Block, int Index) origin,
         Dictionary<int, List<(int Index, PathMarkKind Kind)>> marks)
     {
-        private readonly Dictionary<ControlFlowRegion, bool> _finallyReleases = [];
+        private readonly Dictionary<ControlFlowRegion, Ending> _finallyEffects = [];
         private ILookup<CaptureId, IOperation>? _captures;
 
         // The worst outcome over the paths from just after the origin, or null when a path takes
@@ -172,6 +172,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
                     {
                         case Ending.Unmodelled:
                             return null;
+                        case Ending.Lost when transferred:
+                            worst = PathOutcome.Transferred;
+                            break;
+                        case Ending.Lost:
+                            return PathOutcome.Leaked;
                         case Ending.None when branch.Destination is { } successor
                                               && visited.Add((successor.Ordinal, transferred)):
                             pending.Push((successor, 0, transferred));
@@ -212,14 +217,14 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
 
         // How a path that takes `branch` ends: None when it goes on to the branch's destination,
         // and for a throw, which ends the path with no outcome because exception paths are not
-        // followed. A branch that leaves a try region runs its finally blocks, and a finally
-        // region that releases on every path through it releases the value for the branch.
+        // followed. A branch that leaves a try region first runs its finally blocks, which can
+        // release the value or lose it, see FinallyEffect.
         private Ending Follow(ControlFlowBranch branch) => branch.Semantics switch
         {
             ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
                 or ControlFlowBranchSemantics.ProgramTermination => Ending.None,
             ControlFlowBranchSemantics.Regular or ControlFlowBranchSemantics.Return =>
-                branch.FinallyRegions.Any(FinallyReleases) ? Ending.Released
+                ThroughFinallies(branch) is var ending and not Ending.None ? ending
                 : branch.Destination is null ? Ending.Unmodelled
                 : Ending.None,
             // The end of a finally or filter region, whose continuation depends on how the region
@@ -227,48 +232,79 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
             _ => Ending.Unmodelled,
         };
 
-        // Whether every path from the finally region's first block to its end passes a full
-        // release. It is the same walk confined to the region: a write or the region's end
-        // without a release fails, and a throw has no outcome. A wrapper hand-off does not count,
-        // since only a full release in the finally releases for the branch.
-        private bool FinallyReleases(ControlFlowRegion region)
+        // How the finally regions a branch runs, innermost first, end the path: the first one
+        // that releases or loses the value decides, and None when none of them does.
+        private Ending ThroughFinallies(ControlFlowBranch branch)
         {
-            if (_finallyReleases.TryGetValue(region, out var known))
+            foreach (var region in branch.FinallyRegions)
+            {
+                if (FinallyEffect(region) is not Ending.None and var effect)
+                    return effect;
+            }
+
+            return Ending.None;
+        }
+
+        // What running the finally region does to the value, found with the same walk confined
+        // to the region. Lost when some path through it writes the local before a full release:
+        // a write in a finally replaces the value like anywhere else, and ignoring it would let a
+        // later disposal of the new value pass for a release of the old one. Released when every
+        // path passes a full release. None otherwise, and the path goes on after the finally. A
+        // throw has no outcome, and a wrapper hand-off does not count, since only a full release
+        // in the finally releases for the branch.
+        private Ending FinallyEffect(ControlFlowRegion region)
+        {
+            if (_finallyEffects.TryGetValue(region, out var known))
                 return known;
 
-            var releases = true;
+            var effect = WalkFinally(region);
+            _finallyEffects[region] = effect;
+            return effect;
+        }
+
+        private Ending WalkFinally(ControlFlowRegion region)
+        {
+            var releasesAll = true;
             var visited = new HashSet<int> { region.FirstBlockOrdinal };
             var pending = new Stack<BasicBlock>([graph.Blocks[region.FirstBlockOrdinal]]);
-            while (releases && pending.Count > 0)
+            while (pending.Count > 0)
             {
                 var block = pending.Pop();
                 var deciding = marks.TryGetValue(block.Ordinal, out var here)
                     && here.FindIndex(m => m.Kind != PathMarkKind.WrapperHandOff) is >= 0 and var at
                         ? here[at].Kind
                         : PathMarkKind.WrapperHandOff;
-                if (deciding != PathMarkKind.WrapperHandOff)
-                {
-                    releases = deciding == PathMarkKind.FullRelease;
+                if (deciding == PathMarkKind.Write)
+                    return Ending.Lost;
+                if (deciding == PathMarkKind.FullRelease)
                     continue;
-                }
 
                 foreach (var branch in BranchesTaken(block))
                 {
-                    if (branch.Semantics is ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
-                        or ControlFlowBranchSemantics.ProgramTermination)
+                    switch (branch.Semantics)
                     {
-                        continue;
+                        case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
+                            or ControlFlowBranchSemantics.ProgramTermination:
+                            continue;
+                        case ControlFlowBranchSemantics.StructuredExceptionHandling:
+                            // The end of the region, reached without a release.
+                            releasesAll = false;
+                            continue;
+                        case not ControlFlowBranchSemantics.Regular:
+                            return Ending.Unmodelled;
                     }
 
-                    if (branch.FinallyRegions.Any(FinallyReleases))
+                    var nested = ThroughFinallies(branch);
+                    if (nested is Ending.Lost or Ending.Unmodelled)
+                        return nested;
+                    if (nested is Ending.Released)
                         continue;
-                    if (branch.Semantics != ControlFlowBranchSemantics.Regular
-                        || branch.Destination is not { } destination
+
+                    if (branch.Destination is not { } destination
                         || destination.Ordinal < region.FirstBlockOrdinal
                         || destination.Ordinal > region.LastBlockOrdinal)
                     {
-                        releases = false;
-                        break;
+                        return Ending.Unmodelled;
                     }
 
                     if (visited.Add(destination.Ordinal))
@@ -276,8 +312,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
                 }
             }
 
-            _finallyReleases[region] = releases;
-            return releases;
+            return releasesAll ? Ending.Released : Ending.None;
         }
 
         // The branches a path out of `block` can take. A conditional branch is not followed on
