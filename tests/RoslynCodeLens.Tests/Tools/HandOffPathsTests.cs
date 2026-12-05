@@ -137,10 +137,86 @@ public class HandOffPathsTests
                 try { if (k) s = Other(); } finally { s.Dispose(); }
             }
 
+            public void DeclaredInEndlessLoop(bool k)
+            {
+                for (;;) { var s = Make(); if (k) continue; _f = s; break; }
+            }
+
+            public void StoreInsideUsingBody()
+            {
+                var s = Make();
+                using (var t = Make()) { _f = s; }
+            }
+
+            public void ConditionalStoreInsideUsingBody(bool k)
+            {
+                var s = Make();
+                using (var t = Make()) { if (k) _f = s; }
+            }
+
+            public void StoreInsideForeachBody()
+            {
+                var s = Make();
+                foreach (var c in "ab") { _f = s; }
+            }
+
+            public void WrapperInFinally()
+            {
+                var s = Make();
+                try { Init(s); } finally { _h = new Holder(s); }
+            }
+
+            public void AssignedInsideCall()
+            {
+                Stream s;
+                Init(s = Make());
+                _f = s;
+            }
+
+            public Action LocalInLambdaStore()
+            {
+                Action a = () => { var s = Make(); _f = s; };
+                return a;
+            }
+
+            public void LocalInLocalFunctionStore()
+            {
+                Inner();
+                void Inner() { var s = Make(); _f = s; }
+            }
+
+            public void LocalInLocalFunctionConditionalStore(bool k)
+            {
+                Inner();
+                void Inner() { var s = Make(); if (k) _f = s; }
+            }
+
             public Action LocalInLambda(bool k)
             {
                 Action a = () => { var s = Make(); if (k) _f = s; };
                 return a;
+            }
+        }
+
+        public sealed class Built
+        {
+            private Stream? _f;
+
+            public Built()
+            {
+                var s = new MemoryStream();
+                _f = s;
+            }
+        }
+
+        public sealed class Finalized
+        {
+            private static Stream? _f;
+
+            ~Finalized()
+            {
+                var s = new MemoryStream();
+                _f = s;
             }
         }
         """;
@@ -243,6 +319,65 @@ public class HandOffPathsTests
         => Assert.Equal(PathOutcome.Leaked, Outcome("ReleasingFinallyOnOneBranchWriteOnOther",
             ("s = Other()", PathMarkKind.Write), ("s.Dispose()", PathMarkKind.FullRelease)));
 
+    // Only the back edge can reach the declaration again here: `for (;;)` has no condition, so
+    // no false edge, and the other path stores the value and leaves. `while (true)` would not do:
+    // the graph keeps its condition and a false edge to the exit, which leaks on its own.
+    [Fact]
+    public void DeclaredInEndlessLoop_ReachedAgainWithoutRelease_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("DeclaredInEndlessLoop", ("_f = s", PathMarkKind.FullRelease)));
+
+    // A constructor without `: base(...)` starts with an implicit base call whose syntax is the
+    // whole constructor; nothing may map to it.
+    [Fact]
+    public void StoreInConstructor_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome(".ctor Built", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void StoreInFinalizer_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("~Finalized", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void StoreInsideUsingBody_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("StoreInsideUsingBody", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void ConditionalStoreInsideUsingBody_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("ConditionalStoreInsideUsingBody", ("_f = s", PathMarkKind.FullRelease)));
+
+    // MoveNext can be false on the first call, and that exit leaks.
+    [Fact]
+    public void StoreInsideForeachBody_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("StoreInsideForeachBody", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void WrapperInFinally_IsTransferred()
+        => Assert.Equal(PathOutcome.Transferred, Outcome("WrapperInFinally", ("new Holder(s)", PathMarkKind.WrapperHandOff)));
+
+    [Fact]
+    public void LocalInLambda_Store_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("LocalInLambdaStore", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void LocalInLocalFunction_Store_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("LocalInLocalFunctionStore", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void LocalInLocalFunction_ConditionalStore_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("LocalInLocalFunctionConditionalStore", ("_f = s", PathMarkKind.FullRelease)));
+
+    // The mark is the call that holds the origin's assignment, so both map to one operation and
+    // the mark cannot be ordered after the origin.
+    [Fact]
+    public void MarkAtTheOriginsOperation_IsNull()
+    {
+        var model = Compiled.Value.Compilation.GetSemanticModel(Compiled.Value.Tree);
+        var body = Method("AssignedInsideCall");
+        var start = body.DescendantNodes().OfType<AssignmentExpressionSyntax>().First();
+        var local = (ILocalSymbol)model.GetSymbolInfo(start.Left).Symbol!;
+
+        Assert.Null(new HandOffPaths(model).WorstPath(local, start, [new PathMark(Node(body, "Init(s = Make())"), PathMarkKind.FullRelease)]));
+    }
+
     [Fact]
     public void UnmappableMark_IsNull()
     {
@@ -269,8 +404,17 @@ public class HandOffPathsTests
         return (model, declarator, (ILocalSymbol)model.GetDeclaredSymbol(declarator)!);
     }
 
-    private static MethodDeclarationSyntax Method(string name)
-        => Compiled.Value.Tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => string.Equals(m.Identifier.Text, name, StringComparison.Ordinal));
+    // A method by name, a constructor as `.ctor Type` and a finalizer as `~Type`.
+    private static BaseMethodDeclarationSyntax Method(string name)
+        => Compiled.Value.Tree.GetRoot().DescendantNodes().OfType<BaseMethodDeclarationSyntax>().Single(m => string.Equals(Name(m), name, StringComparison.Ordinal));
+
+    private static string Name(BaseMethodDeclarationSyntax method) => method switch
+    {
+        MethodDeclarationSyntax named => named.Identifier.Text,
+        ConstructorDeclarationSyntax constructor => ".ctor " + constructor.Identifier.Text,
+        DestructorDeclarationSyntax finalizer => "~" + finalizer.Identifier.Text,
+        _ => "",
+    };
 
     private static SyntaxNode Node(SyntaxNode within, string text)
         => within.DescendantNodes()
