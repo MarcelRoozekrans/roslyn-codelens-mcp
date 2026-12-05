@@ -55,6 +55,7 @@ public class FindDisposableMisusePathTests
             private Stream[]? _items;
             private Ticket? _ticket;
             private HashSet<Stream>? _set;
+            private Holder?[]? _holders;
             private List<Widget> _widgets = new();
             private List<Stream> _streams = new();
             private Pack? _pack;
@@ -933,6 +934,17 @@ public class FindDisposableMisusePathTests
 
             private static void Touch(Stream[] a) { }
 
+            // The holder of the value is put in an array, the array's element is cleared, and the
+            // array is stored on one branch only: the clear must not count as a hand-off.
+            public void WrapperInArrayClearedThenStoredConditionally(bool k)
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                var arr = new Holder?[] { h };
+                arr[0] = null;
+                if (k) _holders = arr;
+            }
+
             // The wrap after the clear makes the local non-null again, so the null test does not
             // throw and the path that lost the value completes normally.
             public void StoredOrClearedThenWrappedThenNullTestedThrow(bool keep)
@@ -1278,6 +1290,16 @@ public class FindDisposableMisusePathTests
     public void StoredOrClearedThenWrapped_LostPathIsReported()
     {
         var hit = Assert.Single(HitsIn("StoredOrClearedThenWrappedThenNullTestedThrow"),
+            h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
+        Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
+    }
+
+    // Only the value is asserted: the holder is judged on its own.
+    [Fact]
+    public void WrapperInArrayCleared_ValueIsReported()
+    {
+        var hit = Assert.Single(HitsIn("WrapperInArrayClearedThenStoredConditionally"),
             h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
         Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
         Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);

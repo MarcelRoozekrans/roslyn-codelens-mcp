@@ -1209,16 +1209,21 @@ public static class FindDisposableMisuseLogic
 
             // A self-wrap of the other local changes what it holds, not what `local` holds.
             inner.Marks.RemoveAll(m => m.Kind == PathMarkKind.SelfWrap);
-            var marks = target.Wrapped ? inner.Marks.ConvertAll(m => m with { Kind = PathMarkKind.WrapperHandOff }) : inner.Marks;
-            var handOff = target.Wrapped ? marks.Count > 0 : inner.HasHandOff;
-            if (marks.Count > 0 && changes.Count > 0)
+            // A drop from a container nested further in stays a drop of its own group: it is not
+            // a hand-off, and the outer group does not apply to it.
+            var marks = target.Wrapped
+                ? inner.Marks.ConvertAll(m => m.Kind == PathMarkKind.Drop ? m : m with { Kind = PathMarkKind.WrapperHandOff })
+                : inner.Marks;
+            var releases = marks.Exists(m => m.Kind != PathMarkKind.Drop);
+            var handOff = target.Wrapped ? releases : inner.HasHandOff;
+            if (releases && changes.Count > 0)
             {
                 // Each change drops the value from the container on the paths through it, so the
                 // container's releases stop counting there, while `local`'s own still count.
                 if (_groups == 64)
                     return null;
                 var group = 1UL << _groups++;
-                marks = marks.ConvertAll(m => m with { Groups = m.Groups | group });
+                marks = marks.ConvertAll(m => m.Kind == PathMarkKind.Drop ? m : m with { Groups = m.Groups | group });
                 marks.AddRange(changes.Select(change => new PathMark(change, PathMarkKind.Drop, group)));
             }
 
