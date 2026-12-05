@@ -35,11 +35,13 @@ public static class DiRegistrationScanner
     /// </summary>
     private static readonly HashSet<string> FrameworkMethodNames = new(StringComparer.Ordinal)
     {
-        "AddHttpClient", "AddHostedService", "AddDbContext"
+        "AddHttpClient", "AddHostedService", "AddDbContext",
+        "AddDbContextPool", "AddDbContextFactory", "AddPooledDbContextFactory"
     };
 
     private const string DiNamespace = "Microsoft.Extensions.DependencyInjection";
     private const string HostedServiceInterface = "Microsoft.Extensions.Hosting.IHostedService";
+    private const string DbContextFactoryInterface = "Microsoft.EntityFrameworkCore.IDbContextFactory";
 
     /// <summary>
     /// Recorded when a factory lambda's body is not a plain <c>new</c>: the service IS registered,
@@ -87,32 +89,49 @@ public static class DiRegistrationScanner
                     is not IMethodSymbol methodSymbol)
                     continue;
 
-                var isFramework = FrameworkMethodNames.Contains(methodName);
-                if (isFramework && !IsFrameworkDiMethod(methodSymbol))
-                    continue;
+                foreach (var (serviceName, implementationName, lifetime)
+                         in DescribeRows(methodName, methodSymbol, invocation, semanticModel, cancellationToken))
+                {
+                    if (!MatchesSymbol(serviceName, symbol) && !MatchesSymbol(implementationName, symbol))
+                        continue;
 
-                if ((isFramework
-                        ? DescribeFramework(methodName, methodSymbol)
-                        : Describe(invocation, methodSymbol, semanticModel, cancellationToken))
-                    is not ({ } serviceName, { } implementationName))
-                    continue;
-
-                if (!MatchesSymbol(serviceName, symbol) && !MatchesSymbol(implementationName, symbol))
-                    continue;
-
-                var lineSpan = scanTree.Tree.GetLineSpan(invocation.Span, cancellationToken);
-                results.Add(new DiRegistration(
-                    serviceName,
-                    implementationName,
-                    isFramework
-                        ? FrameworkLifetime(methodName, invocation, semanticModel, cancellationToken)
-                        : ExtractLifetime(methodName),
-                    lineSpan.Path,
-                    lineSpan.StartLinePosition.Line + 1));
+                    var lineSpan = scanTree.Tree.GetLineSpan(invocation.Span, cancellationToken);
+                    results.Add(new DiRegistration(
+                        serviceName,
+                        implementationName,
+                        lifetime,
+                        lineSpan.Path,
+                        lineSpan.StartLinePosition.Line + 1));
+                }
             }
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// Every (service, implementation, lifetime) row one registration call adds: one for a lifetime
+    /// method, any number for a framework helper (<c>AddDbContextFactory</c> registers two), and none
+    /// for a call the scanner can't read or a same-named method outside the DI namespace.
+    /// </summary>
+    private static IReadOnlyList<(string Service, string Implementation, string Lifetime)> DescribeRows(
+        string methodName,
+        IMethodSymbol methodSymbol,
+        InvocationExpressionSyntax invocation,
+        SemanticModel semanticModel,
+        CancellationToken cancellationToken)
+    {
+        if (FrameworkMethodNames.Contains(methodName))
+        {
+            return IsFrameworkDiMethod(methodSymbol)
+                ? DescribeFramework(methodName, methodSymbol, invocation, semanticModel, cancellationToken)
+                : [];
+        }
+
+        return Describe(invocation, methodSymbol, semanticModel, cancellationToken)
+            is ({ } service, { } implementation)
+            ? [(service, implementation, ExtractLifetime(methodName))]
+            : [];
     }
 
     /// <summary>
@@ -147,59 +166,98 @@ public static class DiRegistrationScanner
         string.Equals(method.ContainingNamespace?.ToDisplayString(), DiNamespace, StringComparison.Ordinal);
 
     /// <summary>
-    /// The pair for the typed framework helpers. The non-generic <c>AddHttpClient("name")</c> names
-    /// no type, so it yields null and is not a registration of one.
+    /// The rows a typed framework helper registers, each with its lifetime; empty when the call
+    /// names no type. The non-generic <c>AddHttpClient("name")</c> is such a call: it adds named
+    /// configuration and the <c>HttpClient</c> plumbing every <c>AddHttpClient</c> overload adds,
+    /// but registers no type of the caller's.
+    /// <para>
+    /// The EF Core rules were read off the service descriptors EF Core 9 actually adds.
+    /// <c>AddDbContextFactory</c> registers the factory at its <c>lifetime</c> AND the context
+    /// itself, Scoped when the factory is a Singleton (a singleton context would be shared across
+    /// requests) and otherwise at the factory's lifetime. <c>AddPooledDbContextFactory</c>
+    /// registers the factory only.
+    /// </para>
     /// </summary>
-    private static (string Service, string Implementation)? DescribeFramework(
-        string methodName, IMethodSymbol method)
-    {
-        var typeArgs = method.TypeArguments;
-        if (typeArgs.Length == 0) return null;
-
-        if (string.Equals(methodName, "AddHostedService", StringComparison.Ordinal))
-            return (HostedServiceInterface, typeArgs[0].ToDisplayString());
-
-        return typeArgs.Length >= 2
-            ? (typeArgs[0].ToDisplayString(), typeArgs[1].ToDisplayString())
-            : (typeArgs[0].ToDisplayString(), typeArgs[0].ToDisplayString());
-    }
-
-    private static string FrameworkLifetime(
+    private static IReadOnlyList<(string Service, string Implementation, string Lifetime)> DescribeFramework(
         string methodName,
+        IMethodSymbol method,
         InvocationExpressionSyntax invocation,
         SemanticModel semanticModel,
         CancellationToken cancellationToken)
     {
+        var typeArgs = method.TypeArguments;
+        if (typeArgs.Length == 0) return [];
+
+        var first = typeArgs[0].ToDisplayString();
+        var second = typeArgs.Length >= 2 ? typeArgs[1].ToDisplayString() : first;
+
         switch (methodName)
         {
-            case "AddHttpClient": return "Transient";
-            case "AddHostedService": return "Singleton";
-        }
+            case "AddHostedService":
+                return [(HostedServiceInterface, first, "Singleton")];
 
-        // AddDbContext: the contextLifetime parameter, which defaults to Scoped. Bound through the
-        // operation so a named or positional argument both resolve, and optionsLifetime — the other
-        // ServiceLifetime parameter — is never mistaken for it.
-        if (semanticModel.GetOperation(invocation, cancellationToken) is IInvocationOperation op)
-        {
-            var arg = op.Arguments.FirstOrDefault(a => string.Equals(a.Parameter?.Name, "contextLifetime", StringComparison.Ordinal));
-            if (arg is not null)
+            case "AddHttpClient":
+                return [(first, second, "Transient")];
+
+            case "AddDbContextPool":
+                return [(first, second, "Scoped")];
+
+            case "AddPooledDbContextFactory":
             {
-                // An omitted argument arrives as an implicit one carrying the parameter default, so
-                // it resolves to Scoped here. A variable or call has no constant: say so rather than
-                // report the default as if it were what the code asked for.
-                if (arg.Value.ConstantValue is { HasValue: true } constant
-                    && arg.Value.Type is { } enumType)
-                {
-                    var member = enumType.GetMembers().OfType<IFieldSymbol>()
-                        .FirstOrDefault(f => f.HasConstantValue && Equals(f.ConstantValue, constant.Value));
-                    if (member is not null) return member.Name;
-                }
-
-                return UnresolvedLifetime;
+                var factory = DbContextFactoryOf(first);
+                return [(factory, factory, "Singleton")];
             }
+
+            case "AddDbContextFactory":
+            {
+                var factory = DbContextFactoryOf(first);
+                var lifetime = ReadLifetimeArgument(invocation, semanticModel, "lifetime", "Singleton", cancellationToken);
+                var contextLifetime = string.Equals(lifetime, "Singleton", StringComparison.Ordinal) ? "Scoped" : lifetime;
+                return
+                [
+                    (factory, typeArgs.Length >= 2 ? second : factory, lifetime),
+                    (first, first, contextLifetime),
+                ];
+            }
+
+            default: // AddDbContext
+                return [(first, second, ReadLifetimeArgument(invocation, semanticModel, "contextLifetime", "Scoped", cancellationToken))];
+        }
+    }
+
+    private static string DbContextFactoryOf(string context) => $"{DbContextFactoryInterface}<{context}>";
+
+    /// <summary>
+    /// The <c>ServiceLifetime</c> member passed for
+    /// <paramref name="parameterName"/>, read through the bound operation so a named or positional
+    /// argument both resolve and another <c>ServiceLifetime</c> parameter (AddDbContext's
+    /// <c>optionsLifetime</c>) is never mistaken for it. An omitted argument arrives as an implicit
+    /// one carrying the parameter default. A variable or call has no constant, which gives
+    /// <c>(unresolved)</c> rather than the default reported as if the code asked for it.
+    /// <paramref name="fallback"/> covers a call whose operation or parameter can't be read.
+    /// </summary>
+    private static string ReadLifetimeArgument(
+        InvocationExpressionSyntax invocation,
+        SemanticModel semanticModel,
+        string parameterName,
+        string fallback,
+        CancellationToken cancellationToken)
+    {
+        if (semanticModel.GetOperation(invocation, cancellationToken) is not IInvocationOperation op)
+            return fallback;
+
+        var arg = op.Arguments.FirstOrDefault(a => string.Equals(a.Parameter?.Name, parameterName, StringComparison.Ordinal));
+        if (arg is null) return fallback;
+
+        if (arg.Value.ConstantValue is { HasValue: true } constant
+            && arg.Value.Type is { } enumType)
+        {
+            var member = enumType.GetMembers().OfType<IFieldSymbol>()
+                .FirstOrDefault(f => f.HasConstantValue && Equals(f.ConstantValue, constant.Value));
+            if (member is not null) return member.Name;
         }
 
-        return "Scoped";
+        return UnresolvedLifetime;
     }
 
     /// <summary>

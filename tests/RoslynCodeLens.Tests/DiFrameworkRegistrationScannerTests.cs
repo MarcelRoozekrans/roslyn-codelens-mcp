@@ -17,6 +17,10 @@ public class DiFrameworkRegistrationScannerTests
         {
             public interface IHostedService {}
         }
+        namespace Microsoft.EntityFrameworkCore
+        {
+            public interface IDbContextFactory<T> {}
+        }
         namespace Microsoft.Extensions.DependencyInjection
         {
             public interface IServiceCollection {}
@@ -32,6 +36,11 @@ public class DiFrameworkRegistrationScannerTests
                 public static IHttpClientBuilder AddHttpClient(this IServiceCollection s, string name) => null!;
                 public static IServiceCollection AddHostedService<T>(this IServiceCollection s) where T : class, Microsoft.Extensions.Hosting.IHostedService => s;
                 public static IServiceCollection AddDbContext<T>(this IServiceCollection s, Action<DbContextOptionsBuilder>? optionsAction = null, ServiceLifetime contextLifetime = ServiceLifetime.Scoped, ServiceLifetime optionsLifetime = ServiceLifetime.Scoped) where T : class => s;
+                public static IServiceCollection AddDbContextPool<T>(this IServiceCollection s, Action<DbContextOptionsBuilder>? o = null, int poolSize = 1024) where T : class => s;
+                public static IServiceCollection AddDbContextPool<TService, TImpl>(this IServiceCollection s, Action<DbContextOptionsBuilder>? o = null, int poolSize = 1024) where TImpl : class, TService where TService : class => s;
+                public static IServiceCollection AddDbContextFactory<T>(this IServiceCollection s, Action<DbContextOptionsBuilder>? o = null, ServiceLifetime lifetime = ServiceLifetime.Singleton) where T : class => s;
+                public static IServiceCollection AddDbContextFactory<T, TFactory>(this IServiceCollection s, Action<DbContextOptionsBuilder>? o = null, ServiceLifetime lifetime = ServiceLifetime.Singleton) where T : class where TFactory : Microsoft.EntityFrameworkCore.IDbContextFactory<T> => s;
+                public static IServiceCollection AddPooledDbContextFactory<T>(this IServiceCollection s, Action<DbContextOptionsBuilder>? o = null, int poolSize = 1024) where T : class => s;
                 public static IServiceCollection AddDbContext<TService, TImpl>(this IServiceCollection s, Action<DbContextOptionsBuilder>? optionsAction = null, ServiceLifetime contextLifetime = ServiceLifetime.Scoped, ServiceLifetime optionsLifetime = ServiceLifetime.Scoped) where TImpl : class, TService where TService : class => s;
             }
         }
@@ -45,6 +54,7 @@ public class DiFrameworkRegistrationScannerTests
         public class AppDbContext {}
         public interface IAppDb {}
         public class AppDb : IAppDb {}
+        public class AppDbFactory : Microsoft.EntityFrameworkCore.IDbContextFactory<AppDbContext> {}
         public interface IRepo<T> {}
         public class Item {}
         public class Repo<T> : IRepo<T> {}
@@ -178,5 +188,87 @@ public class DiFrameworkRegistrationScannerTests
     public void Generic_service_is_found_by_its_fully_qualified_name()
     {
         Assert.Single(Scan("s.AddSingleton<IRepo<Item>, Repo<Item>>();", "Demo.IRepo<Demo.Item>"));
+    }
+
+    private const string Factory = "Microsoft.EntityFrameworkCore.IDbContextFactory<Demo.AppDbContext>";
+
+    [Fact]
+    public void AddDbContextPool_registers_the_context_as_scoped()
+    {
+        var r = Assert.Single(Scan("s.AddDbContextPool<AppDbContext>(o => { });", "AppDbContext"));
+        Assert.Equal("Demo.AppDbContext", r.Service);
+        Assert.Equal("Demo.AppDbContext", r.Implementation);
+        Assert.Equal("Scoped", r.Lifetime);
+    }
+
+    [Fact]
+    public void AddDbContextPool_two_types_registers_service_and_implementation()
+    {
+        var r = Assert.Single(Scan("s.AddDbContextPool<IAppDb, AppDb>(o => { });", "IAppDb"));
+        Assert.Equal("Demo.IAppDb", r.Service);
+        Assert.Equal("Demo.AppDb", r.Implementation);
+        Assert.Equal("Scoped", r.Lifetime);
+    }
+
+    [Fact]
+    public void AddDbContextFactory_registers_the_factory_as_singleton_by_default()
+    {
+        var r = Assert.Single(Scan("s.AddDbContextFactory<AppDbContext>(o => { });", "IDbContextFactory"));
+        Assert.Equal(Factory, r.Service);
+        Assert.Equal(Factory, r.Implementation);
+        Assert.Equal("Singleton", r.Lifetime);
+    }
+
+    [Fact]
+    public void AddDbContextFactory_also_registers_the_context_as_scoped_by_default()
+    {
+        var r = Assert.Single(Scan("s.AddDbContextFactory<AppDbContext>(o => { });", "AppDbContext"));
+        Assert.Equal("Demo.AppDbContext", r.Service);
+        Assert.Equal("Demo.AppDbContext", r.Implementation);
+        Assert.Equal("Scoped", r.Lifetime);
+    }
+
+    [Fact]
+    public void AddDbContextFactory_transient_lifetime_applies_to_factory_and_context()
+    {
+        const string Call = "s.AddDbContextFactory<AppDbContext>(lifetime: ServiceLifetime.Transient);";
+        Assert.Equal("Transient", Assert.Single(Scan(Call, "IDbContextFactory")).Lifetime);
+        Assert.Equal("Transient", Assert.Single(Scan(Call, "AppDbContext")).Lifetime);
+    }
+
+    [Fact]
+    public void AddDbContextFactory_scoped_lifetime_applies_to_factory_and_context()
+    {
+        const string Call = "s.AddDbContextFactory<AppDbContext>(null, ServiceLifetime.Scoped);";
+        Assert.Equal("Scoped", Assert.Single(Scan(Call, "IDbContextFactory")).Lifetime);
+        Assert.Equal("Scoped", Assert.Single(Scan(Call, "AppDbContext")).Lifetime);
+    }
+
+    [Fact]
+    public void AddDbContextFactory_with_a_non_constant_lifetime_is_unresolved_on_both_rows()
+    {
+        const string Call = "var lifetime = ServiceLifetime.Transient; s.AddDbContextFactory<AppDbContext>(lifetime: lifetime);";
+        Assert.Equal("(unresolved)", Assert.Single(Scan(Call, "IDbContextFactory")).Lifetime);
+        Assert.Equal("(unresolved)", Assert.Single(Scan(Call, "AppDbContext")).Lifetime);
+    }
+
+    [Fact]
+    public void AddDbContextFactory_two_types_names_the_factory_implementation()
+    {
+        var r = Assert.Single(Scan("s.AddDbContextFactory<AppDbContext, AppDbFactory>();", "IDbContextFactory"));
+        Assert.Equal(Factory, r.Service);
+        Assert.Equal("Demo.AppDbFactory", r.Implementation);
+        Assert.Equal("Singleton", r.Lifetime);
+    }
+
+    [Fact]
+    public void AddPooledDbContextFactory_registers_only_the_factory_as_singleton()
+    {
+        const string Call = "s.AddPooledDbContextFactory<AppDbContext>(o => { });";
+        var r = Assert.Single(Scan(Call, "IDbContextFactory"));
+        Assert.Equal(Factory, r.Service);
+        Assert.Equal(Factory, r.Implementation);
+        Assert.Equal("Singleton", r.Lifetime);
+        Assert.Empty(Scan(Call, "AppDbContext"));
     }
 }
