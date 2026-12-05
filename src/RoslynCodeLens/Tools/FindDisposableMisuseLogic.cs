@@ -898,19 +898,32 @@ public static class FindDisposableMisuseLogic
         public Ownership Classify(ILocalSymbol local, SyntaxNode declarator)
         {
             _home = HomeOf(local);
-            if (IsDisposedOnEveryPathFrom(local, declarator))
-                return ClassifyInSourceOrder(local, declarator);
-
-            if (MarksOf(local, declarator) is not { HasHandOff: true } marks)
-                return ClassifyInSourceOrder(local, declarator);
-
-            return paths.WorstPath(local, declarator, marks.Marks, marks.Aliases) switch
+            return PathOutcomeFrom(local, declarator) switch
             {
                 null => ClassifyInSourceOrder(local, declarator),
-                PathOutcome.Leaked => Ownership.Kept,
-                PathOutcome.Transferred => Ownership.Transferred,
-                _ => IsWrappedInItselfBefore(local, declarator, marks.FirstRelease) ? Ownership.Transferred : Ownership.Released,
+                (PathOutcome.Leaked, _) => Ownership.Kept,
+                (PathOutcome.Transferred, _) => Ownership.Transferred,
+                (_, var marks) => IsWrappedInItselfBefore(local, declarator, marks.FirstRelease)
+                    ? Ownership.Transferred
+                    : Ownership.Released,
             };
+        }
+
+        // The worst outcome over the normal paths from `start` for the value the local holds
+        // there, with the marks the search used, or null when the source order decides: the
+        // value is disposed on every path by a statement the source order places, see
+        // IsDisposedOnEveryPathFrom, no reference hands it on, or the graph cannot place
+        // `start` or a mark.
+        private (PathOutcome Outcome, LocalMarks Marks)? PathOutcomeFrom(ILocalSymbol local, SyntaxNode start)
+        {
+            if (IsDisposedOnEveryPathFrom(local, start)
+                || MarksOf(local, start) is not { HasHandOff: true } marks
+                || paths.WorstPath(local, start, marks.Marks, marks.Aliases) is not { } outcome)
+            {
+                return null;
+            }
+
+            return (outcome, marks);
         }
 
         // The answer from the source order alone: whether a reference to the value, before
@@ -1596,10 +1609,10 @@ public static class FindDisposableMisuseLogic
         }
 
         // Without `everyPath`, the first release in source order counts, see
-        // LeavesInSourceOrder. With it, the rule of Classify applies: a disposal on every path
-        // that the source order proves releases the value, and otherwise, when a reference hands
-        // the value on, the graph search decides, and the value leaves only when no path loses
-        // it. Only a Leaked outcome counts as not owned. A path that passes only a wrapper
+        // LeavesInSourceOrder. With it, the rule of Classify applies, see PathOutcomeFrom: a
+        // disposal on every path that the source order proves releases the value, and otherwise,
+        // when a reference hands the value on, the graph search decides, and the value leaves
+        // only when no path loses it. Only a Leaked outcome counts as not owned. A path that passes only a wrapper
         // hand-off counts as leaving, as it does today: in IsOwned(IOperation) a constructor
         // argument is owned when its creation is, so in `var b = new BufferedStream(s); return
         // new StreamReader(b);` the source order already counts `b` as leaving, and both `s`
@@ -1609,15 +1622,9 @@ public static class FindDisposableMisuseLogic
         {
             if (local.IsUsing)
                 return true;
-            if (!everyPath || IsDisposedOnEveryPathFrom(local, start))
-                return LeavesInSourceOrder(local, start);
-
-            if (MarksOf(local, start) is not { HasHandOff: true } marks)
-                return LeavesInSourceOrder(local, start);
-
-            return paths.WorstPath(local, start, marks.Marks, marks.Aliases) is not { } outcome
-                ? LeavesInSourceOrder(local, start)
-                : outcome != PathOutcome.Leaked;
+            if (everyPath && PathOutcomeFrom(local, start) is { } path)
+                return path.Outcome != PathOutcome.Leaked;
+            return LeavesInSourceOrder(local, start);
         }
 
         private bool LeavesInSourceOrder(ILocalSymbol local, SyntaxNode start)
