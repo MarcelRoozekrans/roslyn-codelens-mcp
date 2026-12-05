@@ -1382,7 +1382,7 @@ public static class FindDisposableMisuseLogic
         private static SyntaxNode? VisibleChangeAt(ILocalReferenceOperation reference)
         {
             var (child, consumer) = ConsumerOf(reference);
-            if (reference.Syntax.Parent is RefExpressionSyntax refExpression)
+            if (reference.Syntax.Parent is RefExpressionSyntax refExpression && !IsReadOnlyRef(refExpression))
                 return refExpression;
 
             return consumer switch

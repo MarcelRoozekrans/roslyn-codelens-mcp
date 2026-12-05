@@ -1007,6 +1007,41 @@ public class FindDisposableMisusePathTests
 
             private static void Reset(ref Stream[] a) => a = [];
 
+            // A writable ref local over the array local can replace the array.
+            public void ArrayInRefLocalThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                ref var alias = ref items;
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            // Control: a `ref readonly` local over the array local can only read it.
+            public void ArrayInRefReadonlyLocalThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                ref readonly var alias = ref items;
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            // The alias is assigned in a switch section and stored later in the same section.
+            public void AliasAssignedInSwitchSectionThenStoredOrValueDisposed(int n)
+            {
+                var s = new MemoryStream();
+                switch (n)
+                {
+                    case 0:
+                        Stream t;
+                        t = s;
+                        _stream = t;
+                        break;
+                    default:
+                        s.Dispose();
+                        break;
+                }
+            }
+
             // A span over the list can replace its elements before the list is stored.
             public void ListSpannedThenStoredOrValueDisposed(bool keep)
             {
@@ -1333,6 +1368,7 @@ public class FindDisposableMisusePathTests
     [InlineData("DisposingDelegateStoredOrDisposed")]
     [InlineData("AliasStoredOrNullGuardedAliasDisposed")]
     [InlineData("ParenthesizedAliasStoredOrNullGuardedAliasDisposed")]
+    [InlineData("AliasAssignedInSwitchSectionThenStoredOrValueDisposed")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
@@ -1414,6 +1450,7 @@ public class FindDisposableMisusePathTests
     [InlineData("ArrayElementPassedRefReadonlyThenStoredOrValueDisposed")]
     [InlineData("ArrayElementInRefReadonlyLocalThenStoredOrValueDisposed")]
     [InlineData("StoredOrClearedThenThrowPastCatchThatThrowsBeforeEmptyCatch")]
+    [InlineData("ArrayInRefReadonlyLocalThenStoredOrValueDisposed")]
     public void ReviewShape_Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     // Shapes from the review of #691 that leak the value on one normal path.
@@ -1441,6 +1478,7 @@ public class FindDisposableMisusePathTests
     [InlineData("TupleItemClearedThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("ArrayResetByRefThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("ListSpannedThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("ArrayInRefLocalThenStoredOrValueDisposed", "s = new MemoryStream()")]
     public void ReviewShape_Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
