@@ -976,6 +976,78 @@ public class FindDisposableMisusePathTests
 
             private static void Replace(ref Stream s) => s = Stream.Null;
 
+            private (Stream?, int) _pair;
+
+            // The tuple's item is cleared before the tuple is stored.
+            public void TupleItemClearedThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var pair = ((Stream?)s, 0);
+                pair.Item1 = null;
+                if (keep) _pair = pair; else s.Dispose();
+            }
+
+            // The array local goes to a `ref` parameter, which can replace the array.
+            public void ArrayResetByRefThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                Reset(ref items);
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            private static void Reset(ref Stream[] a) => a = [];
+
+            // The first catch surely takes the throw and throws again, so the empty catch after
+            // it never runs and no path completes normally without the value.
+            public void StoredOrClearedThenThrowPastCatchThatThrowsBeforeEmptyCatch(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                try
+                {
+                    s = null;
+                    throw new InvalidOperationException();
+                }
+                catch (InvalidOperationException)
+                {
+                    throw new InvalidOperationException();
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            // Control: the first catch that surely takes the throw is the empty one, so the path
+            // completes normally without the value.
+            public void StoredOrClearedThenThrowIntoEmptyCatchBeforeThrowingCatch(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                try
+                {
+                    s = null;
+                    throw new InvalidOperationException();
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                catch (Exception)
+                {
+                    throw;
+                }
+            }
+
             // The inner try has no catch for the throw, so it goes on to the outer catch, which
             // completes normally without the value.
             public void StoredOrClearedThenThrowPastInnerToOuterCatch(bool keep)
@@ -1322,6 +1394,7 @@ public class FindDisposableMisusePathTests
     [InlineData("ArrayElementPassedInThenStoredOrValueDisposed")]
     [InlineData("ArrayElementPassedRefReadonlyThenStoredOrValueDisposed")]
     [InlineData("ArrayElementInRefReadonlyLocalThenStoredOrValueDisposed")]
+    [InlineData("StoredOrClearedThenThrowPastCatchThatThrowsBeforeEmptyCatch")]
     public void ReviewShape_Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     // Shapes from the review of #691 that leak the value on one normal path.
@@ -1345,6 +1418,9 @@ public class FindDisposableMisusePathTests
     [InlineData("StoredOrClearedThenNotNullTestedThrow", "s = new MemoryStream()")]
     [InlineData("ArrayElementPassedByRefThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("StoredOrClearedThenThrowPastInnerToOuterCatch", "s = new MemoryStream()")]
+    [InlineData("StoredOrClearedThenThrowIntoEmptyCatchBeforeThrowingCatch", "s = new MemoryStream()")]
+    [InlineData("TupleItemClearedThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("ArrayResetByRefThenStoredOrValueDisposed", "s = new MemoryStream()")]
     public void ReviewShape_Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));

@@ -390,9 +390,17 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                     return null;
                 }
 
-                handlers = [.. parent.NestedRegions.Where(r => r.Kind == ControlFlowRegionKind.Catch && MayCatch(r.ExceptionType, thrown))];
-                if (handlers.Exists(r => SurelyCatches(r.ExceptionType, thrown)))
-                    return handlers;
+                // Catches are tried in declaration order, so none after the first that surely
+                // takes the throw can see it.
+                handlers = [];
+                foreach (var handler in parent.NestedRegions)
+                {
+                    if (handler.Kind != ControlFlowRegionKind.Catch || !MayCatch(handler.ExceptionType, thrown))
+                        continue;
+                    handlers.Add(handler);
+                    if (SurelyCatches(handler.ExceptionType, thrown))
+                        return handlers;
+                }
             }
 
             return handlers ?? [];

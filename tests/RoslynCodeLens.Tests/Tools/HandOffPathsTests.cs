@@ -29,6 +29,76 @@ public class HandOffPathsTests
             private static Stream Other() => new MemoryStream();
             private static void Init(Stream s) { }
 
+            private static Stream? _sf;
+
+            private static readonly Action FieldInitializer = () => { var s = Make(); _sf = s; };
+
+            private static Action PropertyInitializer { get; } = () => { var s = Make(); _sf = s; };
+
+            public void NotNullPatternDispose()
+            {
+                var s = Make();
+                if (s is not null) s.Dispose();
+            }
+
+            public void EmptyPropertyPatternDispose()
+            {
+                var s = Make();
+                if (s is { }) s.Dispose();
+            }
+
+            public void TypePatternDispose()
+            {
+                var s = Make();
+                if (s is MemoryStream _) s.Dispose();
+            }
+
+            public void StoreInFinally()
+            {
+                var s = Make();
+                try { Init(s); }
+                finally { _f = s; }
+            }
+
+            public void StoreInNestedFinally()
+            {
+                var s = Make();
+                try { Init(s); }
+                finally
+                {
+                    try { Init(Other()); }
+                    finally { _f = s; }
+                }
+            }
+
+            public void FinallyClearsThenThrowsIntoFilteredCatch(bool k)
+            {
+                Stream? s = Make();
+                try { Init(s); }
+                finally
+                {
+                    try { s = null; throw new InvalidOperationException(); }
+                    catch (InvalidOperationException) when (k) { }
+                }
+
+                _f = s;
+            }
+
+            public void FinallyClearsThenThrowsOutOfIt()
+            {
+                Stream? s = Make();
+                try
+                {
+                    try { Init(s); }
+                    finally { s = null; throw new InvalidOperationException(); }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+
+                _f = s;
+            }
+
             public void StraightLineStore()
             {
                 var s = Make();
@@ -624,6 +694,71 @@ public class HandOffPathsTests
             marks.Add(new PathMark(Node(body, $"Array.Clear(items, {i}, 1)"), PathMarkKind.Drop, Groups: 1UL << i));
 
         return new HandOffPaths(model, budget).WorstPath(local, declarator, marks);
+    }
+
+    // `s is not null` and `s is { }` are null tests: the edge where the local is null holds
+    // nothing, so it needs no release.
+    [Theory]
+    [InlineData("NotNullPatternDispose")]
+    [InlineData("EmptyPropertyPatternDispose")]
+    public void NullTestPattern_GuardedDispose_IsReleased(string method)
+        => Assert.Equal(PathOutcome.Released, Outcome(method, ("s.Dispose()", PathMarkKind.FullRelease)));
+
+    // A declaration pattern is not a null test, so the edge where it fails is followed and
+    // loses the value.
+    [Fact]
+    public void TypePattern_GuardedDispose_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("TypePatternDispose", ("s.Dispose()", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void StoreInFinally_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("StoreInFinally", ("_f = s", PathMarkKind.FullRelease)));
+
+    // The budget runs out in the walk through the finally, which then gives the search no answer.
+    [Fact]
+    public void StoreInFinally_BudgetSpentInFinally_IsNull()
+    {
+        var (model, declarator, local) = Declaration("StoreInFinally");
+        var marks = new List<PathMark> { new(Node(Method("StoreInFinally"), "_f = s"), PathMarkKind.FullRelease) };
+
+        Assert.Null(new HandOffPaths(model, budget: 2).WorstPath(local, declarator, marks));
+    }
+
+    // The release in a finally nested in a finally ends the path through the outer one.
+    [Fact]
+    public void StoreInNestedFinally_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("StoreInNestedFinally", ("_f = s", PathMarkKind.FullRelease)));
+
+    // A throw after a write in a finally, into a try whose catch has a filter, is not modelled.
+    [Fact]
+    public void FinallyThrowAfterWriteIntoFilteredCatch_IsNull()
+        => Assert.Null(Outcome("FinallyClearsThenThrowsIntoFilteredCatch", ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+
+    // A throw after a write in a finally that a catch outside the finally takes has already
+    // dropped the value.
+    [Fact]
+    public void FinallyThrowAfterWriteOutOfTheFinally_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("FinallyClearsThenThrowsOutOfIt", ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+
+    // A local in a lambda that initializes a field or property gets its graph from the
+    // initializer's graph.
+    [Theory]
+    [InlineData("FieldInitializer")]
+    [InlineData("PropertyInitializer")]
+    public void LocalInInitializerLambda_Store_IsReleased(string member)
+    {
+        var model = Compiled.Value.Compilation.GetSemanticModel(Compiled.Value.Tree);
+        var declaration = Compiled.Value.Tree.GetRoot().DescendantNodes().OfType<MemberDeclarationSyntax>()
+            .Single(m => m switch
+            {
+                FieldDeclarationSyntax field => field.Declaration.Variables.Any(v => string.Equals(v.Identifier.Text, member, StringComparison.Ordinal)),
+                PropertyDeclarationSyntax property => string.Equals(property.Identifier.Text, member, StringComparison.Ordinal),
+                _ => false,
+            });
+        var declarator = declaration.DescendantNodes().OfType<VariableDeclaratorSyntax>().Single(d => string.Equals(d.Identifier.Text, "s", StringComparison.Ordinal));
+        var local = (ILocalSymbol)model.GetDeclaredSymbol(declarator)!;
+
+        Assert.Equal(PathOutcome.Released, new HandOffPaths(model).WorstPath(local, declarator, [new PathMark(Node(declaration, "_sf = s"), PathMarkKind.FullRelease)]));
     }
 
     // After `s = null` the local is known to be null, so the null test takes the throw.
