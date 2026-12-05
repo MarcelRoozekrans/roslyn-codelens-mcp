@@ -256,6 +256,49 @@ public class HandOffPathsTests
                 _f = s;
             }
 
+            public void WriteNullThenNullTestedThrow(bool k)
+            {
+                Stream? s = Make();
+                if (k) { _f = s; return; }
+                s = null;
+                if (s is null) throw new InvalidOperationException();
+            }
+
+            public void WriteNullThenOtherThenNullTestedThrow(bool k)
+            {
+                Stream? s = Make();
+                if (k) { _f = s; return; }
+                s = null;
+                s = Other();
+                if (s is null) throw new InvalidOperationException();
+            }
+
+            public void CaughtThrowAfterWriteOrSkippedStore(bool k, bool j)
+            {
+                Stream? s = Make();
+                if (k)
+                {
+                    try { s = null; throw new InvalidOperationException(); } catch (InvalidOperationException) { }
+                }
+                else if (j)
+                {
+                    _f = s;
+                }
+            }
+
+            public void SkippedStoreOrCaughtThrowAfterWrite(bool k, bool j)
+            {
+                Stream? s = Make();
+                if (!k)
+                {
+                    if (j) _f = s;
+                }
+                else
+                {
+                    try { s = null; throw new InvalidOperationException(); } catch (InvalidOperationException) { }
+                }
+            }
+
             public void WriteThenNullTestedThrow(bool k)
             {
                 Stream? s = Make();
@@ -471,12 +514,32 @@ public class HandOffPathsTests
         => Assert.Equal(PathOutcome.Released, Outcome("WriteThenThrow",
             ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
 
-    // A throw the method catches does not end the path: the catch, which the search does not
-    // follow, can complete normally without the value, so the search cannot decide.
+    // A throw the method catches does not end the path: it goes on in the catch, which here
+    // completes normally without the value.
     [Fact]
-    public void WriteThenCaughtThrow_IsNull()
-        => Assert.Null(Outcome("WriteThenCaughtThrow",
+    public void WriteThenCaughtThrow_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("WriteThenCaughtThrow",
             ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+
+    // The verdict must not depend on the order: one branch writes and throws into a catch that
+    // completes, the other skips the store.
+    [Theory]
+    [InlineData("CaughtThrowAfterWriteOrSkippedStore")]
+    [InlineData("SkippedStoreOrCaughtThrowAfterWrite")]
+    public void CaughtThrowAfterWrite_AndSkippedStore_IsLeakedInEitherOrder(string method)
+        => Assert.Equal(PathOutcome.Leaked, Outcome(method, ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+
+    // After `s = null` the local is known to be null, so the null test takes the throw.
+    [Fact]
+    public void WriteNullThenNullTestedThrow_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("WriteNullThenNullTestedThrow",
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write)));
+
+    // A later write of another value ends what was known of the null.
+    [Fact]
+    public void WriteNullThenOtherThenNullTestedThrow_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("WriteNullThenOtherThenNullTestedThrow",
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write), ("s = Other()", PathMarkKind.Write)));
 
     // After the write, a null test of the local tests the new value, so the edge where it is
     // null is still followed.

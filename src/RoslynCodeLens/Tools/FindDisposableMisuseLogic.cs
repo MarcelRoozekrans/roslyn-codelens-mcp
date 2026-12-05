@@ -1020,8 +1020,9 @@ public static class FindDisposableMisuseLogic
         // The local that what `value` yields goes into, and where it gets it: the declarator or
         // the assignment. It follows the steps IsOwned(IOperation) and IsReturnedOrStored take to
         // a local, as the value itself or through a call or user-defined conversion whose result
-        // can hold it, and `Wrapped` is set once a constructor takes it on the way.
-        private readonly record struct LocalTarget(ILocalSymbol Local, SyntaxNode Start, bool Wrapped);
+        // can hold it, and `Wrapped` is set once a constructor takes it on the way. `Contained`
+        // is set once an array, collection or tuple takes it.
+        private readonly record struct LocalTarget(ILocalSymbol Local, SyntaxNode Start, bool Wrapped, bool Contained = false);
 
         // Every reference after `start` that releases, wraps or overwrites the local's value, as
         // marks for the path search, or null when the local is written where the source order
@@ -1163,7 +1164,8 @@ public static class FindDisposableMisuseLogic
         // another function, or a local already being followed, when the other local has a mark
         // after a write to `local`, and for an assignment that does not run before every later
         // reference of the other local, see IsReachedOnlyThrough, since such a reference may
-        // read another value.
+        // read another value. Also null for an array, collection or tuple whose contents may
+        // change, see MayChangeContents, since a release of it may no longer hold the value.
         //
         // Null with `undecided` set, so that the source order decides for the whole of `local`,
         // when the other local's first replacing write does not split its references by source
@@ -1177,7 +1179,8 @@ public static class FindDisposableMisuseLogic
                 || SymbolEqualityComparer.Default.Equals(target.Local, local)
                 || !SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, local.ContainingSymbol)
                 || _folding.Exists(f => SymbolEqualityComparer.Default.Equals(f.Local, target.Local) && ReferenceEquals(f.Start, target.Start))
-                || !IsReachedOnlyThrough(target.Local, target.Start))
+                || !IsReachedOnlyThrough(target.Local, target.Start)
+                || target.Contained && MayChangeContents(target.Local, target.Start))
             {
                 return null;
             }
@@ -1261,21 +1264,26 @@ public static class FindDisposableMisuseLogic
             var function = write.Ancestors().FirstOrDefault(n =>
                 n is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or AnonymousFunctionExpressionSyntax
                     or LocalFunctionStatementSyntax) ?? write.SyntaxTree.GetRoot();
-            return !function.DescendantNodes().OfType<GotoStatementSyntax>()
+            return !OwnNodesOf(function).OfType<GotoStatementSyntax>()
                 .Any(jump => GotoTargetStart(jump, function) is not { } target || target < write.SpanStart);
         }
 
-        // Where the label a goto jumps to starts, the earliest when nested functions repeat the
-        // name, or null when it is not found. A `goto case` or
-        // `goto default` is taken to jump to the start of its switch statement, which is no later
-        // than the section it targets.
+        // The nodes of `function` itself, not of the lambdas, anonymous methods and local
+        // functions nested in it: a goto can neither leave nor enter one of those.
+        private static IEnumerable<SyntaxNode> OwnNodesOf(SyntaxNode function)
+            => function.DescendantNodes(n => ReferenceEquals(n, function)
+                                             || n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax));
+
+        // Where the label a goto in `function` jumps to starts, the earliest when sibling blocks
+        // repeat the name, or null when it is not found. A `goto case` or `goto default` is taken
+        // to jump to the start of its switch statement, which is no later than its section.
         private static int? GotoTargetStart(GotoStatementSyntax jump, SyntaxNode function)
         {
             if (!jump.IsKind(SyntaxKind.GotoStatement))
                 return jump.FirstAncestorOrSelf<SwitchStatementSyntax>()?.SpanStart;
 
             var name = (jump.Expression as IdentifierNameSyntax)?.Identifier.ValueText;
-            return function.DescendantNodes().OfType<LabeledStatementSyntax>()
+            return OwnNodesOf(function).OfType<LabeledStatementSyntax>()
                 .Where(l => string.Equals(l.Identifier.ValueText, name, StringComparison.Ordinal))
                 .Select(l => (int?)l.SpanStart)
                 .Min();
@@ -1297,17 +1305,55 @@ public static class FindDisposableMisuseLogic
                 IArgumentOperation { Parent: IObjectCreationOperation outer } => TargetOf(outer, wrapped: true),
                 IArgumentOperation { Parent: IInvocationOperation call }
                     when !IsInterlockedExchange(call, interlocked) && CollectionInitialized(call) is { } collection =>
-                    TargetOf(collection, wrapped),
+                    ContainerTargetOf(collection, wrapped),
                 IArgumentOperation { Parent: IInvocationOperation call } when !IsInterlockedExchange(call, interlocked) =>
                     ResultTargetOf(call, wrapped),
-                IArrayInitializerOperation initializer => TargetOf(ArrayCreated(initializer), wrapped),
-                ICollectionExpressionOperation or ITupleOperation => TargetOf(consumer, wrapped),
+                IArrayInitializerOperation initializer => ContainerTargetOf(ArrayCreated(initializer), wrapped),
+                ICollectionExpressionOperation or ITupleOperation => ContainerTargetOf(consumer, wrapped),
                 IConversionOperation { OperatorMethod: not null } conversion => ResultTargetOf(conversion, wrapped),
                 IInvocationOperation call when ReferenceEquals(call.Instance, child) && ReturnsReceiverType(call) =>
                     ResultTargetOf(call, wrapped),
                 _ => LocalTargetOf(child, consumer, wrapped),
             };
         }
+
+        // As TargetOf for an array, collection or tuple that holds the value.
+        private LocalTarget? ContainerTargetOf(IOperation container, bool wrapped)
+            => TargetOf(container, wrapped) is { } held ? held with { Contained = true } : null;
+
+        // Whether the contents of `container`, a local that holds the value in an array,
+        // collection or tuple, may change after `start`: an element or member of it is written or
+        // taken by ref, a method is called on it, as `Clear` or `Remove` are, or the local itself
+        // is passed by ref. A release of the container then may not release the value.
+        private bool MayChangeContents(ILocalSymbol container, SyntaxNode start)
+        {
+            foreach (var (reference, _, position) in ReferencesOf(container))
+            {
+                if (position <= start.Span.End)
+                    continue;
+
+                var (child, consumer) = ConsumerOf(reference);
+                var changed = reference.Syntax.Parent is RefExpressionSyntax || consumer switch
+                {
+                    IInvocationOperation call => ReferenceEquals(call.Instance, child),
+                    IArgumentOperation argument => argument.Parameter?.RefKind is not (null or RefKind.None),
+                    IArrayElementReferenceOperation element => ReferenceEquals(element.ArrayReference, child) && IsWrittenThrough(element),
+                    IMemberReferenceOperation member => ReferenceEquals(member.Instance, child) && IsWrittenThrough(member),
+                    _ => false,
+                };
+                if (changed)
+                    return true;
+            }
+
+            return false;
+        }
+
+        // Whether `location` is written, incremented, or passed or taken by ref.
+        private static bool IsWrittenThrough(IOperation location)
+            => location.Parent is IAssignmentOperation assignment && ReferenceEquals(assignment.Target, location)
+               || location.Parent is IIncrementOrDecrementOperation
+               || location.Parent is IArgumentOperation { Parameter.RefKind: not RefKind.None }
+               || location.Syntax.Parent is RefExpressionSyntax;
 
         // As TargetOf for the result of a call or conversion, the steps IsReturnedOrStored takes.
         private LocalTarget? ResultTargetOf(IOperation call, bool wrapped)

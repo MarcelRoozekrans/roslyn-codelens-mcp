@@ -752,6 +752,162 @@ public class FindDisposableMisusePathTests
                 s.Dispose();
             }
 
+            // Known limit: the store inside the local function cannot be placed on the method's
+            // graph, so the source order decides and takes the conditional store.
+            public void ConditionalStoreBesideStoreInUncalledLocalFunction(bool keep)
+            {
+                var s = new MemoryStream();
+                if (keep) _stream = s;
+                void Inner() { _stream = s; }
+            }
+
+            // The goto and label of an uncalled local function do not move the alias's write.
+            public void ConditionalStoreBesideLabelledLocalFunction(bool keep)
+            {
+                void Inner() { L: goto L; }
+                var s = new MemoryStream();
+                if (keep) _stream = s;
+                Stream? t = s;
+                t = null;
+            }
+
+            // The array's element is replaced before the array is stored.
+            public void ArrayElementReplacedThenStoredOrValueDisposed(bool replace, bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                if (replace) items[0] = Stream.Null;
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            // The list is cleared before it is stored.
+            public void ListClearedThenStoredOrValueDisposed(bool clear, bool keep)
+            {
+                var s = new MemoryStream();
+                var list = new List<Stream> { s };
+                if (clear) list.Clear();
+                if (keep) _streams = list; else s.Dispose();
+            }
+
+            // The catch takes the throw after the clear and completes normally without the value.
+            public void StoredOrClearedThenCaughtThrow(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                }
+                else
+                {
+                    try
+                    {
+                        s = null;
+                        throw new InvalidOperationException();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }
+            }
+
+            // Control: the catch rethrows, so the clear is on an exception path only.
+            public void StoredOrClearedThenCaughtAndRethrown(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                }
+                else
+                {
+                    try
+                    {
+                        s = null;
+                        throw new InvalidOperationException();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        throw;
+                    }
+                }
+            }
+
+            // Control: the catch is for another exception type, so the throw escapes.
+            public void StoredOrClearedThenThrowPastOtherCatch(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                }
+                else
+                {
+                    try
+                    {
+                        s = null;
+                        throw new InvalidOperationException();
+                    }
+                    catch (ArgumentException)
+                    {
+                    }
+                }
+            }
+
+            // The same caught throw inside a finally that the try's normal exit runs.
+            public void StoredOrClearedThenCaughtThrowInFinally(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                try
+                {
+                    Init(Stream.Null);
+                }
+                finally
+                {
+                    try
+                    {
+                        s = null;
+                        throw new InvalidOperationException();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }
+            }
+
+            // Control: after the clear the local is null, so the null test throws.
+            public void StoredOrClearedThenNullTestedThrow(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                s = null;
+                if (s is null) throw new InvalidOperationException();
+            }
+
+            // After the clear the local is null, so the test for not null does not throw.
+            public void StoredOrClearedThenNotNullTestedThrow(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                s = null;
+                if (s != null) throw new InvalidOperationException();
+            }
+
             private static void Init(Stream s) { }
 
             private static Pack Wrap(Widget w) => new(w);
@@ -891,6 +1047,9 @@ public class FindDisposableMisusePathTests
     [InlineData("ListStoredOrValueDisposed")]
     [InlineData("DeclaredInFinallyStored")]
     [InlineData("ClearedThenThrowOrStored")]
+    [InlineData("StoredOrClearedThenCaughtAndRethrown")]
+    [InlineData("StoredOrClearedThenThrowPastOtherCatch")]
+    [InlineData("StoredOrClearedThenNullTestedThrow")]
     public void ReviewShape_Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     // Shapes from the review of #691 that leak the value on one normal path.
@@ -904,6 +1063,12 @@ public class FindDisposableMisusePathTests
     [InlineData("ReplacedThenDisposedOrStored", "s = new MemoryStream()")]
     [InlineData("ClearedThenCaughtThrowOrStored", "s = new MemoryStream()")]
     [InlineData("AliasStoredAfterJumpFromLoopPastItsWrite", "s = new MemoryStream()")]
+    [InlineData("ConditionalStoreBesideLabelledLocalFunction", "s = new MemoryStream()")]
+    [InlineData("ArrayElementReplacedThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("ListClearedThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("StoredOrClearedThenCaughtThrow", "s = new MemoryStream()")]
+    [InlineData("StoredOrClearedThenCaughtThrowInFinally", "s = new MemoryStream()")]
+    [InlineData("StoredOrClearedThenNotNullTestedThrow", "s = new MemoryStream()")]
     public void ReviewShape_Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -911,6 +1076,12 @@ public class FindDisposableMisusePathTests
         Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
         Assert.Equal(snippet, hit.Snippet);
     }
+
+    // A release the graph cannot place, here inside a local function, leaves the local to the
+    // source order, which takes the first release. README.md and SKILL.md state this limit.
+    [Fact]
+    public void ReleaseInLocalFunction_LeavesTheSourceOrderToDecide()
+        => Assert.Empty(HitsIn("ConditionalStoreBesideStoreInUncalledLocalFunction"));
 
     private static List<DisposableMisuseViolation> HitsIn(string method)
         => Analysis.Value.Result.Violations
