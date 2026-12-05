@@ -116,8 +116,9 @@ public static class FindDisposableMisuseLogic
         // local's to dispose; one read from an element, field or property, or a cast of an existing
         // value, belongs to whoever created it. A value handed to a wrapper that is returned,
         // stored or disposed is reported at Info, because the wrapper may have been told to leave
-        // it open. The references of the body's locals are indexed once per operation tree.
-        var indexes = new Dictionary<IOperation, LocalReferenceIndex>(ReferenceEqualityComparer.Instance);
+        // it open. The references of the body's locals are indexed once per operation tree, and
+        // the control-flow graphs the every-path search needs are built at most once per tree.
+        var indexes = new Dictionary<IOperation, (LocalReferenceIndex Index, HandOffPaths Paths)>(ReferenceEqualityComparer.Instance);
         foreach (var localDecl in body.DescendantNodes().OfType<LocalDeclarationStatementSyntax>())
         {
             // Skip `using var x = ...;` declarations.
@@ -138,9 +139,9 @@ public static class FindDisposableMisuseLogic
 
                 var local = (ILocalSymbol)semanticModel.GetDeclaredSymbol(declarator)!;
                 var root = RootOf(value);
-                if (!indexes.TryGetValue(root, out var index))
-                    indexes[root] = index = new LocalReferenceIndex(root);
-                var ownership = new OwnershipAnalysis(index, semanticModel, interlocked)
+                if (!indexes.TryGetValue(root, out var perRoot))
+                    indexes[root] = perRoot = (new LocalReferenceIndex(root), new HandOffPaths(semanticModel));
+                var ownership = new OwnershipAnalysis(perRoot.Index, semanticModel, interlocked, perRoot.Paths)
                     .Classify(local, declarator);
                 if (ownership == Ownership.Released)
                     continue;
@@ -870,26 +871,55 @@ public static class FindDisposableMisuseLogic
     // leaves from a given point is worked out once per classification: a store through a local
     // goes back to where the local got its value, so locals that hold each other would otherwise
     // be followed in a circle. One already being worked out counts as not leaving.
-    private sealed class OwnershipAnalysis(LocalReferenceIndex index, SemanticModel semanticModel, INamedTypeSymbol? interlocked)
+    private sealed class OwnershipAnalysis(
+        LocalReferenceIndex index, SemanticModel semanticModel, INamedTypeSymbol? interlocked, HandOffPaths paths)
     {
         // The lambda or local function the classified local is declared in, null for the method
         // body: a return from there hands the value to the caller of that function.
         private IMethodSymbol? _home;
 
-        private readonly Dictionary<ILocalSymbol, Dictionary<SyntaxNode, bool>> _owned =
+        private readonly Dictionary<ILocalSymbol, Dictionary<(SyntaxNode Start, bool EveryPath), bool>> _owned =
             new(SymbolEqualityComparer.Default);
 
-        // The result for a local declared at `declarator` with a value the method created: whether
-        // a reference to the value, before anything is written to the local again, disposes it on
-        // every path, hands it to a creation, or returns, stores or hands it on itself, see
-        // IsOwned(IOperation). A scalar computed from it, `return s.Length`, and a return from a
-        // lambda or local function hand nothing on. Once the local is written to again, a
-        // reference may be of the new value, so none counts. A write that hands the old value to a
-        // creation stored back in the local, `s = new BufferedStream(s)`, keeps the link: a later
-        // release of the local releases the creation, which holds the old value.
+        // The result for a local declared at `declarator` with a value the method created. A value
+        // disposed on every path by a statement the source order places, see
+        // IsDisposedOnEveryPathFrom, is released without further search. Otherwise, when a
+        // reference returns, stores or hands the value on, the control-flow graph decides: the
+        // value is released only when every normal path from the declaration passes a release,
+        // see MarksOf, before the end of the method or a write that replaces it. A path that
+        // passes only a wrapper hand-off makes it transferred, and a path that passes neither
+        // keeps it, so `if (keep) _s = s;` is reported. With no hand-off, or when the graph
+        // cannot place the declaration or a release, the source order decides, see
+        // ClassifyInSourceOrder.
         public Ownership Classify(ILocalSymbol local, SyntaxNode declarator)
         {
             _home = HomeOf(local);
+            if (IsDisposedOnEveryPathFrom(local, declarator))
+                return ClassifyInSourceOrder(local, declarator);
+
+            var (marks, hasHandOff) = MarksOf(local, declarator);
+            if (!hasHandOff)
+                return ClassifyInSourceOrder(local, declarator);
+
+            return paths.WorstPath(local, declarator, marks) switch
+            {
+                null => ClassifyInSourceOrder(local, declarator),
+                PathOutcome.Leaked => Ownership.Kept,
+                PathOutcome.Transferred => Ownership.Transferred,
+                _ => IsWrappedInItselfAfter(local, declarator) ? Ownership.Transferred : Ownership.Released,
+            };
+        }
+
+        // The answer from the source order alone: whether a reference to the value, before
+        // anything is written to the local again, disposes it on every path, hands it to a
+        // creation, or returns, stores or hands it on itself, see IsOwned(IOperation). A scalar
+        // computed from it, `return s.Length`, and a return from a lambda or local function hand
+        // nothing on. Once the local is written to again, a reference may be of the new value, so
+        // none counts. A write that hands the old value to a creation stored back in the local,
+        // `s = new BufferedStream(s)`, keeps the link: a later release of the local releases the
+        // creation, which holds the old value.
+        private Ownership ClassifyInSourceOrder(ILocalSymbol local, SyntaxNode declarator)
+        {
             var references = ReferencesOf(local);
             var ownership = Ownership.Kept;
             var reassigned = IsWrittenOutOfOrder(local, references);
@@ -932,6 +962,113 @@ public static class FindDisposableMisuseLogic
             return ownership;
         }
 
+        // Whether a reference after `start` that the source order proves reads the value from
+        // `start`, before any write that replaces it and not on the back edge of a loop that
+        // writes the local, disposes it on every path, see IsDisposedOnEveryPath. That is proven
+        // without the graph, so the source order's answer stands.
+        private bool IsDisposedOnEveryPathFrom(ILocalSymbol local, SyntaxNode start)
+        {
+            var references = ReferencesOf(local);
+            if (IsWrittenOutOfOrder(local, references))
+                return false;
+
+            foreach (var (reference, write, position) in references)
+            {
+                if (position <= start.Span.End)
+                    continue;
+                if (write is not null)
+                {
+                    if (IsWrapOfItself(write, local))
+                        continue;
+                    return false;
+                }
+
+                if (!IsOnBackEdgeOfWrite(reference.Syntax, start, references)
+                    && !IsInDroppingWriteOfItself(reference, local)
+                    && IsDisposedOnEveryPath(reference, start))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Every reference after `start` that releases, wraps or overwrites the local's value, as marks
+        // for the path search, and whether any of them is a hand-off rather than a disposal.
+        // A release is a disposal of the local wherever it is, see DisposalOf, a return, store or
+        // hand-on, see IsOwned(IOperation), or a delegate that takes the value along. A
+        // constructor argument whose creation is owned is a wrapper hand-off. A write that does
+        // not wrap the value in itself replaces it.
+        //
+        // The graph's order supersedes the source order, so Classify's `proven` filter is not
+        // applied in full. A reference after a write in source order is still marked: a path
+        // that reaches it through the write has already lost the value there, and a path that
+        // skips the write reads the declared value. In `if (k) { _s = s; s = null; } finally {
+        // s?.Dispose(); }` the disposal releases the value on the path that skips the store.
+        // Two filters stay. A local written where the source order cannot place it, see
+        // IsWrittenOutOfOrder, gets no marks and no hand-off, so the source order decides. A
+        // reference on the back edge of a loop that writes the local, see IsOnBackEdgeOfWrite,
+        // is not marked: on its first pass it releases the declared value and ends the path,
+        // and the value the last pass writes would then go unreported.
+        private (List<PathMark> Marks, bool HasHandOff) MarksOf(ILocalSymbol local, SyntaxNode start)
+        {
+            var marks = new List<PathMark>();
+            var references = ReferencesOf(local);
+            if (IsWrittenOutOfOrder(local, references))
+                return (marks, false);
+
+            var hasHandOff = false;
+            foreach (var (reference, write, position) in references)
+            {
+                if (position <= start.Span.End)
+                    continue;
+
+                if (write is not null)
+                {
+                    if (!IsWrapOfItself(write, local))
+                        marks.Add(new PathMark(write.Syntax, PathMarkKind.Write));
+                    continue;
+                }
+
+                if (IsInDroppingWriteOfItself(reference, local)
+                    || IsOnBackEdgeOfWrite(reference.Syntax, start, references))
+                {
+                    continue;
+                }
+
+                if (ResultConsumerOf(reference).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation })
+                {
+                    if (IsOwned(creation))
+                    {
+                        marks.Add(new PathMark(reference.Syntax, PathMarkKind.WrapperHandOff));
+                        hasHandOff = true;
+                    }
+
+                    continue;
+                }
+
+                var (child, consumer) = ConsumerOf(reference);
+                if (DisposalOf(child, consumer) is not null)
+                {
+                    marks.Add(new PathMark(reference.Syntax, PathMarkKind.FullRelease));
+                }
+                else if (IsOwned(reference) || IsReleasedByDelegate(reference, local, start))
+                {
+                    marks.Add(new PathMark(reference.Syntax, PathMarkKind.FullRelease));
+                    hasHandOff = true;
+                }
+            }
+
+            return (marks, hasHandOff);
+        }
+
+        // Whether a write after `start` wraps the local's value in itself, `s = new
+        // BufferedStream(s)`: a later release then releases the wrapper, which may leave the
+        // value open.
+        private bool IsWrappedInItselfAfter(ILocalSymbol local, SyntaxNode start)
+            => ReferencesOf(local).Exists(r => r.Position > start.Span.End && r.Write is not null && IsWrapOfItself(r.Write, local));
+
         // Whether what `value` yields leaves the method's hands: it is itself returned, stored
         // outside the method or disposed, or handed on to a creation, a local, an array, a
         // collection or a tuple of which that holds, or to a call or user-defined conversion
@@ -939,7 +1076,9 @@ public static class FindDisposableMisuseLogic
         // Being somewhere inside a returned or stored expression, as a receiver, is not enough,
         // and neither is a return from a lambda or a local function, which may never run. A
         // local's own disposal counts only on every path, see IsOwned(ILocalSymbol), and so does
-        // a using local it initializes, `using (var y = x)`, which disposes it.
+        // a using local it initializes, `using (var y = x)`, which disposes it. A value handed to
+        // another local counts only when that local's value leaves on every normal path, so
+        // `var t = s; if (k) _f = t;` does not release `s`.
         private bool IsOwned(IOperation value)
         {
             var (child, consumer) = ResultConsumerOf(value);
@@ -956,10 +1095,10 @@ public static class FindDisposableMisuseLogic
                 IVariableInitializerOperation initializer when value is ILocalReferenceOperation && DeclaredLocal(initializer).IsUsing =>
                     false,
                 IVariableInitializerOperation initializer =>
-                    IsOwned(DeclaredLocal(initializer), initializer.Parent!.Syntax),
+                    IsOwned(DeclaredLocal(initializer), initializer.Parent!.Syntax, everyPath: true),
                 IAssignmentOperation assignment when IsStoreOf(assignment, child) =>
                     assignment.Target is ILocalReferenceOperation target
-                        ? IsOwned(target.Local, assignment.Syntax)
+                        ? IsOwned(target.Local, assignment.Syntax, everyPath: true)
                         : IsStoredOutside(assignment.Target, assignment.Syntax),
                 IConversionOperation { OperatorMethod: not null } conversion => IsReturnedOrStored(conversion),
                 IInvocationOperation call when ReferenceEquals(call.Instance, child) && ReturnsReceiverType(call) =>
@@ -1024,7 +1163,8 @@ public static class FindDisposableMisuseLogic
         // a string, a value type such as bool or an array of one, hands nothing on, and through an
         // await that is the result of the task: `await ValidateAsync(h)` of a Task<bool> yields a
         // bool. A result kept in a local, `var next = Wrap(x); _f = next;`, is followed as a
-        // constructor result is, see IsOwned(IOperation): the local must itself be owned.
+        // constructor result is, see IsOwned(IOperation): the local's value must leave on every
+        // normal path.
         private bool IsReturnedOrStored(IOperation call)
         {
             var (child, consumer) = ResultConsumerOf(call);
@@ -1039,10 +1179,10 @@ public static class FindDisposableMisuseLogic
                 IArgumentOperation { Parent: IInvocationOperation outer } => IsReturnedOrStored(outer),
                 IConversionOperation { OperatorMethod: not null } conversion => IsReturnedOrStored(conversion),
                 IVariableInitializerOperation initializer when !DeclaredLocal(initializer).IsUsing =>
-                    IsOwned(DeclaredLocal(initializer), initializer.Parent!.Syntax),
+                    IsOwned(DeclaredLocal(initializer), initializer.Parent!.Syntax, everyPath: true),
                 IAssignmentOperation assignment when IsStoreOf(assignment, child) =>
                     assignment.Target is ILocalReferenceOperation target
-                        ? IsOwned(target.Local, assignment.Syntax)
+                        ? IsOwned(target.Local, assignment.Syntax, everyPath: true)
                         : IsStoredOutside(assignment.Target, assignment.Syntax),
                 _ => false,
             };
@@ -1207,22 +1347,47 @@ public static class FindDisposableMisuseLogic
         // Whether the value a local holds from `start` on leaves the method: the local is a using
         // local, or, before anything is written to it again, it is disposed on every path, or its
         // value is returned, stored or handed on. A write that wraps the value in itself keeps it.
-        private bool IsOwned(ILocalSymbol local, SyntaxNode start)
+        // With `everyPath`, a hand-off counts only when every normal path from `start` passes a
+        // release, see LeavesFrom.
+        private bool IsOwned(ILocalSymbol local, SyntaxNode start, bool everyPath)
         {
             if (!_owned.TryGetValue(local, out var byStart))
-                _owned[local] = byStart = new Dictionary<SyntaxNode, bool>();
-            if (byStart.TryGetValue(start, out var owned))
+                _owned[local] = byStart = new Dictionary<(SyntaxNode Start, bool EveryPath), bool>();
+            if (byStart.TryGetValue((start, everyPath), out var owned))
                 return owned;
 
-            byStart[start] = false;
-            return byStart[start] = LeavesFrom(local, start);
+            byStart[(start, everyPath)] = false;
+            return byStart[(start, everyPath)] = LeavesFrom(local, start, everyPath);
         }
 
-        private bool LeavesFrom(ILocalSymbol local, SyntaxNode start)
+        // Without `everyPath`, the first release in source order counts, see
+        // LeavesInSourceOrder. With it, the rule of Classify applies: a disposal on every path
+        // that the source order proves releases the value, and otherwise, when a reference hands
+        // the value on, the graph search decides, and the value leaves only when no path loses
+        // it. Only a Leaked outcome counts as not owned. A path that passes only a wrapper
+        // hand-off counts as leaving, as it does today: in IsOwned(IOperation) a constructor
+        // argument is owned when its creation is, so in `var b = new BufferedStream(s); return
+        // new StreamReader(b);` the source order already counts `b` as leaving, and both `s`
+        // and `b` are transferred. When the graph cannot place `start` or a release, the source
+        // order decides.
+        private bool LeavesFrom(ILocalSymbol local, SyntaxNode start, bool everyPath)
         {
             if (local.IsUsing)
                 return true;
+            if (!everyPath || IsDisposedOnEveryPathFrom(local, start))
+                return LeavesInSourceOrder(local, start);
 
+            var (marks, hasHandOff) = MarksOf(local, start);
+            if (!hasHandOff)
+                return LeavesInSourceOrder(local, start);
+
+            return paths.WorstPath(local, start, marks) is not { } outcome
+                ? LeavesInSourceOrder(local, start)
+                : outcome != PathOutcome.Leaked;
+        }
+
+        private bool LeavesInSourceOrder(ILocalSymbol local, SyntaxNode start)
+        {
             var references = ReferencesOf(local);
             if (IsWrittenOutOfOrder(local, references))
                 return false;
@@ -1360,7 +1525,7 @@ public static class FindDisposableMisuseLogic
         // it is returned, stored or handed on, or disposed on every path after a statement that
         // holds the store, before anything is written to it again.
         private bool IsStructLocalHeldOutside(ILocalSymbol local, SyntaxNode store)
-            => !IsWrittenOutOfOrder(local, ReferencesOf(local)) && (IsOwned(local, store) || IsDisposedAfter(local, store));
+            => !IsWrittenOutOfOrder(local, ReferencesOf(local)) && (IsOwned(local, store, everyPath: false) || IsDisposedAfter(local, store));
 
         private static bool IsCopyOfStruct(IOperation? instance) => WithoutConversions(instance) switch
         {
@@ -1442,7 +1607,7 @@ public static class FindDisposableMisuseLogic
             }
 
             return creation is not null
-                && (IsHandedOnBefore(local, creation, store) || IsOwned(local, store) || IsDisposedAfter(local, store)
+                && (IsHandedOnBefore(local, creation, store) || IsOwned(local, store, everyPath: false) || IsDisposedAfter(local, store)
                     || aliased is not null && IsHeldOutside(aliased, store));
         }
 

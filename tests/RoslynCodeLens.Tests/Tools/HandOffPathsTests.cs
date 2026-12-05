@@ -97,6 +97,15 @@ public class HandOffPathsTests
                 while (k) { var s = Make(); if (k) continue; _f = s; }
             }
 
+            public void ReleasedByItsOwnWrite()
+            {
+                var s = Make();
+                s = Keep(s);
+                _f = s;
+            }
+
+            private static Stream Keep(Stream s) => s;
+
             public Stream WriteBeforeRelease(bool k)
             {
                 var s = Make();
@@ -281,6 +290,13 @@ public class HandOffPathsTests
     [Fact]
     public void DeclaredInLoop_ReachedAgainWithoutRelease_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("DeclaredInLoop", ("_f = s", PathMarkKind.FullRelease)));
+
+    // The write takes effect when its right-hand side has run, so the read in `Keep(s)` comes
+    // first, although both map to the same operation and the write starts earlier.
+    [Fact]
+    public void ReleaseInsideTheWriteOfTheLocal_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("ReleasedByItsOwnWrite",
+            ("s = Keep(s)", PathMarkKind.Write), ("Keep(s)", PathMarkKind.FullRelease)));
 
     [Fact]
     public void WriteBeforeRelease_IsLeaked()

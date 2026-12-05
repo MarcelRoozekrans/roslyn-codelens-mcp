@@ -2638,7 +2638,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredByCompareExchangeOfLocalExpectedDisposedOnFailure")]
     [InlineData("ExchangedIntoLocalArrayReturned")]
     [InlineData("LocalReturnedByItsOwnLambda")]
-    [InlineData("LocalReturnedBeforeReassignment")]
     [InlineData("LocalAliasedThenReturned")]
     // Round 9b: indexer keys, delegates that take the local along, a fluent call, an implicit
     // user-defined conversion, and a CompareExchange disposal after other statements.
@@ -2852,6 +2851,14 @@ public class FindDisposableMisuseFlowTests
     [InlineData("LocalReturnedByDroppedLambda", "s = new MemoryStream()")]
     [InlineData("LocalReassignedThenReturned", "s = new MemoryStream()")]
     [InlineData("LocalReassignedThenStored", "s = new MemoryStream()")]
+    // 658: when `flag` is false the first value is overwritten without being released.
+    [InlineData("LocalReturnedBeforeReassignment", "s = new MemoryStream()")]
+    // 658: a wrapper takes the value on one path only, and the other path drops it.
+    [InlineData("HandedToConditionalWrapperOrNullReturned", "s = new MemoryStream()")]
+    [InlineData("HandedToCoalescedWrapperReturned", "s = new MemoryStream()")]
+    [InlineData("HandedToConditionalWrapperInUsing", "s = new MemoryStream()")]
+    // 658: the loop body that stores the wrapper does not run for an empty collection.
+    [InlineData("StoredInMemberOfForeachVariable", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -2906,10 +2913,7 @@ public class FindDisposableMisuseFlowTests
     [InlineData("HandedToInlineNullConditionallyDisposedCreation")]
     // 1b
     [InlineData("HandedToConditionalWrapperReturned")]
-    [InlineData("HandedToConditionalWrapperOrNullReturned")]
-    [InlineData("HandedToCoalescedWrapperReturned")]
     [InlineData("HandedToSwitchWrapperReturned")]
-    [InlineData("HandedToConditionalWrapperInUsing")]
     // 1c: a write after the disposal does not undo it.
     [InlineData("WrapperReassignedAfterDispose")]
     // Other forms of store and return.
@@ -2946,7 +2950,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("HandedToTypeParameterInitializerReturned")]
     // Round 5: the local a member is stored through may point at an object that outlives the method.
     [InlineData("StoredInElementOfLocalAliasingField")]
-    [InlineData("StoredInMemberOfForeachVariable")]
     [InlineData("StoredInMemberOfCallResultLocal")]
     [InlineData("StoredInMemberOfLocalStoredBefore")]
     [InlineData("StoredInMemberOfRefLocal")]

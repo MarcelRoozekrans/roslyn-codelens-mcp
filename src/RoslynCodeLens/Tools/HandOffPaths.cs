@@ -28,7 +28,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
             // against it, so the search would have to drop it.
             if (Locate(graph, mark.Node) is not { } at || at == origin)
                 return null;
-            located.Add((at.Block, at.Index, mark.Node.SpanStart, mark.Kind));
+
+            // Within one operation a write takes effect where it ends, after its right-hand side
+            // and arguments: `s = Keep(s)` reads `s` before it replaces it.
+            var position = mark.Kind == PathMarkKind.Write ? mark.Node.Span.End : mark.Node.SpanStart;
+            located.Add((at.Block, at.Index, position, mark.Kind));
         }
 
         var marksByBlock = located

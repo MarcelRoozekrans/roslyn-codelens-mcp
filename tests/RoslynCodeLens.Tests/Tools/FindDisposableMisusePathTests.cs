@@ -16,6 +16,8 @@ public class FindDisposableMisusePathTests
     private const string Source = """
         using System;
         using System.Collections.Generic;
+        using System.IO;
+        using System.Threading.Tasks;
 
         namespace Paths;
 
@@ -28,11 +30,22 @@ public class FindDisposableMisusePathTests
             public void Dispose() { }
         }
 
+        public sealed class Holder : IDisposable
+        {
+            public Holder(Stream s) { S = s; }
+            public Stream S { get; }
+            public void Dispose() { }
+        }
+
         public sealed class Cases
         {
             private List<Widget> _widgets = new();
+            private List<Stream> _streams = new();
             private Pack? _pack;
             private bool _ok;
+            private Stream? _stream;
+            private Stream? _other;
+            private Holder? _h;
 
             // 675: the result of a call that can hold the value, kept in a local and then stored.
             public void CallResultInLocalStored()
@@ -76,7 +89,197 @@ public class FindDisposableMisusePathTests
                 next = null;
             }
 
+            // 658: the issue's two methods. Both leak `s` when `keep` is false.
+            void Load(string path, bool keep)
+            {
+                var s = File.OpenRead(path);
+                if (keep) _stream = s;   // keep == false: the file stays open
+            }
+
+            Stream Open(string path, bool keep)
+            {
+                var s = File.OpenRead(path);
+                return keep ? new BufferedStream(s) : Stream.Null;   // keep == false: s leaks
+            }
+
+            // 658: no section stores the value when `k` is neither 1 nor 2.
+            public void StoredInOneSwitchSection(int k)
+            {
+                var s = new MemoryStream();
+                switch (k)
+                {
+                    case 1:
+                        _stream = s;
+                        break;
+                    case 2:
+                        break;
+                }
+            }
+
+            // 658: the value goes into another local, which is stored on one path only.
+            public void AliasStoredConditionally(bool k)
+            {
+                var s = new MemoryStream();
+                var t = s;
+                if (k) _stream = t;
+            }
+
+            // 658: the loop body may not run at all.
+            public void StoredInLoopThatMaySkip(int n)
+            {
+                var s = new MemoryStream();
+                for (var i = 0; i < n; i++)
+                    _stream = s;
+            }
+
+            // 658: conditions are not correlated, so the path with both false is a leak.
+            public void CorrelatedConditions(bool k)
+            {
+                var s = new MemoryStream();
+                if (k) _stream = s;
+                if (!k) s.Dispose();
+            }
+
+            // 658: an await splits the method, and the store after it is still on one branch.
+            public async Task StoredAfterAwaitOnOneBranch(bool k)
+            {
+                var s = new MemoryStream();
+                await Task.Yield();
+                if (k) _stream = s;
+            }
+
+            // 658: the local is declared in a local function, which has its own paths.
+            public void LocalFunctionConditionalStore(bool k)
+            {
+                Store();
+
+                void Store()
+                {
+                    var s = new MemoryStream();
+                    if (k) _stream = s;
+                }
+            }
+
+            // 658: the wrapper exists on one switch arm, and the other arm drops the value.
+            public void WrapperInOneSwitchArmStored(int k)
+            {
+                var s = new MemoryStream();
+                _h = k switch { 1 => new Holder(s), _ => null };
+            }
+
+            // 658 with 675: the call result kept in a local is stored on one path only.
+            public void CallResultInLocalStoredConditionally(bool k)
+            {
+                var s = new MemoryStream();
+                var next = With(_streams, s);
+                if (k) _streams = next;
+            }
+
+            // The first pass stores the declared value, but each pass then writes a new one, and
+            // the value written by the last pass is never released. A release on the back edge
+            // of a loop that writes the local does not count, as in the source-order rule.
+            public void StoredThenReplacedInDoLoop(int n)
+            {
+                var s = new MemoryStream();
+                do
+                {
+                    _stream = s;
+                    s = new MemoryStream();
+                }
+                while (--n > 0);
+            }
+
+            // Control: the early return hands the value on, and the other path disposes it.
+            public Stream? EarlyReturnThenDispose(bool k)
+            {
+                var s = new MemoryStream();
+                if (k) return s;
+                s.Dispose();
+                return null;
+            }
+
+            // Control: a factory that disposes the value when it fails and rethrows.
+            public Stream TryReturnCatchDisposeRethrow()
+            {
+                var s = new MemoryStream();
+                try
+                {
+                    s.WriteByte(1);
+                    return s;
+                }
+                catch
+                {
+                    s.Dispose();
+                    throw;
+                }
+            }
+
+            // Control: each branch stores the value.
+            public void StoredOnBothBranches(bool k)
+            {
+                var s = new MemoryStream();
+                if (k) _stream = s; else _other = s;
+            }
+
+            // Control: one branch stores the value and the other disposes it.
+            public void StoredOrDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                if (k) _stream = s; else s.Dispose();
+            }
+
+            // Control: the store clears the local, and the finally disposes what is left.
+            public void StoredThenNullConditionalDisposeInFinally(bool k)
+            {
+                Stream? s = new MemoryStream();
+                try
+                {
+                    if (k)
+                    {
+                        _stream = s;
+                        s = null;
+                    }
+                }
+                finally
+                {
+                    s?.Dispose();
+                }
+            }
+
+            // Control: an await before an unconditional store.
+            public async Task StoredAfterAwait()
+            {
+                var s = new MemoryStream();
+                await Task.Yield();
+                _stream = s;
+            }
+
+            // Control: a loop after the store does not touch the local.
+            public void StoredThenUnrelatedLoop(int n)
+            {
+                var s = new MemoryStream();
+                _stream = s;
+                for (var i = 0; i < n; i++)
+                    Console.WriteLine(i);
+            }
+
+            // A wrapper that is stored on every path: the wrapper may leave the value open.
+            public void WrapperStored()
+            {
+                var s = new MemoryStream();
+                _h = new Holder(s);
+            }
+
+            // A wrapper on one branch and a disposal on the other.
+            public void WrapperOnOneBranchDisposedOnOther(bool k)
+            {
+                var s = new MemoryStream();
+                if (k) _h = new Holder(s); else s.Dispose();
+            }
+
             private static Pack Wrap(Widget w) => new(w);
+
+            private static List<Stream> With(List<Stream> current, Stream s) => new(current) { s };
 
             private static List<Widget> With(List<Widget> current, Widget w) => new(current) { w };
 
@@ -124,18 +327,47 @@ public class FindDisposableMisusePathTests
     [Theory]
     [InlineData("CallResultInLocalStored")]
     [InlineData("CallResultInLocalReturned")]
+    [InlineData("EarlyReturnThenDispose")]
+    [InlineData("TryReturnCatchDisposeRethrow")]
+    [InlineData("StoredOnBothBranches")]
+    [InlineData("StoredOrDisposed")]
+    [InlineData("StoredThenNullConditionalDisposeInFinally")]
+    [InlineData("StoredAfterAwait")]
+    [InlineData("StoredThenUnrelatedLoop")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
     [InlineData("KeptInBoolLocal", "w = new Widget()")]
     [InlineData("CallResultInUsingLocalStored", "w = new Widget()")]
     [InlineData("CallResultInLocalNotLeaving", "w = new Widget()")]
+    [InlineData("Load", "s = File.OpenRead(path)")]
+    [InlineData("Open", "s = File.OpenRead(path)")]
+    [InlineData("StoredInOneSwitchSection", "s = new MemoryStream()")]
+    [InlineData("AliasStoredConditionally", "s = new MemoryStream()")]
+    [InlineData("StoredInLoopThatMaySkip", "s = new MemoryStream()")]
+    [InlineData("CorrelatedConditions", "s = new MemoryStream()")]
+    [InlineData("StoredAfterAwaitOnOneBranch", "s = new MemoryStream()")]
+    [InlineData("LocalFunctionConditionalStore", "s = new MemoryStream()")]
+    [InlineData("WrapperInOneSwitchArmStored", "s = new MemoryStream()")]
+    [InlineData("CallResultInLocalStoredConditionally", "s = new MemoryStream()")]
+    [InlineData("StoredThenReplacedInDoLoop", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
         Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
         Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
         Assert.Equal(snippet, hit.Snippet);
+    }
+
+    [Theory]
+    [InlineData("WrapperStored")]
+    [InlineData("WrapperOnOneBranchDisposedOnOther")]
+    public void HandedToAWrapper_IsTransferred(string method)
+    {
+        var hit = Assert.Single(HitsIn(method));
+        Assert.Equal(DisposableMisusePattern.OwnershipTransferred, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Info, hit.Severity);
+        Assert.Equal("s = new MemoryStream()", hit.Snippet);
     }
 
     private static List<DisposableMisuseViolation> HitsIn(string method)
