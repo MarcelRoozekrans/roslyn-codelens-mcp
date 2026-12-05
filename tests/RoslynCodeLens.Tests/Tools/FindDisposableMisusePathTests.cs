@@ -46,6 +46,7 @@ public class FindDisposableMisusePathTests
             private Stream? _stream;
             private Stream? _other;
             private Holder? _h;
+            private Action? _cleanup;
 
             // 675: the result of a call that can hold the value, kept in a local and then stored.
             public void CallResultInLocalStored()
@@ -435,6 +436,115 @@ public class FindDisposableMisusePathTests
                 if (k) _h = new Holder(s); else s.Dispose();
             }
 
+            // Control: one path stores the value, and the other hands it to an alias that is
+            // returned after the local is cleared.
+            public Stream? StoredOrAliasReturnedAfterLocalCleared(bool k)
+            {
+                Stream? s = new MemoryStream();
+                if (k)
+                {
+                    _stream = s;
+                    return null;
+                }
+
+                var r = s;
+                s = null;
+                return r;
+            }
+
+            // Control: the same inside a try whose finally disposes what the local still holds.
+            public Stream? StoredOrAliasReturnedAfterLocalClearedInTry(bool k)
+            {
+                Stream? s = new MemoryStream();
+                try
+                {
+                    Init(s);
+                    if (k)
+                    {
+                        _stream = s;
+                        s = null;
+                        return null;
+                    }
+
+                    var result = s;
+                    s = null;
+                    return result;
+                }
+                finally
+                {
+                    s?.Dispose();
+                }
+            }
+
+            // Control: one path returns the value, and the other returns an alias of it after
+            // the local gets a new value, which is disposed.
+            public Stream ReturnedOrAliasReturnedAfterLocalReplaced(bool k)
+            {
+                Stream s = new MemoryStream();
+                if (k) return s;
+                var r = s;
+                s = new MemoryStream();
+                s.Dispose();
+                return r;
+            }
+
+            // Control: the value goes through two aliases, and the second is returned after the
+            // local is cleared.
+            public Stream? AliasOfAliasReturnedAfterLocalCleared(bool k)
+            {
+                Stream? s = new MemoryStream();
+                if (k)
+                {
+                    _stream = s;
+                    return null;
+                }
+
+                var t = s;
+                var u = t;
+                s = null;
+                return u;
+            }
+
+            // 658: the delegate that disposes the value is stored on one path only.
+            public void DisposingDelegateStoredConditionally(bool k)
+            {
+                var s = new MemoryStream();
+                if (k) _cleanup = () => s.Dispose();
+            }
+
+            // 658: the other path makes a disposing delegate, but never runs or stores it.
+            public void StoredOrDisposingDelegateDropped(bool k)
+            {
+                var s = new MemoryStream();
+                if (k)
+                {
+                    _stream = s;
+                }
+                else
+                {
+                    Action a = () => s.Dispose();
+                }
+            }
+
+            // Control: one path stores a disposing delegate, and the other disposes the value.
+            public void DisposingDelegateStoredOrDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                if (k) _cleanup = () => s.Dispose(); else s.Dispose();
+            }
+
+            // Control: an alias stored on one branch and disposed under a null test of the alias
+            // on the other.
+            public void AliasStoredOrNullGuardedAliasDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                var t = s;
+                if (k) _stream = t;
+                else if (t != null) t.Dispose();
+            }
+
+            private static void Init(Stream s) { }
+
             private static Pack Wrap(Widget w) => new(w);
 
             private static List<Stream> With(List<Stream> current, Stream s) => new(current) { s };
@@ -501,6 +611,12 @@ public class FindDisposableMisusePathTests
     [InlineData("AliasStoredOrValueDisposedThenLocalCleared")]
     [InlineData("AliasStoredThenLocalClearedNullConditionalDisposeInFinally")]
     [InlineData("ReturnedThenWrappedInItselfAndReturned")]
+    [InlineData("StoredOrAliasReturnedAfterLocalCleared")]
+    [InlineData("StoredOrAliasReturnedAfterLocalClearedInTry")]
+    [InlineData("ReturnedOrAliasReturnedAfterLocalReplaced")]
+    [InlineData("AliasOfAliasReturnedAfterLocalCleared")]
+    [InlineData("DisposingDelegateStoredOrDisposed")]
+    [InlineData("AliasStoredOrNullGuardedAliasDisposed")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
@@ -521,6 +637,8 @@ public class FindDisposableMisusePathTests
     [InlineData("AliasThroughConditionalStored", "s = new MemoryStream()")]
     [InlineData("AliasMadeThenThrowBeforeDispose", "s = new MemoryStream()")]
     [InlineData("AliasAssignedOnOneBranchThenStored", "s = new MemoryStream()")]
+    [InlineData("DisposingDelegateStoredConditionally", "s = new MemoryStream()")]
+    [InlineData("StoredOrDisposingDelegateDropped", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));

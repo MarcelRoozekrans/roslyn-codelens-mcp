@@ -15,8 +15,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
     // The worst outcome over every normal path from just after `start` (a declarator or an
     // assignment) in the function declaring `local`, or null when `start` or a mark cannot be
     // mapped onto that function's graph. A guess would turn into a finding nobody can justify,
-    // so the caller keeps its own answer then.
-    public PathOutcome? WorstPath(ILocalSymbol local, SyntaxNode start, IReadOnlyList<PathMark> marks)
+    // so the caller keeps its own answer then. `aliases` are other locals that hold the value
+    // itself wherever they are read, as `t` in `var t = s;`, so a null test of one of them is a
+    // null test of the value.
+    public PathOutcome? WorstPath(
+        ILocalSymbol local, SyntaxNode start, IReadOnlyList<PathMark> marks, IReadOnlyCollection<ILocalSymbol>? aliases = null)
     {
         if (GraphOf(local.ContainingSymbol, start) is not { } graph || Locate(graph, start) is not { } origin)
             return null;
@@ -40,7 +43,10 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
             .ToDictionary(
                 g => g.Key,
                 g => g.OrderBy(m => m.Index).ThenBy(m => m.Position).Select(m => (m.Index, m.Kind)).ToList());
-        return new Search(graph, local, origin, marksByBlock).Worst();
+        var held = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default) { local };
+        if (aliases is not null)
+            held.UnionWith(aliases);
+        return new Search(graph, held, origin, marksByBlock).Worst();
     }
 
     // The graph of the innermost function that declares the local: the member's own graph, or
@@ -153,7 +159,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
     // which keeps loops finite.
     private sealed class Search(
         ControlFlowGraph graph,
-        ILocalSymbol local,
+        HashSet<ILocalSymbol> held,
         (int Block, int Index) origin,
         Dictionary<int, List<(int Index, PathMarkKind Kind)>> marks)
     {
@@ -375,7 +381,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         }
 
         // The value of `condition` when the local is null, or null when it is not a null test of
-        // the local: `s == null`, `s != null`, `s is null`, `s is not null`, `s is { }`, or the
+        // the local or one of its aliases: `s == null`, `s != null`, `s is null`, `s is not null`, `s is { }`, or the
         // null check the graph makes for `?.` and `??` on a capture of the local.
         private bool? NullWhen(IOperation condition) => WithoutConversions(condition) switch
         {
@@ -395,15 +401,14 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
             _ => null,
         };
 
-        // Whether `operand` reads the local, directly or through a flow capture whose every
-        // captured value is the local.
+        // Whether `operand` reads the local or an alias of it, directly or through a flow
+        // capture whose every captured value is one of them.
         private bool IsLocal(IOperation operand) => WithoutConversions(operand) switch
         {
-            ILocalReferenceOperation read => SymbolEqualityComparer.Default.Equals(read.Local, local),
+            ILocalReferenceOperation read => held.Contains(read.Local),
             IFlowCaptureReferenceOperation capture => Captures[capture.Id] is var values
                 && values.Any()
-                && values.All(v => WithoutConversions(v) is ILocalReferenceOperation read
-                    && SymbolEqualityComparer.Default.Equals(read.Local, local)),
+                && values.All(v => WithoutConversions(v) is ILocalReferenceOperation read && held.Contains(read.Local)),
             _ => false,
         };
 

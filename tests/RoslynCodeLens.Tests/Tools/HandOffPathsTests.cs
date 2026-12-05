@@ -80,6 +80,13 @@ public class HandOffPathsTests
                 if (k) _f = s; else if (s != null) s.Dispose();
             }
 
+            public void NullGuardedAliasDisposeOnOtherPath(bool k)
+            {
+                var s = Make();
+                var t = s;
+                if (k) _f = t; else if (t != null) t.Dispose();
+            }
+
             public void StoreInsideLockBody()
             {
                 var s = Make();
@@ -279,6 +286,15 @@ public class HandOffPathsTests
         => Assert.Equal(PathOutcome.Released, Outcome("NullGuardedDisposeOnOtherPath",
             ("_f = s", PathMarkKind.FullRelease), ("s.Dispose()", PathMarkKind.FullRelease)));
 
+    // A null test of an alias is a null test of the value only when the alias is named as one.
+    [Fact]
+    public void NullGuardedAliasDispose_WithoutTheAlias_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, AliasOutcome("NullGuardedAliasDisposeOnOtherPath", aliased: false));
+
+    [Fact]
+    public void NullGuardedAliasDispose_WithTheAlias_IsReleased()
+        => Assert.Equal(PathOutcome.Released, AliasOutcome("NullGuardedAliasDisposeOnOtherPath", aliased: true));
+
     [Fact]
     public void StoreInsideLockBody_IsReleased()
         => Assert.Equal(PathOutcome.Released, Outcome("StoreInsideLockBody", ("_f = s", PathMarkKind.FullRelease)));
@@ -411,6 +427,22 @@ public class HandOffPathsTests
         var body = Method(method);
         var pathMarks = marks.Select(m => new PathMark(Node(body, m.Text), m.Kind)).ToList();
         return new HandOffPaths(model).WorstPath(local, declarator, pathMarks);
+    }
+
+    // The outcome for `s` with the store and the disposal of its alias `t` as full releases,
+    // and `t` named as an alias of `s` or not.
+    private static PathOutcome? AliasOutcome(string method, bool aliased)
+    {
+        var (model, declarator, local) = Declaration(method);
+        var body = Method(method);
+        var alias = body.DescendantNodes().OfType<VariableDeclaratorSyntax>().Single(d => string.Equals(d.Identifier.Text, "t", StringComparison.Ordinal));
+        var marks = new List<PathMark>
+        {
+            new(Node(body, "_f = t"), PathMarkKind.FullRelease),
+            new(Node(body, "t.Dispose()"), PathMarkKind.FullRelease),
+        };
+        return new HandOffPaths(model).WorstPath(
+            local, declarator, marks, aliased ? [(ILocalSymbol)model.GetDeclaredSymbol(alias)!] : null);
     }
 
     private static (SemanticModel Model, VariableDeclaratorSyntax Declarator, ILocalSymbol Local) Declaration(string method)
