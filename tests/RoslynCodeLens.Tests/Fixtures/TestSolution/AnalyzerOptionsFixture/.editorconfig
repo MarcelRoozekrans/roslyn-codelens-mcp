@@ -1,0 +1,9 @@
+[*.cs]
+# CA1802 reports non-public fields by default. This option switches it to public fields. The
+# analyzer reads the option from the project's analyzer options, not from the compilation.
+dotnet_diagnostic.CA1802.severity = warning
+dotnet_code_quality.CA1802.api_surface = public
+
+[Quiet.cs]
+# A bulk severity for one file: `dotnet build` reports no RS0030 in Quiet.cs.
+dotnet_analyzer_diagnostic.category-ApiDesign.severity = none

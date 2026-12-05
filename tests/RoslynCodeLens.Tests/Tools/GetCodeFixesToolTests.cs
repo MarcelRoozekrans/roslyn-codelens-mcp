@@ -85,4 +85,27 @@ public class GetCodeFixesToolTests
         });
         Assert.Equal(ToolErrorCode.SolutionNotTrusted, ex.Code);
     }
+
+    // AnalyzerOptionsFixture's .editorconfig switches CA1802 from its default, non-public fields, to
+    // public fields, so `dotnet build` reports CA1802 at the public field on line 6 and not at the
+    // private field on line 9. get_code_fixes finds the diagnostic it fixes by running the analyzers.
+    [Theory]
+    [InlineData(6, true)]
+    [InlineData(9, false)]
+    public async Task GetCodeFixes_AppliesEditorConfigAnalyzerOptions(int line, bool fixOffered)
+    {
+        var trustStore = new RoslynCodeLens.Security.TrustStore(Path.Combine(Path.GetTempPath(), $"trust-{Guid.NewGuid():N}.json"));
+        trustStore.AddSessionTrust(_loaded.Solution.FilePath!);
+        var allowlist = new RoslynCodeLens.Security.AnalyzerAllowlist("nuget-and-solution-bin", RoslynCodeLens.Security.AnalyzerAllowlist.DefaultNugetGlobal(), dotnetSdkRoot: null);
+        var file = _loaded.Solution.Projects
+            .Single(p => string.Equals(p.Name, "AnalyzerOptionsFixture", StringComparison.Ordinal))
+            .Documents.Single(d => string.Equals(d.Name, "Salutation.cs", StringComparison.Ordinal))
+            .FilePath!;
+
+        var results = await GetCodeFixesLogic.ExecuteAsync(
+            _loaded, _resolver, "CA1802", file, line, trustStore, allowlist, CancellationToken.None);
+
+        Assert.Equal(fixOffered, results.Count > 0);
+        Assert.All(results, fix => Assert.Equal("CA1802", fix.DiagnosticId));
+    }
 }
