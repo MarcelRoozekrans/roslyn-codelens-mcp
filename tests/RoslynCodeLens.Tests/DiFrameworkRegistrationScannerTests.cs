@@ -34,6 +34,8 @@ public class DiFrameworkRegistrationScannerTests
                 public static IHttpClientBuilder AddHttpClient<TClient>(this IServiceCollection s) where TClient : class => null!;
                 public static IHttpClientBuilder AddHttpClient<TClient, TImpl>(this IServiceCollection s) where TClient : class where TImpl : class, TClient => null!;
                 public static IHttpClientBuilder AddHttpClient(this IServiceCollection s, string name) => null!;
+                public static IHttpClientBuilder AddTypedClient<TClient>(this IHttpClientBuilder b) where TClient : class => b;
+                public static IHttpClientBuilder AddTypedClient<TClient, TImpl>(this IHttpClientBuilder b) where TClient : class where TImpl : class, TClient => b;
                 public static IServiceCollection AddHostedService<T>(this IServiceCollection s) where T : class, Microsoft.Extensions.Hosting.IHostedService => s;
                 public static IServiceCollection AddDbContext<T>(this IServiceCollection s, Action<DbContextOptionsBuilder>? optionsAction = null, ServiceLifetime contextLifetime = ServiceLifetime.Scoped, ServiceLifetime optionsLifetime = ServiceLifetime.Scoped) where T : class => s;
                 public static IServiceCollection AddDbContextPool<T>(this IServiceCollection s, Action<DbContextOptionsBuilder>? o = null, int poolSize = 1024) where T : class => s;
@@ -270,5 +272,35 @@ public class DiFrameworkRegistrationScannerTests
         Assert.Equal(Factory, r.Implementation);
         Assert.Equal("Singleton", r.Lifetime);
         Assert.Empty(Scan(Call, "AppDbContext"));
+    }
+
+    [Fact]
+    public void Named_AddHttpClient_with_AddTypedClient_registers_the_client_as_transient()
+    {
+        var r = Assert.Single(Scan("s.AddHttpClient(\"api\").AddTypedClient<ApiClient>();", "ApiClient"));
+        Assert.Equal("Demo.ApiClient", r.Service);
+        Assert.Equal("Demo.ApiClient", r.Implementation);
+        Assert.Equal("Transient", r.Lifetime);
+    }
+
+    [Fact]
+    public void AddTypedClient_two_types_registers_service_and_implementation()
+    {
+        var r = Assert.Single(Scan("s.AddHttpClient(\"api\").AddTypedClient<IApiClient, ApiClient>();", "IApiClient"));
+        Assert.Equal("Demo.IApiClient", r.Service);
+        Assert.Equal("Demo.ApiClient", r.Implementation);
+        Assert.Equal("Transient", r.Lifetime);
+    }
+
+    [Fact]
+    public void User_defined_AddTypedClient_registers_nothing()
+    {
+        const string Own = """
+            public static class OwnExtensions
+            {
+                public static IHttpClientBuilder AddTypedClient<T>(IHttpClientBuilder b) => b;
+            }
+            """;
+        Assert.Empty(Scan("OwnExtensions.AddTypedClient<ApiClient>(s.AddHttpClient(\"api\"));", "ApiClient", Own));
     }
 }

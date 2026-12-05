@@ -35,7 +35,7 @@ public static class DiRegistrationScanner
     /// </summary>
     private static readonly HashSet<string> FrameworkMethodNames = new(StringComparer.Ordinal)
     {
-        "AddHttpClient", "AddHostedService", "AddDbContext",
+        "AddHttpClient", "AddTypedClient", "AddHostedService", "AddDbContext",
         "AddDbContextPool", "AddDbContextFactory", "AddPooledDbContextFactory"
     };
 
@@ -196,7 +196,10 @@ public static class DiRegistrationScanner
             case "AddHostedService":
                 return [(HostedServiceInterface, first, "Singleton")];
 
+            // AddTypedClient is chained onto an AddHttpClient builder, typically a named one, and
+            // registers its client the same way the typed AddHttpClient overloads do.
             case "AddHttpClient":
+            case "AddTypedClient":
                 return [(first, second, "Transient")];
 
             case "AddDbContextPool":
