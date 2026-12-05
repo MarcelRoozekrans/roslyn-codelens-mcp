@@ -212,6 +212,45 @@ public class HandOffPathsTests
                 Action a = () => { var s = Make(); if (k) _f = s; };
                 return a;
             }
+
+            public void DeclaredInFinallyWriteOrSkippedStore(bool k, bool j)
+            {
+                try { Init(Other()); }
+                finally { var s = Make(); if (k) s = Other(); else if (j) _f = s; }
+            }
+
+            public void DeclaredInFinallySkippedStoreOrWrite(bool k, bool j)
+            {
+                try { Init(Other()); }
+                finally { var s = Make(); if (!k) { if (j) _f = s; } else s = Other(); }
+            }
+
+            public void DeclaredInFinallyConditionalStore(bool k)
+            {
+                try { Init(Other()); }
+                finally { var s = Make(); if (k) _f = s; }
+            }
+
+            public void DeclaredInFinallyStore()
+            {
+                try { Init(Other()); }
+                finally { var s = Make(); _f = s; }
+            }
+
+            public void WriteThenThrow(bool k)
+            {
+                Stream? s = Make();
+                if (k) { s = null; throw new InvalidOperationException(); }
+                _f = s;
+            }
+
+            public void WriteThenNullTestedThrow(bool k)
+            {
+                Stream? s = Make();
+                if (k) { _f = s; return; }
+                s = null;
+                if (s != null) throw new InvalidOperationException();
+            }
         }
 
         public sealed class Built
@@ -396,6 +435,36 @@ public class HandOffPathsTests
     [Fact]
     public void LocalInLocalFunction_ConditionalStore_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("LocalInLocalFunctionConditionalStore", ("_f = s", PathMarkKind.FullRelease)));
+
+    // The verdict must not depend on which path end the search reaches first: these two put
+    // the write and the skipped store in opposite branch order.
+    [Theory]
+    [InlineData("DeclaredInFinallyWriteOrSkippedStore")]
+    [InlineData("DeclaredInFinallySkippedStoreOrWrite")]
+    public void DeclaredInFinally_WriteOnOneBranch_IsLeakedInEitherOrder(string method)
+        => Assert.Equal(PathOutcome.Leaked, Outcome(method, ("s = Other()", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+
+    // The normal end of the finally that declares the local leaves the local's scope.
+    [Fact]
+    public void DeclaredInFinally_ConditionalStore_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("DeclaredInFinallyConditionalStore", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void DeclaredInFinally_Store_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("DeclaredInFinallyStore", ("_f = s", PathMarkKind.FullRelease)));
+
+    // A path that writes the local and then throws is an exception path, not a leak.
+    [Fact]
+    public void WriteThenThrow_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("WriteThenThrow",
+            ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+
+    // After the write, a null test of the local tests the new value, so the edge where it is
+    // null is still followed.
+    [Fact]
+    public void WriteThenNullTestedThrow_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("WriteThenNullTestedThrow",
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write)));
 
     // The mark is the call that holds the origin's assignment, so both map to one operation and
     // the mark cannot be ordered after the origin.
