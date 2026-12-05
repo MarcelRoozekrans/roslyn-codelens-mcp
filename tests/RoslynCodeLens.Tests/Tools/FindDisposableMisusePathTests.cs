@@ -710,6 +710,48 @@ public class FindDisposableMisusePathTests
                 _stream = s;
             }
 
+            // The throw after the clear is caught in the method, which then returns normally
+            // without the value.
+            public void ClearedThenCaughtThrowOrStored(bool k)
+            {
+                Stream? s = new MemoryStream();
+                if (k)
+                {
+                    try
+                    {
+                        s = null;
+                        throw new InvalidOperationException();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+
+                    return;
+                }
+
+                _stream = s;
+            }
+
+            // The goto inside the loop jumps back past the alias's write, so the store can run
+            // after the write and store the other stream.
+            public void AliasStoredAfterJumpFromLoopPastItsWrite(bool k, bool j, Stream other)
+            {
+                var s = new MemoryStream();
+                Stream t = s;
+                goto Start;
+            Publish:
+                _stream = t;
+                return;
+            Start:
+                while (k)
+                {
+                    if (j) goto Publish;
+                    t = other;
+                }
+
+                s.Dispose();
+            }
+
             private static void Init(Stream s) { }
 
             private static Pack Wrap(Widget w) => new(w);
@@ -860,6 +902,8 @@ public class FindDisposableMisusePathTests
     [InlineData("DeclaredInFinallyStoredConditionally", "s = new MemoryStream()")]
     [InlineData("ClearedThenReturnOrStored", "s = new MemoryStream()")]
     [InlineData("ReplacedThenDisposedOrStored", "s = new MemoryStream()")]
+    [InlineData("ClearedThenCaughtThrowOrStored", "s = new MemoryStream()")]
+    [InlineData("AliasStoredAfterJumpFromLoopPastItsWrite", "s = new MemoryStream()")]
     public void ReviewShape_Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));

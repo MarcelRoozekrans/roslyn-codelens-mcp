@@ -1243,8 +1243,10 @@ public static class FindDisposableMisuseLogic
         }
 
         // Whether `write` splits the local's references by source order on every path: each
-        // later reference runs only after the write, see IsReachedOnlyThrough, and no goto after
-        // the write can jump back to an earlier one. A loop that holds both is handled by
+        // later reference runs only after the write, see IsReachedOnlyThrough, and no goto in
+        // the function targets a label before the write. Such a goto can run after the write
+        // wherever it sits, as one inside a loop that holds the write does, and jump back to an
+        // earlier reference. A loop that holds both a reference and the write is handled by
         // IsOnBackEdgeOfWrite. Otherwise a path may skip the write and read the earlier value
         // at a later reference, as `return t;` in `if (k) { t = other; return s; } return t;`
         // does, or reach an earlier reference after the write.
@@ -1259,7 +1261,24 @@ public static class FindDisposableMisuseLogic
             var function = write.Ancestors().FirstOrDefault(n =>
                 n is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or AnonymousFunctionExpressionSyntax
                     or LocalFunctionStatementSyntax) ?? write.SyntaxTree.GetRoot();
-            return !function.DescendantNodes().OfType<GotoStatementSyntax>().Any(jump => jump.SpanStart > write.Span.End);
+            return !function.DescendantNodes().OfType<GotoStatementSyntax>()
+                .Any(jump => GotoTargetStart(jump, function) is not { } target || target < write.SpanStart);
+        }
+
+        // Where the label a goto jumps to starts, the earliest when nested functions repeat the
+        // name, or null when it is not found. A `goto case` or
+        // `goto default` is taken to jump to the start of its switch statement, which is no later
+        // than the section it targets.
+        private static int? GotoTargetStart(GotoStatementSyntax jump, SyntaxNode function)
+        {
+            if (!jump.IsKind(SyntaxKind.GotoStatement))
+                return jump.FirstAncestorOrSelf<SwitchStatementSyntax>()?.SpanStart;
+
+            var name = (jump.Expression as IdentifierNameSyntax)?.Identifier.ValueText;
+            return function.DescendantNodes().OfType<LabeledStatementSyntax>()
+                .Where(l => string.Equals(l.Identifier.ValueText, name, StringComparison.Ordinal))
+                .Select(l => (int?)l.SpanStart)
+                .Min();
         }
 
         // Through a conditional, `??` or switch arm the value may not be what the local gets, so

@@ -244,6 +244,18 @@ public class HandOffPathsTests
                 _f = s;
             }
 
+            public void WriteThenCaughtThrow(bool k)
+            {
+                Stream? s = Make();
+                if (k)
+                {
+                    try { s = null; throw new InvalidOperationException(); } catch (InvalidOperationException) { }
+                    return;
+                }
+
+                _f = s;
+            }
+
             public void WriteThenNullTestedThrow(bool k)
             {
                 Stream? s = Make();
@@ -457,6 +469,13 @@ public class HandOffPathsTests
     [Fact]
     public void WriteThenThrow_IsReleased()
         => Assert.Equal(PathOutcome.Released, Outcome("WriteThenThrow",
+            ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+
+    // A throw the method catches does not end the path: the catch, which the search does not
+    // follow, can complete normally without the value, so the search cannot decide.
+    [Fact]
+    public void WriteThenCaughtThrow_IsNull()
+        => Assert.Null(Outcome("WriteThenCaughtThrow",
             ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
 
     // After the write, a null test of the local tests the new value, so the edge where it is

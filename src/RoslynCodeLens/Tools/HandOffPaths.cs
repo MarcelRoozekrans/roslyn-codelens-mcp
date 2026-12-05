@@ -253,7 +253,10 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         }
 
         // How the paths that leave `block` end, one or more per branch taken. A throw ends the
-        // path with no outcome, because exception paths are not followed. A branch that leaves a
+        // path with no outcome, because exception paths are not followed. After a write that
+        // replaced the value, a throw inside a try with a catch or filter in this function is
+        // unmodelled instead: the handler, which the search does not follow, may complete
+        // normally, and then the write's loss counts. A branch that leaves a
         // try region first runs its finally regions, see ThroughFinallies; the paths that come
         // out of them go on to the branch's destination.
         private List<PathEnd> BranchEnds(BasicBlock block, bool transferred, bool replaced)
@@ -263,6 +266,10 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
             {
                 switch (branch.Semantics)
                 {
+                    case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
+                        when replaced && IsInTryWithCatch(block):
+                        ends.Add(new PathEnd(Ending.Unmodelled, transferred, replaced));
+                        continue;
                     case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
                         or ControlFlowBranchSemantics.ProgramTermination:
                         continue;
@@ -287,6 +294,22 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
             }
 
             return ends;
+        }
+
+        // Whether `block` is inside the try region of a try with a catch or filter, at any depth,
+        // so that an exception it throws may be caught in this function.
+        private static bool IsInTryWithCatch(BasicBlock block)
+        {
+            for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+            {
+                if (region.Kind == ControlFlowRegionKind.Try
+                    && region.EnclosingRegion?.Kind is ControlFlowRegionKind.TryAndCatch)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         // Whether `block` ends the innermost finally region around it, and that region holds the
@@ -360,6 +383,10 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
                 {
                     switch (branch.Semantics)
                     {
+                        case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
+                            when replaced && IsInTryWithCatch(block):
+                            ends.Add(new PathEnd(Ending.Unmodelled, transferred, replaced));
+                            continue;
                         case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
                             or ControlFlowBranchSemantics.ProgramTermination:
                             continue;
