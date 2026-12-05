@@ -333,14 +333,36 @@ public static class DiRegistrationScanner
         if (symbol.Contains('.', StringComparison.Ordinal))
             return string.Equals(fullName, symbol, StringComparison.Ordinal);
 
-        // A simple name is compared against the type's own name, generic arguments removed first:
-        // the last dot of `Demo.IRepo<Demo.Item>` sits inside the argument list, so splitting
-        // before stripping would compare against `Item>`.
-        var genericStart = fullName.IndexOf('<', StringComparison.Ordinal);
-        var nameEnd = genericStart >= 0 ? genericStart : fullName.Length;
-        var nameStart = fullName.LastIndexOf('.', nameEnd - 1) + 1;
+        // A simple name is compared against the type's own name: the segment after the last dot
+        // that sits OUTSIDE any type-argument list or tuple, cut at its own `<`. A plain last-dot
+        // split lands inside the arguments of `Demo.IRepo<Demo.Item>`; cutting at the first `<`
+        // instead takes `Outer` from `Demo.Outer<int>.Inner`. A name with no such dot — a tuple,
+        // or an anonymous type's `<anonymous type: …>` — starts at 0, and since its first `<` or
+        // `(` is not an identifier character it can never equal a simple name.
+        var (nameStart, nameEnd) = SimpleNameSpan(fullName);
         return nameEnd - nameStart == symbol.Length
                && string.Compare(fullName, nameStart, symbol, 0, symbol.Length, StringComparison.Ordinal) == 0;
+    }
+
+    private static (int Start, int End) SimpleNameSpan(string fullName)
+    {
+        var depth = 0;
+        var lastTopLevelDot = -1;
+        for (var i = 0; i < fullName.Length; i++)
+        {
+            switch (fullName[i])
+            {
+                case '<' or '(' or '[': depth++; break;
+                case '>' or ')' or ']': depth--; break;
+                case '.' when depth == 0: lastTopLevelDot = i; break;
+            }
+        }
+
+        var start = lastTopLevelDot + 1;
+        var end = start;
+        while (end < fullName.Length && fullName[end] is not ('<' or '('))
+            end++;
+        return (start, end);
     }
 
     private static string ExtractLifetime(string methodName)

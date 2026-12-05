@@ -32,6 +32,7 @@ public class DiFrameworkRegistrationScannerTests
             public static class FrameworkExtensions
             {
                 public static IServiceCollection AddSingleton<TService, TImpl>(this IServiceCollection s) where TImpl : TService => s;
+                public static IServiceCollection AddSingleton<TService>(this IServiceCollection s, Func<IServiceProvider, TService> factory) => s;
                 public static IHttpClientBuilder AddHttpClient<TClient>(this IServiceCollection s) where TClient : class => null!;
                 public static IHttpClientBuilder AddHttpClient<TClient, TImpl>(this IServiceCollection s) where TClient : class where TImpl : class, TClient => null!;
                 public static IHttpClientBuilder AddHttpClient(this IServiceCollection s, string name) => null!;
@@ -61,6 +62,7 @@ public class DiFrameworkRegistrationScannerTests
         public interface IRepo<T> {}
         public class Item {}
         public class Repo<T> : IRepo<T> {}
+        public class Outer<T> { public class Inner {} }
         """;
 
     private static IReadOnlyList<DiRegistration> Scan(string startupBody, string symbol, string extra = "")
@@ -303,5 +305,26 @@ public class DiFrameworkRegistrationScannerTests
             }
             """;
         Assert.Empty(Scan("OwnExtensions.AddTypedClient<ApiClient>(s.AddHttpClient(\"api\"));", "ApiClient", Own));
+    }
+
+    [Fact]
+    public void Anonymous_type_service_does_not_break_a_simple_name_query()
+    {
+        Assert.Empty(Scan("s.AddSingleton(sp => new { A = 1 });", "ApiClient"));
+    }
+
+    [Fact]
+    public void Nested_type_of_a_generic_is_found_by_its_own_name_not_its_outer_name()
+    {
+        const string Call = "s.AddSingleton<Outer<int>.Inner, Outer<int>.Inner>();";
+        var r = Assert.Single(Scan(Call, "Inner"));
+        Assert.Equal("Demo.Outer<int>.Inner", r.Service);
+        Assert.Empty(Scan(Call, "Outer"));
+    }
+
+    [Fact]
+    public void Tuple_service_is_not_found_by_a_type_inside_it()
+    {
+        Assert.Empty(Scan("s.AddSingleton<(ApiClient, System.Collections.Generic.List<int>)>(sp => default);", "List"));
     }
 }
