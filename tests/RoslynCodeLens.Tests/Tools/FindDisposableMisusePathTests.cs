@@ -37,8 +37,23 @@ public class FindDisposableMisusePathTests
             public void Dispose() { }
         }
 
+        public sealed class Resource : IDisposable
+        {
+            public bool Ok { get; set; }
+            public void Dispose() { }
+        }
+
+        public sealed class Ticket
+        {
+            private Ticket(Resource r) { R = r; }
+            public Resource R { get; }
+            public static implicit operator Ticket?(Resource r) => r.Ok ? new Ticket(r) : null;
+        }
+
         public sealed class Cases
         {
+            private Stream[]? _items;
+            private Ticket? _ticket;
             private List<Widget> _widgets = new();
             private List<Stream> _streams = new();
             private Pack? _pack;
@@ -543,6 +558,158 @@ public class FindDisposableMisusePathTests
                 else if (t != null) t.Dispose();
             }
 
+            // Control: the alias still holds the value on the path that skips its write, and
+            // both paths return the value.
+            public Stream AliasReplacedOnOneBranchOrReturned(bool replace, Stream other)
+            {
+                var s = new MemoryStream();
+                Stream t = s;
+                if (replace)
+                {
+                    t = other;
+                    return s;
+                }
+
+                return t;
+            }
+
+            // The alias is replaced on one branch before it is returned, so that branch drops
+            // the value.
+            public Stream AliasReplacedOnOneBranchThenReturned(bool replace, Stream other)
+            {
+                var s = new MemoryStream();
+                Stream t = s;
+                if (replace) t = other;
+                return t;
+            }
+
+            // The store comes before the alias's write in source order, but runs only after a
+            // jump back past the write, so it stores the other stream.
+            public void AliasStoredAfterJumpBackPastItsWrite(Stream other)
+            {
+                var s = new MemoryStream();
+                Stream t = s;
+                goto Replace;
+            Publish:
+                _stream = t;
+                return;
+            Replace:
+                t = other;
+                goto Publish;
+            }
+
+            // The conversion may give null for a live value, so a null test of the ticket is no
+            // null test of the value, and the path where it is null drops the value.
+            public void ConvertedStoredUnderNullTest()
+            {
+                var s = new Resource();
+                Ticket? t = s;
+                if (t != null) _ticket = t;
+            }
+
+            // Control: the converted value is stored on every path.
+            public void ConvertedStored()
+            {
+                var s = new Resource();
+                Ticket? t = s;
+                _ticket = t;
+            }
+
+            // Control: the array that holds the value is stored on one branch, and the value
+            // disposed on the other.
+            public void ArrayStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            // The array that holds the value is stored on one branch only.
+            public void ArrayStoredConditionally(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                if (keep) _items = items;
+            }
+
+            // Control: the same with a collection initializer.
+            public void ListStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var list = new List<Stream> { s };
+                if (keep) _streams = list; else s.Dispose();
+            }
+
+            // The local is declared in a finally and stored on one branch only: the other branch
+            // leaves its scope at the end of the finally.
+            public void DeclaredInFinallyStoredConditionally(bool keep)
+            {
+                try
+                {
+                    Init(Stream.Null);
+                }
+                finally
+                {
+                    var s = new MemoryStream();
+                    if (keep) _stream = s;
+                }
+            }
+
+            // Control: declared in a finally and stored on every path.
+            public void DeclaredInFinallyStored()
+            {
+                try
+                {
+                    Init(Stream.Null);
+                }
+                finally
+                {
+                    var s = new MemoryStream();
+                    _stream = s;
+                }
+            }
+
+            // Control: the path that clears the local throws, so only the store completes
+            // normally.
+            public void ClearedThenThrowOrStored(bool abort)
+            {
+                Stream? s = new MemoryStream();
+                if (abort)
+                {
+                    s = null;
+                    throw new InvalidOperationException();
+                }
+
+                _stream = s;
+            }
+
+            // The path that clears the local returns normally.
+            public void ClearedThenReturnOrStored(bool abort)
+            {
+                Stream? s = new MemoryStream();
+                if (abort)
+                {
+                    s = null;
+                    return;
+                }
+
+                _stream = s;
+            }
+
+            // Disposing the value that replaced the local does not release the first one.
+            public void ReplacedThenDisposedOrStored(bool k)
+            {
+                Stream s = new MemoryStream();
+                if (k)
+                {
+                    s = Stream.Null;
+                    s.Dispose();
+                    return;
+                }
+
+                _stream = s;
+            }
+
             private static void Init(Stream s) { }
 
             private static Pack Wrap(Widget w) => new(w);
@@ -672,6 +839,33 @@ public class FindDisposableMisusePathTests
         var hit = Assert.Single(HitsIn(method), h => string.Equals(h.Snippet, snippet, StringComparison.Ordinal));
         Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
         Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
+    }
+
+    // Shapes from the review of #691 that the path search must not report.
+    [Theory]
+    [InlineData("AliasReplacedOnOneBranchOrReturned")]
+    [InlineData("ConvertedStored")]
+    [InlineData("ArrayStoredOrValueDisposed")]
+    [InlineData("ListStoredOrValueDisposed")]
+    [InlineData("DeclaredInFinallyStored")]
+    [InlineData("ClearedThenThrowOrStored")]
+    public void ReviewShape_Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
+
+    // Shapes from the review of #691 that leak the value on one normal path.
+    [Theory]
+    [InlineData("AliasReplacedOnOneBranchThenReturned", "s = new MemoryStream()")]
+    [InlineData("AliasStoredAfterJumpBackPastItsWrite", "s = new MemoryStream()")]
+    [InlineData("ConvertedStoredUnderNullTest", "s = new Resource()")]
+    [InlineData("ArrayStoredConditionally", "s = new MemoryStream()")]
+    [InlineData("DeclaredInFinallyStoredConditionally", "s = new MemoryStream()")]
+    [InlineData("ClearedThenReturnOrStored", "s = new MemoryStream()")]
+    [InlineData("ReplacedThenDisposedOrStored", "s = new MemoryStream()")]
+    public void ReviewShape_Kept_IsReportedAsNotDisposed(string method, string snippet)
+    {
+        var hit = Assert.Single(HitsIn(method));
+        Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
+        Assert.Equal(snippet, hit.Snippet);
     }
 
     private static List<DisposableMisuseViolation> HitsIn(string method)
