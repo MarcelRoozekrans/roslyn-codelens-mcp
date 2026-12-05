@@ -256,6 +256,14 @@ public class HandOffPathsTests
                 _f = s;
             }
 
+            public void ContainerClearedThenOwnOrContainerStore(bool k)
+            {
+                var s = Make();
+                var items = new[] { s };
+                Array.Clear(items);
+                if (k) _f = s; else _g = items[0];
+            }
+
             public void WriteNullThenNullTestedThrow(bool k)
             {
                 Stream? s = Make();
@@ -528,6 +536,27 @@ public class HandOffPathsTests
     [InlineData("SkippedStoreOrCaughtThrowAfterWrite")]
     public void CaughtThrowAfterWrite_AndSkippedStore_IsLeakedInEitherOrder(string method)
         => Assert.Equal(PathOutcome.Leaked, Outcome(method, ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+
+    // A drop stops only the marks of its own group: the container's store after the clear no
+    // longer releases the value, while the local's own store still does.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DropStopsOnlyItsGroup(bool dropped)
+    {
+        var expected = dropped ? PathOutcome.Leaked : PathOutcome.Released;
+        var (model, declarator, local) = Declaration("ContainerClearedThenOwnOrContainerStore");
+        var body = Method("ContainerClearedThenOwnOrContainerStore");
+        var marks = new List<PathMark>
+        {
+            new(Node(body, "_f = s"), PathMarkKind.FullRelease),
+            new(Node(body, "_g = items[0]"), PathMarkKind.FullRelease, Groups: 1),
+        };
+        if (dropped)
+            marks.Add(new PathMark(Node(body, "Array.Clear(items)"), PathMarkKind.Drop, Groups: 1));
+
+        Assert.Equal(expected, new HandOffPaths(model).WorstPath(local, declarator, marks));
+    }
 
     // After `s = null` the local is known to be null, so the null test takes the throw.
     [Fact]

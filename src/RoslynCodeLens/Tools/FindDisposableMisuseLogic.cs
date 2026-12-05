@@ -885,6 +885,10 @@ public static class FindDisposableMisuseLogic
         // goes back into one of them is not followed again.
         private readonly List<(ILocalSymbol Local, SyntaxNode Start)> _folding = [];
 
+        // How many container groups have been given out, see PathMark.Groups. Past 64 a
+        // container with a visible change is not folded.
+        private int _groups;
+
         // The result for a local declared at `declarator` with a value the method created. A value
         // disposed on every path by a statement the source order places, see
         // IsDisposedOnEveryPathFrom, is released without further search. Otherwise, when a
@@ -1071,8 +1075,7 @@ public static class FindDisposableMisuseLogic
 
                     if (write is not null)
                     {
-                        if (!IsWrapOfItself(write, local))
-                            marks.Add(new PathMark(write.Syntax, PathMarkKind.Write));
+                        marks.Add(new PathMark(write.Syntax, IsWrapOfItself(write, local) ? PathMarkKind.SelfWrap : PathMarkKind.Write));
                         continue;
                     }
 
@@ -1164,8 +1167,10 @@ public static class FindDisposableMisuseLogic
         // another function, or a local already being followed, when the other local has a mark
         // after a write to `local`, and for an assignment that does not run before every later
         // reference of the other local, see IsReachedOnlyThrough, since such a reference may
-        // read another value. Also null for an array, collection or tuple whose contents change
-        // visibly, see IsChangedVisibly, since a release of it may no longer hold the value.
+        // read another value. Also null for an array, collection or tuple that a visible change
+        // inside a lambda or local function may empty, see VisibleChangesOf. A visible change
+        // in the function itself is a drop mark for the container's group instead, see
+        // PathMark.Groups.
         //
         // Null with `undecided` set, so that the source order decides for the whole of `local`,
         // when the other local's first replacing write does not split its references by source
@@ -1179,8 +1184,7 @@ public static class FindDisposableMisuseLogic
                 || SymbolEqualityComparer.Default.Equals(target.Local, local)
                 || !SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, local.ContainingSymbol)
                 || _folding.Exists(f => SymbolEqualityComparer.Default.Equals(f.Local, target.Local) && ReferenceEquals(f.Start, target.Start))
-                || !IsReachedOnlyThrough(target.Local, target.Start)
-                || target.Contained && IsChangedVisibly(target.Local, target.Start))
+                || !IsReachedOnlyThrough(target.Local, target.Start))
             {
                 return null;
             }
@@ -1193,17 +1197,34 @@ public static class FindDisposableMisuseLogic
             }
 
             var localWrite = FirstReplacingWrite(local, position);
-            if (MarksOf(target.Local, target.Start, FirstReplacingWrite(target.Local, target.Start.Span.End)) is not { } inner
+            var targetUntil = FirstReplacingWrite(target.Local, target.Start.Span.End);
+            if (MarksOf(target.Local, target.Start, targetUntil) is not { } inner
                 || !inner.Marks.TrueForAll(m => m.Node.SpanStart < localWrite))
             {
                 return null;
             }
 
-            if (!target.Wrapped)
-                return (inner.Marks, inner.HasHandOff, IsCopyOf(reference, target.Local, target.Start) ? [target.Local, .. inner.Aliases] : []);
+            if ((target.Contained ? VisibleChangesOf(target.Local, target.Start, targetUntil) : []) is not { } changes)
+                return null;
 
-            var marks = inner.Marks.ConvertAll(m => m with { Kind = PathMarkKind.WrapperHandOff });
-            return (marks, marks.Count > 0, []);
+            // A self-wrap of the other local changes what it holds, not what `local` holds.
+            inner.Marks.RemoveAll(m => m.Kind == PathMarkKind.SelfWrap);
+            var marks = target.Wrapped ? inner.Marks.ConvertAll(m => m with { Kind = PathMarkKind.WrapperHandOff }) : inner.Marks;
+            var handOff = target.Wrapped ? marks.Count > 0 : inner.HasHandOff;
+            if (marks.Count > 0 && changes.Count > 0)
+            {
+                // Each change drops the value from the container on the paths through it, so the
+                // container's releases stop counting there, while `local`'s own still count.
+                if (_groups == 64)
+                    return null;
+                var group = 1UL << _groups++;
+                marks = marks.ConvertAll(m => m with { Groups = m.Groups | group });
+                marks.AddRange(changes.Select(change => new PathMark(change, PathMarkKind.Drop, group)));
+            }
+
+            return target.Wrapped
+                ? (marks, handOff, [])
+                : (marks, handOff, IsCopyOf(reference, target.Local, target.Start) ? [target.Local, .. inner.Aliases] : []);
         }
 
         // Whether the other local holds the value itself wherever it is read, so that a null test
@@ -1321,11 +1342,11 @@ public static class FindDisposableMisuseLogic
         private LocalTarget? ContainerTargetOf(IOperation container, bool wrapped)
             => TargetOf(container, wrapped) is { } held ? held with { Contained = true } : null;
 
-        // Whether the contents of `container`, a local that holds the value in an array,
-        // collection or tuple, change after `start` in a way this method shows: an element or
+        // Where this method visibly changes the contents of `container`, a local that holds the
+        // value in an array, collection or tuple, after `start` and before `until`: an element or
         // member of it is written or taken by ref, it is passed by ref or out, or a method known
-        // to drop or overwrite an element gets it, see IsKnownMutation. A release of the
-        // container then may not release the value.
+        // to drop or overwrite an element gets it, see IsKnownMutation. Null when such a change
+        // is inside a lambda or local function, where the search cannot place it.
         //
         // Known limit: a change the method cannot see, inside another call such as
         // `Mutate(items)`, a call on it that is not known to mutate, or a lambda or local function
@@ -1333,28 +1354,43 @@ public static class FindDisposableMisuseLogic
         // then, so such a leak goes unreported, as it did before the path search. Dropping the
         // fold there would judge the container alone, which reports correct store-or-dispose
         // code such as `Touch(items); if (keep) _items = items; else s.Dispose();`.
-        private bool IsChangedVisibly(ILocalSymbol container, SyntaxNode start)
+        private List<SyntaxNode>? VisibleChangesOf(ILocalSymbol container, SyntaxNode start, int until)
         {
+            var changes = new List<SyntaxNode>();
             foreach (var (reference, _, position) in ReferencesOf(container))
             {
                 if (position <= start.Span.End)
                     continue;
-
-                var (child, consumer) = ConsumerOf(reference);
-                var changed = reference.Syntax.Parent is RefExpressionSyntax || consumer switch
-                {
-                    IArrayElementReferenceOperation element => ReferenceEquals(element.ArrayReference, child) && IsWrittenThrough(element),
-                    IMemberReferenceOperation member => ReferenceEquals(member.Instance, child) && IsWrittenThrough(member),
-                    IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } => true,
-                    IArgumentOperation { Parent: IInvocationOperation call } argument => IsKnownMutation(call, argument.Parameter),
-                    IInvocationOperation call => ReferenceEquals(call.Instance, child) && IsKnownMutation(call, null),
-                    _ => false,
-                };
-                if (changed)
-                    return true;
+                if (position >= until)
+                    break;
+                if (VisibleChangeAt(reference) is not { } change)
+                    continue;
+                if (!IsInHome(reference, container))
+                    return null;
+                changes.Add(change);
             }
 
-            return false;
+            return changes;
+        }
+
+        // The node that visibly changes the contents of the container `reference` reads, or null.
+        private static SyntaxNode? VisibleChangeAt(ILocalReferenceOperation reference)
+        {
+            var (child, consumer) = ConsumerOf(reference);
+            if (reference.Syntax.Parent is RefExpressionSyntax refExpression)
+                return refExpression;
+
+            return consumer switch
+            {
+                IArrayElementReferenceOperation element when ReferenceEquals(element.ArrayReference, child) && IsWrittenThrough(element) =>
+                    element.Parent!.Syntax,
+                IMemberReferenceOperation member when ReferenceEquals(member.Instance, child) && IsWrittenThrough(member) =>
+                    member.Parent!.Syntax,
+                IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } argument => argument.Parent!.Syntax,
+                IArgumentOperation { Parent: IInvocationOperation call } argument when IsKnownMutation(call, argument.Parameter) => call.Syntax,
+                IInvocationOperation call when ReferenceEquals(call.Instance, child) && IsKnownMutation(call, null) => call.Syntax,
+                _ => null,
+            };
         }
 
         // Whether `call` can drop or overwrite an element of the collection it gets as its

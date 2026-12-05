@@ -933,6 +933,125 @@ public class FindDisposableMisusePathTests
 
             private static void Touch(Stream[] a) { }
 
+            // The wrap after the clear makes the local non-null again, so the null test does not
+            // throw and the path that lost the value completes normally.
+            public void StoredOrClearedThenWrappedThenNullTestedThrow(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                s = null;
+                s = new BufferedStream(s!);
+                if (s is null) throw new InvalidOperationException();
+            }
+
+            // Control: the array is cleared and stored, and the value is stored through its own
+            // local, so the clear drops the value from the array only.
+            public void ArrayClearedThenStoredAndValueStored()
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                Array.Clear(items);
+                _items = items;
+                _stream = s;
+            }
+
+            // Control: the element is replaced only after the value is disposed.
+            public void ArrayStoredOrValueDisposedThenElementReplaced(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                if (keep)
+                {
+                    _items = items;
+                }
+                else
+                {
+                    s.Dispose();
+                    items[0] = Stream.Null;
+                }
+            }
+
+            // Control, a known limit: the throw runs a finally before its catch, so the search
+            // falls back to the source order.
+            public void StoredOrReplacedThenThrowThroughFinally(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                try
+                {
+                    try
+                    {
+                        s = Stream.Null;
+                        throw new InvalidOperationException();
+                    }
+                    finally
+                    {
+                        s = null;
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    if (s is null) throw;
+                }
+            }
+
+            // Control, a known limit: a rethrow falls back to the source order.
+            public void StoredOrClearedThenRethrownPastOtherCatch(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                try
+                {
+                    try
+                    {
+                        s = null;
+                        throw new InvalidOperationException();
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        throw;
+                    }
+                }
+                catch (ArgumentException)
+                {
+                }
+            }
+
+            // Control, a known limit: a catch with a filter falls back to the source order.
+            public void StoredOrClearedThenThrowPastFilter(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                try
+                {
+                    s = null;
+                    throw new InvalidOperationException();
+                }
+                catch (InvalidOperationException) when (s is not null)
+                {
+                }
+            }
+
             // Control: adding to the list cannot drop the value.
             public void ListAddedToThenStoredOrValueDisposed(bool keep)
             {
@@ -1114,6 +1233,11 @@ public class FindDisposableMisusePathTests
     [InlineData("ListSearchedThenStoredOrValueDisposed")]
     [InlineData("ArrayPassedOnThenStoredOrValueDisposed")]
     [InlineData("ListAddedToThenStoredOrValueDisposed")]
+    [InlineData("ArrayStoredOrValueDisposedThenElementReplaced")]
+    [InlineData("ArrayClearedThenStoredAndValueStored")]
+    [InlineData("StoredOrReplacedThenThrowThroughFinally")]
+    [InlineData("StoredOrClearedThenRethrownPastOtherCatch")]
+    [InlineData("StoredOrClearedThenThrowPastFilter")]
     public void ReviewShape_Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     // Shapes from the review of #691 that leak the value on one normal path.
@@ -1148,6 +1272,16 @@ public class FindDisposableMisusePathTests
     [Fact]
     public void ReleaseInLocalFunction_LeavesTheSourceOrderToDecide()
         => Assert.Empty(HitsIn("ConditionalStoreBesideStoreInUncalledLocalFunction"));
+
+    // Only the first value is asserted: the wrapper the method also makes is judged on its own.
+    [Fact]
+    public void StoredOrClearedThenWrapped_LostPathIsReported()
+    {
+        var hit = Assert.Single(HitsIn("StoredOrClearedThenWrappedThenNullTestedThrow"),
+            h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
+        Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
+    }
 
     private static List<DisposableMisuseViolation> HitsIn(string method)
         => Analysis.Value.Result.Violations

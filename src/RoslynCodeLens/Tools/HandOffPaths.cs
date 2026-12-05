@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FlowAnalysis;
@@ -24,7 +25,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         if (GraphOf(local.ContainingSymbol, start) is not { } graph || Locate(graph, start) is not { } origin)
             return null;
 
-        var located = new List<(int Block, int Index, int Position, PathMarkKind Kind, bool Nulls)>(marks.Count);
+        var located = new List<(int Block, int Index, int Position, PathMarkKind Kind, bool Nulls, ulong Groups)>(marks.Count);
         foreach (var mark in marks)
         {
             // A mark at the origin's own operation, as in `Use(s = Make())`, cannot be ordered
@@ -34,15 +35,15 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
 
             // Within one operation a write takes effect where it ends, after its right-hand side
             // and arguments: `s = Keep(s)` reads `s` before it replaces it.
-            var position = mark.Kind == PathMarkKind.Write ? mark.Node.Span.End : mark.Node.SpanStart;
-            located.Add((at.Block, at.Index, position, mark.Kind, mark.Kind == PathMarkKind.Write && IsNullWrite(mark.Node)));
+            var position = mark.Kind is PathMarkKind.Write or PathMarkKind.SelfWrap or PathMarkKind.Drop ? mark.Node.Span.End : mark.Node.SpanStart;
+            located.Add((at.Block, at.Index, position, mark.Kind, mark.Kind == PathMarkKind.Write && IsNullWrite(mark.Node), mark.Groups));
         }
 
         var marksByBlock = located
             .GroupBy(m => m.Block)
             .ToDictionary(
                 g => g.Key,
-                g => g.OrderBy(m => m.Index).ThenBy(m => m.Position).Select(m => (m.Index, m.Kind, m.Nulls)).ToList());
+                g => g.OrderBy(m => m.Index).ThenBy(m => m.Position).Select(m => (m.Index, m.Kind, m.Nulls, m.Groups)).ToList());
         var held = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default) { local };
         if (aliases is not null)
             held.UnionWith(aliases);
@@ -161,15 +162,15 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         => block.BranchValue is { } value ? block.Operations.Append(value) : block.Operations;
 
     // One search over one graph: a depth-first walk over the states (block, transferred flag,
-    // content), which keeps loops finite.
+    // holding), which keeps loops finite.
     private sealed class Search(
         ControlFlowGraph graph,
         ILocalSymbol local,
         HashSet<ILocalSymbol> held,
         (int Block, int Index) origin,
-        Dictionary<int, List<(int Index, PathMarkKind Kind, bool Nulls)>> marks)
+        Dictionary<int, List<(int Index, PathMarkKind Kind, bool Nulls, ulong Groups)>> marks)
     {
-        private readonly Dictionary<(ControlFlowRegion Region, Content Content), HashSet<PathEnd>> _finallyEnds = [];
+        private readonly Dictionary<(ControlFlowRegion Region, Holding Holding), HashSet<PathEnd>> _finallyEnds = [];
         private ILookup<CaptureId, IOperation>? _captures;
 
         // The worst outcome over the paths from just after the origin, or null when a path takes
@@ -182,16 +183,16 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         {
             var worst = PathOutcome.Released;
             var unmodelled = false;
-            var visited = new HashSet<(int Block, bool Transferred, Content Content)>();
-            var pending = new Stack<(BasicBlock Block, int From, bool Transferred, Content Content)>();
-            pending.Push((graph.Blocks[origin.Block], origin.Index + 1, false, Content.Original));
+            var visited = new HashSet<(int Block, bool Transferred, Holding Holding)>();
+            var pending = new Stack<(BasicBlock Block, int From, bool Transferred, Holding Holding)>();
+            pending.Push((graph.Blocks[origin.Block], origin.Index + 1, false, default(Holding)));
 
             while (pending.Count > 0)
             {
-                var (block, from, transferred, content) = pending.Pop();
-                var ends = Walk(block, from, ref transferred, ref content) is var ending and not Ending.None
-                    ? [new PathEnd(ending, transferred, content)]
-                    : BranchEnds(block, transferred, content);
+                var (block, from, transferred, holding) = pending.Pop();
+                var ends = Walk(block, from, ref transferred, ref holding) is var ending and not Ending.None
+                    ? [new PathEnd(ending, transferred, holding)]
+                    : BranchEnds(block, transferred, holding);
 
                 // Each branch out of the block, and each path through a finally it runs, is a
                 // path of its own, so one that is released or throws does not end the others.
@@ -208,8 +209,8 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
                         case Ending.Lost:
                             return PathOutcome.Leaked;
                         case Ending.None when end.Destination is { } successor
-                                              && visited.Add((successor.Ordinal, end.Transferred, end.Content)):
-                            pending.Push((successor, 0, end.Transferred, end.Content));
+                                              && visited.Add((successor.Ordinal, end.Transferred, end.Holding)):
+                            pending.Push((successor, 0, end.Transferred, end.Holding));
                             break;
                     }
                 }
@@ -221,13 +222,18 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         // How a path ends, or with None and a destination, where it goes on, whether it has
         // passed a wrapper hand-off by then, and what the local holds.
         private readonly record struct PathEnd(
-            Ending Ending, bool Transferred, Content Content = Content.Original, BasicBlock? Destination = null);
+            Ending Ending, bool Transferred, Holding Holding = default, BasicBlock? Destination = null);
 
         private enum Ending { None, Released, Lost, Unmodelled }
 
         // What the local holds on a path: the value from the origin, or, after a write that
         // replaced it, another value or a null constant.
         private enum Content { Original, Replaced, Null }
+
+        // What the local holds on a path, and the groups of folded marks whose container has
+        // dropped the value there, as bits, see PathMark.Groups.
+        [StructLayout(LayoutKind.Auto)]
+        private readonly record struct Holding(Content Content, ulong Dropped);
 
         // Walks the marks of `block` from operation index `from` and says how the path ends
         // there, or None when it goes on out of the block. Reaching the exit loses the value, and
@@ -236,26 +242,37 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         //
         // A write replaces the value, so the releases and hand-offs after it are of the new value
         // and the path no longer looks at them; only later writes still say what the local
-        // holds. The loss counts where the path ends: a path that goes on to a throw nothing in
+        // holds. A drop removes the value from a container whose releases were folded in, so
+        // the releases of that group no longer count on the path, while the local's own do. The loss counts where the path ends: a path that goes on to a throw nothing in
         // the function catches has no outcome, and one that completes normally is lost,
         // whatever it does with the new value.
-        private Ending Walk(BasicBlock block, int from, ref bool transferred, ref Content content)
+        private Ending Walk(BasicBlock block, int from, ref bool transferred, ref Holding holding)
         {
             var reentered = block.Ordinal == origin.Block && from == 0;
             var until = reentered ? origin.Index : int.MaxValue;
             if (marks.TryGetValue(block.Ordinal, out var here))
             {
-                foreach (var (index, kind, nulls) in here)
+                foreach (var (index, kind, nulls, groups) in here)
                 {
                     if (index < from || index >= until)
                         continue;
-                    if (kind == PathMarkKind.Write)
+                    switch (kind)
                     {
-                        content = nulls ? Content.Null : Content.Replaced;
-                        continue;
+                        case PathMarkKind.Write:
+                            holding = holding with { Content = nulls ? Content.Null : Content.Replaced };
+                            continue;
+                        case PathMarkKind.SelfWrap:
+                            // The wrapper is not null, but it does not bring back a value already
+                            // lost.
+                            if (holding.Content == Content.Null)
+                                holding = holding with { Content = Content.Replaced };
+                            continue;
+                        case PathMarkKind.Drop:
+                            holding = holding with { Dropped = holding.Dropped | groups };
+                            continue;
                     }
 
-                    if (content != Content.Original)
+                    if (holding.Content != Content.Original || (groups & holding.Dropped) != 0)
                         continue;
                     if (kind == PathMarkKind.FullRelease)
                         return Ending.Released;
@@ -269,37 +286,44 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         // How the paths that leave `block` end, one or more per branch taken. A throw ends the
         // path with no outcome, because exception paths are not followed. After a write that
         // replaced the value, though, a throw that a catch in this function may take goes on in
-        // that catch, see HandlersOf, where the loss counts if the catch completes normally. A
+        // that catch, see HandlersOf, where the loss counts if the catch completes normally, and
+        // a throw whose route HandlersOf does not model is unmodelled. A
         // branch that leaves a try region first runs its finally regions, see ThroughFinallies;
         // the paths that come out of them go on to the branch's destination.
-        private List<PathEnd> BranchEnds(BasicBlock block, bool transferred, Content content)
+        private List<PathEnd> BranchEnds(BasicBlock block, bool transferred, in Holding holding)
         {
             var ends = new List<PathEnd>();
-            foreach (var branch in BranchesTaken(block, content))
+            foreach (var branch in BranchesTaken(block, holding))
             {
                 switch (branch.Semantics)
                 {
                     case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
-                        when content != Content.Original:
-                        foreach (var handler in HandlersOf(block, branch.Semantics))
-                            ends.Add(new PathEnd(Ending.None, transferred, content, graph.Blocks[handler.FirstBlockOrdinal]));
+                        when holding.Content != Content.Original:
+                        if (HandlersOf(block, branch.Semantics) is not { } handlers)
+                        {
+                            ends.Add(new PathEnd(Ending.Unmodelled, transferred, holding));
+                            continue;
+                        }
+
+                        foreach (var handler in handlers)
+                            ends.Add(new PathEnd(Ending.None, transferred, holding, graph.Blocks[handler.FirstBlockOrdinal]));
                         continue;
                     case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
                         or ControlFlowBranchSemantics.ProgramTermination:
                         continue;
                     case ControlFlowBranchSemantics.StructuredExceptionHandling when IsEndOfFinallyAroundOrigin(block):
                         // The local is declared in this finally, so its scope ends with it.
-                        ends.Add(new PathEnd(Ending.Lost, transferred, content));
+                        ends.Add(new PathEnd(Ending.Lost, transferred, holding));
                         continue;
                     case not (ControlFlowBranchSemantics.Regular or ControlFlowBranchSemantics.Return):
                         // The end of a filter region, or of a finally the origin is not in,
                         // whose continuation depends on how the region was entered, and invalid
                         // code.
-                        ends.Add(new PathEnd(Ending.Unmodelled, transferred, content));
+                        ends.Add(new PathEnd(Ending.Unmodelled, transferred, holding));
                         continue;
                 }
 
-                foreach (var end in ThroughFinallies(branch, transferred, content))
+                foreach (var end in ThroughFinallies(branch, transferred, holding))
                 {
                     ends.Add(end.Ending != Ending.None ? end
                         : branch.Destination is { } destination ? end with { Destination = destination }
@@ -310,39 +334,52 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
             return ends;
         }
 
-        // The catch regions in this function that may take what `block` throws, innermost try
-        // first, going outward until a catch surely takes it. A catch may take it when its type
-        // is a base of the thrown type or derives from it, or the thrown type is unknown, as for
-        // a rethrow; a catch with a filter may also pass it on. For a filter, the handler after
-        // it is the region returned. The finally regions the exception runs on its way are not
-        // walked: the value is already replaced, so their releases do not count.
-        private static List<ControlFlowRegion> HandlersOf(BasicBlock block, ControlFlowBranchSemantics semantics)
+        // The catch regions in this function that may take what `block` throws, or null when the
+        // route to them is not modelled. Only a plain throw caught by the catches of the
+        // innermost try around it is followed: a catch may take it when its type is a base of
+        // the thrown type or derives from it. None of them, when no catch in the function can
+        // take it, so it leaves the method.
+        //
+        // Known limit: these exception shapes are not modelled, so the search falls back to the
+        // source order for the local: a rethrow, whose type the search does not carry; a route
+        // that runs a finally before the catch, whose writes the search does not carry into the
+        // catch; a try whose catches include one with a filter; and a throw that the innermost
+        // catches may not take but an outer catch in the function may.
+        private static List<ControlFlowRegion>? HandlersOf(BasicBlock block, ControlFlowBranchSemantics semantics)
         {
-            var thrown = semantics == ControlFlowBranchSemantics.Throw && block.BranchValue is { } value
-                ? WithoutConversions(value).Type
-                : null;
-            var handlers = new List<ControlFlowRegion>();
+            if (semantics != ControlFlowBranchSemantics.Throw || block.BranchValue is not { } value)
+                return null;
+
+            var thrown = WithoutConversions(value).Type;
+            var throughFinally = false;
+            List<ControlFlowRegion>? handlers = null;
             for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
             {
-                if (region is not { Kind: ControlFlowRegionKind.Try, EnclosingRegion: { Kind: ControlFlowRegionKind.TryAndCatch } tryAndCatch })
+                if (region is not { Kind: ControlFlowRegionKind.Try, EnclosingRegion: { } parent })
+                    continue;
+                if (parent.Kind == ControlFlowRegionKind.TryAndFinally)
+                {
+                    throughFinally = true;
+                    continue;
+                }
+
+                if (parent.Kind != ControlFlowRegionKind.TryAndCatch)
                     continue;
 
-                foreach (var handler in tryAndCatch.NestedRegions)
+                // A catch further out may take what the inner catches let pass.
+                if (handlers is not null
+                    || throughFinally
+                    || parent.NestedRegions.Any(r => r.Kind == ControlFlowRegionKind.FilterAndHandler))
                 {
-                    if (handler.Kind is not (ControlFlowRegionKind.Catch or ControlFlowRegionKind.FilterAndHandler)
-                        || !MayCatch(handler.ExceptionType, thrown))
-                    {
-                        continue;
-                    }
-
-                    var filtered = handler.Kind == ControlFlowRegionKind.FilterAndHandler;
-                    handlers.Add(filtered ? handler.NestedRegions.Single(r => r.Kind == ControlFlowRegionKind.Catch) : handler);
-                    if (!filtered && SurelyCatches(handler.ExceptionType, thrown))
-                        return handlers;
+                    return null;
                 }
+
+                handlers = [.. parent.NestedRegions.Where(r => r.Kind == ControlFlowRegionKind.Catch && MayCatch(r.ExceptionType, thrown))];
+                if (handlers.Exists(r => SurelyCatches(r.ExceptionType, thrown)))
+                    return handlers;
             }
 
-            return handlers;
+            return handlers ?? [];
         }
 
         private static bool MayCatch(ITypeSymbol? caught, ITypeSymbol? thrown)
@@ -380,24 +417,24 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         }
 
         // The paths through the finally regions `branch` runs, innermost first, for a path
-        // that enters them with `transferred` and `content`. A path through a finally is walked
+        // that enters them with `transferred` and `holding`. A path through a finally is walked
         // like any other: a full release ends it as released, a write replaces the value, and a
         // wrapper hand-off sets the transferred flag. A path that comes out of the last region
         // ends with None.
-        private HashSet<PathEnd> ThroughFinallies(ControlFlowBranch branch, bool transferred, Content content)
+        private HashSet<PathEnd> ThroughFinallies(ControlFlowBranch branch, bool transferred, in Holding holding)
         {
-            var going = new HashSet<(bool Transferred, Content Content)> { (transferred, content) };
+            var going = new HashSet<(bool Transferred, Holding Holding)> { (transferred, holding) };
             var ends = new HashSet<PathEnd>();
             foreach (var region in branch.FinallyRegions)
             {
-                var next = new HashSet<(bool Transferred, Content Content)>();
+                var next = new HashSet<(bool Transferred, Holding Holding)>();
                 foreach (var entered in going)
                 {
-                    foreach (var end in FinallyEnds(region, entered.Content))
+                    foreach (var end in FinallyEnds(region, entered.Holding))
                     {
                         var flagged = entered.Transferred || end.Transferred;
                         if (end.Ending == Ending.None)
-                            next.Add((flagged, end.Content));
+                            next.Add((flagged, end.Holding));
                         else
                             ends.Add(end with { Transferred = flagged });
                     }
@@ -417,45 +454,45 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         // the region takes goes on in that catch. One that a catch outside the region takes
         // leaves the finally for a path the search cannot follow from here, and is lost: the
         // write has already dropped the value, whatever the catch does.
-        private HashSet<PathEnd> FinallyEnds(ControlFlowRegion region, Content entry)
+        private HashSet<PathEnd> FinallyEnds(ControlFlowRegion region, in Holding entry)
         {
             if (_finallyEnds.TryGetValue((region, entry), out var known))
                 return known;
 
             var ends = new HashSet<PathEnd>();
-            var visited = new HashSet<(int Block, bool Transferred, Content Content)> { (region.FirstBlockOrdinal, false, entry) };
-            var pending = new Stack<(BasicBlock Block, bool Transferred, Content Content)>(
+            var visited = new HashSet<(int Block, bool Transferred, Holding Holding)> { (region.FirstBlockOrdinal, false, entry) };
+            var pending = new Stack<(BasicBlock Block, bool Transferred, Holding Holding)>(
                 [(graph.Blocks[region.FirstBlockOrdinal], false, entry)]);
             while (pending.Count > 0)
             {
-                var (block, transferred, content) = pending.Pop();
-                if (Walk(block, 0, ref transferred, ref content) is not Ending.None and var ending)
+                var (block, transferred, holding) = pending.Pop();
+                if (Walk(block, 0, ref transferred, ref holding) is not Ending.None and var ending)
                 {
-                    ends.Add(new PathEnd(ending, transferred, content));
+                    ends.Add(new PathEnd(ending, transferred, holding));
                     continue;
                 }
 
-                foreach (var branch in BranchesTaken(block, content))
+                foreach (var branch in BranchesTaken(block, holding))
                 {
                     switch (branch.Semantics)
                     {
                         case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
-                            when content != Content.Original:
-                            ThrowInFinally(region, block, branch.Semantics, (transferred, content), ends, visited, pending);
+                            when holding.Content != Content.Original:
+                            ThrowInFinally(region, block, branch.Semantics, (transferred, holding), ends, visited, pending);
                             continue;
                         case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
                             or ControlFlowBranchSemantics.ProgramTermination:
                             continue;
                         case ControlFlowBranchSemantics.StructuredExceptionHandling:
                             // The end of the region: the path goes on after the finally.
-                            ends.Add(new PathEnd(Ending.None, transferred, content));
+                            ends.Add(new PathEnd(Ending.None, transferred, holding));
                             continue;
                         case not ControlFlowBranchSemantics.Regular:
-                            ends.Add(new PathEnd(Ending.Unmodelled, transferred, content));
+                            ends.Add(new PathEnd(Ending.Unmodelled, transferred, holding));
                             continue;
                     }
 
-                    foreach (var end in ThroughFinallies(branch, transferred, content))
+                    foreach (var end in ThroughFinallies(branch, transferred, holding))
                     {
                         if (end.Ending != Ending.None)
                         {
@@ -467,9 +504,9 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
                         {
                             ends.Add(end with { Ending = Ending.Unmodelled });
                         }
-                        else if (visited.Add((destination.Ordinal, end.Transferred, end.Content)))
+                        else if (visited.Add((destination.Ordinal, end.Transferred, end.Holding)))
                         {
-                            pending.Push((destination, end.Transferred, end.Content));
+                            pending.Push((destination, end.Transferred, end.Holding));
                         }
                     }
                 }
@@ -480,22 +517,29 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         }
 
         // Follows a throw after a write inside the finally `region` into each catch that may take
-        // it: one inside the region goes on there, and one outside loses the value.
+        // it: one inside the region goes on there, and one outside loses the value. A route that
+        // HandlersOf does not model is unmodelled.
         private void ThrowInFinally(
             ControlFlowRegion region,
             BasicBlock block,
             ControlFlowBranchSemantics semantics,
-            (bool Transferred, Content Content) state,
+            (bool Transferred, Holding Holding) state,
             HashSet<PathEnd> ends,
-            HashSet<(int Block, bool Transferred, Content Content)> visited,
-            Stack<(BasicBlock Block, bool Transferred, Content Content)> pending)
+            HashSet<(int Block, bool Transferred, Holding Holding)> visited,
+            Stack<(BasicBlock Block, bool Transferred, Holding Holding)> pending)
         {
-            foreach (var handler in HandlersOf(block, semantics))
+            if (HandlersOf(block, semantics) is not { } handlers)
+            {
+                ends.Add(new PathEnd(Ending.Unmodelled, state.Transferred, state.Holding));
+                return;
+            }
+
+            foreach (var handler in handlers)
             {
                 if (handler.FirstBlockOrdinal < region.FirstBlockOrdinal || handler.FirstBlockOrdinal > region.LastBlockOrdinal)
-                    ends.Add(new PathEnd(Ending.Lost, state.Transferred, state.Content));
-                else if (visited.Add((handler.FirstBlockOrdinal, state.Transferred, state.Content)))
-                    pending.Push((graph.Blocks[handler.FirstBlockOrdinal], state.Transferred, state.Content));
+                    ends.Add(new PathEnd(Ending.Lost, state.Transferred, state.Holding));
+                else if (visited.Add((handler.FirstBlockOrdinal, state.Transferred, state.Holding)))
+                    pending.Push((graph.Blocks[handler.FirstBlockOrdinal], state.Transferred, state.Holding));
             }
         }
 
@@ -505,7 +549,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         // `if (s != null) s.Dispose();` release. Once a write has replaced the value, a null
         // test of the local tests the new value, so both edges are followed, or only the edge
         // where it is null after a write of null. A null test of an alias says nothing then.
-        private IEnumerable<ControlFlowBranch> BranchesTaken(BasicBlock block, Content content)
+        private IEnumerable<ControlFlowBranch> BranchesTaken(BasicBlock block, Holding holding)
         {
             if (block.ConditionKind == ControlFlowConditionKind.None)
             {
@@ -515,13 +559,13 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
             }
 
             var conditionalWhen = block.ConditionKind == ControlFlowConditionKind.WhenTrue;
-            var nullWhen = content switch
+            var nullWhen = holding.Content switch
             {
                 Content.Original => NullWhen(block.BranchValue!, aliases: true),
                 Content.Null => NullWhen(block.BranchValue!, aliases: false),
                 _ => null,
             };
-            var nullTaken = content != Content.Null;
+            var nullTaken = holding.Content != Content.Null;
             if ((nullWhen is null || (nullWhen == conditionalWhen) != nullTaken) && block.ConditionalSuccessor is { } conditional)
                 yield return conditional;
             if ((nullWhen is null || (nullWhen == !conditionalWhen) != nullTaken) && block.FallThroughSuccessor is { } fallThrough)
