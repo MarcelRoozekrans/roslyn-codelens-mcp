@@ -59,8 +59,8 @@ public class FindDisposableMisusePathTests
                 _ok = ok;
             }
 
-            // Control: a using local disposes the pack, not the widget it holds, and the pack is
-            // not handed on.
+            // Control: a using local initialised by the call disposes the pack, not the widget it
+            // holds, so storing the pack does not hand the widget on.
             public void CallResultInUsingLocalStored()
             {
                 var w = new Widget();
