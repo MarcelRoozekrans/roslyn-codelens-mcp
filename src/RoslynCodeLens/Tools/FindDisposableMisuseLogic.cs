@@ -881,6 +881,10 @@ public static class FindDisposableMisuseLogic
         private readonly Dictionary<ILocalSymbol, Dictionary<(SyntaxNode Start, bool EveryPath), bool>> _owned =
             new(SymbolEqualityComparer.Default);
 
+        // The locals whose marks are being worked out, innermost last, see Folded: a value that
+        // goes back into one of them is not followed again.
+        private readonly List<(ILocalSymbol Local, SyntaxNode Start)> _folding = [];
+
         // The result for a local declared at `declarator` with a value the method created. A value
         // disposed on every path by a statement the source order places, see
         // IsDisposedOnEveryPathFrom, is released without further search. Otherwise, when a
@@ -897,16 +901,15 @@ public static class FindDisposableMisuseLogic
             if (IsDisposedOnEveryPathFrom(local, declarator))
                 return ClassifyInSourceOrder(local, declarator);
 
-            var (marks, hasHandOff) = MarksOf(local, declarator);
-            if (!hasHandOff)
+            if (MarksOf(local, declarator) is not { HasHandOff: true } marks)
                 return ClassifyInSourceOrder(local, declarator);
 
-            return paths.WorstPath(local, declarator, marks) switch
+            return paths.WorstPath(local, declarator, marks.Marks) switch
             {
                 null => ClassifyInSourceOrder(local, declarator),
                 PathOutcome.Leaked => Ownership.Kept,
                 PathOutcome.Transferred => Ownership.Transferred,
-                _ => IsWrappedInItselfAfter(local, declarator) ? Ownership.Transferred : Ownership.Released,
+                _ => IsWrappedInItselfBefore(local, declarator, marks.FirstRelease) ? Ownership.Transferred : Ownership.Released,
             };
         }
 
@@ -994,80 +997,250 @@ public static class FindDisposableMisuseLogic
             return false;
         }
 
-        // Every reference after `start` that releases, wraps or overwrites the local's value, as marks
-        // for the path search, and whether any of them is a hand-off rather than a disposal.
-        // A release is a disposal of the local wherever it is, see DisposalOf, a return, store or
-        // hand-on, see IsOwned(IOperation), or a delegate that takes the value along. A
-        // constructor argument whose creation is owned is a wrapper hand-off. A write that does
-        // not wrap the value in itself replaces it.
+        // The marks for the path search from `start`, whether any of them is a hand-off rather
+        // than a disposal, and the source position of the first reference that releases the value
+        // itself, int.MaxValue when none does.
+        private readonly record struct LocalMarks(List<PathMark> Marks, bool HasHandOff, int FirstRelease);
+
+        // The local that what `value` yields goes into, and where it gets it: the declarator or
+        // the assignment. It follows the steps IsOwned(IOperation) and IsReturnedOrStored take to
+        // a local, as the value itself or through a call or user-defined conversion whose result
+        // can hold it, and `Wrapped` is set once a constructor takes it on the way.
+        private readonly record struct LocalTarget(ILocalSymbol Local, SyntaxNode Start, bool Wrapped);
+
+        // Every reference after `start` that releases, wraps or overwrites the local's value, as
+        // marks for the path search, or null when the local is written where the source order
+        // cannot place it, see IsWrittenOutOfOrder, so the source order decides. A release is a
+        // disposal of the local wherever it is, see DisposalOf, a return, store or hand-on, see
+        // IsOwned(IOperation), or a delegate that takes the value along. A constructor argument
+        // whose creation is owned is a wrapper hand-off. A write that does not wrap the value in
+        // itself replaces it.
+        //
+        // A value that goes into another local of the same function is not reduced to whether
+        // that local's value leaves: the other local's own marks are taken in, see Folded, so
+        // each path is judged by the releases on it. In `var t = s; if (k) _f = t; else
+        // s.Dispose();` one path stores and the other disposes, so `s` is released.
         //
         // The graph's order supersedes the source order, so Classify's `proven` filter is not
         // applied in full. A reference after a write in source order is still marked: a path
         // that reaches it through the write has already lost the value there, and a path that
         // skips the write reads the declared value. In `if (k) { _s = s; s = null; } finally {
-        // s?.Dispose(); }` the disposal releases the value on the path that skips the store.
-        // Two filters stay. A local written where the source order cannot place it, see
-        // IsWrittenOutOfOrder, gets no marks and no hand-off, so the source order decides. A
+        // s?.Dispose(); }` the disposal releases the value on the path that skips the store. A
         // reference on the back edge of a loop that writes the local, see IsOnBackEdgeOfWrite,
         // is not marked: on its first pass it releases the declared value and ends the path,
         // and the value the last pass writes would then go unreported.
-        private (List<PathMark> Marks, bool HasHandOff) MarksOf(ILocalSymbol local, SyntaxNode start)
+        private LocalMarks? MarksOf(ILocalSymbol local, SyntaxNode start)
         {
-            var marks = new List<PathMark>();
             var references = ReferencesOf(local);
             if (IsWrittenOutOfOrder(local, references))
-                return (marks, false);
+                return null;
 
-            var hasHandOff = false;
-            foreach (var (reference, write, position) in references)
+            _folding.Add((local, start));
+            try
+            {
+                var marks = new List<PathMark>();
+                var hasHandOff = false;
+                var firstRelease = int.MaxValue;
+                foreach (var (reference, write, position) in references)
+                {
+                    if (position <= start.Span.End)
+                        continue;
+
+                    if (write is not null)
+                    {
+                        if (!IsWrapOfItself(write, local))
+                            marks.Add(new PathMark(write.Syntax, PathMarkKind.Write));
+                        continue;
+                    }
+
+                    if (IsInDroppingWriteOfItself(reference, local)
+                        || IsOnBackEdgeOfWrite(reference.Syntax, start, references))
+                    {
+                        continue;
+                    }
+
+                    var (handOff, releases) = AddMarks(reference, local, start, marks);
+                    hasHandOff |= handOff;
+                    if (releases)
+                        firstRelease = Math.Min(firstRelease, position);
+                }
+
+                return new LocalMarks(marks, hasHandOff, firstRelease);
+            }
+            finally
+            {
+                _folding.RemoveAt(_folding.Count - 1);
+            }
+        }
+
+        // Adds the marks for one reference that reads the value, and says whether they hold a
+        // hand-off and whether the reference releases the value itself, not through a wrapper.
+        private (bool HandOff, bool Releases) AddMarks(IOperation reference, ILocalSymbol local, SyntaxNode start, List<PathMark> marks)
+        {
+            if (Folded(reference, local) is { } folded)
+            {
+                marks.AddRange(folded.Marks);
+                return (true, !folded.Wrapped);
+            }
+
+            if (ResultConsumerOf(reference).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation })
+            {
+                if (!IsOwned(creation))
+                    return (false, false);
+                marks.Add(new PathMark(reference.Syntax, PathMarkKind.WrapperHandOff));
+                return (true, false);
+            }
+
+            var (child, consumer) = ConsumerOf(reference);
+            if (DisposalOf(child, consumer) is not null)
+            {
+                marks.Add(new PathMark(reference.Syntax, PathMarkKind.FullRelease));
+                return (false, true);
+            }
+
+            if (!IsOwned(reference) && !IsReleasedByDelegate(reference, local, start))
+                return (false, false);
+            marks.Add(new PathMark(reference.Syntax, PathMarkKind.FullRelease));
+            return (true, true);
+        }
+
+        // The marks of the other local that the value `reference` reads goes into, as marks for
+        // `local`. A full release of a local that holds the value itself is a full release of
+        // `local`. One of a local that holds a wrapper of it, `var h = new Holder(s);`, is a
+        // wrapper hand-off, and so is a wrapper hand-off of either. Null, so that the caller
+        // keeps whether that local's value leaves, when the value does not go into a local, or
+        // goes into `local` itself, a using local, a local of another function, or a local
+        // already being followed. Null too when the other local is written after it gets the
+        // value: that drops the value from the other local only, while `local` may still hold
+        // it. Last, null for an assignment that does not run before every later reference of the
+        // other local, see IsReachedOnlyThrough, since such a reference may read another value.
+        private (List<PathMark> Marks, bool Wrapped)? Folded(IOperation reference, ILocalSymbol local)
+        {
+            if (TargetOf(reference, wrapped: false) is not { } target
+                || SymbolEqualityComparer.Default.Equals(target.Local, local)
+                || !SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, local.ContainingSymbol)
+                || _folding.Exists(f => SymbolEqualityComparer.Default.Equals(f.Local, target.Local) && ReferenceEquals(f.Start, target.Start))
+                || !IsReachedOnlyThrough(target.Local, target.Start)
+                || MarksOf(target.Local, target.Start) is not { } inner
+                || inner.Marks.Exists(m => m.Kind == PathMarkKind.Write))
+            {
+                return null;
+            }
+
+            var marks = target.Wrapped
+                ? inner.Marks.ConvertAll(m => m with { Kind = PathMarkKind.WrapperHandOff })
+                : inner.Marks;
+            return (marks, target.Wrapped);
+        }
+
+        // Through a conditional, `??` or switch arm the value may not be what the local gets, so
+        // the local's releases do not count on every path into it, and the chain is not followed.
+        private LocalTarget? TargetOf(IOperation value, bool wrapped)
+        {
+            var (child, consumer) = ResultConsumerOf(value);
+            if (IsArmOnTheWay(value, child))
+                return null;
+
+            return consumer switch
+            {
+                IArgumentOperation { Parent: IObjectCreationOperation outer } => TargetOf(outer, wrapped: true),
+                IArgumentOperation { Parent: IInvocationOperation call }
+                    when !IsInterlockedExchange(call, interlocked) && CollectionInitialized(call) is null =>
+                    ResultTargetOf(call, wrapped),
+                IConversionOperation { OperatorMethod: not null } conversion => ResultTargetOf(conversion, wrapped),
+                IInvocationOperation call when ReferenceEquals(call.Instance, child) && ReturnsReceiverType(call) =>
+                    ResultTargetOf(call, wrapped),
+                _ => LocalTargetOf(child, consumer, wrapped),
+            };
+        }
+
+        // As TargetOf for the result of a call or conversion, the steps IsReturnedOrStored takes.
+        private LocalTarget? ResultTargetOf(IOperation call, bool wrapped)
+        {
+            var (child, consumer) = ResultConsumerOf(call);
+            if (!EachResultCanHold(call, child) || IsArmOnTheWay(call, child))
+                return null;
+
+            return consumer switch
+            {
+                IArgumentOperation { Parent: IInvocationOperation outer } when !IsInterlockedExchange(outer, interlocked) =>
+                    ResultTargetOf(outer, wrapped),
+                IConversionOperation { OperatorMethod: not null } conversion => ResultTargetOf(conversion, wrapped),
+                _ => LocalTargetOf(child, consumer, wrapped),
+            };
+        }
+
+        // Whether ResultConsumerOf went from `value` up to `outermost` through an arm of a
+        // conditional, `??` or switch expression.
+        private static bool IsArmOnTheWay(IOperation value, IOperation outermost)
+        {
+            for (var node = value; !ReferenceEquals(node, outermost); node = node.Parent!)
+            {
+                if (node.Parent is IConditionalOperation or ICoalesceOperation or ISwitchExpressionArmOperation)
+                    return true;
+            }
+
+            return false;
+        }
+
+        // A non-using local that `consumer` initializes or assigns `child` to. A using local
+        // disposes what it holds, which IsOwned counts without the graph.
+        private static LocalTarget? LocalTargetOf(IOperation child, IOperation? consumer, bool wrapped) => consumer switch
+        {
+            IVariableInitializerOperation initializer when !DeclaredLocal(initializer).IsUsing =>
+                new LocalTarget(DeclaredLocal(initializer), initializer.Parent!.Syntax, wrapped),
+            IAssignmentOperation { Target: ILocalReferenceOperation { Local.IsUsing: false } target } assignment
+                when IsStoreOf(assignment, child) =>
+                new LocalTarget(target.Local, assignment.Syntax, wrapped),
+            _ => null,
+        };
+
+        // Whether every path to each reference of `local` after `start` runs `start` first. A
+        // declarator does: the local's scope starts there. An assignment does when it is a
+        // statement of its own and each later reference is in a later statement of the same block
+        // or switch section, with no label between that a jump could enter by.
+        private bool IsReachedOnlyThrough(ILocalSymbol local, SyntaxNode start)
+        {
+            if (start is not AssignmentExpressionSyntax)
+                return true;
+            if (start.Parent is not ExpressionStatementSyntax statement)
+                return false;
+
+            var statements = statement.Parent switch
+            {
+                BlockSyntax block => block.Statements,
+                SwitchSectionSyntax section => section.Statements,
+                _ => default,
+            };
+            var assigned = statements.IndexOf(statement);
+            if (assigned < 0)
+                return false;
+
+            foreach (var (reference, _, position) in ReferencesOf(local))
             {
                 if (position <= start.Span.End)
                     continue;
 
-                if (write is not null)
+                var later = StatementIn(reference.Syntax, statement.Parent!) is { } held ? statements.IndexOf(held) : -1;
+                if (later <= assigned)
+                    return false;
+                for (var i = assigned + 1; i <= later; i++)
                 {
-                    if (!IsWrapOfItself(write, local))
-                        marks.Add(new PathMark(write.Syntax, PathMarkKind.Write));
-                    continue;
-                }
-
-                if (IsInDroppingWriteOfItself(reference, local)
-                    || IsOnBackEdgeOfWrite(reference.Syntax, start, references))
-                {
-                    continue;
-                }
-
-                if (ResultConsumerOf(reference).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation })
-                {
-                    if (IsOwned(creation))
-                    {
-                        marks.Add(new PathMark(reference.Syntax, PathMarkKind.WrapperHandOff));
-                        hasHandOff = true;
-                    }
-
-                    continue;
-                }
-
-                var (child, consumer) = ConsumerOf(reference);
-                if (DisposalOf(child, consumer) is not null)
-                {
-                    marks.Add(new PathMark(reference.Syntax, PathMarkKind.FullRelease));
-                }
-                else if (IsOwned(reference) || IsReleasedByDelegate(reference, local, start))
-                {
-                    marks.Add(new PathMark(reference.Syntax, PathMarkKind.FullRelease));
-                    hasHandOff = true;
+                    if (statements[i] is LabeledStatementSyntax)
+                        return false;
                 }
             }
 
-            return (marks, hasHandOff);
+            return true;
         }
 
-        // Whether a write after `start` wraps the local's value in itself, `s = new
-        // BufferedStream(s)`: a later release then releases the wrapper, which may leave the
-        // value open.
-        private bool IsWrappedInItselfAfter(ILocalSymbol local, SyntaxNode start)
-            => ReferencesOf(local).Exists(r => r.Position > start.Span.End && r.Write is not null && IsWrapOfItself(r.Write, local));
+        // Whether a write that wraps the local's value in itself, `s = new BufferedStream(s)`,
+        // comes after `start` and before `firstRelease`, the first reference that releases the
+        // value itself: a later release then releases the wrapper, which may leave the value
+        // open. A wrap after that release does not change how the value left.
+        private bool IsWrappedInItselfBefore(ILocalSymbol local, SyntaxNode start, int firstRelease)
+            => ReferencesOf(local).Exists(r =>
+                r.Position > start.Span.End && r.Position < firstRelease && r.Write is not null && IsWrapOfItself(r.Write, local));
 
         // Whether what `value` yields leaves the method's hands: it is itself returned, stored
         // outside the method or disposed, or handed on to a creation, a local, an array, a
@@ -1377,11 +1550,10 @@ public static class FindDisposableMisuseLogic
             if (!everyPath || IsDisposedOnEveryPathFrom(local, start))
                 return LeavesInSourceOrder(local, start);
 
-            var (marks, hasHandOff) = MarksOf(local, start);
-            if (!hasHandOff)
+            if (MarksOf(local, start) is not { HasHandOff: true } marks)
                 return LeavesInSourceOrder(local, start);
 
-            return paths.WorstPath(local, start, marks) is not { } outcome
+            return paths.WorstPath(local, start, marks.Marks) is not { } outcome
                 ? LeavesInSourceOrder(local, start)
                 : outcome != PathOutcome.Leaked;
         }

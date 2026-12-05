@@ -189,6 +189,15 @@ public class FindDisposableMisusePathTests
                 while (--n > 0);
             }
 
+            // 658: the alias gets the value on one arm only, so storing the alias does not store
+            // the value when `k` is false.
+            public void AliasThroughConditionalStored(bool k)
+            {
+                var s = new MemoryStream();
+                var t = k ? s : null;
+                _stream = t;
+            }
+
             // Control: the early return hands the value on, and the other path disposes it.
             public Stream? EarlyReturnThenDispose(bool k)
             {
@@ -263,6 +272,85 @@ public class FindDisposableMisusePathTests
                     Console.WriteLine(i);
             }
 
+            // Control: the store clears the local, and a null-guarded disposal in the finally
+            // disposes what is left.
+            public void StoredThenNullGuardedDisposeInFinally(bool k)
+            {
+                Stream? s = new MemoryStream();
+                try
+                {
+                    if (k)
+                    {
+                        _stream = s;
+                        s = null;
+                    }
+                }
+                finally
+                {
+                    if (s != null) s.Dispose();
+                }
+            }
+
+            // Control: an alias stored on one branch, and the value disposed on the other.
+            public void AliasStoredOrValueDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                var t = s;
+                if (k) _stream = t; else s.Dispose();
+            }
+
+            // Control: the same with the alias assigned, not initialised.
+            public void AliasAssignedThenStoredOrValueDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                Stream t;
+                t = s;
+                if (k) _stream = t; else s.Dispose();
+            }
+
+            // Control: clearing the alias does not drop the value, which `s` still holds.
+            public void AliasClearedThenStoredOrValueDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                Stream? t = s;
+                t = null;
+                if (k) _stream = s; else s.Dispose();
+            }
+
+            // Control: the early return releases the value before the wrap, and the wrapper that
+            // replaces it is returned on the other path.
+            public Stream ReturnedThenWrappedInItselfAndReturned(bool k)
+            {
+                Stream s = new MemoryStream();
+                if (k) return s;
+                s = new BufferedStream(s);
+                return s;
+            }
+
+            // A wrapper kept in a local and returned on one path, and the value disposed on the
+            // other. The reader itself is dropped on the path that disposes the value.
+            public StreamReader? WrapperReturnedOrValueDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                var r = new StreamReader(s);
+                if (!k)
+                {
+                    s.Dispose();
+                    return null;
+                }
+
+                return r;
+            }
+
+            // A wrapper kept in a local and stored on one branch, and the value disposed on the
+            // other, where the holder is dropped.
+            public void WrapperInLocalStoredOrValueDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                var h = new Holder(s);
+                if (k) _h = h; else s.Dispose();
+            }
+
             // A wrapper that is stored on every path: the wrapper may leave the value open.
             public void WrapperStored()
             {
@@ -334,6 +422,11 @@ public class FindDisposableMisusePathTests
     [InlineData("StoredThenNullConditionalDisposeInFinally")]
     [InlineData("StoredAfterAwait")]
     [InlineData("StoredThenUnrelatedLoop")]
+    [InlineData("StoredThenNullGuardedDisposeInFinally")]
+    [InlineData("AliasStoredOrValueDisposed")]
+    [InlineData("AliasAssignedThenStoredOrValueDisposed")]
+    [InlineData("AliasClearedThenStoredOrValueDisposed")]
+    [InlineData("ReturnedThenWrappedInItselfAndReturned")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
@@ -351,6 +444,7 @@ public class FindDisposableMisusePathTests
     [InlineData("WrapperInOneSwitchArmStored", "s = new MemoryStream()")]
     [InlineData("CallResultInLocalStoredConditionally", "s = new MemoryStream()")]
     [InlineData("StoredThenReplacedInDoLoop", "s = new MemoryStream()")]
+    [InlineData("AliasThroughConditionalStored", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -359,15 +453,31 @@ public class FindDisposableMisusePathTests
         Assert.Equal(snippet, hit.Snippet);
     }
 
+    // `hits` counts every hit in the method, so the result for a wrapper kept in a local is
+    // pinned too, see WrapperInLocal_IsJudgedOnItsOwnPaths.
     [Theory]
-    [InlineData("WrapperStored")]
-    [InlineData("WrapperOnOneBranchDisposedOnOther")]
-    public void HandedToAWrapper_IsTransferred(string method)
+    [InlineData("WrapperStored", 1)]
+    [InlineData("WrapperOnOneBranchDisposedOnOther", 1)]
+    [InlineData("WrapperReturnedOrValueDisposed", 2)]
+    [InlineData("WrapperInLocalStoredOrValueDisposed", 2)]
+    public void HandedToAWrapper_IsTransferred(string method, int hits)
     {
-        var hit = Assert.Single(HitsIn(method));
+        var all = HitsIn(method);
+        Assert.Equal(hits, all.Count);
+        var hit = Assert.Single(all, h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
         Assert.Equal(DisposableMisusePattern.OwnershipTransferred, hit.Pattern);
         Assert.Equal(DisposableMisuseSeverity.Info, hit.Severity);
-        Assert.Equal("s = new MemoryStream()", hit.Snippet);
+    }
+
+    // The wrapper itself is dropped on the path that disposes the value, so it is reported.
+    [Theory]
+    [InlineData("WrapperReturnedOrValueDisposed", "r = new StreamReader(s)")]
+    [InlineData("WrapperInLocalStoredOrValueDisposed", "h = new Holder(s)")]
+    public void WrapperInLocal_IsJudgedOnItsOwnPaths(string method, string snippet)
+    {
+        var hit = Assert.Single(HitsIn(method), h => string.Equals(h.Snippet, snippet, StringComparison.Ordinal));
+        Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
     }
 
     private static List<DisposableMisuseViolation> HitsIn(string method)
