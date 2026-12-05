@@ -5,8 +5,9 @@ using RoslynCodeLens.Tests.Fixtures;
 namespace RoslynCodeLens.Tests;
 
 /// <summary>
-/// Covers the framework registration helpers (<c>AddHttpClient</c>, <c>AddHostedService</c>,
-/// <c>AddDbContext</c>) that register services without a lifetime-named method. They are
+/// Covers the framework registration helpers (<c>AddHttpClient</c>, <c>AddTypedClient</c>,
+/// <c>AddHostedService</c>, <c>AddDbContext</c>, <c>AddDbContextPool</c>, <c>AddDbContextFactory</c>,
+/// <c>AddPooledDbContextFactory</c>) that register services without a lifetime-named method. They are
 /// recognised by the bound method's namespace, so a user method of the same name registers nothing.
 /// </summary>
 public class DiFrameworkRegistrationScannerTests
