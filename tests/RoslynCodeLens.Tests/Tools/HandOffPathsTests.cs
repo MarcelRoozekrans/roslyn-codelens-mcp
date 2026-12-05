@@ -1,0 +1,254 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using RoslynCodeLens.Tools;
+using RoslynCodeLens.Tests.Fixtures;
+
+namespace RoslynCodeLens.Tests.Tools;
+
+public class HandOffPathsTests
+{
+    private const string Source = """
+        using System;
+        using System.IO;
+
+        namespace Paths;
+
+        public sealed class Holder(Stream inner) : IDisposable
+        {
+            public void Dispose() => inner.Dispose();
+        }
+
+        public sealed class Owner
+        {
+            private Stream? _f;
+            private Stream? _g;
+            private Holder? _h;
+            private readonly object _gate = new();
+
+            private static Stream Make() => new MemoryStream();
+            private static Stream Other() => new MemoryStream();
+            private static void Init(Stream s) { }
+
+            public void StraightLineStore()
+            {
+                var s = Make();
+                _f = s;
+            }
+
+            public void ElselessIfStore(bool k)
+            {
+                var s = Make();
+                if (k) _f = s;
+            }
+
+            public void StoreOnBothBranches(bool k)
+            {
+                var s = Make();
+                if (k) _f = s; else _g = s;
+            }
+
+            public Stream? EarlyReturnThenDispose(bool k)
+            {
+                var s = Make();
+                if (k) return s;
+                s.Dispose();
+                return null;
+            }
+
+            public Stream TryReturnCatchDisposeRethrow()
+            {
+                var s = Make();
+                try { Init(s); return s; } catch { s.Dispose(); throw; }
+            }
+
+            public void ThrowOnSkippedPath(bool k)
+            {
+                var s = Make();
+                if (!k) throw new InvalidOperationException();
+                _f = s;
+            }
+
+            public void NullConditionalDisposeInFinally(bool k)
+            {
+                Stream? s = Make();
+                try { if (k) { _f = s; s = null; } } finally { s?.Dispose(); }
+            }
+
+            public void NullGuardedDisposeOnOtherPath(bool k)
+            {
+                var s = Make();
+                if (k) _f = s; else if (s != null) s.Dispose();
+            }
+
+            public void StoreInsideLockBody()
+            {
+                var s = Make();
+                lock (_gate) { _f = s; }
+            }
+
+            public void StoreInLoopBodyThatMaySkip(bool k)
+            {
+                var s = Make();
+                while (k) { _f = s; k = false; }
+            }
+
+            public void DeclaredInLoop(bool k)
+            {
+                while (k) { var s = Make(); if (k) continue; _f = s; }
+            }
+
+            public Stream WriteBeforeRelease(bool k)
+            {
+                var s = Make();
+                if (k) return s;
+                s = Other();
+                return s;
+            }
+
+            public void WrapperOnly()
+            {
+                var s = Make();
+                _h = new Holder(s);
+            }
+
+            public void WrapperOnOneBranchReleaseOnOther(bool k)
+            {
+                var s = Make();
+                if (k) _h = new Holder(s); else s.Dispose();
+            }
+
+            public void WrapperThenFullRelease()
+            {
+                var s = Make();
+                var h = new Holder(s);
+                s.Dispose();
+            }
+
+            public Action LocalInLambda(bool k)
+            {
+                Action a = () => { var s = Make(); if (k) _f = s; };
+                return a;
+            }
+        }
+        """;
+
+    private static readonly Lazy<(Compilation Compilation, SyntaxTree Tree)> Compiled = new(() =>
+    {
+        var loaded = RenameTestWorkspace.Create(
+            RenameTestWorkspaceOptions.FrameworkReferences, ("Paths.cs", Source)).Loaded;
+        var compilation = loaded.Compilations.Values.Single();
+        return (compilation, compilation.SyntaxTrees.Single());
+    });
+
+    [Fact]
+    public void SourceCompiles()
+        => Assert.Empty(Compiled.Value.Compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+
+    [Fact]
+    public void StraightLineStore_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("StraightLineStore", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void ElselessIfStore_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("ElselessIfStore", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void StoreOnBothBranches_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("StoreOnBothBranches",
+            ("_f = s", PathMarkKind.FullRelease), ("_g = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void EarlyReturnThenDispose_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("EarlyReturnThenDispose",
+            ("return s;", PathMarkKind.FullRelease), ("s.Dispose()", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void TryReturnCatchDisposeRethrow_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("TryReturnCatchDisposeRethrow",
+            ("return s;", PathMarkKind.FullRelease), ("s.Dispose()", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void ThrowOnSkippedPath_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("ThrowOnSkippedPath", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void NullConditionalDisposeInFinally_AfterConditionalStore_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("NullConditionalDisposeInFinally",
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write), ("s?.Dispose()", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void NullGuardedDisposeOnOtherPath_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("NullGuardedDisposeOnOtherPath",
+            ("_f = s", PathMarkKind.FullRelease), ("s.Dispose()", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void StoreInsideLockBody_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("StoreInsideLockBody", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void StoreInLoopBodyThatMaySkip_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("StoreInLoopBodyThatMaySkip", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void DeclaredInLoop_ReachedAgainWithoutRelease_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("DeclaredInLoop", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void WriteBeforeRelease_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("WriteBeforeRelease",
+            ("return s;", PathMarkKind.FullRelease), ("s = Other()", PathMarkKind.Write)));
+
+    [Fact]
+    public void WrapperOnly_IsTransferred()
+        => Assert.Equal(PathOutcome.Transferred, Outcome("WrapperOnly", ("new Holder(s)", PathMarkKind.WrapperHandOff)));
+
+    [Fact]
+    public void WrapperOnOneBranchReleaseOnOther_IsTransferred()
+        => Assert.Equal(PathOutcome.Transferred, Outcome("WrapperOnOneBranchReleaseOnOther",
+            ("new Holder(s)", PathMarkKind.WrapperHandOff), ("s.Dispose()", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void WrapperThenFullRelease_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("WrapperThenFullRelease",
+            ("new Holder(s)", PathMarkKind.WrapperHandOff), ("s.Dispose()", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void LocalInLambda_ConditionalStore_IsLeaked()
+        => Assert.Equal(PathOutcome.Leaked, Outcome("LocalInLambda", ("_f = s", PathMarkKind.FullRelease)));
+
+    [Fact]
+    public void UnmappableMark_IsNull()
+    {
+        var (model, declarator, local) = Declaration("ElselessIfStore");
+        var elsewhere = Node(Method("StraightLineStore"), "_f = s");
+
+        Assert.Null(new HandOffPaths(model).WorstPath(local, declarator, [new PathMark(elsewhere, PathMarkKind.FullRelease)]));
+    }
+
+    // The worst outcome for the method's first declarator of `s`, with each mark at the smallest
+    // node of the method whose text is the mark's text, the first one when several match.
+    private static PathOutcome? Outcome(string method, params (string Text, PathMarkKind Kind)[] marks)
+    {
+        var (model, declarator, local) = Declaration(method);
+        var body = Method(method);
+        var pathMarks = marks.Select(m => new PathMark(Node(body, m.Text), m.Kind)).ToList();
+        return new HandOffPaths(model).WorstPath(local, declarator, pathMarks);
+    }
+
+    private static (SemanticModel Model, VariableDeclaratorSyntax Declarator, ILocalSymbol Local) Declaration(string method)
+    {
+        var model = Compiled.Value.Compilation.GetSemanticModel(Compiled.Value.Tree);
+        var declarator = Method(method).DescendantNodes().OfType<VariableDeclaratorSyntax>().First(d => string.Equals(d.Identifier.Text, "s", StringComparison.Ordinal));
+        return (model, declarator, (ILocalSymbol)model.GetDeclaredSymbol(declarator)!);
+    }
+
+    private static MethodDeclarationSyntax Method(string name)
+        => Compiled.Value.Tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => string.Equals(m.Identifier.Text, name, StringComparison.Ordinal));
+
+    private static SyntaxNode Node(SyntaxNode within, string text)
+        => within.DescendantNodes()
+            .Where(n => string.Equals(n.ToString(), text, StringComparison.Ordinal))
+            .OrderBy(n => n.Span.Length)
+            .ThenBy(n => n.SpanStart)
+            .First();
+}
