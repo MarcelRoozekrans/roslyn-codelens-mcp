@@ -2839,7 +2839,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("WrappedInItselfOnOneArmOnly", "s = new MemoryStream()")]
     [InlineData("KeptOnOneArmOnly", "s = new MemoryStream()")]
     [InlineData("WrappedInItselfOnlyWhenNull", "s = new MemoryStream()")]
-    [InlineData("HandedToWrapperConvertedToLocalReturned", "s = new MemoryStream()")]
     // Round 9: the stored wrapper is replaced before the holder is released, or the store goes
     // into an object the method drops.
     [InlineData("StoredInSlotInsideLoopDisposedAfter", "s = new MemoryStream()")]
@@ -2987,6 +2986,7 @@ public class FindDisposableMisuseFlowTests
     // Round 9b: a user-defined conversion is a call whose result can hold the wrapper; an indexer
     // key per pass; a loop pass that leaves after the store; a replacement on one path only.
     [InlineData("HandedToWrapperReturnedThroughUserConversion")]
+    [InlineData("HandedToWrapperConvertedToLocalReturned")]
     [InlineData("HandedToCallResultReturnedThroughUserConversion")]
     [InlineData("HandedToWrapperStoredInLocalDictionaryInLoopReturned")]
     [InlineData("StoredInSlotInsideLoopThenBreak")]

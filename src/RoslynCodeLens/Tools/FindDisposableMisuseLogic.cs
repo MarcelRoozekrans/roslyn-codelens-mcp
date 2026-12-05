@@ -1023,7 +1023,8 @@ public static class FindDisposableMisuseLogic
         // stored, which the method may have handed on. A result that cannot hold the value, void,
         // a string, a value type such as bool or an array of one, hands nothing on, and through an
         // await that is the result of the task: `await ValidateAsync(h)` of a Task<bool> yields a
-        // bool.
+        // bool. A result kept in a local, `var next = Wrap(x); _f = next;`, is followed as a
+        // constructor result is, see IsOwned(IOperation): the local must itself be owned.
         private bool IsReturnedOrStored(IOperation call)
         {
             var (child, consumer) = ResultConsumerOf(call);
@@ -1037,8 +1038,12 @@ public static class FindDisposableMisuseLogic
                     IsStoredByExchange(child, argument),
                 IArgumentOperation { Parent: IInvocationOperation outer } => IsReturnedOrStored(outer),
                 IConversionOperation { OperatorMethod: not null } conversion => IsReturnedOrStored(conversion),
+                IVariableInitializerOperation initializer when !DeclaredLocal(initializer).IsUsing =>
+                    IsOwned(DeclaredLocal(initializer), initializer.Parent!.Syntax),
                 IAssignmentOperation assignment when IsStoreOf(assignment, child) =>
-                    IsStoredOutside(assignment.Target, assignment.Syntax),
+                    assignment.Target is ILocalReferenceOperation target
+                        ? IsOwned(target.Local, assignment.Syntax)
+                        : IsStoredOutside(assignment.Target, assignment.Syntax),
                 _ => false,
             };
         }
