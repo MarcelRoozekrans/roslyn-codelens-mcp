@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.9](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.8...v2.22.9) (2026-12-05)
+
+
+### Bug Fixes
+
+* keep a solution loaded when no file watcher can start ([#685](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/685)) ([ed93b7c](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/ed93b7c029dffe669d39a659c1bb17349ef3c17a))
+
 ## [2.22.8](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.7...v2.22.8) (2026-12-03)
 
 
