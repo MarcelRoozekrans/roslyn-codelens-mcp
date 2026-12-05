@@ -21,9 +21,17 @@ public class FindDisposableMisusePathTests
 
         public sealed class Widget : IDisposable { public void Dispose() { } }
 
+        public sealed class Pack : IDisposable
+        {
+            public Pack(Widget w) { W = w; }
+            public Widget W { get; }
+            public void Dispose() { }
+        }
+
         public sealed class Cases
         {
             private List<Widget> _widgets = new();
+            private Pack? _pack;
             private bool _ok;
 
             // 675: the result of a call that can hold the value, kept in a local and then stored.
@@ -50,6 +58,25 @@ public class FindDisposableMisusePathTests
                 var ok = Validate(w);
                 _ok = ok;
             }
+
+            // Control: a using local disposes the pack, not the widget it holds, and the pack is
+            // not handed on.
+            public void CallResultInUsingLocalStored()
+            {
+                var w = new Widget();
+                using var r = Wrap(w);
+                _pack = r;
+            }
+
+            // Control: the result stays in a local that never leaves the method.
+            public void CallResultInLocalNotLeaving()
+            {
+                var w = new Widget();
+                var next = With(_widgets, w);
+                next = null;
+            }
+
+            private static Pack Wrap(Widget w) => new(w);
 
             private static List<Widget> With(List<Widget> current, Widget w) => new(current) { w };
 
@@ -101,6 +128,8 @@ public class FindDisposableMisusePathTests
 
     [Theory]
     [InlineData("KeptInBoolLocal", "w = new Widget()")]
+    [InlineData("CallResultInUsingLocalStored", "w = new Widget()")]
+    [InlineData("CallResultInLocalNotLeaving", "w = new Widget()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
