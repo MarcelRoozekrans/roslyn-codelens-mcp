@@ -1423,12 +1423,18 @@ public static class FindDisposableMisuseLogic
                 or "ExceptWith" or "IntersectWith" or "SymmetricExceptWith" or "TryTake" or "Take" or "Fill" or "Resize";
         }
 
-        // Whether `location` is written, incremented, or passed or taken by ref.
+        // Whether `location` is written, incremented, or passed or taken by a writable ref. An
+        // `in` or `ref readonly` argument, and a `ref readonly` local, can only read it.
         private static bool IsWrittenThrough(IOperation location)
             => location.Parent is IAssignmentOperation assignment && ReferenceEquals(assignment.Target, location)
                || location.Parent is IIncrementOrDecrementOperation
-               || location.Parent is IArgumentOperation { Parameter.RefKind: not RefKind.None }
-               || location.Syntax.Parent is RefExpressionSyntax;
+               || location.Parent is IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out }
+               || location.Syntax.Parent is RefExpressionSyntax refExpression && !IsReadOnlyRef(refExpression);
+
+        // Whether `ref x` initializes a `ref readonly` local, which cannot write through it.
+        private static bool IsReadOnlyRef(RefExpressionSyntax refExpression)
+            => refExpression.Parent is EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax { Parent: VariableDeclarationSyntax { Type: RefTypeSyntax refType } } }
+               && !refType.ReadOnlyKeyword.IsKind(SyntaxKind.None);
 
         // As TargetOf for the result of a call or conversion, the steps IsReturnedOrStored takes.
         private LocalTarget? ResultTargetOf(IOperation call, bool wrapped)

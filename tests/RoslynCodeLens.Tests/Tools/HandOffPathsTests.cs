@@ -256,6 +256,45 @@ public class HandOffPathsTests
                 _f = s;
             }
 
+            public void ManyContainersClearedThenStore(bool[] c)
+            {
+                var s = Make();
+                var items = new[] { s };
+                if (c[0]) Array.Clear(items, 0, 1);
+                if (c[1]) Array.Clear(items, 1, 1);
+                if (c[2]) Array.Clear(items, 2, 1);
+                if (c[3]) Array.Clear(items, 3, 1);
+                if (c[4]) Array.Clear(items, 4, 1);
+                if (c[5]) Array.Clear(items, 5, 1);
+                if (c[6]) Array.Clear(items, 6, 1);
+                if (c[7]) Array.Clear(items, 7, 1);
+                if (c[8]) Array.Clear(items, 8, 1);
+                if (c[9]) Array.Clear(items, 9, 1);
+                if (c[10]) Array.Clear(items, 10, 1);
+                if (c[11]) Array.Clear(items, 11, 1);
+                _f = s;
+            }
+
+            public void ManyContainersClearedThenStoreOrReturn(bool[] c, bool k)
+            {
+                var s = Make();
+                var items = new[] { s };
+                if (c[0]) Array.Clear(items, 0, 1);
+                if (c[1]) Array.Clear(items, 1, 1);
+                if (c[2]) Array.Clear(items, 2, 1);
+                if (c[3]) Array.Clear(items, 3, 1);
+                if (c[4]) Array.Clear(items, 4, 1);
+                if (c[5]) Array.Clear(items, 5, 1);
+                if (c[6]) Array.Clear(items, 6, 1);
+                if (c[7]) Array.Clear(items, 7, 1);
+                if (c[8]) Array.Clear(items, 8, 1);
+                if (c[9]) Array.Clear(items, 9, 1);
+                if (c[10]) Array.Clear(items, 10, 1);
+                if (c[11]) Array.Clear(items, 11, 1);
+                if (k) return;
+                _f = s;
+            }
+
             public void ContainerClearedThenOwnOrContainerStore(bool k)
             {
                 var s = Make();
@@ -556,6 +595,35 @@ public class HandOffPathsTests
             marks.Add(new PathMark(Node(body, "Array.Clear(items)"), PathMarkKind.Drop, Groups: 1));
 
         Assert.Equal(expected, new HandOffPaths(model).WorstPath(local, declarator, marks));
+    }
+
+    // Each independent drop group doubles the states a join can reach: twelve give 4096 masks
+    // before the store. A search that runs out of budget gives up with null, the answer for a
+    // path it cannot model, so the caller keeps its own answer.
+    [Fact]
+    public void ManyDropGroups_WithinBudget_IsReleased()
+        => Assert.Equal(PathOutcome.Released, ManyDropsOutcome("ManyContainersClearedThenStore", HandOffPaths.DefaultBudget));
+
+    [Fact]
+    public void ManyDropGroups_OverBudget_IsNull()
+        => Assert.Null(ManyDropsOutcome("ManyContainersClearedThenStore", 1000));
+
+    // A leak the search proves before it runs out still counts.
+    [Theory]
+    [InlineData(HandOffPaths.DefaultBudget)]
+    [InlineData(1000)]
+    public void ManyDropGroups_LeakProvenWithinBudget_IsLeaked(int budget)
+        => Assert.Equal(PathOutcome.Leaked, ManyDropsOutcome("ManyContainersClearedThenStoreOrReturn", budget));
+
+    private static PathOutcome? ManyDropsOutcome(string method, int budget)
+    {
+        var (model, declarator, local) = Declaration(method);
+        var body = Method(method);
+        var marks = new List<PathMark> { new(Node(body, "_f = s"), PathMarkKind.FullRelease) };
+        for (var i = 0; i < 12; i++)
+            marks.Add(new PathMark(Node(body, $"Array.Clear(items, {i}, 1)"), PathMarkKind.Drop, Groups: 1UL << i));
+
+        return new HandOffPaths(model, budget).WorstPath(local, declarator, marks);
     }
 
     // After `s = null` the local is known to be null, so the null test takes the throw.

@@ -934,6 +934,75 @@ public class FindDisposableMisusePathTests
 
             private static void Touch(Stream[] a) { }
 
+            // Control: the element goes to an `in` parameter, which can only read it.
+            public void ArrayElementPassedInThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                Inspect(in items[0]);
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            // Control: the element goes to a `ref readonly` parameter.
+            public void ArrayElementPassedRefReadonlyThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                Peek(ref items[0]);
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            // Control: a `ref readonly` local over the element can only read it.
+            public void ArrayElementInRefReadonlyLocalThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                ref readonly var first = ref items[0];
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            // The element goes to a `ref` parameter, which can replace it.
+            public void ArrayElementPassedByRefThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                Replace(ref items[0]);
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            private static void Inspect(in Stream s) { }
+
+            private static void Peek(ref readonly Stream s) { }
+
+            private static void Replace(ref Stream s) => s = Stream.Null;
+
+            // The inner try has no catch for the throw, so it goes on to the outer catch, which
+            // completes normally without the value.
+            public void StoredOrClearedThenThrowPastInnerToOuterCatch(bool keep)
+            {
+                Stream? s = new MemoryStream();
+                if (keep)
+                {
+                    _stream = s;
+                    return;
+                }
+
+                try
+                {
+                    try
+                    {
+                        s = null;
+                        throw new InvalidOperationException();
+                    }
+                    catch (ArgumentException)
+                    {
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+
             // The holder of the value is put in an array, the array's element is cleared, and the
             // array is stored on one branch only: the clear must not count as a hand-off.
             public void WrapperInArrayClearedThenStoredConditionally(bool k)
@@ -1250,6 +1319,9 @@ public class FindDisposableMisusePathTests
     [InlineData("StoredOrReplacedThenThrowThroughFinally")]
     [InlineData("StoredOrClearedThenRethrownPastOtherCatch")]
     [InlineData("StoredOrClearedThenThrowPastFilter")]
+    [InlineData("ArrayElementPassedInThenStoredOrValueDisposed")]
+    [InlineData("ArrayElementPassedRefReadonlyThenStoredOrValueDisposed")]
+    [InlineData("ArrayElementInRefReadonlyLocalThenStoredOrValueDisposed")]
     public void ReviewShape_Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     // Shapes from the review of #691 that leak the value on one normal path.
@@ -1271,6 +1343,8 @@ public class FindDisposableMisusePathTests
     [InlineData("StoredOrClearedThenCaughtThrow", "s = new MemoryStream()")]
     [InlineData("StoredOrClearedThenCaughtThrowInFinally", "s = new MemoryStream()")]
     [InlineData("StoredOrClearedThenNotNullTestedThrow", "s = new MemoryStream()")]
+    [InlineData("ArrayElementPassedByRefThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("StoredOrClearedThenThrowPastInnerToOuterCatch", "s = new MemoryStream()")]
     public void ReviewShape_Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));

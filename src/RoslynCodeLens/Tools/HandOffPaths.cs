@@ -9,8 +9,13 @@ namespace RoslynCodeLens.Tools;
 // The every-path search over the control-flow graph that decides whether a disposable local is
 // released on each normal path from its declaration, not only on some. One instance serves one
 // method body and builds each function's graph at most once.
-internal sealed class HandOffPaths(SemanticModel semanticModel)
+internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = HandOffPaths.DefaultBudget)
 {
+    // The states one search may visit, over the main walk and the walks through finally
+    // regions together. Each container drop group doubles the states a join can reach, so a
+    // method with many independently cleared containers could otherwise need millions.
+    internal const int DefaultBudget = 100_000;
+
     private readonly Dictionary<ISymbol, ControlFlowGraph?> _graphs = new(SymbolEqualityComparer.Default);
 
     // The worst outcome over every normal path from just after `start` (a declarator or an
@@ -47,7 +52,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         var held = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default) { local };
         if (aliases is not null)
             held.UnionWith(aliases);
-        return new Search(graph, local, held, origin, marksByBlock).Worst();
+        return new Search(graph, local, held, origin, marksByBlock, budget).Worst();
     }
 
     // Whether the write `node` stores a null constant, `s = null` or `s = default`, so that the
@@ -162,16 +167,22 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
         => block.BranchValue is { } value ? block.Operations.Append(value) : block.Operations;
 
     // One search over one graph: a depth-first walk over the states (block, transferred flag,
-    // holding), which keeps loops finite.
+    // holding), which keeps loops finite. A search that visits more than `budget` states gives
+    // up with null, the same answer as a path it cannot model, unless a leak was proven first.
     private sealed class Search(
         ControlFlowGraph graph,
         ILocalSymbol local,
         HashSet<ILocalSymbol> held,
         (int Block, int Index) origin,
-        Dictionary<int, List<(int Index, PathMarkKind Kind, bool Nulls, ulong Groups)>> marks)
+        Dictionary<int, List<(int Index, PathMarkKind Kind, bool Nulls, ulong Groups)>> marks,
+        int budget)
     {
         private readonly Dictionary<(ControlFlowRegion Region, Holding Holding), HashSet<PathEnd>> _finallyEnds = [];
         private ILookup<CaptureId, IOperation>? _captures;
+        private int _visits;
+
+        // Counts one visited state, and says whether the budget is spent.
+        private bool Exhausted() => ++_visits > budget;
 
         // The worst outcome over the paths from just after the origin, or null when a path takes
         // a branch the search does not model. A path that ends in a throw has no outcome, so a
@@ -189,6 +200,10 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
 
             while (pending.Count > 0)
             {
+                // A leak found so far has already returned, so running out leaves nothing proven.
+                if (Exhausted())
+                    return null;
+
                 var (block, from, transferred, holding) = pending.Pop();
                 var ends = Walk(block, from, ref transferred, ref holding) is var ending and not Ending.None
                     ? [new PathEnd(ending, transferred, holding)]
@@ -336,15 +351,16 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
 
         // The catch regions in this function that may take what `block` throws, or null when the
         // route to them is not modelled. Only a plain throw caught by the catches of the
-        // innermost try around it is followed: a catch may take it when its type is a base of
-        // the thrown type or derives from it. None of them, when no catch in the function can
-        // take it, so it leaves the method.
+        // innermost try around it that has a catch able to take it is followed: a catch may
+        // take it when its type is a base of the thrown type or derives from it. None of them,
+        // when no catch in the function can take it, so it leaves the method.
         //
         // Known limit: these exception shapes are not modelled, so the search falls back to the
         // source order for the local: a rethrow, whose type the search does not carry; a route
         // that runs a finally before the catch, whose writes the search does not carry into the
-        // catch; a try whose catches include one with a filter; and a throw that the innermost
-        // catches may not take but an outer catch in the function may.
+        // catch; a try whose catches include one with a filter; and a throw that an inner catch
+        // may take but may also let pass to an outer catch in the function. A try none of whose
+        // catches can take the throw is passed over, so the throw goes on to the next try out.
         private static List<ControlFlowRegion>? HandlersOf(BasicBlock block, ControlFlowBranchSemantics semantics)
         {
             if (semantics != ControlFlowBranchSemantics.Throw || block.BranchValue is not { } value)
@@ -367,7 +383,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
                     continue;
 
                 // A catch further out may take what the inner catches let pass.
-                if (handlers is not null
+                if (handlers is { Count: > 0 }
                     || throughFinally
                     || parent.NestedRegions.Any(r => r.Kind == ControlFlowRegionKind.FilterAndHandler))
                 {
@@ -465,6 +481,12 @@ internal sealed class HandOffPaths(SemanticModel semanticModel)
                 [(graph.Blocks[region.FirstBlockOrdinal], false, entry)]);
             while (pending.Count > 0)
             {
+                if (Exhausted())
+                {
+                    ends.Add(new PathEnd(Ending.Unmodelled, false, entry));
+                    break;
+                }
+
                 var (block, transferred, holding) = pending.Pop();
                 if (Walk(block, 0, ref transferred, ref holding) is not Ending.None and var ending)
                 {
