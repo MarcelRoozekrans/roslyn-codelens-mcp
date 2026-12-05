@@ -1164,8 +1164,8 @@ public static class FindDisposableMisuseLogic
         // another function, or a local already being followed, when the other local has a mark
         // after a write to `local`, and for an assignment that does not run before every later
         // reference of the other local, see IsReachedOnlyThrough, since such a reference may
-        // read another value. Also null for an array, collection or tuple whose contents may
-        // change, see MayChangeContents, since a release of it may no longer hold the value.
+        // read another value. Also null for an array, collection or tuple whose contents change
+        // visibly, see IsChangedVisibly, since a release of it may no longer hold the value.
         //
         // Null with `undecided` set, so that the source order decides for the whole of `local`,
         // when the other local's first replacing write does not split its references by source
@@ -1180,7 +1180,7 @@ public static class FindDisposableMisuseLogic
                 || !SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, local.ContainingSymbol)
                 || _folding.Exists(f => SymbolEqualityComparer.Default.Equals(f.Local, target.Local) && ReferenceEquals(f.Start, target.Start))
                 || !IsReachedOnlyThrough(target.Local, target.Start)
-                || target.Contained && MayChangeContents(target.Local, target.Start))
+                || target.Contained && IsChangedVisibly(target.Local, target.Start))
             {
                 return null;
             }
@@ -1322,11 +1322,18 @@ public static class FindDisposableMisuseLogic
             => TargetOf(container, wrapped) is { } held ? held with { Contained = true } : null;
 
         // Whether the contents of `container`, a local that holds the value in an array,
-        // collection or tuple, may change after `start`: an element or member of it is written or
-        // taken by ref, a method is called on it, as `Clear` or `Remove` are, the local is passed
-        // as an argument in any way, since the method may change what it holds, or a lambda or
-        // local function captures it. A release of the container then may not release the value.
-        private bool MayChangeContents(ILocalSymbol container, SyntaxNode start)
+        // collection or tuple, change after `start` in a way this method shows: an element or
+        // member of it is written or taken by ref, it is passed by ref or out, or a known
+        // mutating method gets it, see IsKnownMutation. A release of the container then may not
+        // release the value.
+        //
+        // Known limit: a change the method cannot see, inside another call such as
+        // `Mutate(items)`, a call on it that is not known to mutate, or a lambda or local function
+        // that captures it, is not looked for. The fold still counts a release of the container
+        // then, so such a leak goes unreported, as it did before the path search. Dropping the
+        // fold there would judge the container alone, which reports correct store-or-dispose
+        // code such as `Touch(items); if (keep) _items = items; else s.Dispose();`.
+        private bool IsChangedVisibly(ILocalSymbol container, SyntaxNode start)
         {
             foreach (var (reference, _, position) in ReferencesOf(container))
             {
@@ -1334,12 +1341,13 @@ public static class FindDisposableMisuseLogic
                     continue;
 
                 var (child, consumer) = ConsumerOf(reference);
-                var changed = reference.Syntax.Parent is RefExpressionSyntax || !IsInHome(reference, container) || consumer switch
+                var changed = reference.Syntax.Parent is RefExpressionSyntax || consumer switch
                 {
-                    IInvocationOperation call => ReferenceEquals(call.Instance, child),
-                    IArgumentOperation or IDynamicInvocationOperation or IDynamicObjectCreationOperation => true,
                     IArrayElementReferenceOperation element => ReferenceEquals(element.ArrayReference, child) && IsWrittenThrough(element),
                     IMemberReferenceOperation member => ReferenceEquals(member.Instance, child) && IsWrittenThrough(member),
+                    IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } => true,
+                    IArgumentOperation { Parent: IInvocationOperation call } argument => IsKnownMutation(call, argument.Parameter),
+                    IInvocationOperation call => ReferenceEquals(call.Instance, child) && IsKnownMutation(call, null),
                     _ => false,
                 };
                 if (changed)
@@ -1347,6 +1355,23 @@ public static class FindDisposableMisuseLogic
             }
 
             return false;
+        }
+
+        // Whether `call` changes the collection it gets as its receiver, or as the argument for
+        // `parameter`: a mutating method of a collection, one of Array's mutating statics, a
+        // call that gives a span over it, or CopyTo into it.
+        private static bool IsKnownMutation(IInvocationOperation call, IParameterSymbol? parameter)
+        {
+            var method = call.TargetMethod;
+            var asReceiver = parameter is null || method.IsExtensionMethod && parameter.Ordinal == 0;
+            if (method.Name is "CopyTo")
+                return !asReceiver;
+            if (method.ReturnType.OriginalDefinition is INamedTypeSymbol { Name: "Span" or "Memory", ContainingNamespace.Name: "System" })
+                return asReceiver;
+            if (method.IsStatic && !method.IsExtensionMethod && method.ContainingType.SpecialType == SpecialType.System_Array)
+                return method.Name is "Clear" or "Fill" or "Resize" or "Reverse" or "Sort";
+            return asReceiver && method.Name is "Clear" or "Remove" or "RemoveAt" or "RemoveAll" or "RemoveRange"
+                or "Insert" or "InsertRange" or "Add" or "AddRange" or "Reverse" or "Sort" or "Fill" or "Resize";
         }
 
         // Whether `location` is written, incremented, or passed or taken by ref.
