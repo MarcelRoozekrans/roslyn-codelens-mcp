@@ -10,15 +10,16 @@ context registered with `AddDbContextPool` looks unregistered.
 ## Goals
 
 Report what the container really holds after these calls. The rules below were checked by
-printing the service descriptors on EF Core 9.0.23 and Microsoft.Extensions.Http 9:
+printing the service descriptors on EF Core 9.0.23 and 10.0.15 and Microsoft.Extensions.Http 9:
 
 | Call | Rows |
 |---|---|
 | `AddDbContextPool<T>` | `T → T`, Scoped |
-| `AddDbContextPool<TService, TImpl>` | `TService → TImpl`, Scoped |
+| `AddDbContextPool<TService, TImpl>` | `TService → TImpl` and `TImpl → TImpl`, Scoped |
+| `AddDbContext<TService, TImpl>` | `TService → TImpl` and `TImpl → TImpl`, both at `contextLifetime` |
 | `AddDbContextFactory<T>(…, lifetime)` | `IDbContextFactory<T> → IDbContextFactory<T>` at `lifetime` (default Singleton), and `T → T` at Scoped when `lifetime` is Singleton, otherwise at `lifetime` |
 | `AddDbContextFactory<T, TFactory>(…, lifetime)` | the same two rows, with `TFactory` as the factory row's implementation |
-| `AddPooledDbContextFactory<T>` | `IDbContextFactory<T> → IDbContextFactory<T>`, Singleton (EF registers no context row here) |
+| `AddPooledDbContextFactory<T>` | `IDbContextFactory<T> → IDbContextFactory<T>`, Singleton; from EF Core 10 also `T → T`, Scoped, read from the bound assembly's version |
 | `….AddTypedClient<T>()` | `T → T`, Transient |
 | `….AddTypedClient<TClient, TImpl>()` | `TClient → TImpl`, Transient |
 
@@ -48,7 +49,7 @@ would repeat the binding and the namespace check.
   hard-coding `contextLifetime`.
 - A simple-name query compares against the type name without its generic arguments, so
   `IDbContextFactory` finds `Microsoft.EntityFrameworkCore.IDbContextFactory<Demo.AppDbContext>`.
-  Today the last-dot split lands inside the type argument and those rows can't be found.
+  Today the last-dot split lands inside the type argument and those rows can't be found. The name is the segment after the last dot outside type arguments and tuples, and the type arguments must end the name, so `IRepo<Item>[]` is not an `IRepo`.
 
 ## Tests
 

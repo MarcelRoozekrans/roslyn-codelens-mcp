@@ -175,7 +175,8 @@ public static class DiRegistrationScanner
     /// <c>AddDbContextFactory</c> registers the factory at its <c>lifetime</c> AND the context
     /// itself, Scoped when the factory is a Singleton (a singleton context would be shared across
     /// requests) and otherwise at the factory's lifetime. <c>AddPooledDbContextFactory</c>
-    /// registers the factory only.
+    /// registers the factory, and from EF Core 10 also the context as Scoped; the version is read
+    /// from the assembly the call binds to.
     /// </para>
     /// </summary>
     private static IReadOnlyList<(string Service, string Implementation, string Lifetime)> DescribeFramework(
@@ -203,12 +204,14 @@ public static class DiRegistrationScanner
                 return [(first, second, "Transient")];
 
             case "AddDbContextPool":
-                return [(first, second, "Scoped")];
+                return WithOwnImplementationRow((first, second, "Scoped"));
 
             case "AddPooledDbContextFactory":
             {
                 var factory = DbContextFactoryOf(first);
-                return [(factory, factory, "Singleton")];
+                return method.ContainingAssembly.Identity.Version.Major >= 10
+                    ? [(factory, factory, "Singleton"), (first, first, "Scoped")]
+                    : [(factory, factory, "Singleton")];
             }
 
             case "AddDbContextFactory":
@@ -224,9 +227,20 @@ public static class DiRegistrationScanner
             }
 
             default: // AddDbContext
-                return [(first, second, ReadLifetimeArgument(invocation, semanticModel, "contextLifetime", "Scoped", cancellationToken))];
+                return WithOwnImplementationRow(
+                    (first, second, ReadLifetimeArgument(invocation, semanticModel, "contextLifetime", "Scoped", cancellationToken)));
         }
     }
+
+    /// <summary>
+    /// The two-type <c>AddDbContext</c> and <c>AddDbContextPool</c> also register the
+    /// implementation under its own type, at the same lifetime, so it can be injected directly.
+    /// </summary>
+    private static IReadOnlyList<(string Service, string Implementation, string Lifetime)> WithOwnImplementationRow(
+        (string Service, string Implementation, string Lifetime) row) =>
+        string.Equals(row.Service, row.Implementation, StringComparison.Ordinal)
+            ? [row]
+            : [row, (row.Implementation, row.Implementation, row.Lifetime)];
 
     private static string DbContextFactoryOf(string context) => $"{DbContextFactoryInterface}<{context}>";
 
@@ -362,7 +376,24 @@ public static class DiRegistrationScanner
         var end = start;
         while (end < fullName.Length && fullName[end] is not ('<' or '('))
             end++;
+
+        // The type arguments must close the name: `Demo.IRepo<Demo.Item>[]` is an array, not an
+        // IRepo, so anything after the closing `>` (an array rank, a `?`) gives an empty span.
+        if (end < fullName.Length && fullName[end] == '<' && ClosingAngle(fullName, end) != fullName.Length - 1)
+            return (start, start);
         return (start, end);
+    }
+
+    private static int ClosingAngle(string fullName, int open)
+    {
+        var depth = 0;
+        for (var i = open; i < fullName.Length; i++)
+        {
+            if (fullName[i] == '<') depth++;
+            else if (fullName[i] == '>' && --depth == 0) return i;
+        }
+
+        return -1;
     }
 
     private static string ExtractLifetime(string methodName)

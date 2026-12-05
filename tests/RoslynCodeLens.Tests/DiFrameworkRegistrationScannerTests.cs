@@ -65,7 +65,12 @@ public class DiFrameworkRegistrationScannerTests
         public class Outer<T> { public class Inner {} }
         """;
 
-    private static IReadOnlyList<DiRegistration> Scan(string startupBody, string symbol, string extra = "")
+    /// <param name="frameworkVersion">
+    /// The assembly version the stubs compile into, for rules that depend on the EF Core version
+    /// the call binds to. Empty leaves the compilation at 0.0.0.0.
+    /// </param>
+    private static IReadOnlyList<DiRegistration> Scan(
+        string startupBody, string symbol, string extra = "", string frameworkVersion = "")
     {
         var startup = $$"""
             using Microsoft.Extensions.DependencyInjection;
@@ -79,8 +84,11 @@ public class DiFrameworkRegistrationScannerTests
             }
             {{extra}}
             """;
+        var assemblyInfo = frameworkVersion.Length == 0
+            ? ""
+            : $"[assembly: System.Reflection.AssemblyVersion(\"{frameworkVersion}\")]";
         var (loaded, resolver) = RenameTestWorkspace.Create(
-            ("Framework.cs", FrameworkStub), ("Types.cs", Types), ("Startup.cs", startup));
+            ("AssemblyInfo.cs", assemblyInfo), ("Framework.cs", FrameworkStub), ("Types.cs", Types), ("Startup.cs", startup));
         return DiRegistrationScanner.Scan(loaded, resolver, symbol);
     }
 
@@ -267,14 +275,51 @@ public class DiFrameworkRegistrationScannerTests
     }
 
     [Fact]
-    public void AddPooledDbContextFactory_registers_only_the_factory_as_singleton()
+    public void AddPooledDbContextFactory_before_EF_Core_10_registers_only_the_factory_as_singleton()
     {
         const string Call = "s.AddPooledDbContextFactory<AppDbContext>(o => { });";
-        var r = Assert.Single(Scan(Call, "IDbContextFactory"));
+        var r = Assert.Single(Scan(Call, "IDbContextFactory", frameworkVersion: "9.0.0.0"));
         Assert.Equal(Factory, r.Service);
         Assert.Equal(Factory, r.Implementation);
         Assert.Equal("Singleton", r.Lifetime);
-        Assert.Empty(Scan(Call, "AppDbContext"));
+        Assert.Empty(Scan(Call, "AppDbContext", frameworkVersion: "9.0.0.0"));
+    }
+
+    [Fact]
+    public void AddPooledDbContextFactory_from_EF_Core_10_also_registers_the_context_as_scoped()
+    {
+        const string Call = "s.AddPooledDbContextFactory<AppDbContext>(o => { });";
+        Assert.Equal("Singleton", Assert.Single(Scan(Call, "IDbContextFactory", frameworkVersion: "10.0.0.0")).Lifetime);
+        var context = Assert.Single(Scan(Call, "AppDbContext", frameworkVersion: "10.0.0.0"));
+        Assert.Equal("Demo.AppDbContext", context.Service);
+        Assert.Equal("Demo.AppDbContext", context.Implementation);
+        Assert.Equal("Scoped", context.Lifetime);
+    }
+
+    [Fact]
+    public void AddDbContext_two_types_also_registers_the_implementation_at_the_context_lifetime()
+    {
+        var rows = Scan("s.AddDbContext<IAppDb, AppDb>(contextLifetime: ServiceLifetime.Transient);", "AppDb");
+        Assert.Equal(2, rows.Count);
+        var own = Assert.Single(rows, r => r.Service == "Demo.AppDb");
+        Assert.Equal("Demo.AppDb", own.Implementation);
+        Assert.Equal("Transient", own.Lifetime);
+    }
+
+    [Fact]
+    public void AddDbContextPool_two_types_also_registers_the_implementation_as_scoped()
+    {
+        var rows = Scan("s.AddDbContextPool<IAppDb, AppDb>(o => { });", "AppDb");
+        Assert.Equal(2, rows.Count);
+        var own = Assert.Single(rows, r => r.Service == "Demo.AppDb");
+        Assert.Equal("Demo.AppDb", own.Implementation);
+        Assert.Equal("Scoped", own.Lifetime);
+    }
+
+    [Fact]
+    public void Array_of_a_generic_service_is_not_found_by_the_element_simple_name()
+    {
+        Assert.Empty(Scan("s.AddSingleton<IRepo<Item>[]>(sp => null!);", "IRepo"));
     }
 
     [Fact]
