@@ -1323,8 +1323,9 @@ public static class FindDisposableMisuseLogic
 
         // Whether the contents of `container`, a local that holds the value in an array,
         // collection or tuple, may change after `start`: an element or member of it is written or
-        // taken by ref, a method is called on it, as `Clear` or `Remove` are, or the local itself
-        // is passed by ref. A release of the container then may not release the value.
+        // taken by ref, a method is called on it, as `Clear` or `Remove` are, the local is passed
+        // as an argument in any way, since the method may change what it holds, or a lambda or
+        // local function captures it. A release of the container then may not release the value.
         private bool MayChangeContents(ILocalSymbol container, SyntaxNode start)
         {
             foreach (var (reference, _, position) in ReferencesOf(container))
@@ -1333,10 +1334,10 @@ public static class FindDisposableMisuseLogic
                     continue;
 
                 var (child, consumer) = ConsumerOf(reference);
-                var changed = reference.Syntax.Parent is RefExpressionSyntax || consumer switch
+                var changed = reference.Syntax.Parent is RefExpressionSyntax || !IsInHome(reference, container) || consumer switch
                 {
                     IInvocationOperation call => ReferenceEquals(call.Instance, child),
-                    IArgumentOperation argument => argument.Parameter?.RefKind is not (null or RefKind.None),
+                    IArgumentOperation or IDynamicInvocationOperation or IDynamicObjectCreationOperation => true,
                     IArrayElementReferenceOperation element => ReferenceEquals(element.ArrayReference, child) && IsWrittenThrough(element),
                     IMemberReferenceOperation member => ReferenceEquals(member.Instance, child) && IsWrittenThrough(member),
                     _ => false,

@@ -908,6 +908,17 @@ public class FindDisposableMisusePathTests
                 if (s != null) throw new InvalidOperationException();
             }
 
+            // The array goes to a method that may replace its element before it is stored.
+            public void ArrayPassedOnThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new[] { s };
+                Mutate(items);
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            private static void Mutate(Stream[] a) => a[0] = Stream.Null;
+
             private static void Init(Stream s) { }
 
             private static Pack Wrap(Widget w) => new(w);
@@ -1066,6 +1077,7 @@ public class FindDisposableMisusePathTests
     [InlineData("ConditionalStoreBesideLabelledLocalFunction", "s = new MemoryStream()")]
     [InlineData("ArrayElementReplacedThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("ListClearedThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("ArrayPassedOnThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("StoredOrClearedThenCaughtThrow", "s = new MemoryStream()")]
     [InlineData("StoredOrClearedThenCaughtThrowInFinally", "s = new MemoryStream()")]
     [InlineData("StoredOrClearedThenNotNullTestedThrow", "s = new MemoryStream()")]
