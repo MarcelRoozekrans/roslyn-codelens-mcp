@@ -1382,8 +1382,13 @@ public static class FindDisposableMisuseLogic
         private static SyntaxNode? VisibleChangeAt(ILocalReferenceOperation reference)
         {
             var (child, consumer) = ConsumerOf(reference);
-            if (reference.Syntax.Parent is RefExpressionSyntax refExpression && !IsReadOnlyRef(refExpression))
+            // A `ref readonly` alias cannot replace the container, but one of a reference type,
+            // such as an array or a list, can still change its contents through it.
+            if (reference.Syntax.Parent is RefExpressionSyntax refExpression
+                && (!IsReadOnlyRef(refExpression) || reference.Type is not { IsValueType: true }))
+            {
                 return refExpression;
+            }
 
             return consumer switch
             {

@@ -1016,13 +1016,24 @@ public class FindDisposableMisusePathTests
                 if (keep) _items = items; else s.Dispose();
             }
 
-            // Control: a `ref readonly` local over the array local can only read it.
+            // A `ref readonly` local over the array local cannot replace the array, but it can
+            // still replace its elements, `alias[0] = Stream.Null;`.
             public void ArrayInRefReadonlyLocalThenStoredOrValueDisposed(bool keep)
             {
                 var s = new MemoryStream();
                 var items = new Stream[] { s };
                 ref readonly var alias = ref items;
+                alias[0] = Stream.Null;
                 if (keep) _items = items; else s.Dispose();
+            }
+
+            // Control: a `ref readonly` local over the tuple local can only read it.
+            public void TupleInRefReadonlyLocalThenStoredOrValueDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var pair = ((Stream?)s, 0);
+                ref readonly var alias = ref pair;
+                if (keep) _pair = pair; else s.Dispose();
             }
 
             // The alias is assigned in a switch section and stored later in the same section.
@@ -1450,7 +1461,7 @@ public class FindDisposableMisusePathTests
     [InlineData("ArrayElementPassedRefReadonlyThenStoredOrValueDisposed")]
     [InlineData("ArrayElementInRefReadonlyLocalThenStoredOrValueDisposed")]
     [InlineData("StoredOrClearedThenThrowPastCatchThatThrowsBeforeEmptyCatch")]
-    [InlineData("ArrayInRefReadonlyLocalThenStoredOrValueDisposed")]
+    [InlineData("TupleInRefReadonlyLocalThenStoredOrValueDisposed")]
     public void ReviewShape_Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     // Shapes from the review of #691 that leak the value on one normal path.
@@ -1479,6 +1490,7 @@ public class FindDisposableMisusePathTests
     [InlineData("ArrayResetByRefThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("ListSpannedThenStoredOrValueDisposed", "s = new MemoryStream()")]
     [InlineData("ArrayInRefLocalThenStoredOrValueDisposed", "s = new MemoryStream()")]
+    [InlineData("ArrayInRefReadonlyLocalThenStoredOrValueDisposed", "s = new MemoryStream()")]
     public void ReviewShape_Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
