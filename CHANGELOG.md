@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.10](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.9...v2.22.10) (2026-12-06)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** count a hand-off only when every path releases the value ([16e0d2e](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/16e0d2e4efccef494bbaa3a4b4116063e7ea5367))
+
 ## [2.22.9](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.8...v2.22.9) (2026-12-05)
 
 
