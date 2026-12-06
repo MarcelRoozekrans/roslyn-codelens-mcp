@@ -1795,7 +1795,7 @@ public static class FindDisposableMisuseLogic
                 : null;
             return root.Descendants().OfType<IParameterReferenceOperation>().Any(reference =>
                 SymbolEqualityComparer.Default.Equals(reference.Parameter, parameter)
-                && (reference.Syntax.Parent is RefExpressionSyntax
+                && (reference.Syntax.Parent is RefExpressionSyntax refExpression && !IsReadOnlyRef(refExpression)
                     || WriteOf(reference) is not null && !SymbolEqualityComparer.Default.Equals(FunctionOf(reference), home)));
         }
 
@@ -2389,12 +2389,13 @@ public static class FindDisposableMisuseLogic
         }
 
         // A write the source order cannot place: one in a lambda, query clause or local function,
-        // which may run at any call, or one through a ref alias of the local, `ref var r = ref s;`.
+        // which may run at any call, or one through a writable ref alias of the local,
+        // `ref var r = ref s;`. A `ref readonly` alias cannot write it.
         private static bool IsWrittenOutOfOrder(ILocalSymbol local, List<LocalReference> references)
         {
             foreach (var (reference, write, _) in references)
             {
-                if (reference.Syntax.Parent is RefExpressionSyntax
+                if (reference.Syntax.Parent is RefExpressionSyntax refExpression && !IsReadOnlyRef(refExpression)
                     || write is not null && !IsInHome(reference, local))
                 {
                     return true;
