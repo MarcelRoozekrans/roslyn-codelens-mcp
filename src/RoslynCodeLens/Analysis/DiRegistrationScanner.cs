@@ -201,7 +201,11 @@ public static class DiRegistrationScanner
             // registers its client the same way the typed AddHttpClient overloads do.
             case "AddHttpClient":
             case "AddTypedClient":
-                return [(first, second, "Transient")];
+                // The factory overloads, `AddTypedClient<IApiClient>(http => new ApiClient())`,
+                // name the implementation only in the factory, as AddSingleton's do.
+                return [(first, typeArgs.Length == 1 && HasClientFactory(method)
+                    ? ResolveFactoryImplementation(invocation, semanticModel, cancellationToken) ?? UnresolvedFactory
+                    : second, "Transient")];
 
             case "AddDbContextPool":
                 return WithOwnImplementationRow((first, second, "Scoped"));
@@ -241,6 +245,12 @@ public static class DiRegistrationScanner
         string.Equals(row.Service, row.Implementation, StringComparison.Ordinal)
             ? [row]
             : [row, (row.Implementation, row.Implementation, row.Lifetime)];
+
+    // Whether the call takes a factory that returns its client: a Func whose last type argument
+    // is the method's type argument.
+    private static bool HasClientFactory(IMethodSymbol method)
+        => method.Parameters.Any(p => p.Type is INamedTypeSymbol { Name: "Func", TypeArguments: [.., var result] }
+                                      && SymbolEqualityComparer.Default.Equals(result, method.TypeArguments[0]));
 
     private static string DbContextFactoryOf(string context) => $"{DbContextFactoryInterface}<{context}>";
 
@@ -344,8 +354,12 @@ public static class DiRegistrationScanner
 
     private static bool MatchesSymbol(string fullName, string symbol)
     {
+        // An exact name always matches, so `IRepo<int>` finds a generic declared in the global
+        // namespace, whose full name has no dot outside its type arguments.
+        if (string.Equals(fullName, symbol, StringComparison.Ordinal))
+            return true;
         if (symbol.Contains('.', StringComparison.Ordinal))
-            return string.Equals(fullName, symbol, StringComparison.Ordinal);
+            return false;
 
         // A simple name is compared against the type's own name: the segment after the last dot
         // that sits OUTSIDE any type-argument list or tuple, cut at its own `<`. A plain last-dot

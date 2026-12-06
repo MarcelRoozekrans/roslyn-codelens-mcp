@@ -14,6 +14,8 @@ public class DiFrameworkRegistrationScannerTests
 {
     private const string FrameworkStub = """
         using System;
+        public interface IGlobalRepo<T> {}
+        public class GlobalRepo<T> : IGlobalRepo<T> {}
         namespace Microsoft.Extensions.Hosting
         {
             public interface IHostedService {}
@@ -26,6 +28,7 @@ public class DiFrameworkRegistrationScannerTests
         {
             public interface IServiceCollection {}
             public interface IHttpClientBuilder {}
+            public class HttpClient {}
             public class DbContextOptionsBuilder {}
             public enum ServiceLifetime { Singleton, Scoped, Transient }
 
@@ -38,6 +41,9 @@ public class DiFrameworkRegistrationScannerTests
                 public static IHttpClientBuilder AddHttpClient(this IServiceCollection s, string name) => null!;
                 public static IHttpClientBuilder AddTypedClient<TClient>(this IHttpClientBuilder b) where TClient : class => b;
                 public static IHttpClientBuilder AddTypedClient<TClient, TImpl>(this IHttpClientBuilder b) where TClient : class where TImpl : class, TClient => b;
+                public static IHttpClientBuilder AddTypedClient<TClient>(this IHttpClientBuilder b, Func<HttpClient, TClient> factory) where TClient : class => b;
+                public static IHttpClientBuilder AddTypedClient<TClient>(this IHttpClientBuilder b, Func<HttpClient, IServiceProvider, TClient> factory) where TClient : class => b;
+                public static IHttpClientBuilder AddHttpClient<TClient>(this IServiceCollection s, Action<HttpClient> configure) where TClient : class => null!;
                 public static IServiceCollection AddHostedService<T>(this IServiceCollection s) where T : class, Microsoft.Extensions.Hosting.IHostedService => s;
                 public static IServiceCollection AddDbContext<T>(this IServiceCollection s, Action<DbContextOptionsBuilder>? optionsAction = null, ServiceLifetime contextLifetime = ServiceLifetime.Scoped, ServiceLifetime optionsLifetime = ServiceLifetime.Scoped) where T : class => s;
                 public static IServiceCollection AddDbContextPool<T>(this IServiceCollection s, Action<DbContextOptionsBuilder>? o = null, int poolSize = 1024) where T : class => s;
@@ -329,6 +335,40 @@ public class DiFrameworkRegistrationScannerTests
         Assert.Equal("Demo.ApiClient", r.Service);
         Assert.Equal("Demo.ApiClient", r.Implementation);
         Assert.Equal("Transient", r.Lifetime);
+    }
+
+    [Theory]
+    [InlineData("http => new ApiClient()")]
+    [InlineData("(http, sp) => new ApiClient()")]
+    public void AddTypedClient_factory_registers_the_constructed_implementation(string factory)
+    {
+        var r = Assert.Single(Scan($"s.AddHttpClient(\"api\").AddTypedClient<IApiClient>({factory});", "ApiClient"));
+        Assert.Equal("Demo.IApiClient", r.Service);
+        Assert.Equal("Demo.ApiClient", r.Implementation);
+        Assert.Equal("Transient", r.Lifetime);
+    }
+
+    [Fact]
+    public void AddTypedClient_factory_that_is_not_a_new_is_unresolved()
+    {
+        var r = Assert.Single(Scan("s.AddHttpClient(\"api\").AddTypedClient<IApiClient>(http => Maker.Make());", "IApiClient",
+            "public static class Maker { public static IApiClient Make() => new ApiClient(); }"));
+        Assert.Equal("(factory)", r.Implementation);
+    }
+
+    // A configure delegate is not a factory: the client still registers itself.
+    [Fact]
+    public void AddHttpClient_with_configure_delegate_registers_the_client_itself()
+    {
+        var r = Assert.Single(Scan("s.AddHttpClient<ApiClient>(c => { });", "ApiClient"));
+        Assert.Equal("Demo.ApiClient", r.Implementation);
+    }
+
+    [Fact]
+    public void Global_generic_service_is_found_by_its_exact_name()
+    {
+        var r = Assert.Single(Scan("s.AddSingleton<IGlobalRepo<int>, GlobalRepo<int>>();", "IGlobalRepo<int>"));
+        Assert.Equal("IGlobalRepo<int>", r.Service);
     }
 
     [Fact]
