@@ -19,7 +19,7 @@ public static class AnalyzerRunner
         if (analyzers.IsEmpty)
             return ImmutableArray<Diagnostic>.Empty;
 
-        var compilationWithAnalyzers = compilation.WithAnalyzers(analyzers, options: null);
+        var compilationWithAnalyzers = compilation.WithAnalyzers(analyzers, GetAnalyzerOptions(project));
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(DefaultTimeout);
@@ -34,6 +34,39 @@ public static class AnalyzerRunner
             return ImmutableArray<Diagnostic>.Empty;
         }
     }
+
+    /// <summary>
+    /// The project's options carry its AdditionalFiles, such as BannedSymbols.txt and the PublicAPI files, and its
+    /// .editorconfig analyzer options. Analyzers read both, as they do in <c>dotnet build</c>.
+    /// </summary>
+    /// <remarks>
+    /// An additional file can be listed more than once: the PublicApiAnalyzers package adds the PublicAPI files that a
+    /// project often lists itself. The compiler passes each path once, keeping the first, and MSBuildWorkspace keeps
+    /// every copy. Analyzers that read a copy twice report each entry as a duplicate, so the copies are dropped here as
+    /// the compiler drops them in <c>CommonCompiler.ResolveAdditionalFilesFromArguments</c>.
+    /// </remarks>
+    internal static AnalyzerOptions GetAnalyzerOptions(Project project)
+    {
+        var options = project.AnalyzerOptions;
+        var seen = new HashSet<string>(PathComparer);
+        var files = ImmutableArray.CreateBuilder<AdditionalText>(options.AdditionalFiles.Length);
+        foreach (var file in options.AdditionalFiles)
+        {
+            // MSBuildWorkspace gives each additional document its full, normalized path, so two spellings of one
+            // file, such as one through "..", compare equal without normalizing them here.
+            if (seen.Add(file.Path))
+                files.Add(file);
+        }
+
+        // Not WithAdditionalFiles: it replaces the project's .editorconfig options with empty ones.
+        return files.Count == options.AdditionalFiles.Length
+            ? options
+            : new AnalyzerOptions(files.ToImmutable(), options.AnalyzerConfigOptionsProvider);
+    }
+
+    // The compiler compares paths case-sensitively on Unix and ignores case elsewhere (PathUtilities.PathCharEqual).
+    private static StringComparer PathComparer =>
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     private static ImmutableArray<DiagnosticAnalyzer> GetAnalyzers(Project project, AnalyzerAllowlist allowlist)
     {
