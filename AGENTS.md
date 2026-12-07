@@ -40,7 +40,6 @@ Development:
 CI job `build` in `.github/workflows/ci.yml` (name "Build & Test"):
 
 ```bash
-dotnet tool restore
 dotnet restore
 # Pins the fixtures to the .NET 10 SDK (issue 560). The file is gitignored.
 echo '{ "sdk": { "version": "10.0.100", "rollForward": "latestFeature" } }' > tests/RoslynCodeLens.Tests/Fixtures/global.json
