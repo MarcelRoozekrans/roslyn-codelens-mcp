@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.12](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.11...v2.22.12) (2026-12-07)
+
+
+### Bug Fixes
+
+* **analyzers:** pass the project's AdditionalFiles and .editorconfig options to analyzers ([9abdead](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/9abdeade30e31cd5a6d8936e1fec338406e94107)), closes [#688](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/688)
+
 ## [2.22.11](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.10...v2.22.11) (2026-12-06)
 
 
