@@ -157,6 +157,66 @@ public class GetDiagnosticsToolTests
         Assert.Contains(results, d => d.Source.StartsWith("analyzer:", StringComparison.Ordinal));
     }
 
+    // AnalyzerOptionsFixture configures BannedApiAnalyzers and PublicApiAnalyzers through
+    // AdditionalFiles, and CA1802 and a bulk severity through .editorconfig. `dotnet build` of it reports
+    // three analyzer warnings: RS0030 at Widget.cs:7, RS0016 at Widget.cs:10 and CA1802 at Salutation.cs:6.
+    private async Task<IReadOnlyList<DiagnosticInfo>> AnalyzerOptionsFixtureDiagnosticsAsync()
+    {
+        using var tempFile = new TempTrustFile();
+        var trustStore = new RoslynCodeLens.Security.TrustStore(tempFile.Path);
+        trustStore.AddSessionTrust(_loaded.Solution.FilePath!);
+        var allowlist = new RoslynCodeLens.Security.AnalyzerAllowlist("nuget-and-solution-bin", RoslynCodeLens.Security.AnalyzerAllowlist.DefaultNugetGlobal(), dotnetSdkRoot: null);
+
+        return await GetDiagnosticsLogic.ExecuteAsync(
+            _loaded, _resolver, "AnalyzerOptionsFixture", null, includeAnalyzers: true,
+            trustStore, allowlist, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task GetDiagnostics_WithAnalyzers_ReportsBannedSymbolFromAdditionalFile()
+    {
+        var results = await AnalyzerOptionsFixtureDiagnosticsAsync();
+
+        // Single: Quiet.cs makes the same banned call, and .editorconfig turns the ApiDesign category off there.
+        var banned = Assert.Single(results, d => string.Equals(d.Id, "RS0030", StringComparison.Ordinal));
+        Assert.EndsWith("Widget.cs", banned.File, StringComparison.Ordinal);
+        Assert.Equal(7, banned.Line);
+        Assert.Contains("Use a clock abstraction", banned.Message, StringComparison.Ordinal);
+
+        // The project lists BannedSymbols.txt a second time as ../AnalyzerOptionsFixture/BannedSymbols.txt.
+        // The compiler passes it once, so `dotnet build` reports no duplicate banned symbol.
+        Assert.DoesNotContain(results, d => string.Equals(d.Id, "RS0031", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task GetDiagnostics_WithAnalyzers_ReadsDeclaredPublicApiFromAdditionalFiles()
+    {
+        var results = await AnalyzerOptionsFixtureDiagnosticsAsync();
+
+        // Only Stop is missing from PublicAPI.Shipped.txt, and the file starts with '#nullable enable'.
+        var undeclared = Assert.Single(results, d => string.Equals(d.Id, "RS0016", StringComparison.Ordinal));
+        Assert.EndsWith("Widget.cs", undeclared.File, StringComparison.Ordinal);
+        Assert.Equal(10, undeclared.Line);
+        Assert.Contains("Widget.Stop()", undeclared.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(results, d => string.Equals(d.Id, "RS0037", StringComparison.Ordinal));
+
+        // The project and the PublicApiAnalyzers package both add the PublicAPI files. The compiler passes
+        // each path once, so `dotnet build` reports no symbol as listed twice.
+        Assert.DoesNotContain(results, d => string.Equals(d.Id, "RS0025", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task GetDiagnostics_WithAnalyzers_AppliesEditorConfigAnalyzerOptions()
+    {
+        var results = await AnalyzerOptionsFixtureDiagnosticsAsync();
+
+        // The fixture's .editorconfig switches CA1802 from its default, non-public fields, to
+        // public fields: `dotnet build` reports the public field on line 6, not the private one.
+        var constant = Assert.Single(results, d => string.Equals(d.Id, "CA1802", StringComparison.Ordinal));
+        Assert.EndsWith("Salutation.cs", constant.File, StringComparison.Ordinal);
+        Assert.Equal(6, constant.Line);
+    }
+
     [Fact]
     public void GetDiagnosticsTool_IncludeAnalyzers_DefaultsToFalse()
     {

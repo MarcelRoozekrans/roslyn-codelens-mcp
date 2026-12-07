@@ -10,7 +10,11 @@ public sealed class FileChangeTracker : IDisposable
     private readonly HashSet<ProjectId> _staleProjects = new();
     private readonly HashSet<string> _changedDocumentPaths = new(StringComparer.OrdinalIgnoreCase);
     private bool _requiresFullReload;
-    private readonly FileSystemWatcher[] _watchers;
+    private FileSystemWatcher[] _watchers;
+    private string? _watchFailure;
+    private bool _disposed;
+    private readonly string _solutionDir;
+    private readonly Action<FileSystemWatcher> _startWatcher;
     private readonly Lock _lock = new();
     private Timer? _debounceTimer;
     private readonly HashSet<string> _pendingChanges = new(StringComparer.OrdinalIgnoreCase);
@@ -21,36 +25,127 @@ public sealed class FileChangeTracker : IDisposable
     public Action<string>? OnDllChanged { get; set; }
 
     public FileChangeTracker(LoadedSolution loaded, string solutionPath)
+        : this(loaded, solutionPath, static watcher => watcher.EnableRaisingEvents = true)
+    {
+    }
+
+    /// <param name="startWatcher">Starts one configured watcher. Injected by tests, so they can simulate
+    /// a host that has no file-watch handle left without using one.</param>
+    internal FileChangeTracker(LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher)
     {
         _fileToProject = new Dictionary<string, ProjectId>(StringComparer.OrdinalIgnoreCase);
         _reverseDeps = new Dictionary<ProjectId, List<ProjectId>>();
         PopulateMappings(loaded);
 
-        // Start file watchers
-        var fullSolutionPath = Path.GetFullPath(solutionPath);
-        var solutionDir = Path.GetDirectoryName(fullSolutionPath)!;
-        _watchers = WatchedExtensions.Select(ext =>
+        _solutionDir = Path.GetDirectoryName(Path.GetFullPath(solutionPath))!;
+        _startWatcher = startWatcher;
+        _watchers = StartWatchers(out _watchFailure);
+    }
+
+    /// <summary>
+    /// Why the tracker is not watching the solution folder, or <c>null</c> while it is. Without
+    /// watching, edits on disk are not picked up until the solution is rebuilt explicitly.
+    /// </summary>
+    public string? WatchFailure
+    {
+        get { lock (_lock) return _watchFailure; }
+    }
+
+    public bool IsWatching => WatchFailure is null;
+
+    /// <summary>
+    /// Tries again to start the watchers when an earlier start failed, for example after the
+    /// inotify limit was raised. Does nothing while the tracker is watching. Returns whether it is
+    /// watching afterwards; false once the tracker is disposed.
+    /// </summary>
+    public bool RetryWatching()
+    {
+        lock (_lock)
         {
-            var watcher = new FileSystemWatcher(solutionDir)
-            {
-                Filter = $"*{ext}",
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.CreationTime
-            };
+            if (_disposed)
+                return false;
+            if (_watchFailure is null)
+                return true;
+        }
 
-            watcher.Changed += OnFileChanged;
-            watcher.Created += OnFileChanged;
-            watcher.Deleted += OnFileChanged;
-            watcher.Renamed += (s, e) =>
+        // Started outside the lock: a watcher's events take it.
+        var watchers = StartWatchers(out var failure);
+        lock (_lock)
+        {
+            if (!_disposed)
             {
-                OnFileChanged(s, e);
-                if (e.OldFullPath != null)
-                    OnFileChangedPath(e.OldFullPath);
-            };
+                _watchers = watchers;
+                _watchFailure = failure;
+                return failure is null;
+            }
+        }
 
-            watcher.EnableRaisingEvents = true;
-            return watcher;
-        }).ToArray();
+        // Disposed while the watchers started: Dispose released only the watchers it saw, so release
+        // these here, or they would hold their inotify instances for the life of the process.
+        foreach (var watcher in watchers)
+            watcher.Dispose();
+        return false;
+    }
+
+    /// <summary>
+    /// The message a tool shows when <see cref="WatchFailure"/> is set.
+    /// </summary>
+    public static string DescribeWatchFailure(string failure) =>
+        $"File watching is unavailable ({failure}), so edits on disk are not picked up automatically. " +
+        "Call rebuild_solution after changing files; it also retries the watchers.";
+
+    /// <summary>
+    /// Starts one watcher per watched extension. Starting one throws <see cref="IOException"/> when the
+    /// host has no file-watch handle left, on Linux once the inotify instance limit is reached (#671).
+    /// The loaded solution is still usable then, so the tracker releases the watchers it already
+    /// started and carries on without watching instead of failing the load.
+    /// </summary>
+    private FileSystemWatcher[] StartWatchers(out string? failure)
+    {
+        var watchers = new List<FileSystemWatcher>(WatchedExtensions.Length);
+        try
+        {
+            foreach (var ext in WatchedExtensions)
+            {
+                var watcher = CreateWatcher(_solutionDir, ext);
+                watchers.Add(watcher);
+                _startWatcher(watcher);
+            }
+
+            failure = null;
+            return watchers.ToArray();
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException)
+        {
+            // ArgumentException: the solution folder no longer exists, so there is nothing to watch.
+            foreach (var watcher in watchers)
+                watcher.Dispose();
+
+            failure = ex.Message;
+            return [];
+        }
+    }
+
+    private FileSystemWatcher CreateWatcher(string solutionDir, string ext)
+    {
+        var watcher = new FileSystemWatcher(solutionDir)
+        {
+            Filter = $"*{ext}",
+            IncludeSubdirectories = true,
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.CreationTime
+        };
+
+        watcher.Changed += OnFileChanged;
+        watcher.Created += OnFileChanged;
+        watcher.Deleted += OnFileChanged;
+        watcher.Renamed += (s, e) =>
+        {
+            OnFileChanged(s, e);
+            if (e.OldFullPath != null)
+                OnFileChangedPath(e.OldFullPath);
+        };
+
+        return watcher;
     }
 
     public bool HasStaleProjects
@@ -153,6 +248,48 @@ public sealed class FileChangeTracker : IDisposable
         }
     }
 
+    /// <summary>
+    /// Re-resolves the stale state against the current mappings, after <see cref="UpdateMappings"/>
+    /// installed a solution with new project ids. A full reload opens the solution again, so a change
+    /// recorded while it ran names a project of the superseded solution. Each changed document is
+    /// classified again, and a structural change still forces a full reload of the new solution.
+    /// </summary>
+    public void RemapStale()
+    {
+        lock (_lock)
+        {
+            var changedPaths = _changedDocumentPaths.ToList();
+            var requiresFullReload = _requiresFullReload;
+            _staleProjects.Clear();
+            _changedDocumentPaths.Clear();
+            _requiresFullReload = false;
+
+            foreach (var path in changedPaths)
+                ClassifyChange(path);
+
+            if (requiresFullReload)
+            {
+                _requiresFullReload = true;
+                foreach (var projectId in _fileToProject.Values)
+                    _staleProjects.Add(projectId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Marks every project stale and requires a full reload, for when files may have changed without
+    /// the tracker seeing it, such as while it was not watching.
+    /// </summary>
+    public void RequireFullReload()
+    {
+        lock (_lock)
+        {
+            _requiresFullReload = true;
+            foreach (var projectId in _fileToProject.Values)
+                _staleProjects.Add(projectId);
+        }
+    }
+
     public void UpdateMappings(LoadedSolution loaded)
     {
         lock (_lock)
@@ -246,6 +383,8 @@ public sealed class FileChangeTracker : IDisposable
 
         lock (_lock)
         {
+            if (_disposed)
+                return; // a late event must not start a timer that nothing disposes
             _pendingChanges.Add(fullPath);
             _debounceTimer?.Dispose();
             _debounceTimer = new Timer(ProcessPendingChanges, null, 200, Timeout.Infinite);
@@ -278,8 +417,17 @@ public sealed class FileChangeTracker : IDisposable
 
     public void Dispose()
     {
-        _debounceTimer?.Dispose();
-        foreach (var watcher in _watchers)
+        FileSystemWatcher[] watchers;
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            watchers = _watchers;
+            _watchers = [];
+            _debounceTimer?.Dispose();
+        }
+        foreach (var watcher in watchers)
             watcher.Dispose();
     }
 }

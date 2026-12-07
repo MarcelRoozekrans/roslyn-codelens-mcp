@@ -15,6 +15,17 @@ namespace RoslynCodeLens.Tests.Fixtures;
 internal static class FixtureRestore
 {
     private static readonly TimeSpan s_timeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan s_drainTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The variables <c>MSBuildLocator.RegisterDefaults</c> sets in this process, pinned to the SDK that
+    /// matches the test host's runtime. A child <c>dotnet restore</c> resolves its own SDK, which can be a
+    /// different one when several are installed and no global.json pins it. With
+    /// <c>MSBUILD_EXE_PATH</c> inherited, that restore starts its worker nodes from the other SDK's
+    /// MSBuild.dll, the node handshake fails, and the restore exits 1 with no output while the orphaned
+    /// nodes wait out their connection timeout holding the redirected output pipes open (#571).
+    /// </summary>
+    internal static readonly string[] LocatorVariables = ["MSBUILD_EXE_PATH", "MSBuildExtensionsPath", "MSBuildSDKsPath"];
 
     public static async Task EnsureAsync(string solutionPath, string label, Func<bool> isRestored)
     {
@@ -26,42 +37,85 @@ internal static class FixtureRestore
         if (isRestored())
             return;
 
-        var psi = new ProcessStartInfo("dotnet", $"restore \"{solutionPath}\"")
+        var psi = CreateStartInfo(solutionPath);
+
+        using var process = Process.Start(psi)
+            ?? throw new InvalidOperationException($"Failed to start 'dotnet restore' for the {label}.");
+
+        // Reading StandardOutput and StandardError directly puts them in synchronous mode, and
+        // disposing the Process does not close streams in that mode. Release them here, so a
+        // descendant holding a pipe open does not keep the readers alive after this method ends.
+        try
+        {
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            using var cts = new CancellationTokenSource(s_timeout);
+            try
+            {
+                await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Kill it before the lock is released, or the next host restores next to a live restore.
+                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+
+                // Kill returns before the process is gone, so wait for it before the lock is released.
+                using var reaped = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                try { await process.WaitForExitAsync(reaped.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+
+                throw new TimeoutException($"'dotnet restore' for the {label} did not finish within {s_timeout}.");
+            }
+
+            if (process.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"'dotnet restore' for the {label} failed (exit {process.ExitCode}):\n" +
+                    $"{await ReadWithinAsync(stdout, s_drainTimeout).ConfigureAwait(false)}\n" +
+                    $"{await ReadWithinAsync(stderr, s_drainTimeout).ConfigureAwait(false)}");
+            }
+        }
+        finally
+        {
+            process.StandardOutput.Dispose();
+            process.StandardError.Dispose();
+        }
+    }
+
+    internal static ProcessStartInfo CreateStartInfo(string solutionPath)
+    {
+        var psi = new ProcessStartInfo("dotnet")
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        psi.ArgumentList.Add("restore");
+        psi.ArgumentList.Add(solutionPath);
+        // No node or build server may outlive the restore: it would inherit the output pipes.
+        psi.ArgumentList.Add("--disable-build-servers");
 
-        using var process = Process.Start(psi)
-            ?? throw new InvalidOperationException($"Failed to start 'dotnet restore' for the {label}.");
+        foreach (var name in LocatorVariables)
+            psi.Environment.Remove(name);
 
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        using var cts = new CancellationTokenSource(s_timeout);
+        return psi;
+    }
+
+    /// <summary>
+    /// Reads the rest of a redirected stream, but gives up once <paramref name="timeout"/> passes. The read
+    /// ends only when every process holding the pipe's write end has closed it, and a descendant of the
+    /// restore can outlive it; the restore's exit code is reported either way.
+    /// </summary>
+    internal static async Task<string> ReadWithinAsync(Task<string> read, TimeSpan timeout)
+    {
         try
         {
-            await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            return await read.WaitAsync(timeout).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (TimeoutException)
         {
-            // Kill it before the lock is released, or the next host restores next to a live restore.
-            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-
-            // Kill returns before the process is gone, so wait for it before the lock is released.
-            using var reaped = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            try { await process.WaitForExitAsync(reaped.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
-
-            throw new TimeoutException($"'dotnet restore' for the {label} did not finish within {s_timeout}.");
-        }
-
-        if (process.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                $"'dotnet restore' for the {label} failed (exit {process.ExitCode}):\n" +
-                $"{await stdout.ConfigureAwait(false)}\n{await stderr.ConfigureAwait(false)}");
+            return $"<output unavailable: the pipe was still held open {timeout.TotalSeconds:0.#} s after the restore exited>";
         }
     }
 
