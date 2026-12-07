@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.11](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.10...v2.22.11) (2026-12-06)
+
+
+### Bug Fixes
+
+* **get_di_registrations:** report the DbContext pool/factory helpers and AddTypedClient ([b40a88d](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/b40a88df77f21925c46513db023a0147d5812fbd))
+
 ## [2.22.10](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.9...v2.22.10) (2026-12-06)
 
 
