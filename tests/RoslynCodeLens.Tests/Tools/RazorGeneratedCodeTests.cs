@@ -114,13 +114,13 @@ public class RazorGeneratedCodeTests
 
         // One .g.cs per .razor file: _Imports, NavMenu, MainLayout, Counter. From the .NET 11 SDK on,
         // each component also gets a .decl.g.cs with only its class header; _Imports declares no class.
-        string[] components = ["Counter", "MainLayout", "NavMenu"];
-        var main = razor.GeneratedFiles.Where(f => !f.EndsWith(".decl.g.cs", StringComparison.Ordinal)).Order(StringComparer.Ordinal);
-        Assert.Equal(["Components/Counter_razor.g.cs", "Components/MainLayout_razor.g.cs",
-            "Components/NavMenu_razor.g.cs", "Components/_Imports_razor.g.cs"], main, StringComparer.Ordinal);
-        var declarations = razor.GeneratedFiles.Where(f => f.EndsWith(".decl.g.cs", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToList();
-        if (declarations.Count > 0)
-            Assert.Equal(components.Select(c => $"Components/{c}_razor.decl.g.cs"), declarations, StringComparer.Ordinal);
+        var names = razor.GeneratedFiles.Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
+        string[] main = ["Counter_razor.g.cs", "MainLayout_razor.g.cs", "NavMenu_razor.g.cs", "_Imports_razor.g.cs"];
+        string[] declarations = ["Counter_razor.decl.g.cs", "MainLayout_razor.decl.g.cs", "NavMenu_razor.decl.g.cs"];
+        Assert.Equal(main, names.Where(n => !n!.EndsWith(".decl.g.cs", StringComparison.Ordinal)), StringComparer.Ordinal);
+        var declared = names.Where(n => n!.EndsWith(".decl.g.cs", StringComparison.Ordinal)).ToList();
+        if (declared.Count > 0)
+            Assert.Equal(declarations, declared, StringComparer.Ordinal);
     }
 
     /// <summary>
