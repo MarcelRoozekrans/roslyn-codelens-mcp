@@ -38,7 +38,6 @@ Development:
 CI job `build` in `.github/workflows/ci.yml` (name "Build & Test"):
 
 ```bash
-dotnet tool restore
 dotnet restore
 dotnet restore tests/RoslynCodeLens.Tests/Fixtures/TestSolution/TestSolution.slnx
 dotnet restore tests/RoslynCodeLens.Tests/Fixtures/RazorFixture/RazorFixture.slnx

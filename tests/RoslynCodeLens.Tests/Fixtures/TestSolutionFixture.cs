@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using RoslynCodeLens;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.TestDiscovery;
@@ -26,8 +27,6 @@ public class TestSolutionFixture : IAsyncLifetime
 
     private static readonly TestFramework[] RequiredFrameworks =
         [TestFramework.XUnit, TestFramework.NUnit, TestFramework.MSTest];
-
-    private static readonly string[] FixtureProjectDirs = ["XUnitFixture", "NUnitFixture", "MSTestFixture"];
 
     public string SolutionPath { get; private set; } = null!;
     public LoadedSolution Loaded { get; private set; } = null!;
@@ -131,15 +130,15 @@ public class TestSolutionFixture : IAsyncLifetime
     private Task EnsureFixturesRestoredAsync(bool force) =>
         FixtureRestore.EnsureAsync(SolutionPath, "test fixtures", () => !force && FixturesRestored());
 
+    // Every project the solution lists, not a fixed few: a project added since the last restore has no
+    // project.assets.json, and MSBuildWorkspace then loads it without its packages and their analyzers.
     private bool FixturesRestored()
     {
         var solutionDir = Path.GetDirectoryName(SolutionPath)!;
-        foreach (var dir in FixtureProjectDirs)
-        {
-            if (!File.Exists(Path.Combine(solutionDir, dir, "obj", "project.assets.json")))
-                return false;
-        }
-        return true;
+        return XDocument.Load(SolutionPath).Descendants("Project")
+            .Select(project => (string?)project.Attribute("Path"))
+            .All(path => path is not null && File.Exists(
+                Path.Combine(solutionDir, Path.GetDirectoryName(path)!, "obj", "project.assets.json")));
     }
 
     public Task DisposeAsync() => Task.CompletedTask;
