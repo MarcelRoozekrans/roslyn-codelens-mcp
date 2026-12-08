@@ -109,9 +109,18 @@ public class RazorGeneratedCodeTests
                 "Microsoft.NET.Sdk.Razor.SourceGenerators.RazorSourceGenerator", StringComparison.Ordinal));
 
         Assert.Equal("RazorLib", razor.Project);
-        // One .g.cs per .razor file: _Imports, NavMenu, MainLayout, Counter.
-        Assert.Equal(4, razor.GeneratedFileCount);
+        Assert.Equal(razor.GeneratedFiles.Count, razor.GeneratedFileCount);
         Assert.All(razor.GeneratedFiles, f => Assert.EndsWith(".g.cs", f, StringComparison.Ordinal));
+
+        // One .g.cs per .razor file: _Imports, NavMenu, MainLayout, Counter. From the .NET 11 SDK on,
+        // each component also gets a .decl.g.cs with only its class header; _Imports declares no class.
+        var names = razor.GeneratedFiles.Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
+        string[] main = ["Counter_razor.g.cs", "MainLayout_razor.g.cs", "NavMenu_razor.g.cs", "_Imports_razor.g.cs"];
+        string[] declarations = ["Counter_razor.decl.g.cs", "MainLayout_razor.decl.g.cs", "NavMenu_razor.decl.g.cs"];
+        Assert.Equal(main, names.Where(n => !n!.EndsWith(".decl.g.cs", StringComparison.Ordinal)), StringComparer.Ordinal);
+        var declared = names.Where(n => n!.EndsWith(".decl.g.cs", StringComparison.Ordinal)).ToList();
+        if (declared.Count > 0)
+            Assert.Equal(declarations, declared, StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -224,7 +233,8 @@ public class RazorGeneratedCodeTests
     {
         const string razorGenerator = "Microsoft.NET.Sdk.Razor.SourceGenerators.RazorSourceGenerator";
 
-        var all = GetGeneratedCodeLogic.Execute(_fixture.Loaded, _fixture.Resolver, generator: null, file: "Counter_razor");
+        // Not "Counter_razor": from the .NET 11 SDK on, that also matches Counter_razor.decl.g.cs.
+        var all = GetGeneratedCodeLogic.Execute(_fixture.Loaded, _fixture.Resolver, generator: null, file: "Counter_razor.g.cs");
         var counter = Assert.Single(all);
         Assert.Equal(razorGenerator, counter.GeneratorName);
 
