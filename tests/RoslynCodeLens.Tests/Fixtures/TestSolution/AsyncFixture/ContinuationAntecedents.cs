@@ -121,6 +121,31 @@ public class ContinuationAntecedents
         public int AntecedentSameName { get; } = 1;
     }
 
+    // The antecedent handed to a helper after a captured value, as its second parameter.
+    public Task AntecedentSecondParameterTrack(long id, Task run) =>
+        run.ContinueWith(t => AntecedentSecondParameter(id, t), CancellationToken.None,
+                         TaskContinuationOptions.None, TaskScheduler.Default);
+
+    private static void AntecedentSecondParameter(long id, Task run)
+    {
+        try { run.GetAwaiter().GetResult(); }
+        catch (Exception e) { Console.WriteLine($"{id}: {e.Message}"); }
+    }
+
+    // Named arguments in another order: the antecedent is matched by parameter, not by position.
+    public Task AntecedentNamedSecondParameterTrack(long id, Task run) =>
+        run.ContinueWith(t => AntecedentNamedSecondParameter(run: t, id: id));
+
+    private static void AntecedentNamedSecondParameter(long id, Task run) => run.Wait();
+
+    // A local function on the Task<TResult> overload, fed the antecedent as its second parameter.
+    public Task<int> AntecedentLocalSecondParameter(Task<int> run)
+    {
+        return run.ContinueWith(t => Done(1, t));
+
+        static int Done(int add, Task<int> t) => t.Result + add;
+    }
+
     // A Wait or Result on a parameter that is not a task is not sync-over-async at all.
     public static void NotATaskWait(ManualResetEventSlim gate) => gate.Wait();
 
@@ -240,6 +265,103 @@ public class ContinuationAntecedents
 
     private static void BlockingOptionalHelper(Task? t = null) => t!.Wait();
 
+    // The antecedent goes to another parameter than the one read.
+    public Task BlockingAntecedentToOtherTrack(Task run) =>
+        run.ContinueWith(t => BlockingAntecedentToOther(t, _other));
+
+    private static void BlockingAntecedentToOther(Task antecedent, Task other) => other.Wait();
+
+    // Named arguments put the antecedent second in the call, but it binds to the first parameter.
+    public Task BlockingNamedSwapTrack(Task run) =>
+        run.ContinueWith(t => BlockingNamedSwap(other: _other, antecedent: t));
+
+    private static void BlockingNamedSwap(Task antecedent, Task other) => other.Wait();
+
+    // A second parameter left to its default value.
+    public Task BlockingOptionalSecondTrack(Task run) =>
+        run.ContinueWith(t => BlockingOptionalSecond(1));
+
+    private static void BlockingOptionalSecond(long id, Task? run = null) => run!.Wait();
+
+    // A helper fed the antecedent in one call and another task in another.
+    public Task BlockingMixedSecondTrack(Task run) =>
+        run.ContinueWith(t => BlockingMixedSecond(1, t)).ContinueWith(_ => BlockingMixedSecond(2, _other));
+
+    private static void BlockingMixedSecond(long id, Task run) => run.Wait();
+
+    // A helper fed the continuation's state, its second parameter, not the antecedent.
+    public Task BlockingHelperFedStateTrack(Task run, Task other) =>
+        run.ContinueWith((_, state) => BlockingHelperFedState(1, (Task)state!), other);
+
+    private static void BlockingHelperFedState(long id, Task run) => run.Wait();
+
+    // A helper that replaces its second parameter before the read.
+    public Task BlockingHelperReassignsSecondTrack(Task run) =>
+        run.ContinueWith(t => BlockingHelperReassignsSecond(1, t));
+
+    private void BlockingHelperReassignsSecond(long id, Task run)
+    {
+        run = _other;
+        run.Wait();
+    }
+
+    // An element of a params array is not a parameter, even when it is the antecedent.
+    public Task BlockingParamsHelperTrack(Task run) =>
+        run.ContinueWith(t => BlockingParamsHelper(1, t));
+
+    private static void BlockingParamsHelper(long id, params Task[] runs) => runs[0].Wait();
+
+    // The antecedent passed first, and the parameter read left to its default value.
+    public Task BlockingOptionalAfterAntecedentTrack(Task run) =>
+        run.ContinueWith(t => BlockingOptionalAfterAntecedent(t));
+
+    private static void BlockingOptionalAfterAntecedent(Task antecedent, Task? other = null) => other!.Wait();
+
+    // A helper that replaces its second parameter through a ref local before the read.
+    public Task BlockingHelperWritesThroughRefLocalTrack(Task run) =>
+        run.ContinueWith(t => BlockingHelperWritesThroughRefLocal(1, t));
+
+    private void BlockingHelperWritesThroughRefLocal(long id, Task run)
+    {
+        ref Task alias = ref run;
+        alias = _other;
+        run.Wait();
+    }
+
+    // A user-defined conversion can return another task, so a cast through one is not the
+    // antecedent: as a helper's argument, second or first, and as the receiver of the read.
+    public Task BlockingConvertedSecondArgumentTrack(Task run) =>
+        run.ContinueWith(t => BlockingConvertedSecondArgument(0, (Redirect)t));
+
+    private static void BlockingConvertedSecondArgument(long id, Task run) => run.Wait();
+
+    public Task BlockingConvertedFirstArgumentTrack(Task run) =>
+        run.ContinueWith(t => BlockingConvertedFirstArgument((Redirect)t));
+
+    private static void BlockingConvertedFirstArgument(Task run) => run.Wait();
+
+    public Task BlockingConvertedReceiver(Task run) =>
+        run.ContinueWith(t => ((Task)(Redirect)t).Wait());
+
+    public Task BlockingConvertedAwaiter(Task run) =>
+        run.ContinueWith(t => ((Task)(Redirect)t).GetAwaiter().GetResult());
+
+    // The operator is declared on a base of the cast's type, so a downcast follows it, as a
+    // helper's argument and as the receiver of the read.
+    public Task BlockingConvertedThroughBaseTrack(Task run) =>
+        run.ContinueWith(t => BlockingConvertedThroughBase(0, (DerivedRedirect)t));
+
+    private static void BlockingConvertedThroughBase(long id, Task run) => run.Wait();
+
+    public Task BlockingConvertedThroughBaseReceiver(Task run) =>
+        run.ContinueWith(t => ((Task)(DerivedRedirect)t).Wait());
+
+    // A reference conversion keeps the antecedent, also as a helper's second argument.
+    public Task AntecedentCastSecondArgumentTrack(Task<int> run) =>
+        run.ContinueWith(t => AntecedentCastSecondArgument(0, (Task)t));
+
+    private static void AntecedentCastSecondArgument(long id, Task run) => run.Wait();
+
     // An explicit interface implementation can be called through the interface from anywhere.
     public sealed class BlockingExplicitImplementation : IProgress<Task>
     {
@@ -247,6 +369,25 @@ public class ContinuationAntecedents
 
         void IProgress<Task>.Report(Task t) => t.Wait();
     }
+}
+
+// Converts from a task and back to another one.
+public sealed class Redirect
+{
+    public static explicit operator Redirect(Task task) => new();
+
+    public static implicit operator Task(Redirect redirect) => Task.Delay(10);
+}
+
+// Converts from a task to a base type, which a cast to the derived type then downcasts.
+public class BaseRedirect
+{
+    public static explicit operator BaseRedirect(Task task) => new DerivedRedirect();
+}
+
+public sealed class DerivedRedirect : BaseRedirect
+{
+    public static implicit operator Task(DerivedRedirect redirect) => Task.Delay(10);
 }
 
 // Its continuation takes a Task first, like the framework's, but it is not Task.ContinueWith.
@@ -265,6 +406,21 @@ public static class ContinuationAntecedentExtensions
 
     // Stands in for GetAwaiter on a task cast to IAsyncResult, with another task's awaiter.
     public static TaskAwaiter GetAwaiter(this IAsyncResult result) => Task.Delay(10).GetAwaiter();
+}
+
+// A private member of a C# 14 extension block, called from the block's continuation and from
+// outside the block with a task that may still be running.
+public static class ContinuationPrivateExtensionMember
+{
+    extension(Task)
+    {
+        public static Task TrackPrivateMember(Task run) =>
+            run.ContinueWith(t => Task.BlockingPrivateExtensionMember(1, t));
+
+        private static void BlockingPrivateExtensionMember(long id, Task run) => run.Wait();
+    }
+
+    public static void CallsPrivateMemberDirectly(Task running) => Task.BlockingPrivateExtensionMember(2, running);
 }
 
 // A parameter of a C# 14 extension block belongs to the block, not to a method.
