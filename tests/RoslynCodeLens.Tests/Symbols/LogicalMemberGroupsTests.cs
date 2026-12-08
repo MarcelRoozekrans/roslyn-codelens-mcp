@@ -9,6 +9,83 @@ namespace RoslynCodeLens.Tests.Symbols;
 public class LogicalMemberGroupsTests
 {
     [Fact]
+    public void GroupLogicalTargets_TypesConnectedOnlyByALaterSymbol_ReturnsOneGroup()
+    {
+        // Each compilation contributes one type, so Gamma's two linked parts make the three types one target.
+        const string first = "namespace Shared; public partial class Widget { }";
+        const string second = "namespace Shared; public partial class Widget { public int Size; }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Widget.First.cs", first)]),
+            ("Beta", [("Shared/Widget.Second.cs", second)]),
+            ("Gamma", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)]));
+        var types = resolver.FindNamedTypes("Shared.Widget")
+            .OrderBy(t => t.ContainingAssembly.Name, StringComparer.Ordinal)
+            .ToList<ISymbol>();
+
+        var groups = LogicalMemberGroups.GroupLogicalTargets(types, resolver);
+
+        Assert.Equal(["Alpha", "Beta", "Gamma"], Assert.Single(groups).Select(t => t.ContainingAssembly.Name));
+    }
+
+    [Fact]
+    public void GroupLogicalTargets_TwoTypesOfOneCompilationConnectedByAnother_KeepsEachType()
+    {
+        // The second linked file compiles into B in Alpha and into A in Beta. Beta's A.Widget shares a part with each of
+        // Alpha's types; that does not make Alpha's two types one target.
+        const string first = "namespace A { public partial class Widget { } }";
+        const string second = "#if BETA\nnamespace A\n#else\nnamespace B\n#endif\n{ public partial class Widget { } }";
+        var (_, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(
+                ("Alpha", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)]),
+                ("Beta", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)])),
+            "Beta", "BETA");
+        var types = resolver.FindSymbols("Widget")
+            .OrderBy(t => t.ContainingAssembly.Name, StringComparer.Ordinal)
+            .ThenBy(t => t.ToDisplayString(), StringComparer.Ordinal)
+            .ToList();
+
+        var groups = LogicalMemberGroups.GroupLogicalTargets(types, resolver);
+
+        Assert.Equal(["Alpha A.Widget", "Alpha B.Widget", "Beta A.Widget"],
+            groups.Select(g => string.Join(", ", g.Select(t => $"{t.ContainingAssembly.Name} {t.ToDisplayString()}"))));
+    }
+
+    [Theory]
+    [InlineData("net8.0")]
+    [InlineData("net10.0")]
+    public void GroupLogicalTargets_TwoTypesOfOneTargetFrameworkConnectedByAnother_KeepsEachType(string splitFramework)
+    {
+        // The second file compiles into B for splitFramework and into A for the other target framework, whose A.Widget shares
+        // a part with each type of splitFramework. The resolver keeps one instance per type and assembly name, so the order of
+        // the compilations decides which target framework's A.Widget it finds; neither may make A.Widget and B.Widget one target.
+        const string first = "namespace A { public partial class Widget { } }";
+        const string second = "#if SPLIT\nnamespace B\n#else\nnamespace A\n#endif\n{ public partial class Widget { } }";
+        var (_, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha",
+            [("net8.0", splitFramework == "net8.0" ? ["SPLIT"] : []), ("net10.0", splitFramework == "net10.0" ? ["SPLIT"] : [])],
+            ("Alpha/Widget.First.cs", first), ("Alpha/Widget.Second.cs", second));
+        var types = resolver.FindSymbols("Widget").OrderBy(t => t.ToDisplayString(), StringComparer.Ordinal).ToList();
+
+        var groups = LogicalMemberGroups.GroupLogicalTargets(types, resolver);
+
+        Assert.Equal(["A.Widget", "B.Widget"], groups.Select(g => string.Join(", ", g.Select(t => t.ToDisplayString()))));
+    }
+
+    [Fact]
+    public void GroupLogicalTargets_TypeInADifferentNamespacePerTargetFramework_ReturnsOneGroup()
+    {
+        // Each target framework compiles the one declaration into its own namespace, so A.Widget and B.Widget are one target.
+        const string source = "#if SPLIT\nnamespace B\n#else\nnamespace A\n#endif\n{ public partial class Widget { } }";
+        var (_, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net8.0", ["SPLIT"]), ("net10.0", [])], ("Alpha/Widget.cs", source));
+        var types = resolver.FindSymbols("Widget").OrderBy(t => t.ToDisplayString(), StringComparer.Ordinal).ToList();
+
+        var groups = LogicalMemberGroups.GroupLogicalTargets(types, resolver);
+
+        Assert.Equal(["A.Widget", "B.Widget"], Assert.Single(groups).Select(t => t.ToDisplayString()));
+    }
+
+    [Fact]
     public void DistinctDeclarations_PartsConnectedOnlyByALaterSymbol_ReturnsOneSymbol()
     {
         // Alpha compiles only the first linked part and Beta only the second. Gamma compiles both and is the only symbol

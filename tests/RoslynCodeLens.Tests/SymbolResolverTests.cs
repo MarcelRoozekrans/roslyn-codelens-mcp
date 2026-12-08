@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis;
 using RoslynCodeLens;
 using RoslynCodeLens.Tests.Fixtures;
 
@@ -173,4 +174,134 @@ public class SymbolResolverTests : IAsyncLifetime
         Assert.True(resolver.IsGenerated(""));
         Assert.True(resolver.IsGenerated(null!));
     }
+
+    // Alpha targets net8.0, net9.0 and net10.0: Widget, Run and Outer<T>.Inner exist in all of them, Modern only in net10.0,
+    // Gadget only in net8.0. Its compilations are in stable order by name: net10.0, net8.0, net9.0.
+    private const string MultiTargetedSource = """
+        namespace A
+        {
+            public class Widget
+            {
+                public void Run() { }
+        #if NET10_0
+                public void Modern() { }
+        #endif
+            }
+
+            public class Outer<T>
+            {
+                public class Inner { }
+            }
+        #if NET8_0
+            public class Gadget { }
+        #endif
+        }
+        """;
+
+    [Fact]
+    public void GetCompilationAssemblies_TypeOfEachTargetFramework_ReturnsEachAssemblyOwnFirst()
+    {
+        var loaded = CreateMultiTargeted(out var resolver);
+        var widget = CompilationOf(loaded, "Alpha(net8.0)").GetTypeByMetadataName("A.Widget")!;
+
+        var assemblies = resolver.GetCompilationAssemblies(widget);
+
+        Assert.Equal(["Alpha(net8.0)", "Alpha(net10.0)", "Alpha(net9.0)"], ProjectsOf(loaded, assemblies));
+    }
+
+    [Fact]
+    public void GetCompilationAssemblies_NestedTypeOfGenericType_ReturnsEachAssembly()
+    {
+        // Outer<T>.Inner has the metadata name A.Outer`1+Inner, which a display string would not give.
+        var loaded = CreateMultiTargeted(out var resolver);
+        var inner = CompilationOf(loaded, "Alpha(net8.0)").GetTypeByMetadataName("A.Outer`1+Inner")!;
+
+        var assemblies = resolver.GetCompilationAssemblies(inner);
+
+        Assert.Equal(["Alpha(net8.0)", "Alpha(net10.0)", "Alpha(net9.0)"], ProjectsOf(loaded, assemblies));
+    }
+
+    [Fact]
+    public void GetCompilationAssemblies_TypeOfOneTargetFramework_ReturnsItsAssembly()
+    {
+        var loaded = CreateMultiTargeted(out var resolver);
+        var gadget = CompilationOf(loaded, "Alpha(net8.0)").GetTypeByMetadataName("A.Gadget")!;
+
+        var assemblies = resolver.GetCompilationAssemblies(gadget);
+
+        Assert.Equal(["Alpha(net8.0)"], ProjectsOf(loaded, assemblies));
+    }
+
+    [Fact]
+    public void GetCompilationAssemblies_MemberOfEachTargetFramework_ReturnsEachAssemblyOwnFirst()
+    {
+        // Starting from the middle compilation shows the own assembly first, then the others in stable order.
+        var loaded = CreateMultiTargeted(out var resolver);
+        var run = CompilationOf(loaded, "Alpha(net9.0)").GetTypeByMetadataName("A.Widget")!.GetMembers("Run").Single();
+
+        var assemblies = resolver.GetCompilationAssemblies(run);
+
+        Assert.Equal(["Alpha(net9.0)", "Alpha(net10.0)", "Alpha(net8.0)"], ProjectsOf(loaded, assemblies));
+    }
+
+    [Fact]
+    public void GetCompilationAssemblies_MemberOfOneTargetFramework_ReturnsItsAssembly()
+    {
+        // Widget exists in both target frameworks, but only net10.0's declares Modern.
+        var loaded = CreateMultiTargeted(out var resolver);
+        var modern = CompilationOf(loaded, "Alpha(net10.0)").GetTypeByMetadataName("A.Widget")!.GetMembers("Modern").Single();
+
+        var assemblies = resolver.GetCompilationAssemblies(modern);
+
+        Assert.Equal(["Alpha(net10.0)"], ProjectsOf(loaded, assemblies));
+    }
+
+    [Fact]
+    public void GetCompilationAssemblies_TypeOfAReferencedAssembly_ReturnsItsAssembly()
+    {
+        var loaded = CreateMultiTargeted(out var resolver);
+        var obj = CompilationOf(loaded, "Alpha(net8.0)").GetSpecialType(SpecialType.System_Object);
+
+        var assemblies = resolver.GetCompilationAssemblies(obj);
+
+        Assert.Same(obj.ContainingAssembly, Assert.Single(assemblies));
+    }
+
+    [Fact]
+    public void GetCompilationAssemblies_SymbolOutsideATypeOfAnAssembly_ReturnsItsAssembly()
+    {
+        var loaded = CreateMultiTargeted(out var resolver);
+        var ns = CompilationOf(loaded, "Alpha(net8.0)").Assembly.GlobalNamespace.GetNamespaceMembers().Single(n => n.Name == "A");
+
+        var assemblies = resolver.GetCompilationAssemblies(ns);
+
+        Assert.Equal(["Alpha(net8.0)"], ProjectsOf(loaded, assemblies));
+    }
+
+    [Fact]
+    public void GetCompilationAssemblies_SymbolWithoutAnAssembly_ReturnsNone()
+    {
+        // A compilation's global namespace merges those of all its assemblies and belongs to none of them.
+        var loaded = CreateMultiTargeted(out var resolver);
+        var globalNamespace = CompilationOf(loaded, "Alpha(net8.0)").GlobalNamespace;
+
+        var assemblies = resolver.GetCompilationAssemblies(globalNamespace);
+
+        Assert.Empty(assemblies);
+    }
+
+    private static LoadedSolution CreateMultiTargeted(out SymbolResolver resolver)
+    {
+        (var loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net8.0", ["NET8_0"]), ("net9.0", ["NET9_0"]), ("net10.0", ["NET10_0"])], ("Alpha/Types.cs", MultiTargetedSource));
+        return loaded;
+    }
+
+    private static Compilation CompilationOf(LoadedSolution loaded, string projectName)
+        => loaded.Compilations[loaded.Solution.Projects.Single(p => p.Name == projectName).Id];
+
+    private static List<string> ProjectsOf(LoadedSolution loaded, IEnumerable<IAssemblySymbol> assemblies)
+        => assemblies
+            .Select(a => loaded.Solution.Projects.Single(p => SymbolEqualityComparer.Default.Equals(loaded.Compilations[p.Id].Assembly, a)).Name)
+            .ToList();
 }

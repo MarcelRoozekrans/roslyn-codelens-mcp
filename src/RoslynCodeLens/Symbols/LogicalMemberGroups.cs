@@ -9,8 +9,9 @@ namespace RoslynCodeLens.Symbols;
 /// resolver's <see cref="SymbolResolver.TypeComparer"/> does, so the instances of one type across
 /// compilations (multi-targeting, referencing projects) form one group, while same-named types declared in
 /// different projects or assemblies stay apart. Groups that share a source declaration (a file linked into
-/// several projects) are merged, because they are one declaration. Used by rename_symbol, change_signature
-/// and get_method_source so their ambiguity semantics stay identical.
+/// several projects) are merged, because they are one declaration, unless two of them are distinct targets of
+/// one compilation. Used by rename_symbol, change_signature and get_method_source so their ambiguity
+/// semantics stay identical.
 /// </summary>
 internal static class LogicalMemberGroups
 {
@@ -104,6 +105,22 @@ internal static class LogicalMemberGroups
         => groups.SelectMany(g => g).Select(FullName).Distinct(StringComparer.Ordinal).Count() == 1;
 
     /// <summary>
+    /// The display strings of distinct declarations, e.g. the overloads a request matched. A display string that several
+    /// declarations share is followed by the origin of each, which tells them apart.
+    /// </summary>
+    /// <param name="declarations">Distinct declarations, as returned by <see cref="DistinctDeclarations"/>.</param>
+    /// <param name="resolver">The resolver that names the declaring projects.</param>
+    /// <returns>One entry per declaration, in ordinal order.</returns>
+    public static IReadOnlyList<string> DescribeDeclarations(IReadOnlyList<ISymbol> declarations, SymbolResolver resolver)
+    {
+        return declarations
+            .GroupBy(d => d.ToDisplayString(), StringComparer.Ordinal)
+            .SelectMany(same => same.Skip(1).Any() ? same.Select(d => $"{same.Key} ({Origin([d], resolver)})") : [same.Key])
+            .Order(StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <summary>
     /// Lists, per group, a request that selects that group alone, or the symbol's display name and origin if no request does.
     /// The full names of a group are tried first; an explicit interface implementation is then also tried under its member
     /// name (<c>Type.Dispose</c>), because its full name names the interface (<c>Type.System.IDisposable.Dispose</c>).
@@ -147,12 +164,30 @@ internal static class LogicalMemberGroups
 
     // A file linked into several projects is compiled into each of their assemblies, so the type comparer sees one
     // type per assembly. Groups that share a declaration are one target; the first group of a merge keeps its place.
+    // Groups with symbols of one compilation are distinct targets there, so a link through another compilation does not
+    // merge them: such a component keeps each of its groups in place.
     private static List<IReadOnlyList<ISymbol>> MergeSharedDeclarations(List<IReadOnlyList<ISymbol>> groups, SymbolResolver resolver)
     {
-        return ConnectedComponents(groups.Select(g => g.SelectMany(s => DeclarationKeys(s, resolver))).ToList())
-            .Select(component => (IReadOnlyList<ISymbol>)component.SelectMany(i => groups[i]).ToList())
-            .ToList();
+        var merged = new List<(int Index, IReadOnlyList<ISymbol> Group)>();
+        foreach (var component in ConnectedComponents(groups.Select(g => g.SelectMany(s => DeclarationKeys(s, resolver))).ToList()))
+        {
+            if (ShareACompilation(component.Select(i => groups[i]), resolver))
+                merged.AddRange(component.Select(i => (i, groups[i])));
+            else
+                merged.Add((component[0], component.SelectMany(i => groups[i]).ToList()));
+        }
+
+        return merged.OrderBy(m => m.Index).Select(m => m.Group).ToList();
     }
+
+    // Each compilation has its own assembly symbol, even when the compilations of a multi-targeted project share a name.
+    // The resolver represents a type by one instance per assembly name, found in the first of those compilations, so the
+    // symbols' own assemblies would miss that two groups meet in another target framework: membership spans them all.
+    private static bool ShareACompilation(IEnumerable<IReadOnlyList<ISymbol>> groups, SymbolResolver resolver)
+        => groups
+            .SelectMany(g => g.SelectMany(resolver.GetCompilationAssemblies).Distinct(SymbolEqualityComparer.Default))
+            .GroupBy(a => a, SymbolEqualityComparer.Default)
+            .Any(compilation => compilation.Skip(1).Any());
 
     // The items connected by shared keys, directly or through further items. Components are ordered by their first item,
     // and each lists its item indexes in ascending order; an item without keys is a component of its own.

@@ -17,6 +17,7 @@ public class SymbolResolver
     private readonly Dictionary<IAssemblySymbol, HashSet<string>> _documentPathsByAssembly;
     private readonly Dictionary<ProjectId, string> _projectIdToName;
     private readonly Dictionary<IAssemblySymbol, string> _assemblyToProjectName;
+    private readonly Dictionary<string, IAssemblySymbol[]> _compilationAssembliesByName;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _interfaceImplementors;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _derivedTypes;
     private readonly Dictionary<string, List<ISymbol>> _membersBySimpleName;
@@ -31,6 +32,10 @@ public class SymbolResolver
         _symbolComparer = new SymbolSignatureComparer(_typeComparer);
 
         (_allTypes, _typeInstances) = CollectAllTypes(compilations, _typeComparer);
+        _compilationAssembliesByName = compilations
+            .Select(c => c.Assembly)
+            .GroupBy(a => a.Identity.Name, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
         (_typesBySimpleName, _typesByFullName, _typesByStrippedFullName) = BuildTypeLookups(_allTypes);
         (_fileToProjectName, _documentPathsByAssembly, _projectIdToName, _assemblyToProjectName) = BuildProjectLookups(loaded);
         (_interfaceImplementors, _derivedTypes) = BuildInheritanceMaps(_allTypes, _typeComparer);
@@ -594,6 +599,58 @@ public class SymbolResolver
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// The assemblies that contain <paramref name="symbol"/>: its own assembly, followed by the assemblies of the other loaded
+    /// compilations with the same assembly name that contain its counterpart. The compilations of a multi-targeted project
+    /// share an assembly name, and the type index keeps one instance per name, so a symbol found there stands for its
+    /// counterparts in all of them. Types are matched by metadata name, members by signature. A symbol without an assembly
+    /// yields no assembly.
+    /// </summary>
+    /// <param name="symbol">The symbol to locate.</param>
+    /// <returns>The distinct assemblies containing the symbol or its counterpart, the symbol's own assembly first.</returns>
+    internal IReadOnlyList<IAssemblySymbol> GetCompilationAssemblies(ISymbol symbol)
+    {
+        var assembly = symbol.ContainingAssembly;
+        if (assembly is null)
+            return [];
+
+        var type = symbol as INamedTypeSymbol ?? symbol.ContainingType;
+        if (type is null || !_compilationAssembliesByName.TryGetValue(assembly.Identity.Name, out var candidates))
+            return [assembly];
+
+        var metadataName = FullMetadataName(type.OriginalDefinition);
+        var definition = symbol.OriginalDefinition;
+        var result = new List<IAssemblySymbol>(candidates.Length) { assembly };
+        foreach (var candidate in candidates)
+        {
+            if (SymbolEqualityComparer.Default.Equals(candidate, assembly))
+                continue;
+
+            var counterpart = candidate.GetTypeByMetadataName(metadataName);
+            if (counterpart is null)
+                continue;
+
+            if (symbol is INamedTypeSymbol || counterpart.GetMembers(symbol.Name).Any(m => _symbolComparer.Equals(m, definition)))
+                result.Add(candidate);
+        }
+
+        return result;
+    }
+
+    // The name IAssemblySymbol.GetTypeByMetadataName() expects: namespaces joined by '.', nested types by '+', generic
+    // types with their arity suffix. Built from the metadata names, as a display string would escape keywords ('@class').
+    private static string FullMetadataName(INamedTypeSymbol type)
+    {
+        var parts = new List<string> { type.MetadataName };
+        for (var outer = type.ContainingType; outer is not null; outer = outer.ContainingType)
+            parts.Insert(0, outer.MetadataName);
+
+        var name = string.Join('+', parts);
+        for (var ns = type.ContainingNamespace; !ns.IsGlobalNamespace; ns = ns.ContainingNamespace)
+            name = $"{ns.MetadataName}.{name}";
+        return name;
     }
 
     /// <summary>
