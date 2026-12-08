@@ -327,4 +327,34 @@ public class GetCallGraphToolTests
         Assert.DoesNotContain(result.Callees.Keys,
             k => k.Contains("CallGraphRecordMarker.Mark", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public async Task Callees_RecordCopyConstructor_RunsNoInitializers()
+    {
+        // The explicit copy constructor chains with base(original) to the synthesized copy
+        // constructor of the base record. Neither runs the initializers of its record.
+        var result = (await GetCallGraphLogic.ExecuteAsync(
+            _loaded, _resolver, _metadata, "CallGraphCtorUse.CopyExplicit", "callees", 5, 500))!;
+
+        var copyCtor = Assert.Single(result.Callees, kv =>
+            kv.Value.Kind == CallGraphNodeKind.Constructor
+            && kv.Key.Contains("CallGraphExplicitCopyRecord.CallGraphExplicitCopyRecord(", StringComparison.Ordinal)).Value;
+        Assert.Contains(copyCtor.Edges, e =>
+            e.EdgeKind == CallGraphEdgeKind.Constructor && e.Target.Contains("CallGraphCopiedRecord.CallGraphCopiedRecord(", StringComparison.Ordinal));
+        Assert.Contains(copyCtor.Edges, e => e.EdgeKind == CallGraphEdgeKind.PropertyGet);
+        Assert.DoesNotContain(result.Callees.Keys,
+            k => k.Contains("CallGraphInitMarker", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Callees_StructChainingToImplicitDefaultConstructor_RunsInitializers()
+    {
+        var result = (await GetCallGraphLogic.ExecuteAsync(
+            _loaded, _resolver, _metadata, "CallGraphCtorUse.MakeStruct", "callees", 3, 500))!;
+
+        var ctor = Assert.Single(result.Callees, kv =>
+            kv.Value.Kind == CallGraphNodeKind.Constructor
+            && kv.Key.Contains("CallGraphStructChain.CallGraphStructChain(int", StringComparison.Ordinal)).Value;
+        Assert.Contains(ctor.Edges, e => e.Target.Contains("CallGraphInitMarker.FromField", StringComparison.Ordinal));
+    }
 }

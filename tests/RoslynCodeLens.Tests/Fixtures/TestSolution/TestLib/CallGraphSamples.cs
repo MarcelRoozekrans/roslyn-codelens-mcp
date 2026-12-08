@@ -100,6 +100,30 @@ public class CallGraphPrimaryDerived(int x) : CallGraphPrimaryBase(CallGraphInit
     public string Other() => CallGraphRecordMarker.Mark() + Label + x;
 }
 
+// A record copy constructor copies fields and runs no initializers, synthesized or written.
+public record CallGraphCopiedRecord(int X)
+{
+    private readonly string _field = CallGraphInitMarker.FromField();
+    public string Field => _field;
+}
+
+public record CallGraphExplicitCopyRecord(int X, int Y) : CallGraphCopiedRecord(X)
+{
+    private readonly string _own = CallGraphInitMarker.FromProperty();
+    public string Own => _own;
+    protected CallGraphExplicitCopyRecord(CallGraphExplicitCopyRecord original) : base(original) => Y = original.Y;
+    public CallGraphExplicitCopyRecord Copy() => new(this);
+}
+
+// A struct constructor that chains to the implicit parameterless constructor with this()
+// still runs the field initializers.
+public struct CallGraphStructChain
+{
+    private readonly string _field = CallGraphInitMarker.FromField();
+    public CallGraphStructChain(int x) : this() => Value = _field + x;
+    public string Value { get; }
+}
+
 public static class CallGraphInitMarker
 {
     public static string FromBaseArgument() => "base";
@@ -126,4 +150,6 @@ public static class CallGraphCtorUse
     public static CallGraphExplicitCtor MakeExplicit() => new();
     public static CallGraphPrimaryDerived MakeDerived() => new(1);
     public static CallGraphRecord MakeRecord() => new(1);
+    public static CallGraphExplicitCopyRecord CopyExplicit(CallGraphExplicitCopyRecord r) => r.Copy();
+    public static CallGraphStructChain MakeStruct() => new(1);
 }

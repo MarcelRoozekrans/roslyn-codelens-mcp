@@ -300,8 +300,11 @@ public static class GetCallGraphLogic
         if (method.IsImplicitlyDeclared)
         {
             // A struct's implicit parameterless constructor zero-initializes without running
-            // initializers; a class's implicit constructor runs them.
-            if (isConstructor && !(method.MethodKind == MethodKind.Constructor && method.ContainingType.IsValueType))
+            // initializers, and a record's synthesized copy constructor copies the fields; a
+            // class's implicit constructor runs them.
+            if (isConstructor
+                && !(method.MethodKind == MethodKind.Constructor && method.ContainingType.IsValueType)
+                && !IsRecordCopyConstructor(method))
             {
                 foreach (var init in GetInitializers(method.ContainingType, method.IsStatic, cancellationToken))
                     yield return init;
@@ -309,7 +312,8 @@ public static class GetCallGraphLogic
             yield break;
         }
 
-        var runsInitializers = isConstructor;
+        // A record copy constructor copies the fields instead of running the initializers.
+        var runsInitializers = isConstructor && !IsRecordCopyConstructor(method);
         foreach (var syntaxRef in method.DeclaringSyntaxReferences)
         {
             var syntax = syntaxRef.GetSyntax(cancellationToken);
@@ -323,7 +327,11 @@ public static class GetCallGraphLogic
                     break;
 
                 case ConstructorDeclarationSyntax ctor:
-                    if (ctor.Initializer?.ThisOrBaseKeyword.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.ThisKeyword) == true)
+                    // A this(...) chain leaves the initializers to the target constructor, except
+                    // when the target is a struct's implicit parameterless constructor, which
+                    // does not run them.
+                    if (ctor.Initializer?.ThisOrBaseKeyword.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.ThisKeyword) == true
+                        && !ChainsToImplicitStructConstructor(method, ctor.Initializer))
                         runsInitializers = false;
                     yield return ctor;
                     break;
@@ -340,6 +348,16 @@ public static class GetCallGraphLogic
                 yield return init;
         }
     }
+
+    private static bool IsRecordCopyConstructor(IMethodSymbol method)
+        => method is { MethodKind: MethodKind.Constructor, IsStatic: false, Parameters.Length: 1 }
+           && method.ContainingType is { IsRecord: true, IsReferenceType: true }
+           && SymbolEqualityComparer.Default.Equals(method.Parameters[0].Type.OriginalDefinition, method.ContainingType.OriginalDefinition);
+
+    private static bool ChainsToImplicitStructConstructor(IMethodSymbol method, ConstructorInitializerSyntax initializer)
+        => method.ContainingType.IsValueType
+           && initializer.ArgumentList.Arguments.Count == 0
+           && method.ContainingType.InstanceConstructors.Any(c => c.Parameters.Length == 0 && c.IsImplicitlyDeclared);
 
     private static IEnumerable<SyntaxNode> GetInitializers(
         INamedTypeSymbol type, bool isStatic, CancellationToken cancellationToken)
