@@ -87,8 +87,22 @@ public class CallGraphPrimaryCtor(int x)
     public string Other() => CallGraphRecordMarker.Mark() + _field + x;
 }
 
+// A primary constructor with a base-type call: the walk records the base constructor and the
+// calls in its arguments, and skips a const field, which has no runtime initializer.
+public class CallGraphPrimaryBase(string seed)
+{
+    public string Seed => seed;
+}
+
+public class CallGraphPrimaryDerived(int x) : CallGraphPrimaryBase(CallGraphInitMarker.FromBaseArgument())
+{
+    private const string Label = "derived";
+    public string Other() => CallGraphRecordMarker.Mark() + Label + x;
+}
+
 public static class CallGraphInitMarker
 {
+    public static string FromBaseArgument() => "base";
     public static string FromField() => "field";
     public static string FromProperty() => "property";
     public static string FromStatic() => "static";
@@ -110,4 +124,6 @@ public static class CallGraphCtorUse
     public static CallGraphImplicitCtor MakeImplicit() => new();
     public static CallGraphPrimaryCtor MakePrimary() => new(1);
     public static CallGraphExplicitCtor MakeExplicit() => new();
+    public static CallGraphPrimaryDerived MakeDerived() => new(1);
+    public static CallGraphRecord MakeRecord() => new(1);
 }

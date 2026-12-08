@@ -299,4 +299,32 @@ public class GetCallGraphToolTests
         Assert.Contains(direct.Edges, e => e.Target.Contains("CallGraphInitMarker.FromField", StringComparison.Ordinal));
         Assert.DoesNotContain(direct.Edges, e => e.Target.Contains("CallGraphInitMarker.FromStatic", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public async Task Callees_PrimaryConstructorBaseCall_ProducesBaseConstructorAndArgumentEdges()
+    {
+        var result = (await GetCallGraphLogic.ExecuteAsync(
+            _loaded, _resolver, _metadata, "CallGraphCtorUse.MakeDerived", "callees", 3, 500))!;
+
+        var ctor = Assert.Single(result.Callees, kv =>
+            kv.Value.Kind == CallGraphNodeKind.Constructor
+            && kv.Key.Contains("CallGraphPrimaryDerived.CallGraphPrimaryDerived(", StringComparison.Ordinal)).Value;
+        Assert.Contains(ctor.Edges, e =>
+            e.EdgeKind == CallGraphEdgeKind.Constructor && e.Target.Contains("CallGraphPrimaryBase.CallGraphPrimaryBase(", StringComparison.Ordinal));
+        Assert.Contains(ctor.Edges, e => e.Target.Contains("CallGraphInitMarker.FromBaseArgument", StringComparison.Ordinal));
+        Assert.DoesNotContain(ctor.Edges, e => e.Target.Contains("CallGraphRecordMarker.Mark", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Callees_RecordPrimaryConstructor_DoesNotInheritCallsOfOtherMembers()
+    {
+        var result = (await GetCallGraphLogic.ExecuteAsync(
+            _loaded, _resolver, _metadata, "CallGraphCtorUse.MakeRecord", "callees", 3, 500))!;
+
+        Assert.Contains(result.Callees, kv =>
+            kv.Value.Kind == CallGraphNodeKind.Constructor
+            && kv.Key.Contains("CallGraphRecord.CallGraphRecord(", StringComparison.Ordinal));
+        Assert.DoesNotContain(result.Callees.Keys,
+            k => k.Contains("CallGraphRecordMarker.Mark", StringComparison.Ordinal));
+    }
 }
