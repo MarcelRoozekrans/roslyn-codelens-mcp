@@ -65,6 +65,7 @@ public static class LoadSolutionTool
                         .ToArray(),
                     degradedProjects = degraded.Count,
                     degraded = degraded.Take(10).ToArray(),
+                    fileWatchWarning = manager.GetFileWatchWarning(loadedPath),
                 };
             });
         }
@@ -83,6 +84,7 @@ public static class LoadSolutionTool
             ? $" ⚠ {degraded.Count} project(s) loaded with unresolved references (results for them may be incomplete): " +
               $"{string.Join("; ", degraded.Take(5))}{(degraded.Count > 5 ? " …" : "")}. Retry load_solution to re-attempt."
             : "";
+        degradedNote += manager.GetFileWatchWarning(normalised) is { } watchWarning ? $" ⚠ {watchWarning}" : "";
 
         if (skipped.Count == 0)
             return $"Loaded {loadedCount} project(s) from: {normalised}.{degradedNote}";

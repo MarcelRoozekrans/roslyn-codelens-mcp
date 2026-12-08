@@ -71,7 +71,4 @@ Only the analyzer is skipped; nothing else about the build changes. The single s
 
 ## Releasing
 
-Releases are automatic on merge to `main`:
-- GitVersion calculates the version from commit history
-- NuGet package is built and published
-- Git tag and GitHub Release are created with auto-generated notes
+release-please reads the Conventional Commits on `main` and keeps a release PR open with the next version and its changelog. Merging that PR creates the tag and the GitHub Release. The release workflow then publishes the NuGet package, the npm launcher and the MCP Registry entry.

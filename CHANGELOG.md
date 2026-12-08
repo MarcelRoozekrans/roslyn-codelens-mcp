@@ -1,5 +1,51 @@
 # Changelog
 
+## [2.22.12](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.11...v2.22.12) (2026-12-07)
+
+
+### Bug Fixes
+
+* **analyzers:** pass the project's AdditionalFiles and .editorconfig options to analyzers ([9abdead](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/9abdeade30e31cd5a6d8936e1fec338406e94107)), closes [#688](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/688)
+
+## [2.22.11](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.10...v2.22.11) (2026-12-06)
+
+
+### Bug Fixes
+
+* **get_di_registrations:** report the DbContext pool/factory helpers and AddTypedClient ([b40a88d](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/b40a88df77f21925c46513db023a0147d5812fbd))
+
+## [2.22.10](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.9...v2.22.10) (2026-12-06)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** count a hand-off only when every path releases the value ([16e0d2e](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/16e0d2e4efccef494bbaa3a4b4116063e7ea5367))
+
+## [2.22.9](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.8...v2.22.9) (2026-12-05)
+
+
+### Bug Fixes
+
+* keep a solution loaded when no file watcher can start ([#685](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/685)) ([ed93b7c](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/ed93b7c029dffe669d39a659c1bb17349ef3c17a))
+
+## [2.22.8](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.7...v2.22.8) (2026-12-03)
+
+
+### Bug Fixes
+
+* **tests:** restore the FilterableSolution fixture before the tests load it ([#678](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/678)) ([710be93](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/710be9343785d435da65ca301de4dc1fa75cf497)), closes [#672](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/672)
+* **tests:** stop the fixture restore from inheriting the MSBuildLocator SDK pin ([#670](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/670)) ([aa3dcb2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/aa3dcb2a90152c4b4fbed7ba098ff8226ad264d2)), closes [#571](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/571)
+
+## [2.22.7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.6...v2.22.7) (2026-12-03)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** don't report fluent calls that return their receiver ([9f33e66](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/9f33e66b6f4ea8371405c9563728149c89b651eb)), closes [#635](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/635)
+* **find_references:** classify a target-typed new as object_creation ([3447d67](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3447d676696d3dddae31b77433ed3060dcadb191)), closes [#644](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/644)
+* **find_unused_symbols:** report an unused nested type once ([dce5d0d](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/dce5d0d2fd1bab7ca3f8fd4bb419b4697cd64635)), closes [#647](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/647)
+* **get_project_health:** report a multi-targeted project as one row ([56c3ae4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/56c3ae46b2b5e877af6b4f6652496bc53db7bb82)), closes [#617](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/617)
+
 ## [2.22.6](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.5...v2.22.6) (2026-12-03)
 
 

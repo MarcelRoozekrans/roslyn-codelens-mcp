@@ -333,9 +333,10 @@ public static class FindUnusedSymbolsLogic
         if (interfaceImplementations.Contains(member))
             return true;
 
-        // A nested benchmark class is checked, and counted, on its own as a type. BenchmarkDotNet
-        // finds it by reflection, so it is not an unused member of the class that contains it.
-        if (member is INamedTypeSymbol nested && DeadCodeFilters.IsBenchmarkType(nested))
+        // A nested type is checked, reported and counted on its own by the type loop, which covers
+        // nested types at every depth. Walking it again as a member would report an unused one a
+        // second time, with kind NamedType, and count a filtered one twice.
+        if (member is INamedTypeSymbol)
             return true;
 
         return false;

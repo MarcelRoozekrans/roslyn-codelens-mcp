@@ -23,6 +23,13 @@ public static class ReferenceClassifier
         var name = node as SimpleNameSyntax ?? node.FirstAncestorOrSelf<SimpleNameSyntax>();
         if (name == null)
         {
+            // A target-typed `new(...)` has no type name either: its reference location is the
+            // `new` keyword, so the node is the creation itself. Only that node, not an ancestor
+            // check, since an indexer read in its arguments has no name and creates nothing.
+            if (node is ImplicitObjectCreationExpressionSyntax
+                && symbol is INamedTypeSymbol or IMethodSymbol { MethodKind: MethodKind.Constructor })
+                return "object_creation";
+
             // `: base(x)` / `: this(x)` spell the target with a keyword token rather than a
             // name, so there is no SimpleName to read — but it is still a constructor call.
             return node.FirstAncestorOrSelf<ConstructorInitializerSyntax>() != null
