@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.22.13](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.12...v2.22.13) (2026-12-08)
+
+
+### Bug Fixes
+
+* attribute .NET 11 Razor declaration files to their markup; stop pinning the fixture SDK ([93a4d33](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/93a4d330584654cc80c0bd68a4bd706ab66e5cb5)), closes [#560](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/560)
+* **find_naming_violations:** apply each project's naming rules to a l… ([e335731](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e335731f7fd872edd9d460139508845c6fe7e75e))
+* **find_naming_violations:** honour .editorconfig naming rules; don't flag constants or &lt;Main&gt;$ ([e335731](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e335731f7fd872edd9d460139508845c6fe7e75e))
+* **find_naming_violations:** honour .editorconfig naming rules; don't… ([e335731](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e335731f7fd872edd9d460139508845c6fe7e75e)), closes [#612](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/612)
+* **find_naming_violations:** name the project that compiled a built-i… ([e335731](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e335731f7fd872edd9d460139508845c6fe7e75e))
+
 ## [2.22.12](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.11...v2.22.12) (2026-12-07)
 
 
