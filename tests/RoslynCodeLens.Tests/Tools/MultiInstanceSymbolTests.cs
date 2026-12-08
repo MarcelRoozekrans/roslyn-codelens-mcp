@@ -215,4 +215,16 @@ public class MultiInstanceSymbolTests
             [("AppNet10", "Duplicate.Helper"), ("AppNet9", "Duplicate.Helper")],
             results.Select(r => (r.Project, r.TargetName)).Order());
     }
+
+    [Fact]
+    public void FindNamingViolations_EditorConfigInAMultiTargetedProject_AppliesItsRulesOnce()
+    {
+        // The .editorconfig comes from disk through MSBuildWorkspace, and the file compiles once per target framework.
+        var results = FindNamingViolationsLogic.Execute(_loaded, _resolver, "Shared")
+            .Where(r => r.File.EndsWith("ConfiguredFields.cs", StringComparison.Ordinal))
+            .ToList();
+
+        var only = Assert.Single(results);
+        Assert.Equal(("_prefixed", "Field", "editorconfig", "prefixed"), (only.SymbolName, only.SymbolKind, only.Source, only.Suggestion));
+    }
 }

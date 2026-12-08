@@ -1,0 +1,9 @@
+# Naming rules for find_naming_violations: private fields are camelCase without a prefix. Only this folder.
+root = true
+[*.cs]
+dotnet_naming_rule.private_fields.symbols = private_fields
+dotnet_naming_rule.private_fields.style = camel
+dotnet_naming_rule.private_fields.severity = warning
+dotnet_naming_symbols.private_fields.applicable_kinds = field
+dotnet_naming_symbols.private_fields.applicable_accessibilities = private
+dotnet_naming_style.camel.capitalization = camel_case
