@@ -244,4 +244,22 @@ public class GetCallGraphToolTests
         Assert.Contains(result.Callees[rootKey].Edges,
             e => e.EdgeKind == CallGraphEdgeKind.Constructor);
     }
+
+    [Theory]
+    [InlineData("CallGraphRecordUse.CallsToString", "ToString")]
+    [InlineData("CallGraphRecordUse.CallsEquals", "Equals")]
+    public async Task Callees_SynthesizedRecordMember_DoesNotInheritCallsOfOtherMembers(string root, string synthesized)
+    {
+        // #680: a synthesized record member has no declaration of its own; its location is the
+        // record declaration, so it must not be walked as the whole record.
+        var result = (await GetCallGraphLogic.ExecuteAsync(
+            _loaded, _resolver, _metadata, root, "callees", 3, 500))!;
+
+        var synthesizedKey = Assert.Single(result.Callees.Keys, k =>
+            k.Contains("CallGraphRecord." + synthesized, StringComparison.Ordinal));
+        Assert.DoesNotContain(result.Callees[synthesizedKey].Edges,
+            e => e.Target.Contains("CallGraphRecordMarker.Mark", StringComparison.Ordinal));
+        Assert.DoesNotContain(result.Callees.Keys,
+            k => k.Contains("CallGraphRecordMarker.Mark", StringComparison.Ordinal));
+    }
 }

@@ -181,6 +181,11 @@ public static class GetCallGraphLogic
         IMethodSymbol method,
         CancellationToken cancellationToken)
     {
+        // A compiler-synthesized member, such as a record's ToString, Equals or PrintMembers, has
+        // no body in source: its location is the type declaration, and walking that would
+        // attribute the calls of every member of the type to it.
+        if (method.IsImplicitlyDeclared) yield break;
+
         var location = method.Locations.FirstOrDefault(l => l.IsInSource);
         if (location?.SourceTree is null) yield break;
 

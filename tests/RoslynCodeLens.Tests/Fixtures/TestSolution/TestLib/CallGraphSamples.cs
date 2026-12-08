@@ -50,3 +50,21 @@ public class CtorInitSamples
         return h.Value;
     }
 }
+
+// #680: a record whose user-written member calls a marker. The synthesized members
+// (ToString, Equals, GetHashCode, PrintMembers) call none of the user-written ones.
+public record CallGraphRecord(int X)
+{
+    public string Helper() => CallGraphRecordMarker.Mark();
+}
+
+public static class CallGraphRecordMarker
+{
+    public static string Mark() => "mark";
+}
+
+public static class CallGraphRecordUse
+{
+    public static string CallsToString(CallGraphRecord r) => r.ToString();
+    public static bool CallsEquals(CallGraphRecord a, CallGraphRecord b) => a.Equals(b);
+}
