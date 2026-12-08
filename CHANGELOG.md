@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.22.14](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.13...v2.22.14) (2026-12-08)
+
+
+### Bug Fixes
+
+* **find_async_violations:** skip an antecedent read through any helper parameter ([f7821f8](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/f7821f8bfda83b05d1c9e20e88c2f7cffb0db8de)), closes [#674](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/674)
+* **symbols:** Keep same-compilation targets apart and name projects ([7e2e461](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/7e2e4611437b58e33f58b72f628277df79b74ace))
+
 ## [2.22.13](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.12...v2.22.13) (2026-12-08)
 
 
