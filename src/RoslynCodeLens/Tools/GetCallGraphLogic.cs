@@ -181,23 +181,9 @@ public static class GetCallGraphLogic
         IMethodSymbol method,
         CancellationToken cancellationToken)
     {
-        // A compiler-synthesized member, such as a record's ToString, Equals or PrintMembers, has
-        // no body in source: its location is the type declaration, and walking that would
-        // attribute the calls of every member of the type to it.
-        if (method.IsImplicitlyDeclared) yield break;
-
-        var location = method.Locations.FirstOrDefault(l => l.IsInSource);
-        if (location?.SourceTree is null) yield break;
-
-        if (!treeToCompilation.TryGetValue(location.SourceTree, out var compilation))
-            yield break;
-
-        var semanticModel = compilation.GetSemanticModel(location.SourceTree);
-        var bodyNode = location.SourceTree.GetRoot().FindNode(location.SourceSpan);
-
         var seen = new HashSet<(string, CallGraphEdgeKind)>();
 
-        foreach (var node in bodyNode.DescendantNodesAndSelf())
+        foreach (var (node, semanticModel) in EnumerateBodyNodes(treeToCompilation, method, cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -259,6 +245,14 @@ public static class GetCallGraphLogic
                     }
                     break;
 
+                case PrimaryConstructorBaseTypeSyntax pbt:
+                    if (semanticModel.GetSymbolInfo(pbt).Symbol is IMethodSymbol pctor)
+                    {
+                        called = pctor;
+                        kind = CallGraphEdgeKind.Constructor;
+                    }
+                    break;
+
                 case BinaryExpressionSyntax bin:
                     if (semanticModel.GetSymbolInfo(bin).Symbol is IMethodSymbol op
                         && op.MethodKind == MethodKind.UserDefinedOperator)
@@ -273,6 +267,99 @@ public static class GetCallGraphLogic
             var dedupKey = (Fqn(called), kind);
             if (!seen.Add(dedupKey)) continue;
             yield return (called, kind);
+        }
+    }
+
+    private static IEnumerable<(SyntaxNode Node, SemanticModel SemanticModel)> EnumerateBodyNodes(
+        IReadOnlyDictionary<SyntaxTree, Compilation> treeToCompilation,
+        IMethodSymbol method,
+        CancellationToken cancellationToken)
+    {
+        foreach (var bodyNode in GetBodyNodes(method, cancellationToken))
+        {
+            if (!treeToCompilation.TryGetValue(bodyNode.SyntaxTree, out var compilation))
+                continue;
+
+            var semanticModel = compilation.GetSemanticModel(bodyNode.SyntaxTree);
+            foreach (var node in bodyNode.DescendantNodesAndSelf())
+                yield return (node, semanticModel);
+        }
+    }
+
+    /// <summary>
+    /// The syntax a method runs. A method with a body in source is its own declaration. A
+    /// compiler-synthesized member, such as a record's <c>ToString</c> or <c>Equals</c>, has no
+    /// body: its location is the type declaration, which holds the calls of every member. A
+    /// constructor also runs the field and property initializers of its type, unless it chains
+    /// to another constructor of the same type with <c>this(...)</c>.
+    /// </summary>
+    private static IEnumerable<SyntaxNode> GetBodyNodes(IMethodSymbol method, CancellationToken cancellationToken)
+    {
+        var isConstructor = method.MethodKind is MethodKind.Constructor or MethodKind.StaticConstructor;
+
+        if (method.IsImplicitlyDeclared)
+        {
+            // A struct's implicit parameterless constructor zero-initializes without running
+            // initializers; a class's implicit constructor runs them.
+            if (isConstructor && !(method.MethodKind == MethodKind.Constructor && method.ContainingType.IsValueType))
+            {
+                foreach (var init in GetInitializers(method.ContainingType, method.IsStatic, cancellationToken))
+                    yield return init;
+            }
+            yield break;
+        }
+
+        var runsInitializers = isConstructor;
+        foreach (var syntaxRef in method.DeclaringSyntaxReferences)
+        {
+            var syntax = syntaxRef.GetSyntax(cancellationToken);
+            switch (syntax)
+            {
+                case TypeDeclarationSyntax type when isConstructor:
+                    // A primary constructor: its parameter defaults and its base-type call.
+                    if (type.ParameterList is not null) yield return type.ParameterList;
+                    var baseCall = type.BaseList?.Types.OfType<PrimaryConstructorBaseTypeSyntax>().FirstOrDefault();
+                    if (baseCall is not null) yield return baseCall;
+                    break;
+
+                case ConstructorDeclarationSyntax ctor:
+                    if (ctor.Initializer?.ThisOrBaseKeyword.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.ThisKeyword) == true)
+                        runsInitializers = false;
+                    yield return ctor;
+                    break;
+
+                default:
+                    yield return syntax;
+                    break;
+            }
+        }
+
+        if (runsInitializers)
+        {
+            foreach (var init in GetInitializers(method.ContainingType, method.IsStatic, cancellationToken))
+                yield return init;
+        }
+    }
+
+    private static IEnumerable<SyntaxNode> GetInitializers(
+        INamedTypeSymbol type, bool isStatic, CancellationToken cancellationToken)
+    {
+        foreach (var member in type.GetMembers())
+        {
+            if (member.IsStatic != isStatic || member.IsImplicitlyDeclared) continue;
+            if (member is IFieldSymbol { IsConst: true }) continue;
+            if (member is not (IFieldSymbol or IPropertySymbol or IEventSymbol)) continue;
+
+            foreach (var syntaxRef in member.DeclaringSyntaxReferences)
+            {
+                var initializer = syntaxRef.GetSyntax(cancellationToken) switch
+                {
+                    VariableDeclaratorSyntax v => v.Initializer,
+                    PropertyDeclarationSyntax p => p.Initializer,
+                    _ => null
+                };
+                if (initializer is not null) yield return initializer;
+            }
         }
     }
 

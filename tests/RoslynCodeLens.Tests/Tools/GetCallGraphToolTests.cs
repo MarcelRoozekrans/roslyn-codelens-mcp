@@ -262,4 +262,41 @@ public class GetCallGraphToolTests
         Assert.DoesNotContain(result.Callees.Keys,
             k => k.Contains("CallGraphRecordMarker.Mark", StringComparison.Ordinal));
     }
+
+    [Theory]
+    [InlineData("CallGraphCtorUse.MakeImplicit", "CallGraphImplicitCtor")]
+    [InlineData("CallGraphCtorUse.MakePrimary", "CallGraphPrimaryCtor")]
+    public async Task Callees_Constructor_IncludesInstanceInitializersOnly(string root, string type)
+    {
+        // A constructor runs the instance field and property initializers, not the static ones
+        // and not the calls of the type's other members.
+        var result = (await GetCallGraphLogic.ExecuteAsync(
+            _loaded, _resolver, _metadata, root, "callees", 3, 500))!;
+
+        var ctor = Assert.Single(result.Callees, kv =>
+            kv.Value.Kind == CallGraphNodeKind.Constructor
+            && kv.Key.Contains(type, StringComparison.Ordinal)).Value;
+        Assert.Contains(ctor.Edges, e => e.Target.Contains("CallGraphInitMarker.FromField", StringComparison.Ordinal));
+        Assert.Contains(ctor.Edges, e => e.Target.Contains("CallGraphInitMarker.FromProperty", StringComparison.Ordinal));
+        Assert.DoesNotContain(ctor.Edges, e => e.Target.Contains("CallGraphInitMarker.FromStatic", StringComparison.Ordinal));
+        Assert.DoesNotContain(ctor.Edges, e => e.Target.Contains("CallGraphRecordMarker.Mark", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Callees_ExplicitConstructor_InitializersRunOnlyWhereNotChainedWithThis()
+    {
+        var result = (await GetCallGraphLogic.ExecuteAsync(
+            _loaded, _resolver, _metadata, "CallGraphCtorUse.MakeExplicit", "callees", 3, 500))!;
+
+        var chained = Assert.Single(result.Callees, kv =>
+            kv.Key.EndsWith("CallGraphExplicitCtor.CallGraphExplicitCtor()", StringComparison.Ordinal)).Value;
+        Assert.Contains(chained.Edges, e =>
+            e.EdgeKind == CallGraphEdgeKind.Constructor && e.Target.Contains("CallGraphExplicitCtor(int", StringComparison.Ordinal));
+        Assert.DoesNotContain(chained.Edges, e => e.Target.Contains("CallGraphInitMarker", StringComparison.Ordinal));
+
+        var direct = Assert.Single(result.Callees, kv =>
+            kv.Key.Contains("CallGraphExplicitCtor.CallGraphExplicitCtor(int", StringComparison.Ordinal)).Value;
+        Assert.Contains(direct.Edges, e => e.Target.Contains("CallGraphInitMarker.FromField", StringComparison.Ordinal));
+        Assert.DoesNotContain(direct.Edges, e => e.Target.Contains("CallGraphInitMarker.FromStatic", StringComparison.Ordinal));
+    }
 }

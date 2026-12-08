@@ -68,3 +68,46 @@ public static class CallGraphRecordUse
     public static string CallsToString(CallGraphRecord r) => r.ToString();
     public static bool CallsEquals(CallGraphRecord a, CallGraphRecord b) => a.Equals(b);
 }
+
+// A constructor runs the instance field and property initializers of its type, but none of
+// its other members. Covers an implicitly declared and a primary constructor.
+public class CallGraphImplicitCtor
+{
+    private readonly string _field = CallGraphInitMarker.FromField();
+    public string Prop { get; } = CallGraphInitMarker.FromProperty();
+    public static string Shared { get; } = CallGraphInitMarker.FromStatic();
+    public string Other() => CallGraphRecordMarker.Mark() + _field;
+}
+
+public class CallGraphPrimaryCtor(int x)
+{
+    private readonly string _field = CallGraphInitMarker.FromField();
+    public string Prop { get; } = CallGraphInitMarker.FromProperty();
+    public static string Shared { get; } = CallGraphInitMarker.FromStatic();
+    public string Other() => CallGraphRecordMarker.Mark() + _field + x;
+}
+
+public static class CallGraphInitMarker
+{
+    public static string FromField() => "field";
+    public static string FromProperty() => "property";
+    public static string FromStatic() => "static";
+}
+
+// An explicit constructor runs the initializers, unless it chains with this(...): the
+// constructor it chains to runs them instead.
+public class CallGraphExplicitCtor
+{
+    private readonly string _field = CallGraphInitMarker.FromField();
+    public static string Shared { get; } = CallGraphInitMarker.FromStatic();
+    public CallGraphExplicitCtor() : this(0) { }
+    public CallGraphExplicitCtor(int x) => Value = _field + x;
+    public string Value { get; }
+}
+
+public static class CallGraphCtorUse
+{
+    public static CallGraphImplicitCtor MakeImplicit() => new();
+    public static CallGraphPrimaryCtor MakePrimary() => new(1);
+    public static CallGraphExplicitCtor MakeExplicit() => new();
+}
