@@ -352,6 +352,7 @@ public static class GetCallGraphLogic
     private static bool IsRecordCopyConstructor(IMethodSymbol method)
         => method is { MethodKind: MethodKind.Constructor, IsStatic: false, Parameters.Length: 1 }
            && method.ContainingType is { IsRecord: true, IsReferenceType: true }
+           && method.Parameters[0].RefKind == RefKind.None
            && SymbolEqualityComparer.Default.Equals(method.Parameters[0].Type, method.ContainingType);
 
     private static bool ChainsToImplicitStructConstructor(IMethodSymbol method, ConstructorInitializerSyntax initializer)

@@ -358,11 +358,15 @@ public class GetCallGraphToolTests
         Assert.Contains(ctor.Edges, e => e.Target.Contains("CallGraphInitMarker.FromField", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public async Task Callees_GenericRecordConstructorTakingOtherInstantiation_RunsInitializers()
+    // Neither a constructor taking another instantiation nor one taking the record by ref is a
+    // copy constructor, so both run the initializers.
+    [Theory]
+    [InlineData("CallGraphCtorUse.MakeGeneric")]
+    [InlineData("CallGraphCtorUse.MakeGenericByRef")]
+    public async Task Callees_RecordConstructorWithoutCopySignature_RunsInitializers(string root)
     {
         var result = (await GetCallGraphLogic.ExecuteAsync(
-            _loaded, _resolver, _metadata, "CallGraphCtorUse.MakeGeneric", "callees", 3, 500))!;
+            _loaded, _resolver, _metadata, root, "callees", 3, 500))!;
 
         var ctor = Assert.Single(result.Callees, kv =>
             kv.Value.Kind == CallGraphNodeKind.Constructor

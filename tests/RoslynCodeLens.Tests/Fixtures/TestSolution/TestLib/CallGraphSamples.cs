@@ -123,6 +123,7 @@ public record CallGraphGenericRecord<T>
     public string Field => _field;
     public CallGraphGenericRecord() { }
     public CallGraphGenericRecord(CallGraphGenericRecord<int> other) => Seed = other.Field;
+    public CallGraphGenericRecord(ref CallGraphGenericRecord<T> other) => Seed = other.Field;
     public string Seed { get; } = "";
 }
 
@@ -164,4 +165,5 @@ public static class CallGraphCtorUse
     public static CallGraphExplicitCopyRecord CopyExplicit(CallGraphExplicitCopyRecord r) => r.Copy();
     public static CallGraphStructChain MakeStruct() => new(1);
     public static CallGraphGenericRecord<string> MakeGeneric(CallGraphGenericRecord<int> other) => new(other);
+    public static CallGraphGenericRecord<string> MakeGenericByRef(CallGraphGenericRecord<string> other) => new(ref other);
 }
