@@ -32,22 +32,18 @@ because the test project targets both. The benchmarks need the .NET 10 runtime, 
 Development:
 
 - Build: `dotnet build`
-- Test: `dotnet test`, after the fixture `global.json` and the five fixture restores from the CI
-  block below. Without that SDK pin the Razor fixtures get no generated code on a host with the
-  .NET 11 SDK ([#560](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/560)).
+- Test: `dotnet test`, after the fixture restores from the CI block below.
 - Benchmarks: `dotnet run --project benchmarks/RoslynCodeLens.Benchmarks -c Release`
 
 CI job `build` in `.github/workflows/ci.yml` (name "Build & Test"):
 
 ```bash
 dotnet restore
-# Pins the fixtures to the .NET 10 SDK (issue 560). The file is gitignored.
-echo '{ "sdk": { "version": "10.0.100", "rollForward": "latestFeature" } }' > tests/RoslynCodeLens.Tests/Fixtures/global.json
 dotnet restore tests/RoslynCodeLens.Tests/Fixtures/TestSolution/TestSolution.slnx
-dotnet restore tests/RoslynCodeLens.Tests/Fixtures/FilterableSolution/FilterableSolution.slnx
 dotnet restore tests/RoslynCodeLens.Tests/Fixtures/RazorFixture/RazorFixture.slnx
 dotnet restore tests/RoslynCodeLens.Tests/Fixtures/PropsFixture/PropsFixture.slnx
 dotnet restore tests/RoslynCodeLens.Tests/Fixtures/MultiInstanceSolution/MultiInstanceSolution.slnx
+dotnet restore tests/RoslynCodeLens.Tests/Fixtures/ForwardedTypesSolution/ForwardedTypesSolution.slnx
 dotnet build --no-restore -c Release
 dotnet test --no-build -c Release --verbosity normal --collect "XPlat Code Coverage" --settings coverage.runsettings --results-directory TestResults
 ```
