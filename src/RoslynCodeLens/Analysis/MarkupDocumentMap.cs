@@ -39,6 +39,20 @@ public static class MarkupDocumentMap
     }
 
     /// <summary>
+    /// The hint names of every document the Razor generator can produce from one markup file: the
+    /// component itself, and from the .NET 11 SDK on, a separate declaration file that holds only
+    /// the partial class header. <c>Components/Counter.razor</c> gives
+    /// <c>Components/Counter_razor.g.cs</c> and <c>Components/Counter_razor.decl.g.cs</c>.
+    /// The declaration file carries no <c>#pragma checksum</c> or <c>#line</c> for its markup, so
+    /// its hint name is the only link back to the authored file.
+    /// </summary>
+    public static string[] ExpectedHintNames(TextDocument additional)
+    {
+        var hint = ExpectedHintName(additional);
+        return [hint, hint[..^".g.cs".Length] + ".decl.g.cs"];
+    }
+
+    /// <summary>
     /// Generated document path to the markup file it was produced from, across the solution.
     ///
     /// Matched by hint-name suffix against the compilation's syntax trees rather than by calling
@@ -70,13 +84,16 @@ public static class MarkupDocumentMap
 
             foreach (var markup in markupDocuments)
             {
-                var hint = Normalize(ExpectedHintName(markup));
-                foreach (var tree in generatedTrees)
+                foreach (var hint in ExpectedHintNames(markup))
                 {
-                    if (!Normalize(tree.FilePath).EndsWith(hint, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    map[tree.FilePath] = markup.FilePath!;
-                    break;
+                    var suffix = "/" + Normalize(hint);
+                    foreach (var tree in generatedTrees)
+                    {
+                        if (!Normalize(tree.FilePath).EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        map[tree.FilePath] = markup.FilePath!;
+                        break;
+                    }
                 }
             }
         }
