@@ -357,4 +357,16 @@ public class GetCallGraphToolTests
             && kv.Key.Contains("CallGraphStructChain.CallGraphStructChain(int", StringComparison.Ordinal)).Value;
         Assert.Contains(ctor.Edges, e => e.Target.Contains("CallGraphInitMarker.FromField", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public async Task Callees_GenericRecordConstructorTakingOtherInstantiation_RunsInitializers()
+    {
+        var result = (await GetCallGraphLogic.ExecuteAsync(
+            _loaded, _resolver, _metadata, "CallGraphCtorUse.MakeGeneric", "callees", 3, 500))!;
+
+        var ctor = Assert.Single(result.Callees, kv =>
+            kv.Value.Kind == CallGraphNodeKind.Constructor
+            && kv.Key.Contains("CallGraphGenericRecord", StringComparison.Ordinal)).Value;
+        Assert.Contains(ctor.Edges, e => e.Target.Contains("CallGraphInitMarker.FromField", StringComparison.Ordinal));
+    }
 }

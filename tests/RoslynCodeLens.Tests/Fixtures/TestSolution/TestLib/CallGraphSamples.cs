@@ -115,6 +115,17 @@ public record CallGraphExplicitCopyRecord(int X, int Y) : CallGraphCopiedRecord(
     public CallGraphExplicitCopyRecord Copy() => new(this);
 }
 
+// A constructor that takes another instantiation of a generic record is not a copy
+// constructor, so it runs the initializers.
+public record CallGraphGenericRecord<T>
+{
+    private readonly string _field = CallGraphInitMarker.FromField();
+    public string Field => _field;
+    public CallGraphGenericRecord() { }
+    public CallGraphGenericRecord(CallGraphGenericRecord<int> other) => Seed = other.Field;
+    public string Seed { get; } = "";
+}
+
 // A struct constructor that chains to the implicit parameterless constructor with this()
 // still runs the field initializers.
 public struct CallGraphStructChain
@@ -152,4 +163,5 @@ public static class CallGraphCtorUse
     public static CallGraphRecord MakeRecord() => new(1);
     public static CallGraphExplicitCopyRecord CopyExplicit(CallGraphExplicitCopyRecord r) => r.Copy();
     public static CallGraphStructChain MakeStruct() => new(1);
+    public static CallGraphGenericRecord<string> MakeGeneric(CallGraphGenericRecord<int> other) => new(other);
 }
