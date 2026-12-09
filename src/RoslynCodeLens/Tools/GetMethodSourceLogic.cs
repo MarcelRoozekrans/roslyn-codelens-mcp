@@ -263,7 +263,7 @@ public static class GetMethodSourceLogic
     /// as a separate linked symbol, each carrying only its own syntax reference —
     /// merge both so every part yields an item.
     /// </summary>
-    private static IReadOnlyList<SyntaxReference> DeclarationReferences(ISymbol symbol)
+    internal static IReadOnlyList<SyntaxReference> DeclarationReferences(ISymbol symbol)
     {
         IEnumerable<SyntaxReference> refs = symbol.DeclaringSyntaxReferences;
         if (symbol is IMethodSymbol method)

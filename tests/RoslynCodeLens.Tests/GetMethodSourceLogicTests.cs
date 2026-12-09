@@ -1,3 +1,5 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
@@ -231,6 +233,52 @@ public class GetMethodSourceLogicTests
         Assert.All(items, i => Assert.Equal("event", i.Kind));
         Assert.Contains(items, i => i.Source!.Contains("Changed;", StringComparison.Ordinal));
         Assert.Contains(items, i => i.Source!.Contains("add { } remove { }", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("Run", "Run();", "Run() { }")]
+    [InlineData("Value", "{ get; set; }", "get => _v")]
+    [InlineData("Changed", "Changed;", "add { } remove { }")]
+    public void DeclarationReferences_ImplementationPart_ListsTheDefinitionFirst(
+        string member, string definitionText, string implementationText)
+    {
+        // The resolver hands out the definition part, but a symbol reached another way can be the implementation part;
+        // its parts must come out in the same order.
+        const string source = """
+            using System;
+            public partial class Parts
+            {
+                public partial void Run();
+                public partial int Value { get; set; }
+                public partial event EventHandler? Changed;
+            }
+            public partial class Parts
+            {
+                private int _v;
+                public partial void Run() { }
+                public partial int Value { get => _v; set => _v = value; }
+                public partial event EventHandler? Changed { add { } remove { } }
+            }
+            """;
+        var (loaded, _) = RenameTestWorkspace.Create(("Parts.cs", source));
+        var definition = loaded.Compilations.Values.Single().GetTypeByMetadataName("Parts")!.GetMembers(member).Single();
+        var implementation = definition switch
+        {
+            IMethodSymbol m => (ISymbol)m.PartialImplementationPart!,
+            IPropertySymbol p => p.PartialImplementationPart!,
+            IEventSymbol e => e.PartialImplementationPart!,
+            _ => throw new InvalidOperationException(member),
+        };
+
+        var refs = GetMethodSourceLogic.DeclarationReferences(implementation);
+
+        Assert.Equal(2, refs.Count);
+        Assert.Contains(definitionText, Declaration(refs[0]), StringComparison.Ordinal);
+        Assert.Contains(implementationText, Declaration(refs[1]), StringComparison.Ordinal);
+
+        // A field-like event's reference is its variable declarator; the declaration holds the ';'.
+        static string Declaration(SyntaxReference reference)
+            => reference.GetSyntax().FirstAncestorOrSelf<MemberDeclarationSyntax>()!.ToString();
     }
 
     [Fact]
