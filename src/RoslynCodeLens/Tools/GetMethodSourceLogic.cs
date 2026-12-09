@@ -229,9 +229,7 @@ public static class GetMethodSourceLogic
             yield break;
         }
 
-        var project = resolver.GetDeclaringProjectName(symbol);
-        if (project.Length == 0)
-            project = resolver.GetProjectName(symbol);
+        var project = resolver.GetProjectName(symbol);
         foreach (var reference in refs)
         {
             // Climb to the member declaration: fields/events resolve to the variable
