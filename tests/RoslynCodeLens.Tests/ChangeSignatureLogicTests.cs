@@ -613,6 +613,32 @@ public class ChangeSignatureLogicTests
         Assert.Contains("Add(int, string)", ex.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ConstructorOfALaterTargetFramework_IsAnAmbiguousOverload()
+    {
+        // Widget(int) exists only in net9.0; net10.0 comes first in stable order and holds the indexed Widget. Picking
+        // Widget(string) alone would silently skip the other constructor.
+        const string source = """
+            namespace A;
+            public class Widget
+            {
+                public Widget(string name) { }
+            #if NET9_0
+                public Widget(int size) { }
+            #endif
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net9.0", ["NET9_0"]), ("net10.0", ["NET10_0"])], ("Alpha/Widget.cs", source));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "A.Widget.Widget", [new SignatureOperation("remove", Parameter: "name")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("A.Widget.Widget(string)", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("A.Widget.Widget(int)", ex.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// Both synthesized Equals overloads point their declaration at the record's name; sharing that location does not
     /// make them one declaration.

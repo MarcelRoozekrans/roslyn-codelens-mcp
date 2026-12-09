@@ -18,6 +18,7 @@ public class SymbolResolver
     private readonly Dictionary<ProjectId, string> _projectIdToName;
     private readonly Dictionary<IAssemblySymbol, string> _assemblyToProjectName;
     private readonly Dictionary<string, IAssemblySymbol[]> _compilationAssembliesByName;
+    private readonly Dictionary<INamedTypeSymbol, INamedTypeSymbol[]> _targetFrameworkCounterparts;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _interfaceImplementors;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _derivedTypes;
     private readonly Dictionary<string, List<ISymbol>> _membersBySimpleName;
@@ -36,6 +37,7 @@ public class SymbolResolver
             .Select(c => c.Assembly)
             .GroupBy(a => a.Identity.Name, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
+        _targetFrameworkCounterparts = BuildTargetFrameworkCounterparts(_allTypes, _compilationAssembliesByName);
         (_typesBySimpleName, _typesByFullName, _typesByStrippedFullName) = BuildTypeLookups(_allTypes);
         (_fileToProjectName, _documentPathsByAssembly, _projectIdToName, _assemblyToProjectName) = BuildProjectLookups(loaded);
         (_interfaceImplementors, _derivedTypes) = BuildInheritanceMaps(_allTypes, _typeComparer);
@@ -104,6 +106,40 @@ public class SymbolResolver
                 }
             }
         }
+    }
+
+    // The compilations of a multi-targeted project share an assembly name, so the type index keeps only the first one's
+    // instance of each type. A member that exists only in another target framework (a target-specific file, #if) is
+    // declared only on that framework's instance, so the members of a type are read from these counterparts too.
+    private static Dictionary<INamedTypeSymbol, INamedTypeSymbol[]> BuildTargetFrameworkCounterparts(
+        List<INamedTypeSymbol> allTypes, Dictionary<string, IAssemblySymbol[]> assembliesByName)
+    {
+        var counterparts = new Dictionary<INamedTypeSymbol, INamedTypeSymbol[]>(SymbolEqualityComparer.Default);
+        foreach (var type in allTypes)
+        {
+            if (type.ContainingAssembly is not { } assembly
+                || !assembliesByName.TryGetValue(assembly.Identity.Name, out var assemblies)
+                || assemblies.Length < 2)
+            {
+                continue;
+            }
+
+            var metadataName = FullMetadataName(type);
+            List<INamedTypeSymbol>? found = null;
+            foreach (var other in assemblies)
+            {
+                if (!SymbolEqualityComparer.Default.Equals(other, assembly)
+                    && other.GetTypeByMetadataName(metadataName) is { } counterpart)
+                {
+                    (found ??= []).Add(counterpart);
+                }
+            }
+
+            if (found is not null)
+                counterparts[type] = [.. found];
+        }
+
+        return counterparts;
     }
 
     private static bool ContainsAssembly(List<INamedTypeSymbol> types, string? assemblyName)
@@ -289,6 +325,8 @@ public class SymbolResolver
                 }
                 memberList.Add(member);
             }
+
+            AddTargetFrameworkOnlyMembers(type);
         }
 
         // Attributes can differ per instance of a type, e.g. String.Copy(string) is [Obsolete] in System.Runtime of
@@ -307,6 +345,37 @@ public class SymbolResolver
                     if (!member.IsImplicitlyDeclared && !string.IsNullOrEmpty(member.Name))
                         IndexAttributes(member);
                 }
+            }
+        }
+    }
+
+    // Indexes the members that only a target-framework counterpart of the type declares, once each.
+    private void AddTargetFrameworkOnlyMembers(INamedTypeSymbol type)
+    {
+        if (!_targetFrameworkCounterparts.TryGetValue(type, out var counterparts))
+            return;
+
+        var known = new List<ISymbol>();
+        foreach (var counterpart in counterparts)
+        {
+            foreach (var member in counterpart.GetMembers())
+            {
+                if (member.IsImplicitlyDeclared || string.IsNullOrEmpty(member.Name)
+                    || member is IMethodSymbol { MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove }
+                    || type.GetMembers(member.Name).Contains(member, _symbolComparer)
+                    || known.Contains(member, _symbolComparer))
+                {
+                    continue;
+                }
+
+                known.Add(member);
+                IndexAttributes(member);
+                if (!_membersBySimpleName.TryGetValue(member.Name, out var memberList))
+                {
+                    memberList = new List<ISymbol>();
+                    _membersBySimpleName[member.Name] = memberList;
+                }
+                memberList.Add(member);
             }
         }
     }
@@ -429,15 +498,18 @@ public class SymbolResolver
     }
 
     // The members of a type merged over its instances: an instance can declare members the representative lacks, e.g.
-    // String.Contains(string, StringComparison) exists in System.Runtime of net10.0 but not in mscorlib of net48.
+    // String.Contains(string, StringComparison) exists in System.Runtime of net10.0 but not in mscorlib of net48. The
+    // target-framework counterparts of a multi-targeted project's type are merged the same way.
     private IReadOnlyList<ISymbol> GetMembersOfAllInstances(INamedTypeSymbol type, string name)
     {
         var members = type.GetMembers(name);
-        if (!_typeInstances.TryGetValue(type, out var instances))
+        var hasInstances = _typeInstances.TryGetValue(type, out var instances);
+        var hasCounterparts = _targetFrameworkCounterparts.TryGetValue(type, out var counterparts);
+        if (!hasInstances && !hasCounterparts)
             return members;
 
         var result = new List<ISymbol>(members);
-        foreach (var instance in instances)
+        foreach (var instance in (instances ?? []).Concat(counterparts ?? []))
         {
             if (SymbolEqualityComparer.Default.Equals(instance, type))
                 continue;
@@ -600,6 +672,13 @@ public class SymbolResolver
 
         return result;
     }
+
+    /// <summary>
+    /// The instances of <paramref name="type"/> in the other compilations with its assembly name, i.e. in the other
+    /// target frameworks of a multi-targeted project, which the type index does not hold. Empty for any other type.
+    /// </summary>
+    internal IReadOnlyList<INamedTypeSymbol> GetTargetFrameworkCounterparts(INamedTypeSymbol type)
+        => _targetFrameworkCounterparts.TryGetValue(type, out var counterparts) ? counterparts : [];
 
     /// <summary>
     /// The assemblies that contain <paramref name="symbol"/>: its own assembly, followed by the assemblies of the other loaded
