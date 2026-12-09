@@ -703,6 +703,38 @@ public class ChangeSignatureLogicTests
     }
 
     [Fact]
+    public async Task LinkedOnlyThroughAnotherProjectsLaterTargetFramework_IsAnAmbiguousOverload()
+    {
+        // Shared.cs compiles as A.Widget in Alpha and as B.Widget, with one more constructor, in Beta's net9.0. Beta's
+        // net10.0 is the indexed instance of B.Widget, and it declares the type in its own file, so only the net9.0
+        // copy shares Alpha's declaration.
+        const string shared = """
+            #if NET9_0
+            namespace B;
+            #else
+            namespace A;
+            #endif
+            public class Widget
+            {
+                public Widget(string name) { }
+            #if NET9_0
+                public Widget(int size) { }
+            #endif
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateCompilations(
+            ("Alpha", "Alpha", [], [("Shared/Widget.cs", shared)]),
+            ("Beta(net9.0)", "Beta", ["NET9_0"], [("Shared/Widget.cs", shared)]),
+            ("Beta(net10.0)", "Beta", ["NET10_0"], [("Beta/Widget.cs", "namespace B; public class Widget { }")]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "A.Widget.Widget", [new SignatureOperation("remove", Parameter: "name")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("Widget(int)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Ambiguous_TypeShadowsQualifiedMethod_OffersOnlyReusableSelectors()
     {
         // Gamma's type Api.Helper.Common would capture a retry with "Api.Helper.Common", so that name is not offered;

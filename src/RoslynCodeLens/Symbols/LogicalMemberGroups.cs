@@ -70,10 +70,13 @@ internal static class LogicalMemberGroups
             return result;
 
         // A linked declaration has the same simple name in every compilation; only its containing namespace can differ.
+        // The indexes hold one instance per assembly name, and only another target framework's copy of it may share the
+        // declaration, so each candidate is checked with its copies.
         var sameName = symbol is INamedTypeSymbol
             ? resolver.TypesBySimpleName.GetValueOrDefault(symbol.Name)?.Cast<ISymbol>()
             : resolver.MembersBySimpleName.GetValueOrDefault(symbol.Name);
         var pending = (sameName ?? [])
+            .SelectMany(s => resolver.GetTargetFrameworkCopies(s).Prepend(s))
             .Where(s => s.Kind == symbol.Kind && string.Equals(s.Name, symbol.Name, StringComparison.Ordinal)
                 && !result.Contains(s, SymbolEqualityComparer.Default))
             .Select(s => (Symbol: s, Keys: DeclarationKeys(s, resolver).ToList()))
