@@ -478,8 +478,16 @@ public class SymbolResolver
         return (lineSpan.Path, lineSpan.StartLinePosition.Line + 1);
     }
 
+    /// <summary>
+    /// The project of <paramref name="symbol"/>: the one whose compilation declares it, else the project of its source
+    /// file, else an empty string. The file alone cannot tell apart the projects of a file linked into several of them,
+    /// or of generated documents that have the same path in several projects.
+    /// </summary>
     public string GetProjectName(ISymbol symbol)
     {
+        var declaring = GetDeclaringProjectName(symbol);
+        if (declaring.Length > 0) return declaring;
+
         var location = GetLocation(symbol);
         if (location?.SourceTree == null) return "";
 
@@ -495,8 +503,7 @@ public class SymbolResolver
 
     /// <summary>
     /// The project whose compilation declares <paramref name="symbol"/>, or an empty string for a symbol from a referenced
-    /// assembly. Unlike <see cref="GetProjectName(ISymbol)"/>, it tells apart the projects of a file linked into several
-    /// of them and of generated documents that have the same path in several projects.
+    /// assembly. Unlike <see cref="GetProjectName(ISymbol)"/>, it never falls back to the project of the symbol's file.
     /// </summary>
     public string GetDeclaringProjectName(ISymbol symbol)
     {

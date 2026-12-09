@@ -290,6 +290,24 @@ public class SymbolResolverTests : IAsyncLifetime
         Assert.Empty(assemblies);
     }
 
+    [Fact]
+    public void GetProjectName_LinkedFile_NamesTheProjectOfEachCompilation()
+    {
+        // Shared/Helper.cs is linked into both projects. Its path cannot tell them apart, so a path lookup gave both
+        // symbols the project indexed last.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Helper.cs", "namespace Linked; public class Helper { public void Run() { } }")]),
+            ("Beta", [("Shared/Helper.cs", "namespace Linked; public class Helper { public void Run() { } }")]));
+
+        var alpha = CompilationOf(loaded, "Alpha").GetTypeByMetadataName("Linked.Helper")!;
+        var beta = CompilationOf(loaded, "Beta").GetTypeByMetadataName("Linked.Helper")!;
+
+        Assert.Equal("Alpha", resolver.GetProjectName(alpha));
+        Assert.Equal("Alpha", resolver.GetProjectName(alpha.GetMembers("Run").Single()));
+        Assert.Equal("Beta", resolver.GetProjectName(beta));
+        Assert.Equal("Beta", resolver.GetProjectName(beta.GetMembers("Run").Single()));
+    }
+
     private static LoadedSolution CreateMultiTargeted(out SymbolResolver resolver)
     {
         (var loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
