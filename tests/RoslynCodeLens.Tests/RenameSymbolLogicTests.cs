@@ -130,6 +130,25 @@ public class RenameSymbolLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
     }
 
+    [Fact]
+    public async Task Ambiguous_TypeShadowsQualifiedMethod_OffersOnlyReusableSelectors()
+    {
+        // Gamma's type Api.Helper.Common would capture a retry with "Api.Helper.Common", so that name is not offered;
+        // Alpha's method is listed with its origin. "Other.Helper.Common" selects Beta's method on a retry.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Api; public class Helper { public int Common() => 1; }")]),
+            ("Beta", [("Beta.cs", "namespace Other; public class Helper { public int Common() => 2; }")]),
+            ("Gamma", [("Gamma.cs", "namespace Api.Helper; public class Common { }")]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "Helper.Common", "Renamed"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("Api.Helper.Common() (project Alpha), Other.Helper.Common.", ex.Message, StringComparison.Ordinal);
+        var retry = Assert.IsAssignableFrom<IMethodSymbol>(RenameSymbolLogic.ResolveSingleTarget(resolver, "Other.Helper.Common"));
+        Assert.Equal("Other.Helper", retry.ContainingType.ToDisplayString());
+    }
+
     [Theory]
     [InlineData("Duplicate.Helper", "Duplicate.Helper")]
     [InlineData("Duplicate.Helper.Common", "Duplicate.Helper.Common()")]
