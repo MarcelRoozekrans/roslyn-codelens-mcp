@@ -176,6 +176,7 @@ public class SymbolResolverTests : IAsyncLifetime
     }
 
     // Alpha targets net8.0, net9.0 and net10.0: Widget, Run and Outer<T>.Inner exist in all of them, Modern only in net10.0,
+    // Legacy only in net8.0,
     // Gadget only in net8.0. Its compilations are in stable order by name: net10.0, net8.0, net9.0.
     private const string MultiTargetedSource = """
         namespace A
@@ -185,6 +186,9 @@ public class SymbolResolverTests : IAsyncLifetime
                 public void Run() { }
         #if NET10_0
                 public void Modern() { }
+        #endif
+        #if NET8_0
+                public void Legacy() { }
         #endif
             }
 
@@ -288,6 +292,33 @@ public class SymbolResolverTests : IAsyncLifetime
         var assemblies = resolver.GetCompilationAssemblies(globalNamespace);
 
         Assert.Empty(assemblies);
+    }
+
+    [Fact]
+    public void FindSymbols_MemberOfALaterTargetFramework_IsFound()
+    {
+        // Widget is indexed from net10.0, the first compilation in stable order; Legacy exists only in net8.0.
+        CreateMultiTargeted(out var resolver);
+
+        var legacy = Assert.Single(resolver.FindSymbols("A.Widget.Legacy"));
+
+        Assert.Equal("Alpha(net8.0)", resolver.GetDeclaringProjectName(legacy));
+    }
+
+    [Fact]
+    public void MembersBySimpleName_MemberOfALaterTargetFramework_IsIndexedOnce()
+    {
+        // Run exists in every target framework and stays one entry; Legacy exists only in net8.0 and is added.
+        CreateMultiTargeted(out var resolver);
+
+        var run = Assert.Single(WidgetMembers("Run"));
+        var legacy = Assert.Single(WidgetMembers("Legacy"));
+
+        Assert.Equal("Alpha(net10.0)", resolver.GetDeclaringProjectName(run));
+        Assert.Equal("Alpha(net8.0)", resolver.GetDeclaringProjectName(legacy));
+
+        IEnumerable<ISymbol> WidgetMembers(string name)
+            => resolver.MembersBySimpleName[name].Where(m => string.Equals(m.ContainingType.ToDisplayString(), "A.Widget", StringComparison.Ordinal));
     }
 
     [Fact]
