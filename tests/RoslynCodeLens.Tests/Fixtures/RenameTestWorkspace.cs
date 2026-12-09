@@ -113,6 +113,40 @@ internal static class RenameTestWorkspace
         return (loaded, new SymbolResolver(loaded));
     }
 
+    /// <summary>
+    /// Compilations with explicit assembly names, preprocessor symbols and documents, so one solution can mix plain projects
+    /// with the target frameworks of a multi-targeted one: give those the same assembly name and project file, and name
+    /// each <c>Project(framework)</c> as MSBuildWorkspace does. A target framework's own files are listed only under it.
+    /// </summary>
+    public static (LoadedSolution Loaded, SymbolResolver Resolver) CreateCompilations(
+        params (string Name, string AssemblyName, string[] Symbols, (string FilePath, string Source)[] Files)[] compilations)
+    {
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var projectIds = new List<ProjectId>();
+        foreach (var (name, assemblyName, symbols, files) in compilations)
+        {
+            var projectId = ProjectId.CreateNewId();
+            solution = solution.AddProject(ProjectInfo.Create(
+                    projectId, VersionStamp.Create(), name, assemblyName, LanguageNames.CSharp,
+                    filePath: $"{assemblyName}/{assemblyName}.csproj",
+                    compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary),
+                    parseOptions: CSharpParseOptions.Default.WithPreprocessorSymbols(symbols))
+                .WithMetadataReferences([MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]));
+            foreach (var (path, source) in files)
+                solution = solution.AddDocument(DocumentId.CreateNewId(projectId), Path.GetFileName(path), source, filePath: path);
+
+            projectIds.Add(projectId);
+        }
+
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(projectIds.Select(
+                id => KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!))),
+        };
+        return (loaded, new SymbolResolver(loaded));
+    }
+
     public static (LoadedSolution Loaded, SymbolResolver Resolver) Create(
         params (string FilePath, string Source)[] files)
         => Create(("RenameProj", files));
