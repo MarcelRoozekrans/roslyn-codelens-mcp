@@ -681,11 +681,43 @@ public class SymbolResolver
     }
 
     /// <summary>
-    /// The instances of <paramref name="type"/> in the other compilations with its assembly name, i.e. in the other
-    /// target frameworks of a multi-targeted project, which the type index does not hold. Empty for any other type.
+    /// The instances of <paramref name="symbol"/> in the other compilations with its assembly name, i.e. in the other
+    /// target frameworks of a multi-targeted project: the type of the same metadata name, or its member of the same name
+    /// and signature. They are the same type or member whatever declaration each framework compiles, so a target-specific
+    /// file or an <c>#if</c> branch that declares it again still yields its copy. Empty for any other symbol.
     /// </summary>
-    internal IReadOnlyList<INamedTypeSymbol> GetTargetFrameworkCounterparts(INamedTypeSymbol type)
-        => _targetFrameworkCounterparts.TryGetValue(type, out var counterparts) ? counterparts : [];
+    internal IReadOnlyList<ISymbol> GetTargetFrameworkCopies(ISymbol symbol)
+    {
+        var type = symbol as INamedTypeSymbol ?? symbol.ContainingType;
+        if (type is null || symbol.ContainingAssembly is not { } assembly
+            || !_compilationAssembliesByName.TryGetValue(assembly.Identity.Name, out var assemblies) || assemblies.Length < 2)
+        {
+            return [];
+        }
+
+        var metadataName = FullMetadataName(type.OriginalDefinition);
+        var definition = symbol.OriginalDefinition;
+        var copies = new List<ISymbol>();
+        foreach (var other in assemblies)
+        {
+            if (SymbolEqualityComparer.Default.Equals(other, assembly) || other.GetTypeByMetadataName(metadataName) is not { } counterpart)
+                continue;
+
+            if (symbol is INamedTypeSymbol)
+            {
+                copies.Add(counterpart);
+                continue;
+            }
+
+            foreach (var member in counterpart.GetMembers(symbol.Name))
+            {
+                if (_symbolComparer.Equals(member, definition))
+                    copies.Add(member);
+            }
+        }
+
+        return copies;
+    }
 
     /// <summary>
     /// The assemblies that contain <paramref name="symbol"/>: its own assembly, followed by the assemblies of the other loaded

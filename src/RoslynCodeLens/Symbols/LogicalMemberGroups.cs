@@ -53,29 +53,29 @@ internal static class LogicalMemberGroups
     /// <summary>
     /// <paramref name="symbol"/> followed by the instances of its declaration in the other compilations, whatever name each
     /// compiles to: <c>#if</c> can compile a file linked into several projects into a different namespace per project, so a
-    /// qualified name finds only some of the instances. A symbol without a source declaration yields just itself.
+    /// qualified name finds only some of the instances. Each instance brings its copies in the other target frameworks of
+    /// its project, which are the same symbol even where each framework compiles its own declaration of it. A symbol
+    /// without a source declaration yields just itself and those copies.
     /// </summary>
     /// <param name="symbol">A type or member.</param>
     /// <param name="resolver">The resolver whose types and members are searched.</param>
-    /// <returns>The symbols that share a declaration with <paramref name="symbol"/>, directly or through each other, starting
-    /// with <paramref name="symbol"/>.</returns>
+    /// <returns>The symbols that share a declaration with <paramref name="symbol"/>, directly or through each other, and
+    /// their target-framework copies, starting with <paramref name="symbol"/>.</returns>
     public static IReadOnlyList<ISymbol> LinkedInstances(ISymbol symbol, SymbolResolver resolver)
     {
-        var result = new List<ISymbol> { symbol };
-        var keys = DeclarationKeys(symbol, resolver).ToHashSet();
+        var result = new List<ISymbol>();
+        var keys = new HashSet<DeclarationKey>();
+        Add(symbol);
         if (keys.Count == 0)
             return result;
 
         // A linked declaration has the same simple name in every compilation; only its containing namespace can differ.
-        // The type index holds one instance per assembly name, so the other target frameworks' instances come from
-        // their counterparts.
         var sameName = symbol is INamedTypeSymbol
-            ? resolver.TypesBySimpleName.GetValueOrDefault(symbol.Name)
-                ?.SelectMany(t => resolver.GetTargetFrameworkCounterparts(t).Prepend(t)).Cast<ISymbol>()
+            ? resolver.TypesBySimpleName.GetValueOrDefault(symbol.Name)?.Cast<ISymbol>()
             : resolver.MembersBySimpleName.GetValueOrDefault(symbol.Name);
         var pending = (sameName ?? [])
             .Where(s => s.Kind == symbol.Kind && string.Equals(s.Name, symbol.Name, StringComparison.Ordinal)
-                && !SymbolEqualityComparer.Default.Equals(s, symbol))
+                && !result.Contains(s, SymbolEqualityComparer.Default))
             .Select(s => (Symbol: s, Keys: DeclarationKeys(s, resolver).ToList()))
             .ToList();
 
@@ -89,8 +89,8 @@ internal static class LogicalMemberGroups
                 if (!pending[i].Keys.Exists(keys.Contains))
                     continue;
 
-                result.Add(pending[i].Symbol);
-                keys.UnionWith(pending[i].Keys);
+                if (!result.Contains(pending[i].Symbol, SymbolEqualityComparer.Default))
+                    Add(pending[i].Symbol);
                 pending.RemoveAt(i--);
                 added = true;
             }
@@ -98,6 +98,18 @@ internal static class LogicalMemberGroups
         while (added);
 
         return result;
+
+        void Add(ISymbol instance)
+        {
+            foreach (var s in resolver.GetTargetFrameworkCopies(instance).Prepend(instance))
+            {
+                if (result.Contains(s, SymbolEqualityComparer.Default))
+                    continue;
+
+                result.Add(s);
+                keys.UnionWith(DeclarationKeys(s, resolver));
+            }
+        }
     }
 
     /// <summary>

@@ -639,6 +639,69 @@ public class ChangeSignatureLogicTests
         Assert.Contains("A.Widget.Widget(int)", ex.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// One declaration of Run whose parameter names #if swaps in net9.0. The type index holds net10.0's Widget, so the
+    /// net9.0 copy is reachable only as a target-framework counterpart; a positional rewrite of either list would be
+    /// wrong for the other.
+    /// </summary>
+    /// <param name="symbols">The target frameworks' symbols; without NET10_0 Run is absent from the indexed instance.</param>
+    [Theory]
+    [InlineData("NET8_0 || NET9_0 || NET10_0")]
+    [InlineData("NET8_0 || NET9_0")]
+    public async Task ParameterNamesSwappedInALaterTargetFramework_AreInconsistent(string symbols)
+    {
+        var source = $$"""
+            namespace A;
+            public class Widget
+            {
+            #if {{symbols}}
+            #if NET9_0
+                public void Run(int right, int left) { }
+            #else
+                public void Run(int left, int right) { }
+            #endif
+            #endif
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net8.0", ["NET8_0"]), ("net9.0", ["NET9_0"]), ("net10.0", ["NET10_0"])], ("Alpha/Widget.cs", source));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "A.Widget.Run", [new SignatureOperation("remove", Parameter: "left")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("inconsistent parameter lists", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConstructorOfATypeDeclaredPerTargetFramework_IsAnAmbiguousOverload()
+    {
+        // Each target framework compiles its own declaration of Widget, so the two instances share no declaration.
+        const string source = """
+            namespace A;
+            #if NET9_0
+            public class Widget
+            {
+                public Widget(string name) { }
+                public Widget(int size) { }
+            }
+            #else
+            public class Widget
+            {
+                public Widget(string name) { }
+            }
+            #endif
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net9.0", ["NET9_0"]), ("net10.0", ["NET10_0"])], ("Alpha/Widget.cs", source));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "A.Widget.Widget", [new SignatureOperation("remove", Parameter: "name")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("A.Widget.Widget(int)", ex.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Ambiguous_TypeShadowsQualifiedMethod_OffersOnlyReusableSelectors()
     {
