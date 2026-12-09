@@ -268,23 +268,23 @@ public static class GetMethodSourceLogic
         IEnumerable<SyntaxReference> refs = symbol.DeclaringSyntaxReferences;
         if (symbol is IMethodSymbol method)
         {
-            if (method.PartialImplementationPart is { } impl && !SymbolEqualityComparer.Default.Equals(impl, symbol))
+            if (method.PartialImplementationPart is { } impl)
                 refs = refs.Concat(impl.DeclaringSyntaxReferences);
-            else if (method.PartialDefinitionPart is { } def && !SymbolEqualityComparer.Default.Equals(def, symbol))
+            else if (method.PartialDefinitionPart is { } def)
                 refs = def.DeclaringSyntaxReferences.Concat(refs);
         }
         else if (symbol is IPropertySymbol property)
         {
-            if (property.PartialImplementationPart is { } impl && !SymbolEqualityComparer.Default.Equals(impl, symbol))
+            if (property.PartialImplementationPart is { } impl)
                 refs = refs.Concat(impl.DeclaringSyntaxReferences);
-            else if (property.PartialDefinitionPart is { } def && !SymbolEqualityComparer.Default.Equals(def, symbol))
+            else if (property.PartialDefinitionPart is { } def)
                 refs = def.DeclaringSyntaxReferences.Concat(refs);
         }
         else if (symbol is IEventSymbol @event)
         {
-            if (@event.PartialImplementationPart is { } impl && !SymbolEqualityComparer.Default.Equals(impl, symbol))
+            if (@event.PartialImplementationPart is { } impl)
                 refs = refs.Concat(impl.DeclaringSyntaxReferences);
-            else if (@event.PartialDefinitionPart is { } def && !SymbolEqualityComparer.Default.Equals(def, symbol))
+            else if (@event.PartialDefinitionPart is { } def)
                 refs = def.DeclaringSyntaxReferences.Concat(refs);
         }
 
