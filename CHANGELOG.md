@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.15](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.14...v2.22.15) (2026-12-09)
+
+
+### Bug Fixes
+
+* **get_call_graph:** stop walking a synthesized member as its whole type ([8e0cee3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/8e0cee39216253d5f5cf1490ee614bf7a70b8b0b)), closes [#680](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/680)
+
 ## [2.22.14](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.13...v2.22.14) (2026-12-08)
 
 
