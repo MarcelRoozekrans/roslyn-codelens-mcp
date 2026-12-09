@@ -208,6 +208,32 @@ public class GetMethodSourceLogicTests
     }
 
     [Fact]
+    public void PartialEvent_OneItemPerPart()
+    {
+        const string source = """
+            using System;
+            public partial class ESplit
+            {
+                public partial event EventHandler? Changed;
+            }
+            public partial class ESplit
+            {
+                public partial event EventHandler? Changed { add { } remove { } }
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.Create(("ESplit.cs", source));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var items = GetMethodSourceLogic.Execute(resolver, metadata, ["ESplit.Changed"]);
+
+        Assert.Equal(2, items.Count);
+        Assert.All(items, i => Assert.Equal("ok", i.Status));
+        Assert.All(items, i => Assert.Equal("event", i.Kind));
+        Assert.Contains(items, i => i.Source!.Contains("Changed;", StringComparison.Ordinal));
+        Assert.Contains(items, i => i.Source!.Contains("add { } remove { }", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void ExplicitInterfaceImplementation_ReachableByMemberName()
     {
         const string source = """

@@ -258,8 +258,8 @@ public static class GetMethodSourceLogic
     }
 
     /// <summary>
-    /// All declaration parts of a member. Partial methods and partial properties
-    /// (C# 13) surface as a single symbol (the definition part) with the implementation
+    /// All declaration parts of a member. Partial methods, partial properties
+    /// (C# 13) and partial events (C# 14) surface as a single symbol (the definition part) with the implementation
     /// as a separate linked symbol, each carrying only its own syntax reference —
     /// merge both so every part yields an item.
     /// </summary>
@@ -278,6 +278,13 @@ public static class GetMethodSourceLogic
             if (property.PartialImplementationPart is { } impl && !SymbolEqualityComparer.Default.Equals(impl, symbol))
                 refs = refs.Concat(impl.DeclaringSyntaxReferences);
             else if (property.PartialDefinitionPart is { } def && !SymbolEqualityComparer.Default.Equals(def, symbol))
+                refs = def.DeclaringSyntaxReferences.Concat(refs);
+        }
+        else if (symbol is IEventSymbol @event)
+        {
+            if (@event.PartialImplementationPart is { } impl && !SymbolEqualityComparer.Default.Equals(impl, symbol))
+                refs = refs.Concat(impl.DeclaringSyntaxReferences);
+            else if (@event.PartialDefinitionPart is { } def && !SymbolEqualityComparer.Default.Equals(def, symbol))
                 refs = def.DeclaringSyntaxReferences.Concat(refs);
         }
 
