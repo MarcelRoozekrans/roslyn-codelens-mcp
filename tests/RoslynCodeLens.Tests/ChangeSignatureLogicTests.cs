@@ -639,6 +639,25 @@ public class ChangeSignatureLogicTests
         Assert.Contains("A.Widget.Widget(int)", ex.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Ambiguous_TypeShadowsQualifiedMethod_OffersOnlyReusableSelectors()
+    {
+        // Gamma's type Api.Helper.Common would capture a retry with "Api.Helper.Common", so that name is not offered;
+        // Alpha's method is listed with its origin. "Other.Helper.Common" selects Beta's method on a retry.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Api; public class Helper { public int Common() => 1; }")]),
+            ("Beta", [("Beta.cs", "namespace Other; public class Helper { public int Common() => 2; }")]),
+            ("Gamma", [("Gamma.cs", "namespace Api.Helper; public class Common { }")]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "Helper.Common", [new SignatureOperation("add", Name: "x", Type: "int")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("Api.Helper.Common() (project Alpha), Other.Helper.Common.", ex.Message, StringComparison.Ordinal);
+        var retry = ChangeSignatureLogic.ResolveMethod(resolver, "Other.Helper.Common");
+        Assert.Equal("Other.Helper", retry.ContainingType.ToDisplayString());
+    }
+
     /// <summary>
     /// Both synthesized Equals overloads point their declaration at the record's name; sharing that location does not
     /// make them one declaration.
