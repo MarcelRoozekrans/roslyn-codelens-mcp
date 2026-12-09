@@ -37,10 +37,8 @@ public static class FindNamingViolationsLogic
                 continue;
 
             // The project of this instance of the type, not of the file: a linked file is in several projects, and each
-            // compiles it under its own rules. A type without a declaring project falls back to the file's.
-            var projectName = resolver.GetDeclaringProjectName(type) is { Length: > 0 } declaring
-                ? declaring
-                : resolver.GetProjectName(type);
+            // compiles it under its own rules.
+            var projectName = resolver.GetProjectName(type);
             var configuredFiles = type.ContainingAssembly is { } assembly
                 && configuredByAssembly.TryGetValue(assembly.Name, out var files)
                     ? files
