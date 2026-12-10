@@ -200,10 +200,11 @@ public static class GetCallGraphLogic
     }
 
     /// <summary>
-    /// The non-abstract source methods, other than the member itself, that a call bound to
-    /// <paramref name="member"/> can run, ordered by name so that maxNodes keeps the same ones on
-    /// every run. For a class member these are its overrides, <c>FindOverridesAsync</c> at every
-    /// level, that <see cref="RunsForClassCall"/> keeps; for an interface member,
+    /// The non-abstract source implementations and overrides of <paramref name="member"/>,
+    /// other than the member itself, except those a call bound to it can be shown not to run,
+    /// ordered by name so that maxNodes keeps the same ones on every run. For a class member
+    /// these are its overrides, <c>FindOverridesAsync</c> at every level, that
+    /// <see cref="RunsForClassCall"/> keeps; for an interface member,
     /// <see cref="FindInterfaceTargetsAsync"/>.
     /// </summary>
     private static async Task<IEnumerable<IMethodSymbol>> FindDispatchTargetsAsync(
@@ -227,13 +228,13 @@ public static class GetCallGraphLogic
     }
 
     /// <summary>
-    /// The methods a call on an interface member runs: for each source class or struct that
-    /// implements a construction of the interface the call can be on, the method its interface
-    /// mapping gives, <c>FindImplementationForInterfaceMember</c>, or the type's override of it,
-    /// <see cref="RunsIn"/>. The mapping follows an explicit re-implementation in a derived type,
-    /// and a base class method that implements the interface only for a derived type, for the
-    /// constructions that derived type lists. A default interface member that no type overrides
-    /// is the member itself and is left out.
+    /// The methods a call on an interface member can run: for each source class or struct that
+    /// implements a construction of the interface that <see cref="CanBeBound"/> accepts, the
+    /// method its interface mapping gives, <c>FindImplementationForInterfaceMember</c>, or the
+    /// type's override of it, <see cref="RunsIn"/>. The mapping follows an explicit
+    /// re-implementation in a derived type, and a base class method that implements the
+    /// interface only for a derived type, for the constructions that derived type lists. A
+    /// default interface member that no type overrides is the member itself and is left out.
     /// </summary>
     private static async Task<List<IMethodSymbol>> FindInterfaceTargetsAsync(
         Solution solution, IMethodSymbol member, CancellationToken cancellationToken)
@@ -317,16 +318,17 @@ public static class GetCallGraphLogic
     /// <summary>
     /// Whether a call bound to a member of <paramref name="bound"/> can be a call on
     /// <paramref name="construction"/>, a construction of the same generic type. A call on a type
-    /// that is not generic, or that still has type parameters, can be on any construction. A call
-    /// on a closed construction such as <c>IRepo&lt;int&gt;</c> is on that one only, so not on
+    /// that is not generic, or that still has type parameters, can be on any construction. A call on a
+    /// closed construction such as <c>IRepo&lt;int&gt;</c> is on that one only, so not on
     /// <c>IRepo&lt;string&gt;</c>, but it can be on <c>IRepo&lt;T&gt;</c>. A construction that
-    /// <see cref="IsOpenOrAmbiguous"/> can't decide is accepted, and so is every construction of
-    /// an interface with an <c>in</c> or <c>out</c> type parameter, or nested in one, which takes
-    /// its variance: an <c>IHandler&lt;Event&gt;</c> converts to <c>IHandler&lt;OrderPlaced&gt;</c>,
-    /// and variance conversions are not worked out here. Only interfaces and delegates have
-    /// variant type parameters, CS1960, so a class construction is still compared. Types are
-    /// compared by display string, because the call and the construction can come from different
-    /// compilations.
+    /// <see cref="IsOpenOrAmbiguous"/> can't decide is accepted, and so is every construction
+    /// of an interface with an <c>in</c> or <c>out</c> type parameter, or nested in one, which
+    /// takes its variance: an <c>IHandler&lt;Event&gt;</c> converts to
+    /// <c>IHandler&lt;OrderPlaced&gt;</c>, and variance conversions are not worked out here.
+    /// Only interfaces and delegates have variant type parameters, CS1960, and a class can't be
+    /// declared in a variant interface, CS8427, so a class construction is still compared.
+    /// Types are compared by display string, because the call and the construction can come
+    /// from different compilations.
     /// </summary>
     private static bool CanBeBound(INamedTypeSymbol bound, INamedTypeSymbol construction)
         => SymbolEqualityComparer.Default.Equals(bound, bound.OriginalDefinition)
