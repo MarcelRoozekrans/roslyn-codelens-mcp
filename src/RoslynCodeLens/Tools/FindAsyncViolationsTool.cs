@@ -17,10 +17,11 @@ public static class FindAsyncViolationsTool
         "code. Static analysis only — no fix suggestions. A .Result, .Wait(...) or " +
         "GetResult() read is skipped when the tool can show its task is the completed " +
         "antecedent of the framework's Task.ContinueWith: the continuation's first " +
-        "parameter, or that of a private method or local function that receives only " +
-        "such antecedents. That match is conservative: an antecedent read it cannot " +
-        "prove, for example through an awaiter local, a parameter that is written, or " +
-        "a helper that is not private, gets no exemption. Apart from a recognized " +
+        "parameter, or a parameter of a private method or local function to which " +
+        "every reference in its type passes such an antecedent. That match is " +
+        "conservative: an antecedent read it cannot prove, for example through an " +
+        "awaiter local, a parameter that is written, or a helper that is not " +
+        "private, gets no exemption. Apart from a recognized " +
         "antecedent read, a .Result or GetResult() read is skipped only when the tool " +
         "recognizes a completion check on the same " +
         "local, parameter or field (IsCompleted, IsCompletedSuccessfully, Status == " +

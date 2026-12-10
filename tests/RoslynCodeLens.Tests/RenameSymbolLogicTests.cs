@@ -130,6 +130,25 @@ public class RenameSymbolLogicTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
     }
 
+    [Fact]
+    public async Task Ambiguous_TypeShadowsQualifiedMethod_OffersOnlyReusableSelectors()
+    {
+        // Gamma's type Api.Helper.Common would capture a retry with "Api.Helper.Common", so that name is not offered;
+        // Alpha's method is listed with its origin. "Other.Helper.Common" selects Beta's method on a retry.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Api; public class Helper { public int Common() => 1; }")]),
+            ("Beta", [("Beta.cs", "namespace Other; public class Helper { public int Common() => 2; }")]),
+            ("Gamma", [("Gamma.cs", "namespace Api.Helper; public class Common { }")]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "Helper.Common", "Renamed"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("Api.Helper.Common() (project Alpha), Other.Helper.Common.", ex.Message, StringComparison.Ordinal);
+        var retry = Assert.IsAssignableFrom<IMethodSymbol>(RenameSymbolLogic.ResolveSingleTarget(resolver, "Other.Helper.Common"));
+        Assert.Equal("Other.Helper", retry.ContainingType.ToDisplayString());
+    }
+
     [Theory]
     [InlineData("Duplicate.Helper", "Duplicate.Helper")]
     [InlineData("Duplicate.Helper.Common", "Duplicate.Helper.Common()")]
@@ -411,6 +430,65 @@ public class RenameSymbolLogicTests
             "Symbol 'Helper.Common' matched 2 distinct symbols: Third.Helper.Common, First.Helper.Common() (project Gamma). "
                 + "Use a more qualified name. Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
+    }
+
+    [Fact]
+    public async Task AmbiguousNameWithTwoTypesOfOneProjectConnectedByALinkedType_ListsEachType()
+    {
+        // Both files are linked. The second compiles into B in Alpha and into A in Beta, so Beta's A.Widget has a part in each
+        // file and shares a declaration with both of Alpha's types; that does not make Alpha's two types one target.
+        const string first = "namespace A { public partial class Widget { } }";
+        const string second = """
+            #if BETA
+            namespace A
+            #else
+            namespace B
+            #endif
+            {
+                public partial class Widget { }
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(
+                ("Alpha", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)]),
+                ("Beta", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)])),
+            "Beta", "BETA");
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "Widget", "Renamed"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            "Symbol 'Widget' matched 3 distinct symbols: A.Widget (project Alpha), B.Widget, A.Widget (project Beta). "
+                + "Use a more qualified name. Candidates marked with their origin cannot be selected by the listed name.",
+            ex.Message);
+    }
+
+    [Fact]
+    public async Task AmbiguousNameWithTwoTypesOfOneTargetFrameworkConnectedByAnother_ListsEachType()
+    {
+        // Alpha targets net8.0 and net10.0. The second file compiles into B for net8.0 only, so net10.0's A.Widget has a part in
+        // each file and shares a declaration with both of net8.0's types; that does not make net8.0's two types one target.
+        const string first = "namespace A { public partial class Widget { } }";
+        const string second = """
+            #if NET8_0
+            namespace B
+            #else
+            namespace A
+            #endif
+            {
+                public partial class Widget { }
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net8.0", ["NET8_0"]), ("net10.0", [])],
+            ("Alpha/Widget.First.cs", first), ("Alpha/Widget.Second.cs", second));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "Widget", "Renamed"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal("Symbol 'Widget' matched 2 distinct symbols: A.Widget, B.Widget. Use a more qualified name.", ex.Message);
     }
 
     [Fact]
