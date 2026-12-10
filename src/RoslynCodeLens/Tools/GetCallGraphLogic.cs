@@ -200,103 +200,134 @@ public static class GetCallGraphLogic
     }
 
     /// <summary>
-    /// The non-abstract source implementations and overrides of <paramref name="member"/>, ordered
-    /// by name so that maxNodes keeps the same ones on every run.
-    /// <c>FindOverridesAsync</c> returns overrides at every level, but <c>FindImplementationsAsync</c>
-    /// returns only the direct implementations of an interface member, so the overrides of each
-    /// implementation are added: <c>IReader.Read</c> implemented by an abstract
-    /// <c>ReaderBase.Read</c> reaches <c>FileReader.Read</c> that way. Both search from the generic
-    /// definition, so <see cref="CanRunFor"/> drops the targets of other constructions.
+    /// The non-abstract source methods, other than the member itself, that a call bound to
+    /// <paramref name="member"/> can run, ordered by name so that maxNodes keeps the same ones on
+    /// every run. For a class member these are its overrides, <c>FindOverridesAsync</c> at every
+    /// level, that <see cref="RunsForClassCall"/> keeps; for an interface member,
+    /// <see cref="FindInterfaceTargetsAsync"/>.
     /// </summary>
     private static async Task<IEnumerable<IMethodSymbol>> FindDispatchTargetsAsync(
         Solution solution, IMethodSymbol member, CancellationToken cancellationToken)
     {
-        var definition = member.OriginalDefinition;
-        var found = new List<ISymbol>(
-            await SymbolFinder.FindOverridesAsync(definition, solution, projects: null, cancellationToken)
-                .ConfigureAwait(false));
-
-        // An implementation can come from a base class that doesn't list the interface, for the
-        // derived type that does. An override of it then runs for the interface only in a type
-        // that implements the interface.
-        var interfaceKey = TypeKey(definition.ContainingType);
-        foreach (var implementation in await SymbolFinder.FindImplementationsAsync(
-                     definition, solution, projects: null, cancellationToken).ConfigureAwait(false))
+        IEnumerable<IMethodSymbol> targets;
+        if (member.ContainingType.TypeKind == TypeKind.Interface)
         {
-            found.Add(implementation);
-            foreach (var implementationOverride in await SymbolFinder.FindOverridesAsync(
-                         implementation, solution, projects: null, cancellationToken).ConfigureAwait(false))
-            {
-                if (ListsInterface(implementationOverride.ContainingType, interfaceKey))
-                    found.Add(implementationOverride);
-            }
+            targets = await FindInterfaceTargetsAsync(solution, member, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var overrides = await SymbolFinder.FindOverridesAsync(
+                member.OriginalDefinition, solution, projects: null, cancellationToken).ConfigureAwait(false);
+            targets = overrides.OfType<IMethodSymbol>().Where(target => RunsForClassCall(member, target));
         }
 
-        return found
-            .OfType<IMethodSymbol>()
-            .Where(m => !m.IsAbstract && m.Locations.Any(l => l.IsInSource) && CanRunFor(member, m))
+        return targets
+            .Where(m => !m.IsAbstract && m.Locations.Any(l => l.IsInSource))
             .OrderBy(Fqn, StringComparer.Ordinal);
     }
 
     /// <summary>
-    /// Whether <paramref name="target"/> can run for a call bound to <paramref name="member"/>. A
-    /// call on a closed construction such as <c>IRepo&lt;int&gt;</c> reaches a type only through
-    /// that type's own construction of the same generic type, when it is the same one or still has
-    /// type parameters: <c>IntRepo</c> and <c>AnyRepo&lt;T&gt;</c>, not <c>StringRepo</c>. A
-    /// construction <see cref="IsOpenOrAmbiguous"/> can't decide is kept. For an
-    /// interface, the implementation of that construction's member must be the target or be
-    /// overridden by it, because one type can implement <c>IHandle&lt;Order&gt;</c> and
-    /// <c>IHandle&lt;Invoice&gt;</c>. A target whose type lists no construction of the interface is
-    /// kept: it is a base class member that implements it for a derived type, whose construction
-    /// is not known here. Types are compared by display string, because the call and the target
-    /// can come from different compilations.
+    /// The methods a call on an interface member runs: for each source class or struct that
+    /// implements a construction of the interface the call can be on, the method its interface
+    /// mapping gives, <c>FindImplementationForInterfaceMember</c>, or the type's override of it,
+    /// <see cref="RunsIn"/>. The mapping follows an explicit re-implementation in a derived type,
+    /// and a base class method that implements the interface only for a derived type, for the
+    /// constructions that derived type lists. A default interface member that no type overrides
+    /// is the member itself and is left out.
     /// </summary>
-    private static bool CanRunFor(IMethodSymbol member, IMethodSymbol target)
+    private static async Task<List<IMethodSymbol>> FindInterfaceTargetsAsync(
+        Solution solution, IMethodSymbol member, CancellationToken cancellationToken)
     {
         var bound = member.ContainingType;
-        if (SymbolEqualityComparer.Default.Equals(bound, bound.OriginalDefinition) || IsOpenOrAmbiguous(bound))
-            return true;
-
         var definitionKey = TypeKey(bound.OriginalDefinition);
-        var boundKey = TypeKey(bound);
-        var type = target.ContainingType;
-
-        if (bound.TypeKind != TypeKind.Interface)
-            return BaseTypes(type).Any(Reaches);
-
         var memberKey = Fqn(member.OriginalDefinition);
-        var listed = false;
-        foreach (var construction in type.AllInterfaces)
+        var targets = new List<IMethodSymbol>();
+
+        // transitive: also the types that implement it through a base class or a derived interface.
+        var types = await SymbolFinder.FindImplementationsAsync(
+            bound.OriginalDefinition, solution, transitive: true, projects: null, cancellationToken).ConfigureAwait(false);
+
+        foreach (var type in types)
         {
-            if (!string.Equals(TypeKey(construction.OriginalDefinition), definitionKey, StringComparison.Ordinal))
-                continue;
-
-            listed = true;
-            if (!Matches(construction)) continue;
-
-            foreach (var interfaceMember in construction.GetMembers(member.Name))
+            foreach (var construction in type.AllInterfaces)
             {
-                if (string.Equals(Fqn(interfaceMember.OriginalDefinition), memberKey, StringComparison.Ordinal)
-                    && type.FindImplementationForInterfaceMember(interfaceMember) is IMethodSymbol implementation
-                    && IsOrOverrides(target, implementation))
+                if (!string.Equals(TypeKey(construction.OriginalDefinition), definitionKey, StringComparison.Ordinal)
+                    || !CanBeBound(bound, construction))
                 {
-                    return true;
+                    continue;
+                }
+
+                foreach (var interfaceMember in construction.GetMembers(member.Name))
+                {
+                    if (!string.Equals(Fqn(interfaceMember.OriginalDefinition), memberKey, StringComparison.Ordinal)
+                        || type.FindImplementationForInterfaceMember(interfaceMember) is not IMethodSymbol implementation)
+                    {
+                        continue;
+                    }
+
+                    var target = RunsIn(type, implementation).OriginalDefinition;
+                    if (!string.Equals(Fqn(target), memberKey, StringComparison.Ordinal))
+                        targets.Add(target);
                 }
             }
         }
 
-        return !listed;
-
-        bool Reaches(INamedTypeSymbol construction)
-            => string.Equals(TypeKey(construction.OriginalDefinition), definitionKey, StringComparison.Ordinal)
-               && Matches(construction);
-
-        bool Matches(INamedTypeSymbol construction)
-            => string.Equals(TypeKey(construction), boundKey, StringComparison.Ordinal) || IsOpenOrAmbiguous(construction);
+        return targets;
     }
 
-    private static bool ListsInterface(INamedTypeSymbol type, string interfaceKey)
-        => type.AllInterfaces.Any(i => string.Equals(TypeKey(i.OriginalDefinition), interfaceKey, StringComparison.Ordinal));
+    /// <summary>
+    /// The method that a virtual call to <paramref name="method"/> runs on an instance of exactly
+    /// <paramref name="type"/>: the nearest override, from the type up to the method's own type.
+    /// A method that is not virtual, such as an explicit implementation, runs itself.
+    /// </summary>
+    private static IMethodSymbol RunsIn(INamedTypeSymbol type, IMethodSymbol method)
+    {
+        if (!(method.IsVirtual || method.IsAbstract || method.IsOverride))
+            return method;
+
+        for (var current = type; current is not null; current = current.BaseType)
+        {
+            foreach (var candidate in current.GetMembers(method.Name).OfType<IMethodSymbol>())
+            {
+                if (IsOrOverrides(candidate, method))
+                    return candidate;
+            }
+        }
+
+        return method;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="target"/>, an override of a class member, can run for a call bound
+    /// to <paramref name="member"/>. A call on a closed construction such as
+    /// <c>Handler&lt;Order&gt;</c> reaches an override only through a base type that is a
+    /// construction <see cref="CanBeBound"/> accepts: <c>OrderHandler</c> and <c>AnyHandler&lt;T&gt;</c>,
+    /// not <c>InvoiceHandler</c>.
+    /// </summary>
+    private static bool RunsForClassCall(IMethodSymbol member, IMethodSymbol target)
+    {
+        var bound = member.ContainingType;
+        var definitionKey = TypeKey(bound.OriginalDefinition);
+
+        return BaseTypes(target.ContainingType).Any(baseType =>
+            string.Equals(TypeKey(baseType.OriginalDefinition), definitionKey, StringComparison.Ordinal)
+            && CanBeBound(bound, baseType));
+    }
+
+    /// <summary>
+    /// Whether a call bound to a member of <paramref name="bound"/> can be a call on
+    /// <paramref name="construction"/>, a construction of the same generic type. A call on a type
+    /// that is not generic, or that still has type parameters, can be on any construction. A call
+    /// on a closed construction such as <c>IRepo&lt;int&gt;</c> is on that one only, so not on
+    /// <c>IRepo&lt;string&gt;</c>, but it can be on <c>IRepo&lt;T&gt;</c>. A construction that
+    /// <see cref="IsOpenOrAmbiguous"/> can't decide is accepted. Types are compared by display
+    /// string, because the call and the construction can come from different compilations.
+    /// </summary>
+    private static bool CanBeBound(INamedTypeSymbol bound, INamedTypeSymbol construction)
+        => SymbolEqualityComparer.Default.Equals(bound, bound.OriginalDefinition)
+           || IsOpenOrAmbiguous(bound)
+           || string.Equals(TypeKey(construction), TypeKey(bound), StringComparison.Ordinal)
+           || IsOpenOrAmbiguous(construction);
 
     private static IEnumerable<INamedTypeSymbol> BaseTypes(INamedTypeSymbol type)
     {

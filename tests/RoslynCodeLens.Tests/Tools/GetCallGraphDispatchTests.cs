@@ -315,6 +315,105 @@ public class GetCallGraphDispatchTests
             public static void Touch() { }
         }
 
+        // JobBase implements IJob. ExplicitJob re-implements it explicitly, so an IJob call on an
+        // ExplicitJob runs the explicit members, not its overrides. PlainJob's overrides run.
+        public interface IJob
+        {
+            void Execute();
+            int Priority { get; }
+        }
+
+        public class JobBase : IJob
+        {
+            public virtual void Execute() { }
+            public virtual int Priority => 0;
+        }
+
+        public sealed class ExplicitJob : JobBase, IJob
+        {
+            public override void Execute() { }
+            public override int Priority => 1;
+            void IJob.Execute() { }
+            int IJob.Priority => 2;
+        }
+
+        public class PlainJob : JobBase
+        {
+            public override void Execute() { }
+            public override int Priority => 3;
+        }
+
+        // `new` members hide JobBase's: an IJob call on a HidingJob still runs JobBase's.
+        public class HidingJob : JobBase
+        {
+            public new virtual void Execute() { }
+            public new virtual int Priority => 4;
+        }
+
+        // A default member: LoudPinger gets ILoudPing's override of it, QuietPinger the default itself.
+        public interface IPing
+        {
+            void Ping() { }
+        }
+
+        public interface ILoudPing : IPing
+        {
+            void IPing.Ping() { }
+        }
+
+        public class LoudPinger : ILoudPing { }
+        public class QuietPinger : IPing { }
+
+        public class OwnPinger : IPing
+        {
+            public void Ping() { }
+        }
+
+        // A generic interface method implemented by a virtual method that a derived type overrides.
+        public interface IVisit
+        {
+            void Visit<T>();
+        }
+
+        public class VisitBase : IVisit
+        {
+            public virtual void Visit<T>() { }
+        }
+
+        public class DeepVisit : VisitBase
+        {
+            public override void Visit<T>() { }
+        }
+
+        // ConsumerBase lists only IConsume<string>, but IntConsumer maps IConsume<int>.Take to it.
+        // OtherBase.Take serves IConsume<string> only: OtherInt maps IConsume<int>.Take explicitly.
+        public interface IConsume<T>
+        {
+            void Take();
+        }
+
+        public class ConsumerBase : IConsume<string>
+        {
+            public void Take() { }
+        }
+
+        public class IntConsumer : ConsumerBase, IConsume<int> { }
+
+        public class OtherBase : IConsume<string>
+        {
+            public void Take() { }
+        }
+
+        public class OtherInt : OtherBase, IConsume<int>
+        {
+            void IConsume<int>.Take() { }
+        }
+
+        public class StringConsumer : IConsume<string>
+        {
+            public void Take() { }
+        }
+
         // Start reaches Stage.Run through `base` at depth 1, and dispatches on it from Via at depth 2.
         public class Stage
         {
@@ -364,6 +463,15 @@ public class GetCallGraphDispatchTests
 
         public static class Entry
         {
+            public static int Job(IJob job)
+            {
+                job.Execute();
+                return job.Priority;
+            }
+
+            public static void Consume(IConsume<int> consumer) => consumer.Take();
+            public static void Ping(IPing ping) => ping.Ping();
+            public static void Visit(IVisit visitor) => visitor.Visit<int>();
             public static int Abstract(Memory m) => m.ReadInt32(0);
             public static int Interface(IReader r) => r.Read();
             public static int InterfaceProperty(IReader r) => r.Count;
@@ -531,13 +639,13 @@ public class GetCallGraphDispatchTests
     public async Task ConstructedGenericInterface_SkipsOtherConstructions_KeepsTupleAndNativeIntOnes()
     {
         // IRepo<int>: AnyRepo<T> can be an IRepo<int>, and IntRepoFromBase reaches it through
-        // RepoBase<int>. StringRepo and StringRepoFromBase implement IRepo<string> only.
-        // PairRepo's tuple and the native-integer constructions are not compared by their
-        // display string, and EntityStore<T> lists no IRepo, so they are kept.
+        // RepoBase<int>. StringRepo and StringRepoFromBase implement IRepo<string> only, and
+        // EntityStore<T>.Get serves only OrderStore's IRepo<Order>. PairRepo's tuple and the
+        // native-integer constructions are not compared by their display string, so they are kept.
         var result = (await Run("Dispatch.Entry.ConstructedGeneric"))!;
 
         Assert.Equal(
-            ["Dispatch.AnyRepo<T>.Get()", "Dispatch.EntityStore<T>.Get()", "Dispatch.IntRepo.Get()",
+            ["Dispatch.AnyRepo<T>.Get()", "Dispatch.IntRepo.Get()",
              "Dispatch.IntRepoFromBase.Get()", "Dispatch.NativeRepo.Get()", "Dispatch.PairRepo.Get()",
              "Dispatch.UnsignedNativeRepo.Get()"],
             DispatchTargets(result.Callees, "Dispatch.IRepo<int>.Get()"));
@@ -823,6 +931,72 @@ public class GetCallGraphDispatchTests
         Assert.All(root.Edges, e => Assert.True(Node(result.Callees, e.Target).IsExternal));
         Assert.All(root.Edges, e => Assert.Empty(Node(result.Callees, e.Target).Edges));
         Assert.DoesNotContain("Dispatch.Resource.Dispose()", result.Callees.Keys, StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExplicitReimplementation_HidesTheOverridesFromTheInterfaceCall()
+    {
+        // An IJob call on an ExplicitJob runs its explicit members, not its overrides.
+        var result = (await Run("Dispatch.Entry.Job"))!;
+
+        Assert.Equal(
+            ["Dispatch.ExplicitJob.Dispatch.IJob.Execute()", "Dispatch.JobBase.Execute()", "Dispatch.PlainJob.Execute()"],
+            DispatchTargets(result.Callees, "Dispatch.IJob.Execute()"));
+        Assert.Equal(
+            ["Dispatch.ExplicitJob.Dispatch.IJob.Priority.get", "Dispatch.JobBase.Priority.get", "Dispatch.PlainJob.Priority.get"],
+            DispatchTargets(result.Callees, "Dispatch.IJob.Priority.get"));
+    }
+
+    [Fact]
+    public async Task DefaultInterfaceMember_OverriddenInDerivedInterface_Dispatches()
+    {
+        // QuietPinger runs IPing.Ping itself, which is the member, not a target.
+        var result = (await Run("Dispatch.Entry.Ping"))!;
+
+        Assert.Equal(
+            ["Dispatch.ILoudPing.Dispatch.IPing.Ping()", "Dispatch.OwnPinger.Ping()"],
+            DispatchTargets(result.Callees, "Dispatch.IPing.Ping()"));
+    }
+
+    [Fact]
+    public async Task GenericInterfaceMethod_DispatchesToTheOverrideOfItsImplementation()
+    {
+        var result = (await Run("Dispatch.Entry.Visit"))!;
+
+        var call = Assert.Single(Node(result.Callees, result.Root).Edges);
+        Assert.Equal(["Dispatch.DeepVisit.Visit<T>()", "Dispatch.VisitBase.Visit<T>()"], DispatchTargets(result.Callees, call.Target));
+    }
+
+    [Fact]
+    public async Task MultiTarget_InterfaceTargetsDeduplicated()
+    {
+        var result = (await Run(MultiTarget.Value, "Dispatch.Entry.Job"))!;
+
+        Assert.Equal(
+            ["Dispatch.ExplicitJob.Dispatch.IJob.Execute()", "Dispatch.JobBase.Execute()", "Dispatch.PlainJob.Execute()"],
+            DispatchTargets(result.Callees, "Dispatch.IJob.Execute()"));
+    }
+
+    [Fact]
+    public async Task ExplicitReimplementation_OverridesStillRunForTheClassCall()
+    {
+        var result = (await Run("Dispatch.JobBase.Execute"))!;
+
+        Assert.Equal(
+            ["Dispatch.ExplicitJob.Execute()", "Dispatch.PlainJob.Execute()"],
+            DispatchTargets(result.Callees, result.Root));
+    }
+
+    [Fact]
+    public async Task GenericImplementation_InheritedForAnotherConstruction_Dispatches()
+    {
+        // IntConsumer maps IConsume<int>.Take to ConsumerBase.Take, which lists IConsume<string>
+        // only. OtherBase.Take and StringConsumer.Take serve IConsume<string> only.
+        var result = (await Run("Dispatch.Entry.Consume"))!;
+
+        Assert.Equal(
+            ["Dispatch.ConsumerBase.Take()", "Dispatch.OtherInt.Dispatch.IConsume<int>.Take()"],
+            DispatchTargets(result.Callees, "Dispatch.IConsume<int>.Take()"));
     }
 
     [Fact]
