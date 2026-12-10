@@ -178,6 +178,8 @@ public static class GetCallGraphLogic
 
             foreach (var target in await FindDispatchTargetsAsync(solution, member, cancellationToken).ConfigureAwait(false))
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 var targetFqn = Fqn(target);
                 if (!seen.Add(targetFqn)) continue;
 
@@ -258,6 +260,8 @@ public static class GetCallGraphLogic
 
         foreach (var type in types.Concat(derivedInterfaces))
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             foreach (var construction in type.AllInterfaces)
             {
                 if (!string.Equals(TypeKey(construction.OriginalDefinition), definitionKey, StringComparison.Ordinal)
