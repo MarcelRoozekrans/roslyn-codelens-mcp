@@ -315,6 +315,53 @@ public class GetCallGraphDispatchTests
             public static void Touch() { }
         }
 
+        // Start reaches Stage.Run through `base` at depth 1, and dispatches on it from Via at depth 2.
+        public class Stage
+        {
+            public virtual void Run() { }
+        }
+
+        public class LateStage : Stage
+        {
+            public override void Run() => Chain.Shared();
+
+            public void Start(Stage other)
+            {
+                base.Run();
+                Chain.Middle(other);
+            }
+        }
+
+        public static class Chain
+        {
+            public static void Middle(Stage stage)
+            {
+                Long();
+                Via(stage);
+            }
+
+            private static void Long() => Shared();
+            private static void Via(Stage stage) => stage.Run();
+            public static void Shared() => Tail();
+            private static void Tail() { }
+        }
+
+        // A cycle through a dispatch edge: Loop.Back dispatches to LoopBack.Back, which calls Cycle.Run.
+        public class Loop
+        {
+            public virtual void Back() { }
+        }
+
+        public class LoopBack : Loop
+        {
+            public override void Back() => Cycle.Run(this);
+        }
+
+        public static class Cycle
+        {
+            public static void Run(Loop loop) => loop.Back();
+        }
+
         public static class Entry
         {
             public static int Abstract(Memory m) => m.ReadInt32(0);
@@ -776,6 +823,39 @@ public class GetCallGraphDispatchTests
         Assert.All(root.Edges, e => Assert.True(Node(result.Callees, e.Target).IsExternal));
         Assert.All(root.Edges, e => Assert.Empty(Node(result.Callees, e.Target).Edges));
         Assert.DoesNotContain("Dispatch.Resource.Dispose()", result.Callees.Keys, StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public async Task DispatchTarget_SitsAtTheDepthOfTheCallThatDispatches()
+    {
+        // `base.Run()` reaches Stage.Run at depth 1 without dispatching. Via dispatches on it, at
+        // depth 3, so LateStage.Run sits at depth 3. Tail is at depth 4: Start, Middle, Long, Shared.
+        var atThree = (await Run("Dispatch.LateStage.Start", maxDepth: 3))!;
+        Assert.Equal(["Dispatch.LateStage.Run()"], DispatchTargets(atThree.Callees, "Dispatch.Stage.Run()"));
+        Assert.Empty(Node(atThree.Callees, "Dispatch.LateStage.Run()").Edges);
+        Assert.DoesNotContain("Dispatch.Chain.Tail()", atThree.Callees.Keys, StringComparer.Ordinal);
+
+        var atFour = (await Run("Dispatch.LateStage.Start", maxDepth: 4))!;
+        Assert.Contains(Node(atFour.Callees, "Dispatch.LateStage.Run()").Edges,
+            e => string.Equals(e.Target, "Dispatch.Chain.Shared()", StringComparison.Ordinal));
+        Assert.Contains("Dispatch.Chain.Tail()", atFour.Callees.Keys, StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public async Task CycleThroughDispatchEdge_EndsAndExpandsTheMemberOnce()
+    {
+        // The root Loop.Back is expanded first; Cycle.Run, reached through LoopBack.Back, calls it virtually again.
+        var result = (await Run("Dispatch.Loop.Back", maxDepth: 10))!;
+
+        Assert.False(result.Truncated);
+        Assert.Equal(
+            ["Dispatch.Cycle.Run(Dispatch.Loop)", "Dispatch.Loop.Back()", "Dispatch.LoopBack.Back()"],
+            result.Callees.Keys.Order(StringComparer.Ordinal),
+            StringComparer.Ordinal);
+        Assert.Equal(["Dispatch.LoopBack.Back()"], DispatchTargets(result.Callees, result.Root));
+        Assert.Single(Node(result.Callees, result.Root).Edges);
+        Assert.Contains(Node(result.Callees, "Dispatch.Cycle.Run(Dispatch.Loop)").Edges,
+            e => string.Equals(e.Target, result.Root, StringComparison.Ordinal) && e.EdgeKind == CallGraphEdgeKind.Method);
     }
 
     private static readonly Lazy<(LoadedSolution Loaded, SymbolResolver Resolver)> UnsafeWorkspace = new(() =>

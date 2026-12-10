@@ -85,12 +85,9 @@ public static class GetCallGraphLogic
             ? new DispatchExpander(loaded.Solution, resolver, maxNodes, map, otherMap, queue)
             : null;
 
-        // The root counts as a call to it.
+        // The root counts as a call to it, at depth 0.
         if (dispatch is not null)
-        {
-            dispatch.Added(rootFqn, 0);
-            truncated |= await dispatch.ExpandAsync(root, rootFqn, cancellationToken).ConfigureAwait(false);
-        }
+            truncated |= await dispatch.ExpandAsync(root, rootFqn, 0, cancellationToken).ConfigureAwait(false);
 
         while (queue.Count > 0)
         {
@@ -117,7 +114,6 @@ public static class GetCallGraphLogic
                     {
                         var isExternal = !callee.Locations.Any(l => l.IsInSource);
                         map[calleeFqn] = BuildNode(resolver, callee, edges: [], forceExternal: isExternal);
-                        dispatch?.Added(calleeFqn, depth + 1);
 
                         if (!isExternal)
                             queue.Enqueue((callee, depth + 1));
@@ -127,7 +123,7 @@ public static class GetCallGraphLogic
                 edges.Add(new CallGraphEdge(calleeFqn, edgeKind));
 
                 if (dispatch is not null && dispatches && map.ContainsKey(calleeFqn))
-                    truncated |= await dispatch.ExpandAsync(callee, calleeFqn, cancellationToken).ConfigureAwait(false);
+                    truncated |= await dispatch.ExpandAsync(callee, calleeFqn, depth + 1, cancellationToken).ConfigureAwait(false);
             }
 
             // Dispatch edges the node already has stay after its call edges.
@@ -140,7 +136,9 @@ public static class GetCallGraphLogic
     /// <summary>
     /// Adds the Dispatch edges of the callees walk. A node is expanded when it is first reached by
     /// a call that dispatches, which can be after it was walked, so its Dispatch edges are appended
-    /// to whatever edges it has.
+    /// to whatever edges it has. The walk is breadth-first, and a target sits one level below the
+    /// node that makes the call, as its callees do, so the queue stays in depth order and no node
+    /// is reached later by a shorter path.
     /// </summary>
     private sealed class DispatchExpander(
         Solution solution,
@@ -150,18 +148,17 @@ public static class GetCallGraphLogic
         Dictionary<string, CallGraphNode> otherMap,
         Queue<(IMethodSymbol Sym, int Depth)> queue)
     {
-        private readonly Dictionary<string, int> _depthOf = new(StringComparer.Ordinal);
         private readonly HashSet<string> _expanded = new(StringComparer.Ordinal);
-
-        public void Added(string fqn, int depth) => _depthOf[fqn] = depth;
 
         /// <summary>
         /// Adds a Dispatch edge from the member to each implementation and override in source, and
-        /// returns whether maxNodes kept a target out. A target sits at the member's depth: the edge
-        /// is not a call, so it does not count toward maxDepth. Members declared outside the
-        /// solution, such as object.ToString or IDisposable.Dispose, stay leaves.
+        /// returns whether maxNodes kept a target out. A target sits at <paramref name="callDepth"/>,
+        /// the depth of the call that dispatches: the edge is not a call, so it does not count toward
+        /// maxDepth. A path that reaches the member through <c>base</c> does not reach the targets,
+        /// so the member's own depth is not used. Members declared outside the solution, such as
+        /// object.ToString or IDisposable.Dispose, stay leaves.
         /// </summary>
-        public async Task<bool> ExpandAsync(IMethodSymbol member, string memberFqn, CancellationToken cancellationToken)
+        public async Task<bool> ExpandAsync(IMethodSymbol member, string memberFqn, int callDepth, CancellationToken cancellationToken)
         {
             if (!_expanded.Add(memberFqn)
                 || map[memberFqn].IsExternal
@@ -170,7 +167,6 @@ public static class GetCallGraphLogic
                 return false;
             }
 
-            var memberDepth = _depthOf[memberFqn];
             var capped = false;
             var edges = new List<CallGraphEdge>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -185,13 +181,11 @@ public static class GetCallGraphLogic
                     if (map.Count + otherMap.Count >= maxNodes)
                     {
                         capped = true;
-                        // edge to truncated target still recorded below
                     }
                     else
                     {
                         map[targetFqn] = BuildNode(resolver, target, edges: []);
-                        _depthOf[targetFqn] = memberDepth;
-                        queue.Enqueue((target, memberDepth));
+                        queue.Enqueue((target, callDepth));
                     }
                 }
 
