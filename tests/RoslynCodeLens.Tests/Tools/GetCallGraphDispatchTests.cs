@@ -396,6 +396,41 @@ public class GetCallGraphDispatchTests
             void ITone<string>.Play() { }
         }
 
+        // Overloads that differ only in how the parameter is passed.
+        public interface IStep
+        {
+            void Step(int count);
+            void Step(ref int count);
+        }
+
+        public class Stepper : IStep
+        {
+            public void Step(int count) { }
+            void IStep.Step(ref int count) { }
+        }
+
+        public class Tally
+        {
+            public virtual void Add(int n) { }
+            public virtual void Add(ref int n) { }
+        }
+
+        public class BigTally : Tally
+        {
+            public override void Add(int n) { }
+            public override void Add(ref int n) => Mark();
+            private static void Mark() { }
+        }
+
+        public class SubTally : Tally
+        {
+            public void Both(Tally other, int n)
+            {
+                base.Add(n);
+                other.Add(ref n);
+            }
+        }
+
         // A generic interface method implemented by a virtual method that a derived type overrides.
         public interface IVisit
         {
@@ -549,6 +584,7 @@ public class GetCallGraphDispatchTests
             public static void Ping(IPing ping) => ping.Ping();
             public static void Beep(IBeep beep) => beep.Beep();
             public static void Tone(ITone<int> tone) => tone.Play();
+            public static void Step(IStep step) => step.Step(1);
             public static void Visit(IVisit visitor) => visitor.Visit<int>();
             public static void Publish(IHandler<OrderPlaced> handler) => handler.Handle(new OrderPlaced());
             public static object Read(IFeed<object> feed) => feed.Next();
@@ -1055,6 +1091,35 @@ public class GetCallGraphDispatchTests
 
         var call = Assert.Single(Node(result.Callees, result.Root).Edges);
         Assert.Equal(["Dispatch.IIntTone.Dispatch.ITone<int>.Play()"], DispatchTargets(result.Callees, call.Target));
+    }
+
+    [Fact]
+    public async Task OverloadsDifferingByRefKind_AreSeparateNodes()
+    {
+        var result = (await Run("Dispatch.SubTally.Both", expandDispatch: false))!;
+
+        Assert.Equal(
+            ["Dispatch.Tally.Add(int)", "Dispatch.Tally.Add(ref int)"],
+            Node(result.Callees, result.Root).Edges.Select(e => e.Target).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task OverloadsDifferingByRefKind_OnlyTheOneCalledVirtuallyDispatches()
+    {
+        // Add(int) is called through base, Add(ref int) on another instance.
+        var result = (await Run("Dispatch.SubTally.Both"))!;
+
+        Assert.Empty(DispatchTargets(result.Callees, "Dispatch.Tally.Add(int)"));
+        Assert.Equal(["Dispatch.BigTally.Add(ref int)"], DispatchTargets(result.Callees, "Dispatch.Tally.Add(ref int)"));
+        Assert.Contains("Dispatch.BigTally.Mark()", result.Callees.Keys);
+    }
+
+    [Fact]
+    public async Task InterfaceOverloadsDifferingByRefKind_DispatchOnlyForTheOneCalled()
+    {
+        var result = (await Run("Dispatch.Entry.Step"))!;
+
+        Assert.Equal(["Dispatch.Stepper.Step(int)"], DispatchTargets(result.Callees, "Dispatch.IStep.Step(int)"));
     }
 
     [Fact]

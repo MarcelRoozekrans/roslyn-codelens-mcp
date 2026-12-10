@@ -8,12 +8,14 @@ namespace RoslynCodeLens.Tools;
 
 public static class GetCallGraphLogic
 {
+    // The node key. It shows parameter modifiers such as ref, out and in, so that overloads such as
+    // M(int) and M(ref int) are separate nodes.
     private static readonly SymbolDisplayFormat FqnFormat = SymbolDisplayFormat.FullyQualifiedFormat
         .WithMemberOptions(
             SymbolDisplayMemberOptions.IncludeContainingType
             | SymbolDisplayMemberOptions.IncludeParameters
             | SymbolDisplayMemberOptions.IncludeExplicitInterface)
-        .WithParameterOptions(SymbolDisplayParameterOptions.IncludeType);
+        .WithParameterOptions(SymbolDisplayParameterOptions.IncludeType | SymbolDisplayParameterOptions.IncludeParamsRefOut);
 
     public static async Task<GetCallGraphResult?> ExecuteAsync(
         LoadedSolution loaded,
