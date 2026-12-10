@@ -231,6 +231,27 @@ public class GetCallGraphToolTests
         // The callees root keeps its edge to the target the cap refused.
         var root = Assert.Single(result.Callees).Value;
         Assert.Contains(root.Edges, e => e.Target.Contains("Level3", StringComparison.Ordinal));
+
+        // The callers root takes the slot left for it, when the cap leaves one.
+        if (maxNodes == 1)
+            Assert.Empty(result.Callers);
+        else
+            Assert.Equal([result.Root], result.Callers.Keys);
+    }
+
+    [Theory]
+    // A cap below one keeps the callees root, as a cap of one does.
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(int.MinValue)]
+    public async Task Both_Direction_CapBelowOne_KeepsOnlyTheCalleesRoot(int maxNodes)
+    {
+        var result = (await GetCallGraphLogic.ExecuteAsync(
+            _loaded, _resolver, _metadata, "CallGraphSamples.Level2", "both", 5, maxNodes))!;
+
+        Assert.True(result.Truncated);
+        Assert.Equal([result.Root], result.Callees.Keys);
+        Assert.Empty(result.Callers);
     }
 
     [Fact]

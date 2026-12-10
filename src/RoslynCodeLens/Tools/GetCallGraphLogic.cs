@@ -47,7 +47,8 @@ public static class GetCallGraphLogic
         var truncated = false;
 
         // With "both", the callers walk adds its root after the callees walk, which leaves it a slot.
-        var calleeBudget = direction is "both" ? maxNodes - 1 : maxNodes;
+        // A cap below one counts as one, so that int.MinValue does not wrap around to no cap.
+        var calleeBudget = direction is "both" ? Math.Max(maxNodes, 1) - 1 : maxNodes;
         if (direction is "callees" or "both")
             truncated |= await WalkCalleesAsync(
                 loaded, treeToCompilation, resolver, root, rootFqn, maxDepth, calleeBudget, expandDispatch,
