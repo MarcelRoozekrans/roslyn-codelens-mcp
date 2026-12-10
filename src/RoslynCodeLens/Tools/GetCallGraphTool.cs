@@ -15,23 +15,11 @@ public static class GetCallGraphTool
         "Direction: 'callees' (what this method transitively calls), 'callers' (who reaches " +
         "this method), or 'both'. " +
         "External (BCL/NuGet) callees appear as terminal leaves with isExternal=true. " +
-        "Callee side follows the member a call binds to: an abstract member or an interface " +
-        "member without a body is a leaf, and a virtual member shows only its own body. With " +
-        "expandDispatch=true, a member declared in source that is abstract, virtual, an override " +
-        "or an interface member gets edgeKind 'Dispatch' edges to its implementations and " +
-        "overrides in source, which are walked in turn. Dispatch edges belong to the member: " +
-        "they are added when it is the root or is called other than through 'base', and then " +
-        "show on every path into it. The targets are those of the member the call binds to, not " +
-        "of the receiver's type: a call on a type that overrides the member reaches that override " +
-        "and those below it, and a call on a type that only inherits it reaches every override " +
-        "of the inherited member. When the member the call binds to belongs to a closed generic " +
-        "construction, the implementations of other constructions are skipped, so a call on " +
-        "IRepo of int skips an IRepo of string implementation; a construction with a tuple, " +
-        "dynamic, nint or nuint type argument is not compared, so its implementations are kept " +
-        "and a call on it reaches every construction; an implementation inherited from a base " +
-        "class that does not list the interface is kept. Members declared outside the solution " +
-        "stay leaves. A dispatch target not yet in the graph sits at the depth of its member; " +
-        "every target counts toward maxNodes. " +
+        "Callee side follows the member a call binds to: an abstract or bodiless interface callee is " +
+        "a leaf, and a virtual callee shows only its own body. With expandDispatch=true, such a " +
+        "member declared in source gets 'Dispatch' edges to the implementations and overrides in " +
+        "source that a call to it can run, and the walk goes on from them. Expansion searches the whole " +
+        "solution, so it is slower on large solutions. " +
         "Callers side resolves dispatch naturally via Roslyn SymbolFinder. " +
         "Hard cap on total visited nodes (default 500) — sets truncated=true if hit; edges to " +
         "truncated targets are still recorded against the source node. " +
