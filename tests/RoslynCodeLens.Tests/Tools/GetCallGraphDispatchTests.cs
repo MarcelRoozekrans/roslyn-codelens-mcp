@@ -1044,6 +1044,26 @@ public class GetCallGraphDispatchTests
         Assert.Equal(3, DispatchTargets(result.Callees, result.Root).Count);
     }
 
+    [Fact]
+    public async Task Tool_LeavesDispatchOffByDefault()
+    {
+        const string key = "/repo/Dispatch.slnx";
+        using var manager = MultiSolutionManager.CreateForTesting(
+            new Dictionary<string, SolutionManager>(StringComparer.Ordinal)
+            {
+                [key] = SolutionManager.CreateFromLoaded(Workspace.Value.Loaded)
+            },
+            key);
+
+        var byDefault = (await GetCallGraphTool.ExecuteAsync(manager, "Dispatch.Entry.Abstract"))!;
+        var expanded = (await GetCallGraphTool.ExecuteAsync(manager, "Dispatch.Entry.Abstract", expandDispatch: true))!;
+
+        Assert.DoesNotContain(byDefault.Callees.Values.SelectMany(n => n.Edges), e => e.EdgeKind == CallGraphEdgeKind.Dispatch);
+        Assert.Equal(
+            ["Dispatch.CachedRom.ReadInt32(int)", "Dispatch.RamMemory.ReadInt32(int)", "Dispatch.RomMemory.ReadInt32(int)"],
+            DispatchTargets(expanded.Callees, "Dispatch.Memory.ReadInt32(int)"));
+    }
+
     private static readonly Lazy<(LoadedSolution Loaded, SymbolResolver Resolver)> UnsafeWorkspace = new(() =>
         Build(["Unsafe"], """
             namespace Dispatch;
