@@ -8,8 +8,8 @@ namespace RoslynCodeLens.Tools;
 
 public static class GetCallGraphLogic
 {
-    // The node key. It shows parameter modifiers such as ref, out and in, so that overloads such as
-    // M(int) and M(ref int) are separate nodes.
+    // The node key. It shows the parameter modifiers ref, out, in, params and scoped, so that
+    // overloads such as M(int) and M(ref int) are separate nodes.
     private static readonly SymbolDisplayFormat FqnFormat = SymbolDisplayFormat.FullyQualifiedFormat
         .WithMemberOptions(
             SymbolDisplayMemberOptions.IncludeContainingType
@@ -237,10 +237,11 @@ public static class GetCallGraphLogic
     /// interface that implements a construction of the interface that <see cref="CanBeBound"/>
     /// accepts, the method its interface mapping gives, <c>FindImplementationForInterfaceMember</c>,
     /// or the type's override of it, <see cref="RunsIn"/>. A derived interface counts even when no
-    /// type in the solution implements it, because a type outside the solution can. The mapping
-    /// follows an explicit re-implementation in a derived type, and a base class method that
-    /// implements the interface only for a derived type, for the constructions that derived type
-    /// lists. A default interface member that no type overrides is the member itself and is left out.
+    /// type in the solution implements it, because a type outside the solution can, if it can see
+    /// the interface. The mapping follows an explicit re-implementation in a derived type, and a
+    /// base class method that implements the interface only for a derived type, for the
+    /// constructions that derived type lists. A default interface member that no type overrides is
+    /// the member itself and is left out.
     /// </summary>
     private static async Task<List<IMethodSymbol>> FindInterfaceTargetsAsync(
         Solution solution, IMethodSymbol member, CancellationToken cancellationToken)
