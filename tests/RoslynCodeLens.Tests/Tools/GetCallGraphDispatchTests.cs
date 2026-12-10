@@ -858,6 +858,18 @@ public class GetCallGraphDispatchTests
             e => string.Equals(e.Target, result.Root, StringComparison.Ordinal) && e.EdgeKind == CallGraphEdgeKind.Method);
     }
 
+    [Fact]
+    public async Task Both_AbstractRoot_CallersRootCountsTowardMaxNodes()
+    {
+        // The callers root needs one of the two slots, so no dispatch target is added; the edges stay.
+        var result = (await Run("Dispatch.Memory.ReadInt32", direction: "both", maxNodes: 2))!;
+
+        Assert.True(result.Truncated);
+        Assert.Equal([result.Root], result.Callees.Keys, StringComparer.Ordinal);
+        Assert.Equal([result.Root], result.Callers.Keys, StringComparer.Ordinal);
+        Assert.Equal(3, DispatchTargets(result.Callees, result.Root).Count);
+    }
+
     private static readonly Lazy<(LoadedSolution Loaded, SymbolResolver Resolver)> UnsafeWorkspace = new(() =>
         Build(["Unsafe"], """
             namespace Dispatch;

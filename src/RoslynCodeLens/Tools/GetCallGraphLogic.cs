@@ -46,9 +46,11 @@ public static class GetCallGraphLogic
         var callers = new Dictionary<string, CallGraphNode>(StringComparer.Ordinal);
         var truncated = false;
 
+        // With "both", the callers walk adds its root after the callees walk, which leaves it a slot.
+        var calleeBudget = direction is "both" ? maxNodes - 1 : maxNodes;
         if (direction is "callees" or "both")
             truncated |= await WalkCalleesAsync(
-                loaded, treeToCompilation, resolver, root, rootFqn, maxDepth, maxNodes, expandDispatch,
+                loaded, treeToCompilation, resolver, root, rootFqn, maxDepth, calleeBudget, expandDispatch,
                 callees, callers, cancellationToken).ConfigureAwait(false);
 
         if (direction is "callers" or "both")
@@ -348,6 +350,10 @@ public static class GetCallGraphLogic
         Dictionary<string, CallGraphNode> otherMap,
         CancellationToken cancellationToken)
     {
+        // With "both", otherMap holds the callees, and maxNodes 1 leaves no slot for this root.
+        if (otherMap.Count > 0 && otherMap.Count >= maxNodes)
+            return true;
+
         var queue = new Queue<(IMethodSymbol Sym, int Depth)>();
         queue.Enqueue((root, 0));
         map[rootFqn] = BuildNode(resolver, root, edges: []);
