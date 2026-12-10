@@ -229,13 +229,14 @@ public static class GetCallGraphLogic
     }
 
     /// <summary>
-    /// The methods a call on an interface member can run: for each source class or struct that
-    /// implements a construction of the interface that <see cref="CanBeBound"/> accepts, the
-    /// method its interface mapping gives, <c>FindImplementationForInterfaceMember</c>, or the
-    /// type's override of it, <see cref="RunsIn"/>. The mapping follows an explicit
-    /// re-implementation in a derived type, and a base class method that implements the
-    /// interface only for a derived type, for the constructions that derived type lists. A
-    /// default interface member that no type overrides is the member itself and is left out.
+    /// The methods a call on an interface member can run: for each source class, struct or derived
+    /// interface that implements a construction of the interface that <see cref="CanBeBound"/>
+    /// accepts, the method its interface mapping gives, <c>FindImplementationForInterfaceMember</c>,
+    /// or the type's override of it, <see cref="RunsIn"/>. A derived interface counts even when no
+    /// type in the solution implements it, because a type outside the solution can. The mapping
+    /// follows an explicit re-implementation in a derived type, and a base class method that
+    /// implements the interface only for a derived type, for the constructions that derived type
+    /// lists. A default interface member that no type overrides is the member itself and is left out.
     /// </summary>
     private static async Task<List<IMethodSymbol>> FindInterfaceTargetsAsync(
         Solution solution, IMethodSymbol member, CancellationToken cancellationToken)
@@ -248,8 +249,12 @@ public static class GetCallGraphLogic
         // transitive: also the types that implement it through a base class or a derived interface.
         var types = await SymbolFinder.FindImplementationsAsync(
             bound.OriginalDefinition, solution, transitive: true, projects: null, cancellationToken).ConfigureAwait(false);
+        // For an interface, the mapping gives its most specific implementation, such as an explicit
+        // implementation in that interface.
+        var derivedInterfaces = await SymbolFinder.FindDerivedInterfacesAsync(
+            bound.OriginalDefinition, solution, transitive: true, projects: null, cancellationToken).ConfigureAwait(false);
 
-        foreach (var type in types)
+        foreach (var type in types.Concat(derivedInterfaces))
         {
             foreach (var construction in type.AllInterfaces)
             {

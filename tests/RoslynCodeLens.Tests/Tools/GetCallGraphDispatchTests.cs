@@ -369,6 +369,33 @@ public class GetCallGraphDispatchTests
             public void Ping() { }
         }
 
+        // Implemented only in derived interfaces, which no type in the solution implements: a type
+        // outside it can.
+        public interface IBeep
+        {
+            void Beep();
+        }
+
+        public interface ISilentBeep : IBeep
+        {
+            void IBeep.Beep() { }
+        }
+
+        public interface ITone<T>
+        {
+            void Play();
+        }
+
+        public interface IIntTone : ITone<int>
+        {
+            void ITone<int>.Play() { }
+        }
+
+        public interface IStringTone : ITone<string>
+        {
+            void ITone<string>.Play() { }
+        }
+
         // A generic interface method implemented by a virtual method that a derived type overrides.
         public interface IVisit
         {
@@ -520,6 +547,8 @@ public class GetCallGraphDispatchTests
 
             public static void Consume(IConsume<int> consumer) => consumer.Take();
             public static void Ping(IPing ping) => ping.Ping();
+            public static void Beep(IBeep beep) => beep.Beep();
+            public static void Tone(ITone<int> tone) => tone.Play();
             public static void Visit(IVisit visitor) => visitor.Visit<int>();
             public static void Publish(IHandler<OrderPlaced> handler) => handler.Handle(new OrderPlaced());
             public static object Read(IFeed<object> feed) => feed.Next();
@@ -1009,6 +1038,23 @@ public class GetCallGraphDispatchTests
         Assert.Equal(
             ["Dispatch.ILoudPing.Dispatch.IPing.Ping()", "Dispatch.OwnPinger.Ping()"],
             DispatchTargets(result.Callees, "Dispatch.IPing.Ping()"));
+    }
+
+    [Fact]
+    public async Task DerivedInterfaceImplementation_DispatchesWithoutAnImplementingType()
+    {
+        var result = (await Run("Dispatch.Entry.Beep"))!;
+
+        Assert.Equal(["Dispatch.ISilentBeep.Dispatch.IBeep.Beep()"], DispatchTargets(result.Callees, "Dispatch.IBeep.Beep()"));
+    }
+
+    [Fact]
+    public async Task DerivedInterfaceImplementation_OfAnotherConstruction_DoesNotDispatch()
+    {
+        var result = (await Run("Dispatch.Entry.Tone"))!;
+
+        var call = Assert.Single(Node(result.Callees, result.Root).Edges);
+        Assert.Equal(["Dispatch.IIntTone.Dispatch.ITone<int>.Play()"], DispatchTargets(result.Callees, call.Target));
     }
 
     [Fact]
