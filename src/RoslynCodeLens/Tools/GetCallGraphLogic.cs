@@ -320,14 +320,25 @@ public static class GetCallGraphLogic
     /// that is not generic, or that still has type parameters, can be on any construction. A call
     /// on a closed construction such as <c>IRepo&lt;int&gt;</c> is on that one only, so not on
     /// <c>IRepo&lt;string&gt;</c>, but it can be on <c>IRepo&lt;T&gt;</c>. A construction that
-    /// <see cref="IsOpenOrAmbiguous"/> can't decide is accepted. Types are compared by display
-    /// string, because the call and the construction can come from different compilations.
+    /// <see cref="IsOpenOrAmbiguous"/> can't decide is accepted, and so is every construction of
+    /// an interface with an <c>in</c> or <c>out</c> type parameter, or nested in one, which takes
+    /// its variance: an <c>IHandler&lt;Event&gt;</c> converts to <c>IHandler&lt;OrderPlaced&gt;</c>,
+    /// and variance conversions are not worked out here. Only interfaces and delegates have
+    /// variant type parameters, CS1960, so a class construction is still compared. Types are
+    /// compared by display string, because the call and the construction can come from different
+    /// compilations.
     /// </summary>
     private static bool CanBeBound(INamedTypeSymbol bound, INamedTypeSymbol construction)
         => SymbolEqualityComparer.Default.Equals(bound, bound.OriginalDefinition)
            || IsOpenOrAmbiguous(bound)
+           || HasVariantTypeParameter(bound.OriginalDefinition)
            || string.Equals(TypeKey(construction), TypeKey(bound), StringComparison.Ordinal)
            || IsOpenOrAmbiguous(construction);
+
+    private static bool HasVariantTypeParameter(INamedTypeSymbol? type)
+        => type is not null
+           && (type.TypeParameters.Any(p => p.Variance != VarianceKind.None)
+               || HasVariantTypeParameter(type.ContainingType));
 
     private static IEnumerable<INamedTypeSymbol> BaseTypes(INamedTypeSymbol type)
     {

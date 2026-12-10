@@ -97,7 +97,7 @@ public class GetCallGraphDispatchTests
             T Get();
         }
 
-        // A second interface: CanRunFor skips its constructions.
+        // A second interface: FindInterfaceTargetsAsync skips its constructions.
         public class IntRepo : IRepo<int>, IDisposable
         {
             public int Get() => 0;
@@ -414,6 +414,55 @@ public class GetCallGraphDispatchTests
             public void Take() { }
         }
 
+        // Variance: an AuditHandler is an IHandler<OrderPlaced>, and a TextFeed is an IFeed<object>.
+        public class Event { }
+        public class OrderPlaced : Event { }
+
+        public interface IHandler<in T>
+        {
+            void Handle(T message);
+        }
+
+        public class AuditHandler : IHandler<Event>
+        {
+            public void Handle(Event message) { }
+        }
+
+        public class PlacedHandler : IHandler<OrderPlaced>
+        {
+            public void Handle(OrderPlaced message) { }
+        }
+
+        // An IHandler<Invoice> is no IHandler<OrderPlaced>.
+        public class InvoiceAudit : IHandler<Invoice>
+        {
+            public void Handle(Invoice message) { }
+        }
+
+        // A nested interface takes the variance of its containing interface: see Entry.Widen.
+        public interface IOuter<out T>
+        {
+            public interface IInner
+            {
+                void Run();
+            }
+        }
+
+        public class TextInner : IOuter<string>.IInner
+        {
+            public void Run() { }
+        }
+
+        public interface IFeed<out T>
+        {
+            T Next();
+        }
+
+        public class TextFeed : IFeed<string>
+        {
+            public string Next() => "";
+        }
+
         // Start reaches Stage.Run through `base` at depth 1, and dispatches on it from Via at depth 2.
         public class Stage
         {
@@ -472,6 +521,10 @@ public class GetCallGraphDispatchTests
             public static void Consume(IConsume<int> consumer) => consumer.Take();
             public static void Ping(IPing ping) => ping.Ping();
             public static void Visit(IVisit visitor) => visitor.Visit<int>();
+            public static void Publish(IHandler<OrderPlaced> handler) => handler.Handle(new OrderPlaced());
+            public static object Read(IFeed<object> feed) => feed.Next();
+            public static void InnerOfVariant(IOuter<object>.IInner inner) => inner.Run();
+            public static IOuter<object>.IInner Widen(IOuter<string>.IInner inner) => inner;
             public static int Abstract(Memory m) => m.ReadInt32(0);
             public static int Interface(IReader r) => r.Read();
             public static int InterfaceProperty(IReader r) => r.Count;
@@ -975,6 +1028,22 @@ public class GetCallGraphDispatchTests
         Assert.Equal(
             ["Dispatch.ExplicitJob.Dispatch.IJob.Execute()", "Dispatch.JobBase.Execute()", "Dispatch.PlainJob.Execute()"],
             DispatchTargets(result.Callees, "Dispatch.IJob.Execute()"));
+    }
+
+    [Theory]
+    // `in T`: an IHandler<Event> converts to IHandler<OrderPlaced>. InvoiceAudit's IHandler<Invoice>
+    // doesn't, but the constructions of a variant interface are not compared, so it is kept too.
+    [InlineData("Dispatch.Entry.Publish", "Dispatch.IHandler<Dispatch.OrderPlaced>.Handle(Dispatch.OrderPlaced)",
+        new[] { "Dispatch.AuditHandler.Handle(Dispatch.Event)", "Dispatch.InvoiceAudit.Handle(Dispatch.Invoice)", "Dispatch.PlacedHandler.Handle(Dispatch.OrderPlaced)" })]
+    // `out T`: an IFeed<string> converts to IFeed<object>.
+    [InlineData("Dispatch.Entry.Read", "Dispatch.IFeed<object>.Next()", new[] { "Dispatch.TextFeed.Next()" })]
+    // An interface nested in a variant interface: an IOuter<string>.IInner converts to IOuter<object>.IInner.
+    [InlineData("Dispatch.Entry.InnerOfVariant", "Dispatch.IOuter<object>.IInner.Run()", new[] { "Dispatch.TextInner.Run()" })]
+    public async Task VariantInterface_ConstructionsAreNotCompared(string root, string member, string[] expected)
+    {
+        var result = (await Run(root))!;
+
+        Assert.Equal(expected, DispatchTargets(result.Callees, member), StringComparer.Ordinal);
     }
 
     [Fact]
