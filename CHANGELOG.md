@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.24.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.23.0...v2.24.0) (2026-12-11)
+
+
+### Features
+
+* **find_allocations:** add an allocation audit for a method and its callees ([#673](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/673)) ([bbee9c7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/bbee9c7a38c7f73c31c97ef683f999cc4fac59c9))
+
 ## [2.23.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.17...v2.23.0) (2026-12-11)
 
 
