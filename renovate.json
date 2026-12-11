@@ -22,6 +22,20 @@
       "matchManagers": ["npm"],
       "matchPackageNames": ["brace-expansion"],
       "allowedVersions": "<2.0.0"
+    },
+    {
+      "description": "mcp-publisher: let a release settle before bumping to it. Upstream v1.8.25 was marked Latest with no assets after its own signing failed, and the release workflows download the pinned version's assets.",
+      "matchDepNames": ["modelcontextprotocol/registry"],
+      "minimumReleaseAge": "3 days"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The pinned mcp-publisher version in the workflows that publish to the MCP Registry.",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": ["# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>\\S+)\\s+[A-Z_]+_VERSION: (?<currentValue>\\S+)"],
+      "extractVersionTemplate": "^v(?<version>.*)$"
     }
   ]
 }

@@ -276,12 +276,21 @@ jobs:
             *) echo "::error::The MCP Registry answered $status for $url"; exit 1 ;;
           esac
 
+      # Pinned, not releases/latest: upstream v1.8.25 became "Latest" without any assets when
+      # its own signing failed, and the download then broke the v2.22.17 release. The
+      # tarball is checked against the checksums file of the same release.
       - name: Install mcp-publisher
         if: ${{ steps.registry.outputs.listed != 'true' }}
+        env:
+          # renovate: datasource=github-releases depName=modelcontextprotocol/registry
+          MCP_PUBLISHER_VERSION: 1.8.24
         run: |
-          curl -L -o mcp-publisher.tar.gz \
-            "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz"
-          tar xzf mcp-publisher.tar.gz
+          set -euo pipefail
+          base="https://github.com/modelcontextprotocol/registry/releases/download/v$MCP_PUBLISHER_VERSION"
+          curl -fsSL --retry 3 -o mcp-publisher_linux_amd64.tar.gz "$base/mcp-publisher_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o checksums.txt "$base/registry_${MCP_PUBLISHER_VERSION}_checksums.txt"
+          grep -E '  mcp-publisher_linux_amd64\.tar\.gz$' checksums.txt | sha256sum -c -
+          tar xzf mcp-publisher_linux_amd64.tar.gz mcp-publisher
           chmod +x mcp-publisher
 
       - name: Publish to MCP Registry
