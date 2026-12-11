@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.17...v2.23.0) (2026-12-11)
+
+
+### Features
+
+* **get_call_graph:** optional dispatch expansion to implementations and overrides ([#681](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/681)) ([d26d184](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/d26d1848998729163253801c71e5ee330a933461))
+
 ## [2.22.17](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.16...v2.22.17) (2026-12-11)
 
 
