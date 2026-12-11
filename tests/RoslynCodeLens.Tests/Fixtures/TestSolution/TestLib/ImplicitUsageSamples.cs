@@ -210,6 +210,101 @@ public sealed class Query<T>
     public void NeverUsed() { }
 }
 
+// fixed over a type that exposes GetPinnableReference.
+public sealed class PinnableBuffer
+{
+    private readonly int[] _items = new int[1];
+
+    public ref int GetPinnableReference() => ref _items[0];
+
+    public void NeverUsed() { }
+}
+
+// x[i], x?[i] and an indexer in an object initializer bind the indexer. x[^1] binds this[int]
+// and Length, x[1..] binds Slice and Count.
+public sealed class Row
+{
+    public int this[int index] => index;
+
+    public void NeverUsed() { }
+}
+
+public sealed class Table
+{
+    public int this[int row, int column] => row + column;
+}
+
+public sealed class Labels
+{
+    public string this[string key]
+    {
+        get => key;
+        set { }
+    }
+}
+
+public sealed class Ring
+{
+    public int Length => 1;
+
+    public int this[int index] => index;
+}
+
+public sealed class Ribbon
+{
+    public int Count => 1;
+
+    public Ribbon Slice(int start, int length) => this;
+}
+
+// An interpolated string passed to a handler parameter binds the handler's constructor,
+// AppendLiteral and AppendFormatted.
+[InterpolatedStringHandler]
+public ref struct TraceHandler
+{
+    public TraceHandler(int literalLength, int formattedCount) { }
+
+    public void AppendLiteral(string value) { }
+
+    public void AppendFormatted<T>(T value) { }
+
+    public void NeverUsed() { }
+}
+
+public static class Tracer
+{
+    public static void Write(TraceHandler handler) { }
+}
+
+// A collection expression binds Add for each element of a collection type, and the create
+// method of a CollectionBuilder type. The builder names its method with a string, because a
+// nameof would count as a use by name.
+public sealed class Shelf : IEnumerable<int>
+{
+    public void Add(int item) { }
+
+    public void NeverUsed() { }
+
+    public IEnumerator<int> GetEnumerator() => Enumerable.Empty<int>().GetEnumerator();
+
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+[CollectionBuilder(typeof(StackBuilder), "Create")]
+public sealed class BuiltStack : IEnumerable<int>
+{
+    public IEnumerator<int> GetEnumerator() => Enumerable.Empty<int>().GetEnumerator();
+
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+public static class StackBuilder
+{
+    public static BuiltStack Create(ReadOnlySpan<int> items) => new();
+
+    public static void NeverUsed() { }
+}
+
 public static class ImplicitUsageConsumer
 {
     public static async Task RunAsync(AsyncScope scope)
@@ -252,5 +347,24 @@ public static class ImplicitUsageConsumer
             orderby a, d descending
             select d;
         _ = from n in others group n by n % 2;
+
+        var row = new Row();
+        _ = row[0];
+        Table? table = new();
+        _ = table?[1, 2];
+        _ = new Labels { ["key"] = "value" };
+        _ = new Ring()[^1];
+        _ = new Ribbon()[1..];
+
+        Tracer.Write($"row {row} done");
+
+        int[] more = [3];
+        Shelf shelf = [1, 2, .. more];
+        BuiltStack stack = [1, 2];
+    }
+
+    public static unsafe void Pin(PinnableBuffer buffer)
+    {
+        fixed (int* pointer = buffer) { }
     }
 }
