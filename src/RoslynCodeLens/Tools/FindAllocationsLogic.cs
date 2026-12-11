@@ -21,8 +21,9 @@ public static class FindAllocationsLogic
         .WithParameterOptions(SymbolDisplayParameterOptions.IncludeType | SymbolDisplayParameterOptions.IncludeParamsRefOut)
         .WithGenericsOptions(SymbolDisplayGenericsOptions.IncludeTypeParameters);
 
+    // Parameter types carry their namespaces, so that Run(A.Foo) and Run(B.Foo) keep their own labels.
     private static readonly SymbolDisplayFormat MethodDisplayFormat = new(
-        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypes,
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
         genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
         memberOptions: SymbolDisplayMemberOptions.IncludeContainingType
             | SymbolDisplayMemberOptions.IncludeParameters
@@ -568,8 +569,9 @@ public static class FindAllocationsLogic
         /// An implicit constructor, or a primary one without base arguments, calls <c>base()</c>. Of the accessible
         /// base constructors that need no argument, overload resolution keeps those of the highest
         /// [OverloadResolutionPriority] among them before comparing them, when the derived type's compilation is C# 13 or
-        /// later, and among those a parameterless one wins over any that needs a default or params argument; without one,
-        /// each of them is followed rather than redoing the rest of overload resolution.
+        /// later. Among those a parameterless one wins over any that needs a default or params argument, and one that
+        /// applies in its normal form wins over a params one that applies only in its expanded form. Whatever is left is
+        /// followed, each of them, rather than redoing the rest of overload resolution.
         /// </summary>
         private void AddImplicitBaseConstructors(MethodRef constructor, Scan scan)
         {
@@ -615,6 +617,8 @@ public static class FindAllocationsLogic
 
             if (candidates.Find(c => c.Parameters.IsEmpty) is { } parameterless)
                 candidates = [parameterless];
+            else if (candidates.Exists(c => !c.Parameters.Any(p => p.IsParams)))
+                candidates.RemoveAll(c => c.Parameters.Any(p => p.IsParams));
             foreach (var candidate in candidates)
                 scan.Callees.Add(new AllocationScanner.Callee(candidate, Cold: false));
         }
@@ -780,14 +784,12 @@ public static class FindAllocationsLogic
             .ToList();
 
     /// <summary>
-    /// The method with its namespace and containing types; parameter types stay short. A static constructor would
-    /// display as the instance one, so it is marked.
+    /// The method with its namespace and containing types, and its parameter types with theirs. A static constructor
+    /// would display as the instance one, so it is marked.
     /// </summary>
     private static string Display(IMethodSymbol method)
     {
         var name = method.ToDisplayString(MethodDisplayFormat);
-        if (method.ContainingNamespace is { IsGlobalNamespace: false } containing)
-            name = containing.ToDisplayString() + "." + name;
         return method.MethodKind == MethodKind.StaticConstructor ? "static " + name : name;
     }
 

@@ -629,6 +629,9 @@ public class FindAllocationsToolTests
             public PrivateDefaultDerived MakePrivateDefaultDerived() => new PrivateDefaultDerived();
             public PriorityDerived MakePriorityDerived() => new PriorityDerived();
             public LowPriorityDerived MakeLowPriorityDerived() => new LowPriorityDerived();
+            public OptionalAndParamsDerived MakeOptionalAndParamsDerived() => new OptionalAndParamsDerived();
+            public OptionalAndParamsExplicit MakeOptionalAndParamsExplicit() => new OptionalAndParamsExplicit();
+            public ParamsOnlyDerived MakeParamsOnlyDerived() => new ParamsOnlyDerived();
         }
 
         public class RefHolder
@@ -692,6 +695,20 @@ public class FindAllocationsToolTests
         }
 
         public class LowPriorityDerived : LowPriorityBase { }
+
+        public class OptionalAndParamsBase
+        {
+            public OptionalAndParamsBase(int n = 1) { _ = new int[n]; }
+            public OptionalAndParamsBase(params long[] xs) { _ = new long[1]; }
+        }
+
+        public class OptionalAndParamsDerived : OptionalAndParamsBase { }
+
+        // The compiler binds this explicit base() call, so it shows which constructor the implicit one runs.
+        public class OptionalAndParamsExplicit : OptionalAndParamsBase { public OptionalAndParamsExplicit() : base() { } }
+
+        public class ParamsOnlyBase { public ParamsOnlyBase(params long[] xs) { _ = new long[1]; } }
+        public class ParamsOnlyDerived : ParamsOnlyBase { }
 
         public static class Depth
         {
@@ -1705,6 +1722,34 @@ public class FindAllocationsToolTests
     }
 
     [Fact]
+    public void Roots_OverloadsWithSameNamedParameterTypesKeepTheirOwnLabels()
+    {
+        var workspace = Load("""
+            namespace A { public sealed class Foo { } }
+            namespace B { public sealed class Foo { } }
+            namespace Work
+            {
+                public static class Worker
+                {
+                    public static object Run(A.Foo foo) => new object();
+                    public static int[] Run(B.Foo foo) => new int[1];
+                    public static void Both() { Run(new A.Foo()); Run(new B.Foo()); }
+                }
+            }
+            """);
+        string[] names = ["Work.Worker.Run(A.Foo)", "Work.Worker.Run(B.Foo)"];
+
+        var result = Run("Worker.Run", workspace: workspace);
+        Assert.Equal(names, result.Roots.Order(StringComparer.Ordinal));
+        Assert.Equal(names, result.Sites.Select(s => s.ContainingMethod).Order(StringComparer.Ordinal));
+
+        var chains = Run("Worker.Both", transitive: true, workspace: workspace).Sites
+            .Where(s => s.CallChain.Count > 1)
+            .Select(s => s.CallChain[^1]);
+        Assert.Equal(names, chains.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public void Roots_TreeWithoutAFilePathIsWalkedOnce()
     {
         var workspace = RenameTestWorkspace.WithGeneratedTree(
@@ -1950,7 +1995,12 @@ public class FindAllocationsToolTests
     [InlineData("Uses.MakeOptionalOnlyDerived", new[] { "More.OptionalOnlyDerived", "int[]" })]
     [InlineData("Uses.MakePrivateDefaultDerived", new[] { "More.PrivateDefaultDerived", "long[]" })]
     [InlineData("Uses.MakePriorityDerived", new[] { "More.PriorityDerived", "int[]" })]
-    [InlineData("Uses.MakeLowPriorityDerived", new[] { "More.LowPriorityDerived", "int[]", "long[]" })]
+    // Below the parameterless one's priority, LowPriorityBase(int n = 1) applies in its normal form and wins over the
+    // params one, which applies only in its expanded form.
+    [InlineData("Uses.MakeLowPriorityDerived", new[] { "More.LowPriorityDerived", "int[]" })]
+    [InlineData("Uses.MakeOptionalAndParamsDerived", new[] { "More.OptionalAndParamsDerived", "int[]" })]
+    [InlineData("Uses.MakeOptionalAndParamsExplicit", new[] { "More.OptionalAndParamsExplicit", "int[]" })]
+    [InlineData("Uses.MakeParamsOnlyDerived", new[] { "More.ParamsOnlyDerived", "long[]" })]
     public void More_ConstructorFollowsTheConstructorItChainsTo(string symbol, string[] types)
         => Assert.Equal(types, MoreSites(symbol).Select(s => s.Type).Order(StringComparer.Ordinal));
 
@@ -2102,7 +2152,7 @@ public class FindAllocationsToolTests
     }
 
     [Theory]
-    [InlineData("More.Bag", new[] { "More.Bag.GetEnumerator()", "More.Bag.IEnumerable.GetEnumerator()" })]
+    [InlineData("More.Bag", new[] { "More.Bag.GetEnumerator()", "More.Bag.System.Collections.IEnumerable.GetEnumerator()" })]
     [InlineData("More.StaticAndInstance", new[] { "More.StaticAndInstance.StaticAndInstance()", "static More.StaticAndInstance.StaticAndInstance()" })]
     public void Roots_ExplicitImplementationsAndStaticConstructorsKeepTheirOwnLabels(string scope, string[] roots)
         => Assert.Equal(roots, Run(scope: scope, workspace: MoreWorkspace.Value).Roots.Order(StringComparer.Ordinal));
