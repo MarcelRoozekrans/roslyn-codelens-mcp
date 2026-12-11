@@ -48,6 +48,7 @@ var categoryMap = new Dictionary<string, string>(StringComparer.Ordinal)
     ["find_circular_dependencies"] = "code-quality",
     ["check_architecture"]         = "code-quality",
     ["find_reflection_usage"]      = "code-quality",
+    ["find_allocations"]           = "code-quality",
     ["get_di_registrations"]       = "di-dependencies",
     ["get_nuget_dependencies"]     = "di-dependencies",
     ["get_project_dependencies"]   = "di-dependencies",

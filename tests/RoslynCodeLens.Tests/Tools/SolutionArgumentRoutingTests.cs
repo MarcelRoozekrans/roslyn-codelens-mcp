@@ -37,6 +37,7 @@ public class SolutionArgumentRoutingTests
             ["analyze_method"] = (typeof(McpToolException), ToolErrorCode.SymbolNotFound),
             ["change_signature"] = (typeof(McpToolException), ToolErrorCode.InvalidArgument),
             ["check_architecture"] = (typeof(McpToolException), ToolErrorCode.InvalidArgument),
+            ["find_allocations"] = (typeof(McpToolException), ToolErrorCode.InvalidArgument),
             ["find_breaking_changes"] = (typeof(McpToolException), ToolErrorCode.FileNotFound),
             ["find_catch_blocks"] = (typeof(McpToolException), ToolErrorCode.InvalidArgument),
             ["find_throw_sites"] = (typeof(McpToolException), ToolErrorCode.InvalidArgument),

@@ -31,6 +31,6 @@ public class SolutionArgumentCoverageTests
             .ToList();
 
         Assert.True(missing.Count == 0, $"Tools without an optional `solution` argument: {string.Join(", ", missing)}");
-        Assert.Equal(58, tools.Count);
+        Assert.Equal(59, tools.Count);
     }
 }
