@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -67,7 +68,179 @@ internal static class ImplicitUsageCollector
             case OrderingSyntax or SelectOrGroupClauseSyntax or ImplicitObjectCreationExpressionSyntax:
                 Add(found, model.GetSymbolInfo(node).Symbol);
                 break;
+
+            default:
+                CollectIndexingPinningAndLiterals(node, model, found);
+                break;
         }
+    }
+
+    /// <summary>
+    /// The members that element access, fixed, interpolated strings and collection expressions
+    /// bind: see <see cref="Collect"/>.
+    /// </summary>
+    private static void CollectIndexingPinningAndLiterals(SyntaxNode node, SemanticModel model, List<ISymbol> found)
+    {
+        switch (node)
+        {
+            case FixedStatementSyntax fixedStatement:
+                foreach (var variable in fixedStatement.Declaration.Variables)
+                {
+                    // Null only in code being edited.
+                    if (variable.Initializer is { } initializer)
+                        AddPinnableReference(found, model, initializer.Value);
+                }
+                break;
+
+            case ElementAccessExpressionSyntax or ElementBindingExpressionSyntax or ImplicitElementAccessSyntax
+                or InterpolatedStringExpressionSyntax or CollectionExpressionSyntax:
+                AddFromOperation(found, model, model.GetOperation(node));
+                break;
+        }
+    }
+
+    private static void AddFromOperation(List<ISymbol> found, SemanticModel model, IOperation? operation)
+    {
+        switch (operation)
+        {
+            // x[i], x?[i] and [i] = v in an object initializer. An element access that binds a
+            // property binds an indexer; one on an array binds no member.
+            case IPropertyReferenceOperation indexer:
+                found.Add(indexer.Property);
+                break;
+
+            // x[^1] and x[1..] on a type with no Index or Range indexer bind this[int] or Slice, and
+            // Length or Count.
+            case IImplicitIndexerReferenceOperation implicitIndexer:
+                found.Add(implicitIndexer.IndexerSymbol);
+                found.Add(implicitIndexer.LengthSymbol);
+                break;
+
+            case IInterpolatedStringOperation interpolated:
+                AddInterpolatedStringHandler(found, interpolated);
+                break;
+
+            case ICollectionExpressionOperation collection:
+                AddCollectionExpression(found, model, collection);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Roslyn exposes no public API for the method a fixed statement pins through, as with using.
+    /// The compiler pins the address of <c>&amp;x</c>, an array and a string without one. For any
+    /// other type it binds GetPinnableReference as a call with no arguments, extension methods
+    /// included, and then rejects the method it found unless it has no parameters and returns by
+    /// reference, CS0280. The fixed statement is then an error and binds nothing.
+    /// </summary>
+    private static void AddPinnableReference(List<ISymbol> found, SemanticModel model, ExpressionSyntax initializer)
+    {
+        if (initializer.IsKind(SyntaxKind.AddressOfExpression))
+            return;
+
+        var type = model.GetTypeInfo(initializer).Type;
+        if (type is null or IArrayTypeSymbol || type.SpecialType == SpecialType.System_String)
+            return;
+
+        var method = ResolveCallWithoutArguments(model.LookupSymbols(
+            initializer.SpanStart, type, "GetPinnableReference", includeReducedExtensionMethods: true));
+        if (method is { Parameters.IsEmpty: true } && (method.ReturnsByRef || method.ReturnsByRefReadonly))
+            found.Add(method);
+    }
+
+    /// <summary>
+    /// An interpolated string converted to a handler type: the AppendLiteral and AppendFormatted
+    /// calls of its parts, and the handler's constructor. <c>$"a{x}" + $"b"</c> fills one handler
+    /// from both strings, so the creation is found above the additions.
+    /// </summary>
+    private static void AddInterpolatedStringHandler(List<ISymbol> found, IInterpolatedStringOperation interpolated)
+    {
+        // A part whose append method is missing is an invalid operation, as is the creation of a
+        // handler without a matching constructor.
+        foreach (var part in interpolated.Parts)
+        {
+            if (part is IInterpolatedStringAppendOperation { AppendCall: IInvocationOperation append })
+                found.Add(append.TargetMethod);
+        }
+
+        var parent = interpolated.Parent;
+        while (parent is IInterpolatedStringAdditionOperation)
+            parent = parent.Parent;
+        if (parent is IInterpolatedStringHandlerCreationOperation { HandlerCreation: IObjectCreationOperation creation })
+            Add(found, creation.Constructor);
+    }
+
+    /// <summary>
+    /// A collection expression binds the constructor or the CollectionBuilder create method that
+    /// Roslyn names. A collection type that implements IEnumerable, other than an interface, is
+    /// then filled with an Add call per element, which Roslyn does not name. An array, a span and an
+    /// interface such as IList&lt;T&gt; are filled without one. The compiler binds
+    /// each one as <c>collection.Add(element)</c>, and for a spread element with a value of the
+    /// spread's element type as the argument, so each call is bound the same way, speculatively.
+    /// The spread's value is the result of a call, because a <c>default(int)</c> is a constant and
+    /// would also convert to an Add(byte). Only types with an Add declared in source are bound:
+    /// the members checked are declared in source, and most collections are framework types.
+    /// </summary>
+    private static void AddCollectionExpression(List<ISymbol> found, SemanticModel model, ICollectionExpressionOperation collection)
+    {
+        var syntax = (CollectionExpressionSyntax)collection.Syntax;
+        Add(found, collection.ConstructMethod);
+        if (collection.Type is not { TypeKind: not (TypeKind.Interface or TypeKind.Array) } type
+            || collection.ConstructMethod is { MethodKind: not MethodKind.Constructor }
+            || !ImplementsIEnumerable(type)
+            || !AnyDeclaredInSource(model.LookupSymbols(
+                syntax.SpanStart, type, WellKnownMemberNames.CollectionInitializerAddMethodName, includeReducedExtensionMethods: true)))
+            return;
+
+        var receiver = SyntaxFactory.ParseExpression($"default({type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)})");
+        foreach (var element in syntax.Elements)
+        {
+            var argument = element switch
+            {
+                ExpressionElementSyntax expression => expression.Expression,
+                SpreadElementSyntax spread when model.GetOperation(spread) is ISpreadOperation { ElementType: { } elementType } =>
+                    SyntaxFactory.ParseExpression(
+                        $"((global::System.Func<{elementType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}>)null)()"),
+                // A with element passes its arguments to the constructor or create method, and a
+                // spread over a value that cannot be enumerated has no element type.
+                _ => null,
+            };
+            if (argument is null)
+                continue;
+
+            var add = SyntaxFactory.InvocationExpression(
+                SyntaxFactory.MemberAccessExpression(
+                    SyntaxKind.SimpleMemberAccessExpression,
+                    receiver,
+                    SyntaxFactory.IdentifierName(WellKnownMemberNames.CollectionInitializerAddMethodName)),
+                SyntaxFactory.ArgumentList(SyntaxFactory.SingletonSeparatedList(SyntaxFactory.Argument(argument))));
+            Add(found, model.GetSpeculativeSymbolInfo(syntax.SpanStart, add, SpeculativeBindingOption.BindAsExpression).Symbol);
+        }
+    }
+
+    private static bool AnyDeclaredInSource(ImmutableArray<ISymbol> symbols)
+    {
+        foreach (var symbol in symbols)
+        {
+            foreach (var location in symbol.Locations)
+            {
+                if (location.IsInSource)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ImplementsIEnumerable(ITypeSymbol type)
+    {
+        foreach (var implemented in type.AllInterfaces)
+        {
+            if (implemented.SpecialType == SpecialType.System_Collections_IEnumerable)
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>

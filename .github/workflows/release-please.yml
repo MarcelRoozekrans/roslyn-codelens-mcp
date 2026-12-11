@@ -3,6 +3,17 @@ name: Release Please
 on:
   push:
     branches: [main]
+  # Resumes a release whose publish job failed part-way, such as v2.22.17 after a Sigstore
+  # outage (#714). It checks out the tag and runs `publish` and `publish-mcp-registry` for
+  # its version; release-please itself does not run. Each target that already has the
+  # version is skipped. Publishing must stay in this file: the npm and NuGet trusted
+  # publishers are bound to it.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish again, such as v2.22.17
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,6 +22,7 @@ permissions:
 
 jobs:
   release-please:
+    if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
@@ -36,9 +48,69 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
 
-  publish:
+  # Works out what to publish: the release release-please just created on a push, or the
+  # tag given to a dispatch. A dispatch skips release-please, so this job and the ones after
+  # it check results under !cancelled() instead of the default success(), which a skipped
+  # ancestor would turn false.
+  target:
     needs: release-please
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ !cancelled() && ((github.event_name == 'push' && needs.release-please.result == 'success' && needs.release-please.outputs.release_created) || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+      version: ${{ steps.resolve.outputs.version }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      resume: ${{ steps.resolve.outputs.resume }}
+    steps:
+      - name: Resolve the release
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          PUSH_TAG: ${{ needs.release-please.outputs.tag_name }}
+          PUSH_VERSION: ${{ needs.release-please.outputs.version }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "push" ]; then
+            {
+              echo "tag_name=$PUSH_TAG"
+              echo "version=$PUSH_VERSION"
+              echo "ref=$SHA"
+              echo "resume=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The trusted publishers accept this file from any ref, so only main's copy may publish.
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Dispatch this workflow from main, not $REF."
+            exit 1
+          fi
+          if ! [[ "$INPUT_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::tag must look like v2.22.17, got '$INPUT_TAG'."
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          gh api "repos/$GH_REPO/git/ref/tags/$INPUT_TAG" --silent \
+            || { echo "::error::Tag $INPUT_TAG does not exist."; exit 1; }
+          gh release view "$INPUT_TAG" --json tagName >/dev/null \
+            || { echo "::error::Tag $INPUT_TAG has no GitHub release. release-please creates the release before publish runs."; exit 1; }
+          {
+            echo "tag_name=$INPUT_TAG"
+            echo "version=$version"
+            echo "ref=refs/tags/$INPUT_TAG"
+            echo "resume=true"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing $INPUT_TAG again, version $version. Targets that already have it are skipped." >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: target
+    if: ${{ !cancelled() && needs.target.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -46,6 +118,50 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.target.outputs.ref }}
+
+      # Only a dispatched run looks for targets that already have this version. A push run
+      # skips this step, its outputs stay empty, and every target publishes, so a version
+      # that already exists on NuGet still fails the push loudly (#225).
+      - name: Check what is already published
+        id: published
+        if: ${{ needs.target.outputs.resume == 'true' }}
+        env:
+          VERSION: ${{ needs.target.outputs.version }}
+          TAG: ${{ needs.target.outputs.tag_name }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          report() { # name value
+            echo "$1=$2" >> "$GITHUB_OUTPUT"
+            if [ "$2" = true ]; then state="already published, skipped"; else state="missing, publishing"; fi
+            echo "- $1: $state" >> "$GITHUB_STEP_SUMMARY"
+          }
+          echo "### Already published?" >> "$GITHUB_STEP_SUMMARY"
+
+          # NuGet: the flat-container index of roslyncodelens.mcp, the lowercase id of
+          # RoslynCodeLens.Mcp, lists every version in lowercase.
+          versions=$(curl -fsS --retry 3 https://api.nuget.org/v3-flatcontainer/roslyncodelens.mcp/index.json)
+          lower=$(printf '%s' "$VERSION" | tr '[:upper:]' '[:lower:]')
+          report nuget "$(jq --arg v "$lower" '.versions | index($v) != null' <<< "$versions")"
+
+          # npm: E404 means the version is missing; any other failure stops the run.
+          if out=$(npm view "roslyn-codelens-mcp@$VERSION" version --json 2>/dev/null); then
+            if [ "$(jq -r . <<< "$out")" = "$VERSION" ]; then report npm true; else report npm false; fi
+          elif [ "$(jq -r '.error.code // empty' <<< "$out" 2>/dev/null)" = "E404" ]; then
+            report npm false
+          else
+            echo "::error::npm view failed: $out"
+            exit 1
+          fi
+
+          # Release assets: the .nupkg, and the SBOM the sbom action names <repo>-<tag>.cdx.json.
+          assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          if grep -qxF "RoslynCodeLens.Mcp.$VERSION.nupkg" <<< "$assets"; then report nupkg_asset true; else report nupkg_asset false; fi
+          if grep -qxF "$REPO_NAME-${TAG//\//-}.cdx.json" <<< "$assets"; then report sbom_asset true; else report sbom_asset false; fi
 
       - uses: actions/setup-dotnet@v6
         with:
@@ -60,7 +176,7 @@ jobs:
           registry-url: https://registry.npmjs.org
 
       - name: Build
-        run: dotnet build -c Release -p:Version=${{ needs.release-please.outputs.version }}
+        run: dotnet build -c Release -p:Version=${{ needs.target.outputs.version }}
 
       - name: Restore test fixtures
         run: |
@@ -75,18 +191,20 @@ jobs:
 
       - name: Pack
         run: |
-          dotnet pack src/RoslynCodeLens/RoslynCodeLens.csproj -c Release --no-build -p:PackageVersion=${{ needs.release-please.outputs.version }} -o ./nupkg
+          dotnet pack src/RoslynCodeLens/RoslynCodeLens.csproj -c Release --no-build -p:PackageVersion=${{ needs.target.outputs.version }} -o ./nupkg
 
       # Trusted publishing: nuget.org holds a policy for this repository and workflow file, and
       # NuGet/login swaps this job's OIDC token for an API key that lasts about an hour.
       # NUGET_USER is the nuget.org profile name.
       - name: Log in to NuGet
         id: nuget-login
+        if: ${{ steps.published.outputs.nuget != 'true' }}
         uses: NuGet/login@v1
         with:
           user: ${{ vars.NUGET_USER }}
 
       - name: Push to NuGet
+        if: ${{ steps.published.outputs.nuget != 'true' }}
         # No --skip-duplicate: if the release version already exists on NuGet, fail loudly
         # rather than silently masking a version collision (see #225).
         run: dotnet nuget push ./nupkg/*.nupkg --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json
@@ -96,37 +214,87 @@ jobs:
       # Trusted publishing (OIDC) — no NODE_AUTH_TOKEN; uses the workflow-level
       # `id-token: write` permission.
       - name: Publish to npm
+        if: ${{ steps.published.outputs.npm != 'true' }}
         working-directory: npm
         run: npm publish --provenance --access public
 
+      # When NuGet already has this version, attach the package nuget.org serves instead of
+      # this rebuild, so the release asset is the package users actually install.
+      - name: Use the package nuget.org already has
+        if: ${{ steps.published.outputs.nuget == 'true' && steps.published.outputs.nupkg_asset != 'true' }}
+        env:
+          VERSION: ${{ needs.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          lower=$(printf '%s' "$VERSION" | tr '[:upper:]' '[:lower:]')
+          rm -f ./nupkg/*.nupkg
+          curl -fsS --retry 3 -o "./nupkg/RoslynCodeLens.Mcp.$VERSION.nupkg" \
+            "https://api.nuget.org/v3-flatcontainer/roslyncodelens.mcp/$lower/roslyncodelens.mcp.$lower.nupkg"
+
       - name: Upload to GitHub Release
-        run: gh release upload ${{ needs.release-please.outputs.tag_name }} ./nupkg/*.nupkg
+        if: ${{ steps.published.outputs.nupkg_asset != 'true' }}
+        run: gh release upload ${{ needs.target.outputs.tag_name }} ./nupkg/*.nupkg
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # A CycloneDX SBOM of the solution, attached to the release that release-please just created.
       - name: Attach the SBOM to the GitHub release
+        if: ${{ steps.published.outputs.sbom_asset != 'true' }}
         uses: MarcelRoozekrans/ci-baseline/actions/sbom@v1
         with:
           solution: RoslynCodeLens.slnx
-          tag: ${{ needs.release-please.outputs.tag_name }}
+          tag: ${{ needs.target.outputs.tag_name }}
 
   publish-mcp-registry:
     name: Publish to MCP Registry
-    needs: [release-please, publish]
-    if: ${{ needs.release-please.outputs.release_created }}
+    needs: [target, publish]
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.target.outputs.ref }}
 
-      - name: Install mcp-publisher
+      # A dispatched run skips the registry when it already lists this version; a push run
+      # always publishes.
+      - name: Check whether the MCP Registry lists this version
+        id: registry
+        if: ${{ needs.target.outputs.resume == 'true' }}
+        env:
+          VERSION: ${{ needs.target.outputs.version }}
         run: |
-          curl -L -o mcp-publisher.tar.gz \
-            "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz"
-          tar xzf mcp-publisher.tar.gz
+          set -euo pipefail
+          name=$(jq -r .name server.json)
+          url="https://registry.modelcontextprotocol.io/v0/servers/$(jq -rn --arg n "$name" '$n | @uri')/versions/$VERSION"
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "$url")
+          case "$status" in
+            200)
+              echo "listed=true" >> "$GITHUB_OUTPUT"
+              echo "The MCP Registry already lists $name $VERSION, skipped." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            404) echo "listed=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::The MCP Registry answered $status for $url"; exit 1 ;;
+          esac
+
+      # Pinned, not releases/latest: upstream v1.8.25 became "Latest" without any assets when
+      # its own signing failed, and the download then broke the v2.22.17 release. The
+      # tarball is checked against the checksums file of the same release.
+      - name: Install mcp-publisher
+        if: ${{ steps.registry.outputs.listed != 'true' }}
+        env:
+          # renovate: datasource=github-releases depName=modelcontextprotocol/registry
+          MCP_PUBLISHER_VERSION: 1.8.24
+        run: |
+          set -euo pipefail
+          base="https://github.com/modelcontextprotocol/registry/releases/download/v$MCP_PUBLISHER_VERSION"
+          curl -fsSL --retry 3 -o mcp-publisher_linux_amd64.tar.gz "$base/mcp-publisher_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o checksums.txt "$base/registry_${MCP_PUBLISHER_VERSION}_checksums.txt"
+          grep -E '  mcp-publisher_linux_amd64\.tar\.gz$' checksums.txt | sha256sum -c -
+          tar xzf mcp-publisher_linux_amd64.tar.gz mcp-publisher
           chmod +x mcp-publisher
 
       - name: Publish to MCP Registry
+        if: ${{ steps.registry.outputs.listed != 'true' }}
         # The registry validates the version against NuGet's search index, which for a
         # NEW version can lag 5-15+ min behind the upload the `publish` job just did
         # (new versions index far slower than updates to an existing package). The old
@@ -139,7 +307,7 @@ jobs:
         # fifth returned 401 "token is expired" while the loop reported the failure as
         # NuGet indexing lag. That wasted ~20 of the 25 minutes and hid the real cause.
         env:
-          VERSION: ${{ needs.release-please.outputs.version }}
+          VERSION: ${{ needs.target.outputs.version }}
         run: |
           max_attempts=15
           delay=30

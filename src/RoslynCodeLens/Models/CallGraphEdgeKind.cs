@@ -6,5 +6,6 @@ public enum CallGraphEdgeKind
     PropertyGet,
     PropertySet,
     Constructor,
-    Operator
+    Operator,
+    Dispatch
 }

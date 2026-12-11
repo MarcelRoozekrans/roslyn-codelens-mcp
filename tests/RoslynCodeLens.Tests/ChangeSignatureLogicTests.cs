@@ -613,6 +613,146 @@ public class ChangeSignatureLogicTests
         Assert.Contains("Add(int, string)", ex.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ConstructorOfALaterTargetFramework_IsAnAmbiguousOverload()
+    {
+        // Widget(int) exists only in net9.0; net10.0 comes first in stable order and holds the indexed Widget. Picking
+        // Widget(string) alone would silently skip the other constructor.
+        const string source = """
+            namespace A;
+            public class Widget
+            {
+                public Widget(string name) { }
+            #if NET9_0
+                public Widget(int size) { }
+            #endif
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net9.0", ["NET9_0"]), ("net10.0", ["NET10_0"])], ("Alpha/Widget.cs", source));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "A.Widget.Widget", [new SignatureOperation("remove", Parameter: "name")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("A.Widget.Widget(string)", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("A.Widget.Widget(int)", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// One declaration of Run whose parameter names #if swaps in net9.0. The type index holds net10.0's Widget, so the
+    /// net9.0 copy is reachable only as a target-framework counterpart; a positional rewrite of either list would be
+    /// wrong for the other.
+    /// </summary>
+    /// <param name="symbols">The target frameworks' symbols; without NET10_0 Run is absent from the indexed instance.</param>
+    [Theory]
+    [InlineData("NET8_0 || NET9_0 || NET10_0")]
+    [InlineData("NET8_0 || NET9_0")]
+    public async Task ParameterNamesSwappedInALaterTargetFramework_AreInconsistent(string symbols)
+    {
+        var source = $$"""
+            namespace A;
+            public class Widget
+            {
+            #if {{symbols}}
+            #if NET9_0
+                public void Run(int right, int left) { }
+            #else
+                public void Run(int left, int right) { }
+            #endif
+            #endif
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net8.0", ["NET8_0"]), ("net9.0", ["NET9_0"]), ("net10.0", ["NET10_0"])], ("Alpha/Widget.cs", source));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "A.Widget.Run", [new SignatureOperation("remove", Parameter: "left")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("inconsistent parameter lists", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConstructorOfATypeDeclaredPerTargetFramework_IsAnAmbiguousOverload()
+    {
+        // Each target framework compiles its own declaration of Widget, so the two instances share no declaration.
+        const string source = """
+            namespace A;
+            #if NET9_0
+            public class Widget
+            {
+                public Widget(string name) { }
+                public Widget(int size) { }
+            }
+            #else
+            public class Widget
+            {
+                public Widget(string name) { }
+            }
+            #endif
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Alpha", [("net9.0", ["NET9_0"]), ("net10.0", ["NET10_0"])], ("Alpha/Widget.cs", source));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "A.Widget.Widget", [new SignatureOperation("remove", Parameter: "name")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("A.Widget.Widget(int)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LinkedOnlyThroughAnotherProjectsLaterTargetFramework_IsAnAmbiguousOverload()
+    {
+        // Shared.cs compiles as A.Widget in Alpha and as B.Widget, with one more constructor, in Beta's net9.0. Beta's
+        // net10.0 is the indexed instance of B.Widget, and it declares the type in its own file, so only the net9.0
+        // copy shares Alpha's declaration.
+        const string shared = """
+            #if NET9_0
+            namespace B;
+            #else
+            namespace A;
+            #endif
+            public class Widget
+            {
+                public Widget(string name) { }
+            #if NET9_0
+                public Widget(int size) { }
+            #endif
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.CreateCompilations(
+            ("Alpha", "Alpha", [], [("Shared/Widget.cs", shared)]),
+            ("Beta(net9.0)", "Beta", ["NET9_0"], [("Shared/Widget.cs", shared)]),
+            ("Beta(net10.0)", "Beta", ["NET10_0"], [("Beta/Widget.cs", "namespace B; public class Widget { }")]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "A.Widget.Widget", [new SignatureOperation("remove", Parameter: "name")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("Widget(int)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Ambiguous_TypeShadowsQualifiedMethod_OffersOnlyReusableSelectors()
+    {
+        // Gamma's type Api.Helper.Common would capture a retry with "Api.Helper.Common", so that name is not offered;
+        // Alpha's method is listed with its origin. "Other.Helper.Common" selects Beta's method on a retry.
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Alpha.cs", "namespace Api; public class Helper { public int Common() => 1; }")]),
+            ("Beta", [("Beta.cs", "namespace Other; public class Helper { public int Common() => 2; }")]),
+            ("Gamma", [("Gamma.cs", "namespace Api.Helper; public class Common { }")]));
+
+        var ex = await Assert.ThrowsAsync<McpToolException>(
+            () => RunAsync(loaded, resolver, "Helper.Common", [new SignatureOperation("add", Name: "x", Type: "int")]));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Contains("Api.Helper.Common() (project Alpha), Other.Helper.Common.", ex.Message, StringComparison.Ordinal);
+        var retry = ChangeSignatureLogic.ResolveMethod(resolver, "Other.Helper.Common");
+        Assert.Equal("Other.Helper", retry.ContainingType.ToDisplayString());
+    }
+
     /// <summary>
     /// Both synthesized Equals overloads point their declaration at the record's name; sharing that location does not
     /// make them one declaration.
@@ -706,6 +846,28 @@ public class ChangeSignatureLogicTests
             "'Demo.Helper.Run' matched 2 overloads: Demo.Helper.Run(int), Demo.Helper.Run(string). "
                 + "change_signature edits one overload — qualify the call or rename it first.",
             ex.Message);
+    }
+
+    [Fact]
+    public void ResolveMethod_LinkedPartialTypeWithSameOverloadPerProject_NamesEachProject()
+    {
+        // Run(string) is linked and so one declaration; each project adds its own Run(int), which only the project tells apart.
+        const string own = "namespace Demo; public partial class Helper { public void Run(int value) { } }";
+        const string shared = "namespace Demo; public partial class Helper { public void Run(string value) { } }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Helper.cs", shared), ("Alpha/Helper.Alpha.cs", own)]),
+            ("Beta", [("Shared/Helper.cs", shared), ("Beta/Helper.Beta.cs", own)]));
+
+        var ex = Assert.Throws<McpToolException>(() => ChangeSignatureLogic.ResolveMethod(resolver, "Demo.Helper.Run"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            "'Demo.Helper.Run' matched 3 overloads: Demo.Helper.Run(int) (project Alpha), Demo.Helper.Run(int) (project Beta), "
+                + "Demo.Helper.Run(string). change_signature edits one overload — qualify the call or rename it first.",
+            ex.Message);
+        Assert.Equal(
+            """{"overloads":["Demo.Helper.Run(int) (project Alpha)","Demo.Helper.Run(int) (project Beta)","Demo.Helper.Run(string)"]}""",
+            System.Text.Json.JsonSerializer.Serialize(ex.Details));
     }
 
     [Fact]
@@ -896,6 +1058,28 @@ public class ChangeSignatureLogicTests
             "'Shared.Widget' has 2 constructors: Shared.Widget.Widget(int), Shared.Widget.Widget(string). change_signature edits one "
                 + "constructor, and the type's projects declare different constructors.",
             ex.Message);
+    }
+
+    [Fact]
+    public void ResolveMethod_LinkedPartialTypeWithSameConstructorPerProject_NamesEachProject()
+    {
+        // Both projects declare the same signature on their own part, so only the project tells the two constructors apart.
+        const string shared = "namespace Shared; public partial class Widget { }";
+        const string own = "namespace Shared; public partial class Widget { public Widget(int size) { } }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Widget.cs", shared), ("Alpha/Widget.Alpha.cs", own)]),
+            ("Beta", [("Shared/Widget.cs", shared), ("Beta/Widget.Beta.cs", own)]));
+
+        var ex = Assert.Throws<McpToolException>(() => ChangeSignatureLogic.ResolveMethod(resolver, "Shared.Widget"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
+        Assert.Equal(
+            "'Shared.Widget' has 2 constructors: Shared.Widget.Widget(int) (project Alpha), Shared.Widget.Widget(int) (project Beta). "
+                + "change_signature edits one constructor, and a type without a primary constructor does not say which one is meant.",
+            ex.Message);
+        Assert.Equal(
+            """{"overloads":["Shared.Widget.Widget(int) (project Alpha)","Shared.Widget.Widget(int) (project Beta)"]}""",
+            System.Text.Json.JsonSerializer.Serialize(ex.Details));
     }
 
     /// <summary>
