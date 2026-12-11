@@ -9,13 +9,15 @@ namespace RoslynCodeLens.Tests.Tools;
 
 public class ImplicitUsageCollectorTests
 {
-    private static List<string> CollectAll(string source, bool allowErrors = false)
-        => CollectAll(Compile(source, allowErrors));
+    private static List<string> CollectAll(string source, bool allowErrors = false, bool allowUnsafe = false)
+        => CollectAll(Compile(source, allowErrors, allowUnsafe));
 
-    private static Compilation Compile(string source, bool allowErrors = false)
+    private static Compilation Compile(string source, bool allowErrors = false, bool allowUnsafe = false)
     {
         var (loaded, _) = RenameTestWorkspace.Create(("/src/Sample.cs", source));
         var compilation = loaded.Compilations.Values.Single();
+        if (allowUnsafe)
+            compilation = compilation.WithOptions(((CSharpCompilationOptions)compilation.Options).WithAllowUnsafe(true));
 
         // A sample is code the compiler accepts, so what it binds is what C# binds, unless the test
         // is about code being edited, which the collector meets too and must not fail on.
@@ -818,6 +820,356 @@ public class ImplicitUsageCollectorTests
         Assert.DoesNotContain("Pending.GetAwaiter()", found, StringComparer.Ordinal);
         Assert.Equal(2, found.Count(f => string.Equals(f, "DoneAwaiter.GetResult()", StringComparison.Ordinal)));
         Assert.DoesNotContain("StepAwaiter.GetResult()", found, StringComparer.Ordinal);
+    }
+
+    // fixed binds GetPinnableReference as a call with no arguments, extension methods included,
+    // and a ref readonly return fits the pattern too.
+    [Fact]
+    public void Fixed_ExtensionGetPinnableReference_IsCollectedAndCalled()
+    {
+        var compilation = Compile("""
+            public sealed class Buffer { }
+            public static class BufferExtensions
+            {
+                private static int value;
+                public static ref readonly int GetPinnableReference(this Buffer buffer)
+                {
+                    Trace.Log += "GetPinnableReference;";
+                    return ref value;
+                }
+            }
+            public static unsafe class Use
+            {
+                public static void Run() { fixed (int* pointer = new Buffer()) { } }
+            }
+            """ + TraceType, allowUnsafe: true);
+
+        Assert.Equal("GetPinnableReference;", RunAndReadTrace(compilation));
+        Assert.Contains("Buffer.GetPinnableReference()", CollectAll(compilation), StringComparer.Ordinal);
+    }
+
+    // The compiler rejects a GetPinnableReference that takes parameters or does not return by
+    // reference, CS0280, even when it hides a base type's method that fits, so nothing is bound.
+    [Theory]
+    [InlineData("public ref int GetPinnableReference(int offset = 0) => ref value;")]
+    [InlineData("public ref int GetPinnableReference(params int[] offsets) => ref value;")]
+    [InlineData("public int GetPinnableReference() => value;")]
+    public void Fixed_GetPinnableReferenceThatDoesNotFitThePattern_IsNotCollected(string method)
+    {
+        var compilation = Compile($$"""
+            public class Pinnable
+            {
+                private int value;
+                public ref int GetPinnableReference() => ref value;
+            }
+            public sealed class Buffer : Pinnable
+            {
+                private int value;
+                {{method}}
+            }
+            public static unsafe class Use
+            {
+                public static void Run() { fixed (int* pointer = new Buffer()) { } }
+            }
+            """, allowErrors: true, allowUnsafe: true);
+
+        Assert.Contains(compilation.GetDiagnostics(), d => string.Equals(d.Id, "CS0280", StringComparison.Ordinal));
+        Assert.DoesNotContain(CollectAll(compilation), f => f.Contains("GetPinnableReference", StringComparison.Ordinal));
+    }
+
+    // An address, an array and a string are pinned without GetPinnableReference, even when an
+    // extension method would apply, or string's own.
+    [Fact]
+    public void Fixed_AddressArrayAndString_CollectNothing()
+    {
+        var compilation = Compile("""
+            public static class PinExtensions
+            {
+                private static int value;
+                public static ref int GetPinnableReference(this int[] items)
+                {
+                    Trace.Log += "Array;";
+                    return ref value;
+                }
+            }
+            public static unsafe class Use
+            {
+                private static int field;
+                public static void Run()
+                {
+                    int[] items = [1];
+                    fixed (int* address = &field) { }
+                    fixed (int* array = items) { }
+                    fixed (char* text = "text") { }
+                }
+            }
+            """ + TraceType, allowUnsafe: true);
+
+        Assert.Equal("", RunAndReadTrace(compilation));
+        Assert.DoesNotContain(CollectAll(compilation), f => f.Contains("GetPinnableReference", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ElementAccess_IndexerOfEachForm_IsCollected()
+    {
+        var found = CollectAll("""
+            public sealed class Grid
+            {
+                public int this[int index] { get => index; set { } }
+                public int this[string key] => 0;
+                public int Count => 1;
+                public Grid Slice(int start, int length) => this;
+            }
+            public static class Use
+            {
+                public static void Run(Grid grid, Grid? maybe, int[] array)
+                {
+                    _ = grid[0];
+                    _ = maybe?["key"];
+                    _ = new Grid { [1] = 2 };
+                    _ = grid[^1];
+                    _ = grid[1..];
+                    _ = array[0];
+                }
+            }
+            """);
+
+        Assert.Equal(
+            ["Grid.this[int]", "Grid.this[string]", "Grid.this[int]", "Grid.this[int]", "Grid.Count", "Grid.Slice(int, int)", "Grid.Count"],
+            found.Where(f => f.StartsWith("Grid.", StringComparison.Ordinal)),
+            StringComparer.Ordinal);
+    }
+
+    // Two interpolated strings added together fill one handler, created once above the addition.
+    [Fact]
+    public void InterpolatedStringHandler_ConstructorAndAppendCalls_AreCollected()
+    {
+        var found = CollectAll("""
+            [System.Runtime.CompilerServices.InterpolatedStringHandler]
+            public ref struct Handler
+            {
+                public Handler(int literalLength, int formattedCount) { }
+                public void AppendLiteral(string value) { }
+                public void AppendFormatted<T>(T value) { }
+                public void AppendFormatted(string value, int alignment) { }
+            }
+            public static class Use
+            {
+                public static void Write(Handler handler) { }
+                public static string Run(int count, string name)
+                {
+                    Write($"count {count}" + $" of {name,5}");
+                    return $"plain {count}";
+                }
+            }
+            """);
+
+        Assert.Equal(
+            ["Handler.AppendLiteral(string)", "Handler.AppendFormatted<int>(int)", "Handler.Handler(int, int)",
+             "Handler.AppendLiteral(string)", "Handler.AppendFormatted(string, int)", "Handler.Handler(int, int)"],
+            found);
+    }
+
+    // Each element binds Add as collection.Add(element) does, a spread element with a value of its
+    // element type. An int spread calls Add(long): a constant 0 would convert to Add(byte) as well.
+    [Fact]
+    public void CollectionExpression_BindsTheAddEachElementCalls()
+    {
+        var compilation = Compile("""
+            using System.Collections;
+            using System.Collections.Generic;
+            public sealed class Bag : IEnumerable<object>
+            {
+                public void Add(object item) => Trace.Log += "object;";
+                public void Add(long item) => Trace.Log += "long;";
+                public void Add(byte item) => Trace.Log += "byte;";
+                public IEnumerator<object> GetEnumerator() => null!;
+                IEnumerator IEnumerable.GetEnumerator() => null!;
+            }
+            public static class Use
+            {
+                public static void Run()
+                {
+                    int[] numbers = [3];
+                    Bag bag = [.. numbers, "text"];
+                }
+            }
+            """ + TraceType);
+
+        Assert.Equal("long;object;", RunAndReadTrace(compilation));
+        var found = CollectAll(compilation);
+        Assert.Contains("Bag.Add(long)", found, StringComparer.Ordinal);
+        Assert.Contains("Bag.Add(object)", found, StringComparer.Ordinal);
+        Assert.DoesNotContain("Bag.Add(byte)", found, StringComparer.Ordinal);
+        Assert.Contains("Bag.Bag()", found, StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void CollectionExpression_ExtensionAdd_IsCollected()
+    {
+        var compilation = Compile("""
+            using System.Collections;
+            using System.Collections.Generic;
+            public sealed class Bag : IEnumerable<int>
+            {
+                public IEnumerator<int> GetEnumerator() => null!;
+                IEnumerator IEnumerable.GetEnumerator() => null!;
+            }
+            public static class BagExtensions
+            {
+                public static void Add(this Bag bag, int item) => Trace.Log += "Add;";
+            }
+            public static class Use
+            {
+                public static void Run() { Bag bag = [1]; }
+            }
+            """ + TraceType);
+
+        Assert.Equal("Add;", RunAndReadTrace(compilation));
+        Assert.Contains("Bag.Add(int)", CollectAll(compilation), StringComparer.Ordinal);
+    }
+
+    // An array, a span and an interface target are filled without Add, and a builder type through
+    // its create method.
+    [Fact]
+    public void CollectionExpression_TargetFilledWithoutAdd_CollectsNoAdd()
+    {
+        var found = CollectAll("""
+            using System;
+            using System.Collections;
+            using System.Collections.Generic;
+            using System.Runtime.CompilerServices;
+            [CollectionBuilder(typeof(Builder), "Create")]
+            public sealed class Built : IEnumerable<int>
+            {
+                public void Add(int item) { }
+                public IEnumerator<int> GetEnumerator() => null!;
+                IEnumerator IEnumerable.GetEnumerator() => null!;
+            }
+            public static class Builder
+            {
+                public static Built Create(ReadOnlySpan<int> items) => new();
+                public static void Add(this int[] items, int item) { }
+                public static void Add(this IEnumerable<int> items, int item) { }
+            }
+            public static class Use
+            {
+                public static void Run()
+                {
+                    int[] array = [1];
+                    ReadOnlySpan<int> span = [1];
+                    IEnumerable<int> sequence = [1];
+                    Built built = [1];
+                }
+            }
+            """);
+
+        Assert.Contains("Builder.Create(System.ReadOnlySpan<int>)", found, StringComparer.Ordinal);
+        Assert.DoesNotContain(found, f => f.Contains("Add(", StringComparison.Ordinal));
+    }
+
+    // Code being edited: a fixed variable with no initializer, one whose initializer has no type,
+    // and one over a type with no GetPinnableReference.
+    [Fact]
+    public void Fixed_WithoutAPinnableInitializer_CollectsNothing()
+    {
+        var found = CollectAll("""
+            public static unsafe class Use
+            {
+                public static void Run()
+                {
+                    fixed (int* missing) { }
+                    fixed (int* untyped = null) { }
+                    fixed (int* unpinnable = new object()) { }
+                }
+            }
+            """, allowErrors: true, allowUnsafe: true);
+
+        Assert.Empty(found);
+    }
+
+    // Code being edited: a handler with no AppendFormatted and no constructor the string can call.
+    // What still binds is collected, and the invalid calls are not.
+    [Fact]
+    public void InterpolatedStringHandler_WithMissingMembers_CollectsOnlyWhatBinds()
+    {
+        var found = CollectAll("""
+            [System.Runtime.CompilerServices.InterpolatedStringHandler]
+            public ref struct Handler
+            {
+                public Handler(string unrelated) { }
+                public void AppendLiteral(string value) { }
+            }
+            public static class Use
+            {
+                public static void Write(Handler handler) { }
+                public static void Run(int count) => Write($"count {count}");
+            }
+            """, allowErrors: true);
+
+        Assert.Equal(["Handler.AppendLiteral(string)"], found, StringComparer.Ordinal);
+    }
+
+    // The Add calls are bound at the collection expression, so one outside a method body binds too.
+    [Fact]
+    public void CollectionExpression_InAFieldInitializerAndAnExpressionBody_BindsAdd()
+    {
+        var found = CollectAll("""
+            using System.Collections;
+            using System.Collections.Generic;
+            public sealed class Bag : IEnumerable<int>
+            {
+                public void Add(int item) { }
+                public IEnumerator<int> GetEnumerator() => null!;
+                IEnumerator IEnumerable.GetEnumerator() => null!;
+            }
+            public static class Use
+            {
+                public static Bag Field = [1];
+                public static Bag Create() => [2];
+            }
+            """);
+
+        Assert.Equal(2, found.Count(f => string.Equals(f, "Bag.Add(int)", StringComparison.Ordinal)));
+    }
+
+    // With no Add declared in source, as for a framework collection, the Add calls are not bound:
+    // no member they could bind is ever reported.
+    [Fact]
+    public void CollectionExpression_WithNoAddInSource_BindsNoAdd()
+    {
+        var found = CollectAll("""
+            using System.Collections.Generic;
+            public static class Use
+            {
+                public static void Run() { List<int> list = [1]; }
+            }
+            """);
+
+        Assert.Equal(["System.Collections.Generic.List<int>.List()"], found, StringComparer.Ordinal);
+    }
+
+    // Code being edited: a spread over a value that cannot be enumerated binds no Add, and Roslyn
+    // names no constructor for the invalid collection expression.
+    [Fact]
+    public void CollectionExpression_SpreadWithoutAnElementType_CollectsNoAdd()
+    {
+        var found = CollectAll("""
+            using System.Collections;
+            using System.Collections.Generic;
+            public sealed class Bag : IEnumerable<int>
+            {
+                public void Add(int item) { }
+                public IEnumerator<int> GetEnumerator() => null!;
+                IEnumerator IEnumerable.GetEnumerator() => null!;
+            }
+            public static class Use
+            {
+                public static void Run() { Bag bag = [.. 5]; }
+            }
+            """, allowErrors: true);
+
+        Assert.Empty(found);
     }
 
     private static AwaitExpressionInfo AwaitInfoOfTheCall(Compilation compilation)

@@ -7,7 +7,7 @@ using RoslynCodeLens.Tests.Fixtures;
 namespace RoslynCodeLens.Tests.Tools;
 
 /// <summary>
-/// Members that the compiler binds by pattern, with no identifier at the use site: issue 610.
+/// Members that the compiler binds by pattern, with no identifier at the use site: issues 610 and 633.
 /// The fixture is TestLib/ImplicitUsageSamples.cs.
 /// </summary>
 [Collection("TestSolution")]
@@ -62,6 +62,22 @@ public class FindUnusedSymbolsImplicitUsageTests(TestSolutionFixture fixture)
     [InlineData("Query<T>.OrderBy")]
     [InlineData("Query<T>.ThenByDescending")]
     [InlineData("Query<T>.GroupBy")]
+    // fixed
+    [InlineData("PinnableBuffer.GetPinnableReference")]
+    // indexers, and the Length, Count and Slice of an index or range
+    [InlineData("Row.this[]")]
+    [InlineData("Table.this[]")]
+    [InlineData("Labels.this[]")]
+    [InlineData("Ring.this[]")]
+    [InlineData("Ring.Length")]
+    [InlineData("Ribbon.Slice")]
+    [InlineData("Ribbon.Count")]
+    // interpolated string handler
+    [InlineData("TraceHandler.AppendLiteral")]
+    [InlineData("TraceHandler.AppendFormatted")]
+    // collection expressions
+    [InlineData("Shelf.Add")]
+    [InlineData("StackBuilder.Create")]
     public void MemberBoundOnlyByALanguageConstruct_IsNotReported(string member)
     {
         var (items, _) = FindUnusedSymbolsLogic.Execute(fixture.Loaded, fixture.Resolver, "TestLib", false);
@@ -99,6 +115,11 @@ public class FindUnusedSymbolsImplicitUsageTests(TestSolutionFixture fixture)
     [InlineData("Pair.NeverUsed")]
     [InlineData("Bag.NeverUsed")]
     [InlineData("Query<T>.NeverUsed")]
+    [InlineData("PinnableBuffer.NeverUsed")]
+    [InlineData("Row.NeverUsed")]
+    [InlineData("TraceHandler.NeverUsed")]
+    [InlineData("Shelf.NeverUsed")]
+    [InlineData("StackBuilder.NeverUsed")]
     public void MemberNothingUses_IsStillReported(string member)
     {
         var (items, _) = FindUnusedSymbolsLogic.Execute(fixture.Loaded, fixture.Resolver, "TestLib", false);
@@ -307,6 +328,32 @@ public class FindUnusedSymbolsImplicitUsageTests(TestSolutionFixture fixture)
         """,
         "public static object Run() => new Holder<int> { 1 };",
         "Add")]
+    [InlineData(
+        "CollectionExpression",
+        """
+        public sealed class Holder<T> : System.Collections.IEnumerable
+        {
+            public void Add(T item) { }
+            public static void Add(int item) { } // UNUSED
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => null;
+        }
+        """,
+        "public static object Run() { Holder<int> holder = [1]; return holder; }",
+        "Add")]
+    [InlineData(
+        "InterpolatedStringHandler",
+        """
+        [System.Runtime.CompilerServices.InterpolatedStringHandler]
+        public ref struct Holder<T>
+        {
+            public Holder(int literalLength, int formattedCount) { }
+            public void AppendLiteral(string value) { }
+            public void AppendFormatted(T value) { }
+            public static void AppendFormatted(int value) { } // UNUSED
+        }
+        """,
+        "public static void Write(Holder<int> holder) { } public static void Run() => Write($\"count {1}\");",
+        "AppendFormatted")]
     [InlineData(
         "QueryWhere",
         """

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.17](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.16...v2.22.17) (2026-12-11)
+
+
+### Bug Fixes
+
+* **find_unused_symbols:** count members bound by fixed, indexers, interpolated string handlers and collection expressions ([472a127](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/472a1272658592076e473ede80753c3537ec88ae)), closes [#633](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/633)
+
 ## [2.22.16](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.22.15...v2.22.16) (2026-12-09)
 
 
