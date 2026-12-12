@@ -214,8 +214,42 @@ public static class FindUnusedSymbolsLogic
                 benchmarkSources.AddSourceMembers(type, referencedSymbols);
         }
 
+        AddOverriddenMembers(referencedSymbols);
         return referencedSymbols;
     }
+
+    /// <summary>
+    /// Counts the members that each referenced override overrides, up the chain. A call on a receiver whose type
+    /// declares an override binds to the override, which <see cref="ShouldSkipMember"/> never reports for a method or a
+    /// property, so the abstract or virtual member it overrides would look unreferenced: yet the call goes through it,
+    /// and deleting it breaks every override with CS0115. A member hidden with <c>new</c> overrides nothing and adds
+    /// nothing.
+    /// </summary>
+    private static void AddOverriddenMembers(HashSet<ISymbol> referencedSymbols)
+    {
+        foreach (var symbol in referencedSymbols.ToList())
+        {
+            // The chain is walked from definitions: Roslyn gives a constructed generic method, such as Create<int>(),
+            // no overridden method, and the set may hold only that one. An overridden member can still be constructed,
+            // such as Rule<string>.Pick(string) for a class that closes Rule<T>. Only its definition is added, as for
+            // the members bound implicitly above: SymbolComparer ignores the containing type's type arguments and
+            // IsStatic.
+            for (var overridden = OverriddenMember(symbol.OriginalDefinition);
+                 overridden != null;
+                 overridden = OverriddenMember(overridden.OriginalDefinition))
+            {
+                referencedSymbols.Add(overridden.OriginalDefinition);
+            }
+        }
+    }
+
+    private static ISymbol? OverriddenMember(ISymbol symbol) => symbol switch
+    {
+        IMethodSymbol method => method.OverriddenMethod,
+        IPropertySymbol property => property.OverriddenProperty,
+        IEventSymbol @event => @event.OverriddenEvent,
+        _ => null,
+    };
 
     /// <summary>
     /// Counts <paramref name="symbol"/> and its containing type as referenced, except a
