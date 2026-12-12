@@ -12,6 +12,7 @@ public static class FindUnusedSymbolsTool
     [McpServerTool(Name = "find_unused_symbols"),
      Description("Find potentially unused types and members (dead code detection). Checks public symbols for references across the solution. " +
                  "Filters out test methods, MCP tools, source-generator output, MEF-composed services, interop-laid-out fields, and BenchmarkDotNet entry points. " +
+                 "Source-generator output is a symbol with a generated-code attribute, or one declared only in generator output; the Razor generator's output for .razor and .cshtml files comes from markup the user wrote and is still checked. " +
                  "Returns an envelope with items, totalCount, truncated, limit (default 500), and a summary including byKind + filteredOut counts.")]
     public static ToolListResult<UnusedSymbolInfo> Execute(
         MultiSolutionManager manager,
