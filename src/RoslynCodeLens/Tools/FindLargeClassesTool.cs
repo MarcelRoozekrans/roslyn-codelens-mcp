@@ -11,6 +11,7 @@ public static class FindLargeClassesTool
 
     [McpServerTool(Name = "find_large_classes"),
      Description("Find classes and structs that exceed member count or line count thresholds. " +
+                 "A property, indexer or event counts as one member, together with its accessors, and the members of a C# 14 extension block count as members of its class. " +
                  "Returns an envelope with items sorted worst-first (highest size first), totalCount, truncated, and limit (default 100).")]
     public static ToolListResult<LargeClassInfo> Execute(
         MultiSolutionManager manager,
