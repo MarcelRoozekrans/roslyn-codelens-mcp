@@ -43,7 +43,7 @@ public static class FindUnusedSymbolsLogic
             if (IsMarkupInfrastructure(markupSource))
                 continue;
 
-            var typeReason = DeadCodeFilters.Classify(type);
+            var typeReason = ClassifyWithLocation(type, resolver);
             if (typeReason != DeadCodeFilters.Reason.None)
             {
                 counts[KeyFor(typeReason)]++;
@@ -84,7 +84,7 @@ public static class FindUnusedSymbolsLogic
         {
             if (ShouldSkipMember(member, includeInternal, interfaceImplementations)) continue;
 
-            var memberReason = DeadCodeFilters.Classify(member);
+            var memberReason = ClassifyWithLocation(member, resolver);
             if (memberReason != DeadCodeFilters.Reason.None)
             {
                 counts[KeyFor(memberReason)]++;
@@ -257,6 +257,62 @@ public static class FindUnusedSymbolsLogic
 
         return false;
     }
+
+    /// <summary>
+    /// <see cref="DeadCodeFilters.Classify"/>, which reads attributes, and otherwise
+    /// <see cref="DeadCodeFilters.Reason.Generated"/> when the symbol is declared only in generator output that no
+    /// markup file produced. Nobody can delete such a declaration, and a generator often uses it only from its own
+    /// output, which <see cref="CollectReferencedSymbols"/> does not count.
+    /// </summary>
+    private static DeadCodeFilters.Reason ClassifyWithLocation(ISymbol symbol, SymbolResolver resolver)
+    {
+        var reason = DeadCodeFilters.Classify(symbol);
+        return reason == DeadCodeFilters.Reason.None && IsDeclaredOnlyInGeneratorOutput(symbol, resolver)
+            ? DeadCodeFilters.Reason.Generated
+            : reason;
+    }
+
+    /// <summary>
+    /// True when every declaration of <paramref name="symbol"/>, the implementation part of a partial member included,
+    /// is in a syntax tree of its compilation that is not one of its project's documents: the workspace adds a tree
+    /// for each document, so any other tree is a source generator's output. A tree without a path can't be told apart
+    /// from a document, and the Razor generator's output for a .razor or .cshtml file comes from markup the user
+    /// wrote: both are declined. The Razor output is declined as a whole file, so a component, a view and any helper
+    /// the generator writes beside them are still checked.
+    /// </summary>
+    private static bool IsDeclaredOnlyInGeneratorOutput(ISymbol symbol, SymbolResolver resolver)
+    {
+        var implementation = symbol switch
+        {
+            IMethodSymbol method => method.PartialImplementationPart,
+            IPropertySymbol property => (ISymbol?)property.PartialImplementationPart,
+            IEventSymbol @event => @event.PartialImplementationPart,
+            _ => null,
+        };
+
+        var declared = false;
+        foreach (var location in symbol.Locations.Concat(implementation?.Locations ?? []))
+        {
+            var path = location.SourceTree?.FilePath;
+
+            // IsProjectDocument knows the documents of every compilation's assembly and of the retargeted views of
+            // them, which is every assembly a source symbol of the solution can belong to.
+            if (string.IsNullOrEmpty(path) || resolver.IsProjectDocument(symbol, path) || IsMarkupOutput(path))
+                return false;
+            declared = true;
+        }
+
+        return declared;
+    }
+
+    // The Razor generator names its output for a markup file after the file, Counter_razor.g.cs, and from the .NET 11
+    // SDK on adds Counter_razor.decl.g.cs. The .NET 10 SDK joins the file's folders into that name,
+    // Components_Counter_razor.g.cs, which the markup map does not match, so the name is tested here, not the map.
+    private static readonly string[] MarkupOutputSuffixes =
+        ["_razor.g.cs", "_razor.decl.g.cs", "_cshtml.g.cs", "_cshtml.decl.g.cs"];
+
+    private static bool IsMarkupOutput(string path) =>
+        MarkupOutputSuffixes.Any(s => path.EndsWith(s, StringComparison.OrdinalIgnoreCase));
 
     private static readonly string[] MarkupInfrastructureNames =
         ["_Imports.razor", "_ViewImports.cshtml", "_ViewStart.cshtml"];
