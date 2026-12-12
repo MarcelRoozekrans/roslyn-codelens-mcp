@@ -11,13 +11,15 @@ public static class FindUnusedSymbolsLogic
         LoadedSolution loaded, SymbolResolver resolver, string? project, bool includeInternal)
     {
         var referencedSymbols = CollectReferencedSymbols(loaded, resolver);
-        var (items, counts) = FindUnusedTypesWithFilterCounts(resolver, referencedSymbols, project, includeInternal);
+        var (items, counts) = FindUnusedTypesWithFilterCounts(
+            resolver, referencedSymbols, FilesOfSeveralCompilations(loaded), project, includeInternal);
         return (items, counts);
     }
 
     private static (List<UnusedSymbolInfo> items, Dictionary<string, int> counts)
         FindUnusedTypesWithFilterCounts(
-            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, string? project, bool includeInternal)
+            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, HashSet<string> sharedFiles, string? project,
+            bool includeInternal)
     {
         var results = new List<UnusedSymbolInfo>();
         var counts = NewCounts();
@@ -50,14 +52,14 @@ public static class FindUnusedSymbolsLogic
                 continue;
             }
 
-            if (!referencedSymbols.Contains(type))
+            if (!IsUsed(type, referencedSymbols, interfaceImplementations, sharedFiles, resolver))
             {
                 // BenchmarkDotNet discovers a benchmark class by reflection. Count it as filtered,
                 // then still walk its members so a dead helper inside it is reported.
                 if (DeadCodeFilters.IsBenchmarkType(type))
                 {
                     counts[KeyFor(DeadCodeFilters.Reason.Benchmark)]++;
-                    CollectUnusedMembers(type, referencedSymbols, interfaceImplementations, includeInternal, projectName, resolver, results, counts);
+                    CollectUnusedMembers(type, referencedSymbols, interfaceImplementations, sharedFiles, includeInternal, projectName, resolver, results, counts);
                     continue;
                 }
 
@@ -69,7 +71,8 @@ public static class FindUnusedSymbolsLogic
             }
 
             CollectUnusedMembers(
-                type, referencedSymbols, interfaceImplementations, includeInternal, projectName, resolver, results, counts);
+                type, referencedSymbols, interfaceImplementations, sharedFiles, includeInternal, projectName, resolver, results,
+                counts);
         }
 
         return (results, counts);
@@ -77,7 +80,7 @@ public static class FindUnusedSymbolsLogic
 
     private static void CollectUnusedMembers(
         INamedTypeSymbol type, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
-        bool includeInternal, string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
+        HashSet<string> sharedFiles, bool includeInternal, string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
         Dictionary<string, int> counts)
     {
         foreach (var member in type.GetMembers())
@@ -91,7 +94,7 @@ public static class FindUnusedSymbolsLogic
                 continue;
             }
 
-            if (!referencedSymbols.Contains(member))
+            if (!IsUsed(member, referencedSymbols, interfaceImplementations, sharedFiles, resolver))
             {
                 var (file, line) = resolver.GetFileAndLine(member);
                 var kind = member switch
@@ -108,6 +111,52 @@ public static class FindUnusedSymbolsLogic
                     resolver.GetMarkupSource(file)));
             }
         }
+    }
+
+    /// <summary>
+    /// True when <paramref name="symbol"/> is referenced, or another instance of its declaration is used. A file that
+    /// several projects compile, such as a linked file, declares its types and members once per compilation, and a
+    /// reference binds to the instance of its own compilation. The declaration is unused only when no instance of it is
+    /// used: referenced, an interface implementation, or filtered by <see cref="DeadCodeFilters.Classify"/>, which the
+    /// symbol itself was checked for before. An interface or attribute that only one project adds, through a derived
+    /// type or a partial part of its own, makes its instance used.
+    /// Instances are matched by their declaration, not their name, so <c>#if</c> can give them different namespaces; two
+    /// projects that generate a document with the same path share nothing. They are looked up only for a symbol declared
+    /// in a file that several compilations have.
+    /// </summary>
+    private static bool IsUsed(
+        ISymbol symbol, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
+        HashSet<string> sharedFiles, SymbolResolver resolver)
+    {
+        if (referencedSymbols.Contains(symbol))
+            return true;
+
+        if (!symbol.DeclaringSyntaxReferences.Any(r => sharedFiles.Contains(r.SyntaxTree.FilePath)))
+            return false;
+
+        return LogicalMemberGroups.LinkedInstances(symbol, resolver).Any(instance =>
+            referencedSymbols.Contains(instance)
+            || interfaceImplementations.Contains(instance)
+            || DeadCodeFilters.Classify(instance) != DeadCodeFilters.Reason.None);
+    }
+
+    /// <summary>
+    /// The paths of the syntax trees that more than one compilation has: files linked into several projects, the files
+    /// of a project with several target frameworks, and generated documents that several projects give the same path.
+    /// </summary>
+    private static HashSet<string> FilesOfSeveralCompilations(LoadedSolution loaded)
+    {
+        var seen = new HashSet<string>(SolutionLoader.PathComparer);
+        var shared = new HashSet<string>(SolutionLoader.PathComparer);
+        foreach (var compilation in loaded.Compilations.Values)
+        {
+            foreach (var tree in compilation.SyntaxTrees)
+            {
+                if (!string.IsNullOrEmpty(tree.FilePath) && !seen.Add(tree.FilePath))
+                    shared.Add(tree.FilePath);
+            }
+        }
+        return shared;
     }
 
     private static Dictionary<string, int> NewCounts() => new(StringComparer.Ordinal)
