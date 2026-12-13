@@ -227,6 +227,64 @@ public class LogicalMemberGroupsTests
         AssertIndexFindsTheInstancesOfLinkedInstances(resolver, linkedSymbolCount: 30);
     }
 
+    // The signature comparer treats two overloads whose parameter types share a full name but come from different assemblies
+    // as one method, which C# allows only through extern aliases. The copy of the first overload in the other target
+    // framework then matches both overloads when looked up in the other direction, so copies are not transitive: the
+    // second overload is no instance of the first, and a copy that is already an instance must not bring it in.
+    [Fact]
+    public void LinkedInstanceIndex_CopyThatMatchesAnUnrelatedOverloadInTheOtherFramework_FindsTheInstancesOfLinkedInstances()
+    {
+        const string library = "namespace N { public class T { } }";
+        const string both = """
+            extern alias r1;
+            extern alias r2;
+            public class Host
+            {
+                public void Run(r1::N.T x) { }
+                [System.Runtime.CompilerServices.CompilerGenerated]
+                public void Run(r2::N.T x) { }
+            }
+            """;
+        const string first = """
+            extern alias r1;
+            public class Host
+            {
+                public void Run(r1::N.T x) { }
+            }
+            """;
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var compilations = new ConcurrentDictionary<ProjectId, Compilation>();
+        var ids = new Dictionary<string, ProjectId>();
+        foreach (var (name, assembly, source, references) in new (string, string, string, (string Project, string Alias)[])[]
+        {
+            ("R1", "R1", library, []),
+            ("R2", "R2", library, []),
+            ("Lib(a)", "Lib", both, [("R1", "r1"), ("R2", "r2")]),
+            ("Lib(b)", "Lib", first, [("R1", "r1")]),
+        })
+        {
+            var id = ids[name] = ProjectId.CreateNewId();
+            solution = solution
+                .AddProject(ProjectInfo.Create(
+                        id, VersionStamp.Create(), name, assembly, LanguageNames.CSharp,
+                        compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary),
+                        projectReferences: references.Select(r => new ProjectReference(ids[r.Project], [r.Alias])))
+                    .WithMetadataReferences([MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]))
+                .AddDocument(DocumentId.CreateNewId(id), $"{name}.cs", source, filePath: $"/src/{name}.cs");
+        }
+
+        foreach (var id in ids.Values)
+        {
+            var compilation = solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!;
+            Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+            compilations[id] = compilation;
+        }
+
+        var resolver = new SymbolResolver(new LoadedSolution { Solution = solution, Compilations = compilations });
+
+        AssertIndexFindsTheInstancesOfLinkedInstances(resolver, linkedSymbolCount: 1);
+    }
+
     // The test would pass on a workspace where nothing is linked, so linkedSymbolCount names how many symbols must have
     // more than one instance.
     private static void AssertIndexFindsTheInstancesOfLinkedInstances(SymbolResolver resolver, int linkedSymbolCount)

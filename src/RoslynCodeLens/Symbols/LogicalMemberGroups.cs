@@ -377,6 +377,11 @@ internal static class LogicalMemberGroups
 
             void Add(ISymbol instance)
             {
+                // Copies are not transitive: a copy that matches an unrelated overload in its own framework would bring that
+                // overload in when it is expanded again. LinkedInstances expands only the candidates it adds.
+                if (seen.Contains(instance))
+                    return;
+
                 foreach (var s in CopiesOf(instance).Prepend(instance))
                 {
                     if (seen.Add(s))
