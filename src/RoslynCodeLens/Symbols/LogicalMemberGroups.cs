@@ -332,8 +332,12 @@ internal static class LogicalMemberGroups
     }
 
     /// <summary>
-    /// <see cref="LinkedInstances"/> for many symbols of one resolver. It finds the same instances, as a set; the order is
-    /// not defined. <see cref="LinkedInstances"/> rebuilds the candidates of a symbol's name on every call, so asking it
+    /// <see cref="LinkedInstances"/> for many symbols of one resolver. It finds the same instances, as a set, whenever the
+    /// copies of a symbol in the other target frameworks are transitive; the order is not defined. They are not transitive
+    /// for two overloads whose parameter types share a full name but come from different assemblies, which only extern
+    /// aliases allow and <see cref="SymbolSignatureComparer"/> lists as a known limitation. Then which instances a result holds
+    /// depends on the order in which they are reached, here and in <see cref="LinkedInstances"/>, whose order is that of
+    /// the documents. <see cref="LinkedInstances"/> rebuilds the candidates of a symbol's name on every call, so asking it
     /// for each of a thousand declarations with one name costs a million key constructions. This index builds the
     /// candidates of a name once, groups them by declaration key, and walks from a symbol along the keys it shares, so a
     /// lookup costs the instances that share a key with the symbol, not every candidate of its name. Instances are not
@@ -347,7 +351,8 @@ internal static class LogicalMemberGroups
 
         /// <summary>
         /// <paramref name="symbol"/>, the instances that share a declaration with it directly or through each other, and the
-        /// copies of each in the other target frameworks, as <see cref="LinkedInstances"/> returns them.
+        /// copies of each in the other target frameworks, as <see cref="LinkedInstances"/> returns them when copies are
+        /// transitive.
         /// </summary>
         /// <param name="symbol">A type or member.</param>
         /// <returns>The symbols of one declaration, starting with <paramref name="symbol"/>.</returns>
@@ -378,7 +383,8 @@ internal static class LogicalMemberGroups
             void Add(ISymbol instance)
             {
                 // Copies are not transitive: a copy that matches an unrelated overload in its own framework would bring that
-                // overload in when it is expanded again. LinkedInstances expands only the candidates it adds.
+                // overload in when it is expanded again. LinkedInstances expands only the candidates it adds, so an instance
+                // that is already present is not expanded. Which instance reaches a copy first can still decide the result.
                 if (seen.Contains(instance))
                     return;
 

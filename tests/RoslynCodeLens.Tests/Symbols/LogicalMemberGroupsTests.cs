@@ -234,6 +234,26 @@ public class LogicalMemberGroupsTests
     [Fact]
     public void LinkedInstanceIndex_CopyThatMatchesAnUnrelatedOverloadInTheOtherFramework_FindsTheInstancesOfLinkedInstances()
     {
+        var (resolver, libA, libB) = ExternAliasedOverloadsWorkspace();
+
+        // The premise: the copy in Lib(b) matches both overloads of Lib(a), and the second is no instance of the first.
+        var comparer = SymbolEqualityComparer.Default;
+        var overloads = libA.GetTypeByMetadataName("Host")!.GetMembers("Run");
+        Assert.Equal(2, overloads.Length);
+        var copy = libB.GetTypeByMetadataName("Host")!.GetMembers("Run").Single();
+        Assert.Equal(2, resolver.GetTargetFrameworkCopies(copy).Count);
+        Assert.Contains(overloads[0], LogicalMemberGroups.LinkedInstances(copy, resolver), comparer);
+        Assert.Contains(overloads[1], LogicalMemberGroups.LinkedInstances(copy, resolver), comparer);
+        Assert.Contains(copy, LogicalMemberGroups.LinkedInstances(overloads[0], resolver), comparer);
+        Assert.DoesNotContain(overloads[1], LogicalMemberGroups.LinkedInstances(overloads[0], resolver), comparer);
+
+        AssertIndexFindsTheInstancesOfLinkedInstances(resolver, linkedSymbolCount: 1);
+    }
+
+    // Lib(a) declares two overloads of Run whose parameter types are N.T of two different assemblies, which only extern
+    // aliases allow, the second marked CompilerGenerated. Lib(b), the other target framework, declares only the first.
+    private static (SymbolResolver Resolver, Compilation LibA, Compilation LibB) ExternAliasedOverloadsWorkspace()
+    {
         const string library = "namespace N { public class T { } }";
         const string both = """
             extern alias r1;
@@ -245,7 +265,7 @@ public class LogicalMemberGroupsTests
                 public void Run(r2::N.T x) { }
             }
             """;
-        const string first = """
+        const string onlyFirst = """
             extern alias r1;
             public class Host
             {
@@ -260,7 +280,7 @@ public class LogicalMemberGroupsTests
             ("R1", "R1", library, []),
             ("R2", "R2", library, []),
             ("Lib(a)", "Lib", both, [("R1", "r1"), ("R2", "r2")]),
-            ("Lib(b)", "Lib", first, [("R1", "r1")]),
+            ("Lib(b)", "Lib", onlyFirst, [("R1", "r1")]),
         })
         {
             var id = ids[name] = ProjectId.CreateNewId();
@@ -280,9 +300,8 @@ public class LogicalMemberGroupsTests
             compilations[id] = compilation;
         }
 
-        var resolver = new SymbolResolver(new LoadedSolution { Solution = solution, Compilations = compilations });
-
-        AssertIndexFindsTheInstancesOfLinkedInstances(resolver, linkedSymbolCount: 1);
+        return (new SymbolResolver(new LoadedSolution { Solution = solution, Compilations = compilations }),
+            compilations[ids["Lib(a)"]], compilations[ids["Lib(b)"]]);
     }
 
     // The test would pass on a workspace where nothing is linked, so linkedSymbolCount names how many symbols must have
