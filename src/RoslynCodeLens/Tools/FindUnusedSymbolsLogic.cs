@@ -12,13 +12,13 @@ public static class FindUnusedSymbolsLogic
     {
         var referencedSymbols = CollectReferencedSymbols(loaded, resolver);
         var (items, counts) = FindUnusedTypesWithFilterCounts(
-            resolver, referencedSymbols, FilesOfSeveralCompilations(loaded), project, includeInternal);
+            resolver, referencedSymbols, new SharedDeclarations(FilesOfSeveralCompilations(loaded), resolver), project, includeInternal);
         return (items, counts);
     }
 
     private static (List<UnusedSymbolInfo> items, Dictionary<string, int> counts)
         FindUnusedTypesWithFilterCounts(
-            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, HashSet<string> sharedFiles, string? project,
+            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, SharedDeclarations shared, string? project,
             bool includeInternal)
     {
         var results = new List<UnusedSymbolInfo>();
@@ -52,14 +52,14 @@ public static class FindUnusedSymbolsLogic
                 continue;
             }
 
-            if (!IsUsed(type, referencedSymbols, interfaceImplementations, sharedFiles, resolver))
+            if (!IsUsed(type, referencedSymbols, interfaceImplementations, shared))
             {
                 // BenchmarkDotNet discovers a benchmark class by reflection. Count it as filtered,
                 // then still walk its members so a dead helper inside it is reported.
                 if (DeadCodeFilters.IsBenchmarkType(type))
                 {
                     counts[KeyFor(DeadCodeFilters.Reason.Benchmark)]++;
-                    CollectUnusedMembers(type, referencedSymbols, interfaceImplementations, sharedFiles, includeInternal, projectName, resolver, results, counts);
+                    CollectUnusedMembers(type, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results, counts);
                     continue;
                 }
 
@@ -71,7 +71,7 @@ public static class FindUnusedSymbolsLogic
             }
 
             CollectUnusedMembers(
-                type, referencedSymbols, interfaceImplementations, sharedFiles, includeInternal, projectName, resolver, results,
+                type, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results,
                 counts);
         }
 
@@ -80,7 +80,7 @@ public static class FindUnusedSymbolsLogic
 
     private static void CollectUnusedMembers(
         INamedTypeSymbol type, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
-        HashSet<string> sharedFiles, bool includeInternal, string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
+        SharedDeclarations shared, bool includeInternal, string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
         Dictionary<string, int> counts)
     {
         foreach (var member in type.GetMembers())
@@ -94,7 +94,7 @@ public static class FindUnusedSymbolsLogic
                 continue;
             }
 
-            if (!IsUsed(member, referencedSymbols, interfaceImplementations, sharedFiles, resolver))
+            if (!IsUsed(member, referencedSymbols, interfaceImplementations, shared))
             {
                 var (file, line) = resolver.GetFileAndLine(member);
                 var kind = member switch
@@ -126,15 +126,12 @@ public static class FindUnusedSymbolsLogic
     /// </summary>
     private static bool IsUsed(
         ISymbol symbol, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
-        HashSet<string> sharedFiles, SymbolResolver resolver)
+        SharedDeclarations shared)
     {
         if (referencedSymbols.Contains(symbol))
             return true;
 
-        if (!symbol.DeclaringSyntaxReferences.Any(r => sharedFiles.Contains(r.SyntaxTree.FilePath)))
-            return false;
-
-        return LogicalMemberGroups.LinkedInstances(symbol, resolver).Any(instance =>
+        return shared.InstancesOf(symbol).Any(instance =>
             referencedSymbols.Contains(instance)
             || interfaceImplementations.Contains(instance)
             || DeadCodeFilters.Classify(instance) != DeadCodeFilters.Reason.None);
@@ -157,6 +154,21 @@ public static class FindUnusedSymbolsLogic
             }
         }
         return shared;
+    }
+
+    /// <summary>
+    /// The declarations of the files several compilations have, and the instances of each across them. One run shares
+    /// the index, so the candidates of a name are built once however many declarations have that name.
+    /// </summary>
+    private sealed class SharedDeclarations(HashSet<string> files, SymbolResolver resolver)
+    {
+        private readonly LogicalMemberGroups.LinkedInstanceIndex _instances = new(resolver);
+
+        /// <summary>The instances of <paramref name="symbol"/>'s declaration, none for a symbol outside the shared files.</summary>
+        public IReadOnlyList<ISymbol> InstancesOf(ISymbol symbol)
+            => symbol.DeclaringSyntaxReferences.Any(r => files.Contains(r.SyntaxTree.FilePath))
+                ? _instances.Instances(symbol)
+                : [];
     }
 
     private static Dictionary<string, int> NewCounts() => new(StringComparer.Ordinal)

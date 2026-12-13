@@ -202,6 +202,40 @@ public class FindUnusedSymbolsLinkedFileTests
         Assert.Contains(items, i => i.SymbolName == "Gen.Helper" && i.Project == "Beta");
     }
 
+    // Instances are looked up once per name, not once per declaration: with thousands of linked types that each declare an
+    // unused Dispose, a lookup that rebuilds the candidates of every declaration takes tens of seconds. The bound is far
+    // above the time of a linear lookup, and it also covers binding the references, which is most of the run.
+    [Fact]
+    public void ManyLinkedDeclarationsWithTheSameMemberName_AreNotJudgedInQuadraticTime()
+    {
+        const int types = 4000;
+        var shared = new System.Text.StringBuilder("namespace Perf {");
+        var uses = new System.Text.StringBuilder("namespace Perf.App { public static class Use { public static object[] Run() => new object[] {");
+        for (var i = 0; i < types; i++)
+        {
+            shared.Append($" public class C{i} {{ public void Dispose() {{ }} }}");
+            uses.Append($" new Perf.C{i}(),");
+        }
+
+        var sharedSource = shared.Append(" }").ToString();
+        var useSource = uses.Append(" }; } }").ToString();
+        var workspace = RenameTestWorkspace.CreateCompilations(
+            ("App", "App", [], [("/src/Shared.cs", sharedSource), ("/src/App/Use.cs", useSource)]),
+            ("Lib", "Lib", [], [("/src/Shared.cs", sharedSource)]));
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var items = FindUnusedSymbolsLogic.Execute(workspace.Loaded, workspace.Resolver, null, includeInternal: false).Items;
+        stopwatch.Stop();
+
+        // Both instances of the last Dispose are reported, so the run reached the lookup for it.
+        Assert.Equal(["App", "Lib"], items
+            .Where(i => i.SymbolName == "Perf.C3999.Dispose")
+            .Select(i => i.Project)
+            .Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(items, i => i.SymbolName == "Perf.C3999");
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"took {stopwatch.Elapsed.TotalSeconds:F1} s");
+    }
+
     private static IReadOnlyList<UnusedSymbolInfo> Run(
         params (string Name, string AssemblyName, string[] Symbols, (string FilePath, string Source)[] Files)[] compilations)
         => Run(RenameTestWorkspace.CreateCompilations(compilations));

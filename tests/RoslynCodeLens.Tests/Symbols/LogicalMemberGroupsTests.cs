@@ -149,6 +149,124 @@ public class LogicalMemberGroupsTests
         Assert.Equal(expected, distinct.Select(m => m.ContainingAssembly.Name));
     }
 
+    // LinkedInstanceIndex answers the lookups of find_unused_symbols, which LinkedInstances answers for change_signature.
+    // They must find the same instances, so every type and member of each workspace, and the copies of each in the other
+    // target frameworks, is asked of one shared index, whose caches must not change an answer.
+    [Fact]
+    public void LinkedInstanceIndex_PartsThatConnectOnlyThroughAThirdProject_FindsTheInstancesOfLinkedInstances()
+    {
+        const string first = "namespace Shared; public partial class Widget { public int Size; public void Grow() { } }";
+        const string second = "namespace Shared; public partial class Widget { public int Weight { get; set; } public void Grow(int by) { } }";
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Alpha", [("Shared/Widget.First.cs", first)]),
+            ("Beta", [("Shared/Widget.Second.cs", second)]),
+            ("Gamma", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)]));
+
+        AssertIndexFindsTheInstancesOfLinkedInstances(resolver, linkedSymbolCount: 3);
+    }
+
+    [Fact]
+    public void LinkedInstanceIndex_DeclarationsInAnotherNamespaceInOneProject_FindsTheInstancesOfLinkedInstances()
+    {
+        const string first = "namespace A { public partial class Widget { public int Size; } }";
+        const string second = "#if BETA\nnamespace A\n#else\nnamespace B\n#endif\n{ public partial class Widget { public void Grow() { } } }";
+        var (_, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.Create(
+                ("Alpha", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)]),
+                ("Beta", [("Shared/Widget.First.cs", first), ("Shared/Widget.Second.cs", second)])),
+            "Beta", "BETA");
+
+        AssertIndexFindsTheInstancesOfLinkedInstances(resolver, linkedSymbolCount: 3);
+    }
+
+    [Fact]
+    public void LinkedInstanceIndex_TargetFrameworksOfOneProjectLinkedIntoAnother_FindsTheInstancesOfLinkedInstances()
+    {
+        const string source = """
+            namespace Shared;
+            public partial class Widget
+            {
+                public int Size;
+            #if NET10
+                public void OnlyNet10() { }
+            #endif
+                public partial void Hook();
+            }
+            """;
+        const string implementation = "namespace Shared; public partial class Widget { public partial void Hook() { } }";
+        // Lib's target frameworks share an assembly name, and App compiles the same files.
+        (string, string)[] files = [("Shared/Widget.cs", source), ("Shared/Widget.Hook.cs", implementation)];
+        var (_, resolver) = RenameTestWorkspace.CreateCompilations(
+            ("Lib(net8.0)", "Lib", [], files),
+            ("Lib(net10.0)", "Lib", ["NET10"], files),
+            ("App", "App", [], files));
+
+        AssertIndexFindsTheInstancesOfLinkedInstances(resolver, linkedSymbolCount: 3);
+    }
+
+    [Fact]
+    public void LinkedInstanceIndex_GeneratedDeclarationsWithTheSamePath_FindsTheInstancesOfLinkedInstances()
+    {
+        var (_, resolver) = RenameTestWorkspace.WithGeneratedTree(
+            RenameTestWorkspace.CreateCompilations(
+                ("Alpha", "Alpha", [], [("/src/Alpha/Helper.cs", "namespace Gen { public partial class Helper { } }")]),
+                ("Beta", "Beta", [], [("/src/Beta/Helper.cs", "namespace Gen { public partial class Helper { } }")])),
+            "/src/obj/Gen/Gen.Generator/Helper.g.cs", "namespace Gen { public partial class Helper { public int Generated() => 1; } }");
+
+        AssertIndexFindsTheInstancesOfLinkedInstances(resolver, linkedSymbolCount: 0);
+    }
+
+    [Fact]
+    public void LinkedInstanceIndex_ManyProjectsLinkingOneFile_FindsTheInstancesOfLinkedInstances()
+    {
+        const string source = "namespace Shared; public class Widget { public int Size; public void Grow() { } }";
+        var (_, resolver) = RenameTestWorkspace.CreateCompilations(Enumerable.Range(0, 30)
+            .Select(i => ($"P{i}", $"P{i}", Array.Empty<string>(), new[] { ("Shared/Widget.cs", source) }))
+            .ToArray());
+
+        AssertIndexFindsTheInstancesOfLinkedInstances(resolver, linkedSymbolCount: 30);
+    }
+
+    // The test would pass on a workspace where nothing is linked, so linkedSymbolCount names how many symbols must have
+    // more than one instance.
+    private static void AssertIndexFindsTheInstancesOfLinkedInstances(SymbolResolver resolver, int linkedSymbolCount)
+    {
+        var index = new LogicalMemberGroups.LinkedInstanceIndex(resolver);
+        var comparer = SymbolEqualityComparer.Default;
+        // Types of the referenced assemblies have no declaration to share, so they would only repeat the case of a symbol
+        // without keys, once per member of the framework.
+        var asked = resolver.AllTypes
+            .SelectMany(Walk)
+            .Where(s => s.DeclaringSyntaxReferences.Length > 0 || s.IsImplicitlyDeclared && s.ContainingType?.DeclaringSyntaxReferences.Length > 0)
+            .Concat(resolver.AllTypes.Where(t => t.DeclaringSyntaxReferences.Length == 0).Take(3))
+            .SelectMany(s => resolver.GetTargetFrameworkCopies(s).Prepend(s))
+            .ToList();
+        var linked = 0;
+
+        // Two passes over the same index: an answer must not depend on what an earlier question cached.
+        for (var pass = 0; pass < 2; pass++)
+        {
+            foreach (var symbol in asked)
+            {
+                var expected = LogicalMemberGroups.LinkedInstances(symbol, resolver).ToHashSet(comparer);
+                var actual = index.Instances(symbol);
+
+                Assert.True(comparer.Equals(symbol, actual[0]), $"{symbol.ToDisplayString()} does not come first");
+                Assert.True(
+                    expected.SetEquals(actual) && actual.Count == expected.Count,
+                    $"{symbol.ToDisplayString()} in {symbol.ContainingAssembly.Name}: expected {expected.Count} instances, found {actual.Count}");
+                if (pass == 0 && actual.Count > 1)
+                    linked++;
+            }
+        }
+
+        Assert.NotEmpty(asked);
+        Assert.True(linked >= linkedSymbolCount, $"only {linked} symbols have more than one instance");
+    }
+
+    private static IEnumerable<ISymbol> Walk(INamedTypeSymbol type)
+        => type.GetMembers().SelectMany(m => m is INamedTypeSymbol nested ? Walk(nested) : [m]).Prepend(type);
+
     // Two independent projects with the same document, and a generated tree added to each compilation as a source
     // generator would add it: same assembly name for the target frameworks of one project, different names otherwise.
     // Returns the generated member of each compilation, in project order.
