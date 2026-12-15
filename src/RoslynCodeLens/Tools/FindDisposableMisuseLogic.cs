@@ -1579,6 +1579,10 @@ public static class FindDisposableMisuseLogic
         // lambda or a Dispose method group, takes the value along when the delegate itself is
         // returned, stored or handed on, see IsOwned(IOperation). The delegate reads the local
         // when it runs, not when it is made, so nothing may write to the local after `start`.
+        // A delegate passed straight to an API that runs it also releases the value at that call,
+        // see RunsNow: `xs.ForEach(_ => s.Dispose());`, `Array.ForEach(xs, _ => s.Dispose());` and
+        // `Parallel.Invoke(s.Dispose);` run it before they return, so a later write does not
+        // matter. `Task.Run(() => s.Dispose());` runs it later, so the no-write rule still holds.
         private bool IsReleasedByDelegate(IOperation reference, ILocalSymbol local, SyntaxNode start)
         {
             var (child, consumer) = ConsumerOf(reference);
@@ -1601,9 +1605,43 @@ public static class FindDisposableMisuseLogic
                 function = lambda;
             }
 
-            return function?.Parent is IDelegateCreationOperation creation
-                && !ReferencesOf(local).Any(r => r.Write is not null && r.Position > start.Span.End)
-                && IsOwned(creation);
+            if (function?.Parent is not IDelegateCreationOperation creation)
+                return false;
+
+            var runs = RunsNow(creation);
+            if (runs == RunNow.BeforeReturn)
+                return true;
+
+            return (runs == RunNow.Later || IsOwned(creation))
+                && !ReferencesOf(local).Any(r => r.Write is not null && r.Position > start.Span.End);
+        }
+
+        private enum RunNow { No, BeforeReturn, Later }
+
+        // Whether the API a delegate is passed straight to runs it: `List<T>.ForEach`,
+        // `Array.ForEach` and every `System.Threading.Tasks.Parallel` method run it before they
+        // return, `Task.Run` runs it later. A params argument, as in `Parallel.Invoke(a, b)`, is
+        // reached through its implicit array. Matched on the containing type's metadata name, so
+        // a user's own `ForEach` or `Run` runs nothing.
+        private static RunNow RunsNow(IDelegateCreationOperation creation)
+        {
+            IOperation node = creation;
+            while (node.Parent is IArrayInitializerOperation or IArrayCreationOperation { IsImplicit: true })
+                node = node.Parent;
+
+            if (node.Parent is not IArgumentOperation { Parent: IInvocationOperation call })
+                return RunNow.No;
+
+            var type = call.TargetMethod.ContainingType.OriginalDefinition;
+            var name = type.ContainingNamespace?.ToDisplayString() + "." + type.MetadataName;
+            return name switch
+            {
+                "System.Collections.Generic.List`1" when call.TargetMethod.Name == "ForEach" => RunNow.BeforeReturn,
+                "System.Array" when call.TargetMethod.Name == "ForEach" => RunNow.BeforeReturn,
+                "System.Threading.Tasks.Parallel" => RunNow.BeforeReturn,
+                "System.Threading.Tasks.Task" when call.TargetMethod.Name == "Run" => RunNow.Later,
+                _ => RunNow.No,
+            };
         }
 
         private static IAnonymousFunctionOperation? EnclosingLambda(IOperation operation)
