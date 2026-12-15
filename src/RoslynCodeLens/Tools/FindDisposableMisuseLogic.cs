@@ -923,7 +923,7 @@ public static partial class FindDisposableMisuseLogic
                     && AssignedValueOf(write, local) is { } value
                     && CreatesValue(value, interlocked)
                     && IsInLoopWritingLocal(write.Syntax, declarator, references)
-                    && IsReachable(write.Syntax)
+                    && IsReachable(local, write.Syntax)
                     && !IsOwned(local, write.Syntax, everyPath: true))
                 {
                     return true;
@@ -933,13 +933,12 @@ public static partial class FindDisposableMisuseLogic
             return false;
         }
 
-        // Whether the statement that holds `node` can run: in
-        // `s.Dispose(); while (false) { s = new MemoryStream(); }` the assignment never runs, so
-        // it creates no value that could leak.
-        private bool IsReachable(SyntaxNode node)
-            => node.AncestorsAndSelf().OfType<StatementSyntax>().FirstOrDefault() is not { } statement
-               || semanticModel.AnalyzeControlFlow(statement) is not { Succeeded: true } flow
-               || flow.StartPointIsReachable;
+        // Whether `node` can run, by the reachability of its block in the control-flow graph: in
+        // `s.Dispose(); while (false) { s = new MemoryStream(); }` and in
+        // `for (; false; s = new MemoryStream()) { }` the assignment never runs, so it creates no
+        // value that could leak. Where the graph cannot place it, it is taken to run.
+        private bool IsReachable(ILocalSymbol local, SyntaxNode node)
+            => paths.IsReachable(local.ContainingSymbol, node) ?? true;
 
         // The value a simple assignment or a deconstruction into a tuple of the same shape
         // gives the local, or null. A nested deconstruction, `((s, x), y) = ((new X(), 0), 0);`,
@@ -1358,6 +1357,12 @@ public static partial class FindDisposableMisuseLogic
                 return false;
 
             var runs = disposes && DisposesOnEveryPathOf(function, reference) ? RunsNow(creation) : RunNow.No;
+
+            // An async callback returns at its first await that does not complete, so the call
+            // can return before the disposal runs: `Array.ForEach(xs, async _ => { await gate;
+            // s?.Dispose(); }); s = null;` disposes nothing. It runs later, as under Task.Run.
+            if (runs == RunNow.BeforeReturn && function is IAnonymousFunctionOperation { Symbol.IsAsync: true })
+                runs = RunNow.Later;
             if (runs == RunNow.BeforeReturn)
                 return true;
 

@@ -71,6 +71,14 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
     // The graph of the innermost function that declares the local: the member's own graph, or
     // the graph of the lambda or local function nested in it. A local declared in a lambda has
     // its own paths there, and falling back to the member would leave those unchecked.
+    // Whether the graph block that runs `node` in `function` is reachable, or null when the graph
+    // cannot place it. Unreachable code keeps its blocks, so the incrementor of
+    // `for (; false; s = new X()) { }` is found, and found unreachable.
+    public bool? IsReachable(ISymbol function, SyntaxNode node)
+        => GraphOf(function, node) is { } graph && Locate(graph, node) is { } at
+            ? graph.Blocks[at.Block].IsReachable
+            : null;
+
     private ControlFlowGraph? GraphOf(ISymbol function, SyntaxNode start)
     {
         if (_graphs.TryGetValue(function, out var cached))

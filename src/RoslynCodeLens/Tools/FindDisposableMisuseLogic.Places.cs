@@ -30,9 +30,11 @@ public static partial class FindDisposableMisuseLogic
         }
 
         // A fill found by place discovery: `Target` holds the value exactly when `Source` does,
-        // from where `Node` ends on. For an object place `Node` is its creation. `KeepsNull` is
-        // set when the target is null exactly when the source is, see NonNullOf.
-        private readonly record struct Fill(SyntaxNode Node, int Target, int Source, bool Wrapped, bool KeepsNull);
+        // from where `Node` ends on. For an object place `Node` is the read of the source.
+        // `KeepsNull` is set when the target is null exactly when the source is, see NonNullOf.
+        // `Joins` is set on a later read of the same source into the same creation, which adds
+        // to the earlier reads, see PathMark.
+        private readonly record struct Fill(SyntaxNode Node, int Target, int Source, bool Wrapped, bool KeepsNull, bool Joins = false);
 
         // The places that hold the value created at `start` in `local`, and the events that
         // change them, as marks for the path search, or null when the source order decides.
@@ -104,11 +106,17 @@ public static partial class FindDisposableMisuseLogic
             // The object place for what `container` creates from `source`, or null past the place
             // limit. It is filled where `reference` reads the source, so a later element that
             // writes the source does not change what the container got: in
-            // `new[] { s, s = new MemoryStream() }` the array keeps the first value.
+            // `new[] { s, s = new MemoryStream() }` the array keeps the first value. Each later
+            // read of the same source joins the first, so in `new[] { s, s = t, s }` the array
+            // holds the value when any read saw it.
             public int? ObjectPlace(IOperation container, int source, bool wrapped, IOperation reference)
             {
                 if (_objectKeys.TryGetValue((container, source), out var known))
+                {
+                    Fills.Add(new Fill(reference.Syntax, known, source, wrapped, KeepsNull: true, Joins: true));
                     return known;
+                }
+
                 if (Places.Count == MaxPlaces)
                     return null;
                 Places.Add(new Place(null, -1, container));
@@ -287,6 +295,8 @@ public static partial class FindDisposableMisuseLogic
                 }
 
                 marks.Add(SetOf(fill, places));
+                if (fill.Joins)
+                    continue;
                 for (var i = 0; i < places.Count; i++)
                 {
                     if (places[i].Binding == fill.Target && i != found.Assigned.GetValueOrDefault(fill.Target, -1))
@@ -397,7 +407,7 @@ public static partial class FindDisposableMisuseLogic
         }
 
         private static PathMark SetOf(in Fill fill, List<Place> places)
-            => new(fill.Node, PathMarkKind.Set, Place: fill.Target, From: places[fill.Source].Requires, Wrapped: fill.Wrapped);
+            => new(fill.Node, PathMarkKind.Set, Place: fill.Target, From: places[fill.Source].Requires, Wrapped: fill.Wrapped, Joins: fill.Joins);
 
         private static List<int> PlacesOfLocal(List<Place> places, ILocalSymbol local)
         {

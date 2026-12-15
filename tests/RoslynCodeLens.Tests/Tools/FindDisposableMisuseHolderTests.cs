@@ -480,6 +480,35 @@ public class FindDisposableMisuseHolderTests
                 _duo = duo;
             }
 
+            // Review of 690: the incrementor of a loop whose condition is false never runs.
+            public void DisposedThenReplacedInIncrementorThatNeverRuns()
+            {
+                var s = new MemoryStream();
+                s.Dispose();
+                for (; false; s = new MemoryStream()) { }
+            }
+
+            // Control: the async callback returns at the await, before it disposes, and `s` is
+            // cleared by then.
+            public void StoredOrDisposedByAsyncForEachCallbackThenCleared(bool k, Task gate)
+            {
+                MemoryStream? s = new MemoryStream();
+                if (k) _stream = s;
+                else Array.ForEach(new[] { 1 }, async _ => { await gate; s?.Dispose(); });
+                s = null;
+            }
+
+            // Review of 690: the last element reads `s` after it got the value back, and the
+            // array is stored.
+            public void ArrayKeepsValueFromRepeatedRead()
+            {
+                Stream? s = new MemoryStream();
+                var t = s;
+                s = null;
+                var items = new Stream?[] { s, s = t, s };
+                _items = items;
+            }
+
             // Control: when the cast fails `f` is null and the value is neither stored nor disposed.
             public void StoredOnlyThroughTryCast()
             {
@@ -546,6 +575,8 @@ public class FindDisposableMisuseHolderTests
     [InlineData("TupleKeepsValueThroughEitherElement")]
     [InlineData("TupleKeepsValueReplacedByLaterElement")]
     [InlineData("StoredOrDisposedInBlockByArrayForEach")]
+    [InlineData("DisposedThenReplacedInIncrementorThatNeverRuns")]
+    [InlineData("ArrayKeepsValueFromRepeatedRead")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
@@ -575,6 +606,7 @@ public class FindDisposableMisuseHolderTests
     [InlineData("StoredOrDisposedByUnawaitedParallelForEachAsyncThenCleared", "s = new MemoryStream()")]
     [InlineData("StoredOnlyThroughTryCast", "s = new MemoryStream()")]
     [InlineData("ArrayClearedAfterLocalRebound", "s = new MemoryStream()")]
+    [InlineData("StoredOrDisposedByAsyncForEachCallbackThenCleared", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
