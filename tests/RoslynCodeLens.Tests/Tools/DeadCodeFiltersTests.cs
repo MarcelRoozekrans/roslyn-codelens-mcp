@@ -990,6 +990,46 @@ public class DeadCodeFiltersTests
         Assert.Equal(["Derived.Data"], CollectSourceMembersOf(src));
     }
 
+    // TUnit's own attribute with a source type searches that type only, not the test class.
+    [Theory]
+    [InlineData("""[MethodDataSource(typeof(Shared), "Data")]""")]
+    [InlineData("""[MethodDataSource<Shared>("Data")]""")]
+    public void AddSourceMembers_TUnitMethodDataSourceWithSourceType_DoesNotNameTheTestClassMember(string attribute)
+    {
+        var src = TUnitStubs + $$"""
+            namespace N
+            {
+                using TUnit.Core;
+                class Shared { public static int[] Data() => new int[0]; }
+                class C
+                {
+                    public static int[] Data() => new int[0];
+                    {{attribute}} public void Run(int value) {}
+                }
+            }
+            """;
+        Assert.Equal(["Shared.Data"], CollectSourceMembersOf(src));
+    }
+
+    // TUnit resolves an overload by its argument types through inherited members, so a derived
+    // overload doesn't hide the base one it may pick.
+    [Fact]
+    public void AddSourceMembers_TUnitMethodDataSource_NamesBaseOverloadsBehindADerivedOne()
+    {
+        var src = TUnitStubs + """
+            namespace N
+            {
+                using TUnit.Core;
+                class SharedBase { public static int[] Data() => new int[0]; }
+                class SharedDerived : SharedBase { public static int[] Data(int seed) => new int[0]; }
+                class C { [MethodDataSource(typeof(SharedDerived), "Data")] public void Run(int value) {} }
+            }
+            """;
+        Assert.Equal(
+            ["SharedBase.Data", "SharedDerived.Data"],
+            CollectSourceMembersOf(src).Order(StringComparer.Ordinal));
+    }
+
     [Fact]
     public void AddSourceMembers_SameNamedMethodDataSourceOutsideTUnit_NamesNoMember()
     {

@@ -220,7 +220,7 @@ internal static class DeadCodeFilters
     /// <summary>
     /// A member that a framework reads by name: <paramref name="Name"/> is looked up in
     /// <paramref name="Type"/>, or with none in the concrete type. <paramref name="AnyMember"/> takes
-    /// every member of that name in the nearest type that has one, for TUnit; otherwise
+    /// every member of that name in that type and its base types, for TUnit; otherwise
     /// BenchmarkDotNet's own lookup rule applies.
     /// </summary>
     private readonly record struct NamedSource(string Name, INamedTypeSymbol? Type, bool AnyMember);
@@ -260,7 +260,7 @@ internal static class DeadCodeFilters
                 {
                     var target = source.Type ?? type;
                     if (source.AnyMember)
-                        AddNearestNamed(target, source.Name, into);
+                        AddAllNamed(target, source.Name, into);
                     else
                         AddMemberByName(target, source.Name, into);
                 }
@@ -367,10 +367,11 @@ internal static class DeadCodeFilters
     /// Adds the member names that TUnit's <c>[MethodDataSource]</c> gives to
     /// <paramref name="sources"/>: <c>MethodDataSource("Data")</c>,
     /// <c>MethodDataSource(typeof(Shared), "Data")</c>, <c>MethodDataSource&lt;Shared&gt;("Data")</c>
-    /// and <c>InstanceMethodDataSource("Data")</c>, or a subclass of one of them. As for a
-    /// BenchmarkDotNet subclass, every string argument is a candidate name, looked up in the
-    /// concrete test type, in every <c>typeof</c> type among the arguments and in every type
-    /// argument of the attribute class and its base classes. TUnit's source generator calls the
+    /// and <c>InstanceMethodDataSource("Data")</c>, or a subclass of one of them. TUnit's own
+    /// attribute names a member of its source type, or of the concrete test type when it has none.
+    /// For a subclass, as for a BenchmarkDotNet subclass, every string argument is a candidate name,
+    /// looked up in the concrete test type, in every <c>typeof</c> type among the arguments and in
+    /// every type argument of the attribute class and its base classes. TUnit's source generator calls the
     /// member directly, so a method, a property and a field all count, whatever their accessibility.
     /// </summary>
     private static void ReadTUnitSource(AttributeData attribute, ref List<NamedSource>? sources)
@@ -383,6 +384,20 @@ internal static class DeadCodeFilters
         foreach (var argument in attribute.ConstructorArguments)
             CollectArgument(argument, names, types);
 
+        if (IsTUnitMethodDataSourceClass(attribute.AttributeClass!))
+        {
+            // TUnit's own attribute: the typeof argument, or the type argument of
+            // MethodDataSource<T>, is the only type searched, and with neither it is the test type.
+            types.AddRange(attribute.AttributeClass!.TypeArguments);
+            var sourceType = types.Count > 0 ? types[0] as INamedTypeSymbol : null;
+            if (types.Count > 0 && sourceType is null)
+                return;
+            foreach (var name in names)
+                (sources ??= []).Add(new NamedSource(name, sourceType, AnyMember: true));
+            return;
+        }
+
+        // A subclass: which arguments it forwards is not recorded, so every candidate counts.
         for (var cls = attribute.AttributeClass; cls is not null; cls = cls.BaseType)
         {
             for (var declaring = cls; declaring is not null; declaring = declaring.ContainingType)
@@ -413,31 +428,32 @@ internal static class DeadCodeFilters
     {
         for (var cls = attributeClass; cls != null; cls = cls.BaseType)
         {
-            if (cls is { Name: "MethodDataSourceAttribute" or "InstanceMethodDataSourceAttribute", ContainingType: null } &&
-                string.Equals(cls.ContainingNamespace.ToDisplayString(), TUnitNamespace, StringComparison.Ordinal))
+            if (IsTUnitMethodDataSourceClass(cls))
                 return true;
         }
         return false;
     }
 
+    private static bool IsTUnitMethodDataSourceClass(INamedTypeSymbol cls)
+        => cls is { Name: "MethodDataSourceAttribute" or "InstanceMethodDataSourceAttribute", ContainingType: null } &&
+           string.Equals(cls.ContainingNamespace.ToDisplayString(), TUnitNamespace, StringComparison.Ordinal);
+
     /// <summary>
-    /// Adds every member called <paramref name="name"/> in <paramref name="target"/>, or else in
-    /// the nearest base type that has one. A nested type of that name is not a data source.
+    /// Adds every member called <paramref name="name"/> in <paramref name="target"/> and its base
+    /// types. TUnit picks an overload by the argument types and searches inherited members, so a
+    /// derived overload does not hide a base one. A nested type of that name is not a data source.
     /// </summary>
-    private static void AddNearestNamed(INamedTypeSymbol target, string name, HashSet<ISymbol> into)
+    private static void AddAllNamed(INamedTypeSymbol target, string name, HashSet<ISymbol> into)
     {
         for (var type = target; type != null; type = type.BaseType)
         {
-            var found = false;
             foreach (var member in type.GetMembers(name))
             {
                 if (member is INamedTypeSymbol)
                     continue;
                 into.Add(member);
                 into.Add(member.OriginalDefinition);
-                found = true;
             }
-            if (found) return;
         }
     }
 
