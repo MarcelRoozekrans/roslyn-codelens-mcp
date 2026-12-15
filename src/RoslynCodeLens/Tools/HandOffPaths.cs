@@ -40,7 +40,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             // and arguments: `s = Keep(s)` reads `s` before it replaces it.
             var position = mark.Kind is PathMarkKind.Set or PathMarkKind.Clear ? mark.Node.Span.End : mark.Node.SpanStart;
             var nulls = mark.Kind == PathMarkKind.Clear && IsNullWrite(mark.Node);
-            located.Add((at.Block, position, new Located(at.Index, mark.Kind, mark.Place, mark.From, mark.Requires, mark.Wrapped, nulls)));
+            located.Add((at.Block, position, new Located(at.Index, mark.Kind, mark.Place, mark.From, mark.Requires, mark.Wrapped, nulls, mark.Joins)));
         }
 
         var marksByBlock = located
@@ -52,10 +52,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
     }
 
     // A mark placed in its block: the operation index it runs at, and its effect, with `Nulls`
-    // set on a Clear that writes a null constant to a local.
+    // set on a Clear that writes a null constant to a local, and `Joins` on a Set that adds to
+    // the Set before it, see PathMark.
     [StructLayout(LayoutKind.Auto)]
     private readonly record struct Located(
-        int Index, PathMarkKind Kind, int Place, ulong From, ulong Requires, bool Wrapped, bool Nulls);
+        int Index, PathMarkKind Kind, int Place, ulong From, ulong Requires, bool Wrapped, bool Nulls, bool Joins);
 
     // Whether the write `node` stores a null constant in a local, `s = null` or `s = default`,
     // so that the local is known to be null after it. A null stored in an array element,
@@ -335,11 +336,14 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         // `t = s`, `new[] { s }` or `s = new BufferedStream(s)`: the place holds the value exactly
         // when every place it is filled from does, and holds a wrapper of it when the fill wraps
         // or a place it is filled from holds one. The wrapper is not null, but it does not bring
-        // back a value already lost.
+        // back a value already lost. A joining Set, see PathMark, only adds: a fill that does not
+        // hold the value leaves what the Sets before it at the node gave.
         private static Holding Filled(in Holding holding, in Located mark)
         {
             var bit = 1UL << mark.Place;
             var holds = (mark.From & ~holding.Held) == 0;
+            if (mark.Joins && !holds)
+                return holding;
             var wrapped = holds && (mark.Wrapped || (mark.From & holding.Wrapped) != 0);
             return holding with
             {

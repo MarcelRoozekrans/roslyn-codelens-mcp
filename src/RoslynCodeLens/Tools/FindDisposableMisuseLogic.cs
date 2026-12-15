@@ -923,6 +923,7 @@ public static partial class FindDisposableMisuseLogic
                     && AssignedValueOf(write, local) is { } value
                     && CreatesValue(value, interlocked)
                     && IsInLoopWritingLocal(write.Syntax, declarator, references)
+                    && IsReachable(write.Syntax)
                     && !IsOwned(local, write.Syntax, everyPath: true))
                 {
                     return true;
@@ -932,33 +933,44 @@ public static partial class FindDisposableMisuseLogic
             return false;
         }
 
-        // The value a simple assignment or a deconstruction into a tuple of the same shape
-        // gives the local, or null.
-        private static IOperation? AssignedValueOf(IOperation write, ILocalSymbol local)
-        {
-            switch (write)
-            {
-                case ISimpleAssignmentOperation { Target: ILocalReferenceOperation } assignment:
-                    return assignment.Value;
-                case IDeconstructionAssignmentOperation { Target: ITupleOperation targets } deconstruction:
-                    var values = deconstruction.Value;
-                    while (values is IConversionOperation conversion)
-                        values = conversion.Operand;
-                    if (values is not ITupleOperation tuple || tuple.Elements.Length != targets.Elements.Length)
-                        return null;
-                    for (var i = 0; i < targets.Elements.Length; i++)
-                    {
-                        if (targets.Elements[i] is ILocalReferenceOperation target
-                            && SymbolEqualityComparer.Default.Equals(target.Local, local))
-                        {
-                            return tuple.Elements[i];
-                        }
-                    }
+        // Whether the statement that holds `node` can run: in
+        // `s.Dispose(); while (false) { s = new MemoryStream(); }` the assignment never runs, so
+        // it creates no value that could leak.
+        private bool IsReachable(SyntaxNode node)
+            => node.AncestorsAndSelf().OfType<StatementSyntax>().FirstOrDefault() is not { } statement
+               || semanticModel.AnalyzeControlFlow(statement) is not { Succeeded: true } flow
+               || flow.StartPointIsReachable;
 
-                    return null;
-                default:
-                    return null;
+        // The value a simple assignment or a deconstruction into a tuple of the same shape
+        // gives the local, or null. A nested deconstruction, `((s, x), y) = ((new X(), 0), 0);`,
+        // is followed into the inner tuples that match in shape.
+        private static IOperation? AssignedValueOf(IOperation write, ILocalSymbol local)
+            => write switch
+            {
+                ISimpleAssignmentOperation { Target: ILocalReferenceOperation } assignment => assignment.Value,
+                IDeconstructionAssignmentOperation { Target: ITupleOperation targets } deconstruction =>
+                    ElementValueOf(targets, deconstruction.Value, local),
+                _ => null,
+            };
+
+        private static IOperation? ElementValueOf(ITupleOperation targets, IOperation values, ILocalSymbol local)
+        {
+            while (values is IConversionOperation conversion)
+                values = conversion.Operand;
+            if (values is not ITupleOperation tuple || tuple.Elements.Length != targets.Elements.Length)
+                return null;
+            for (var i = 0; i < targets.Elements.Length; i++)
+            {
+                switch (targets.Elements[i])
+                {
+                    case ILocalReferenceOperation target when SymbolEqualityComparer.Default.Equals(target.Local, local):
+                        return tuple.Elements[i];
+                    case ITupleOperation inner when ElementValueOf(inner, tuple.Elements[i], local) is { } value:
+                        return value;
+                }
             }
+
+            return null;
         }
 
         // The worst outcome over the normal paths from `start` for the value the local holds
@@ -1345,7 +1357,7 @@ public static partial class FindDisposableMisuseLogic
             if (function?.Parent is not IDelegateCreationOperation creation)
                 return false;
 
-            var runs = disposes ? RunsNow(creation) : RunNow.No;
+            var runs = disposes && DisposesOnEveryPathOf(function, reference) ? RunsNow(creation) : RunNow.No;
             if (runs == RunNow.BeforeReturn)
                 return true;
 
@@ -1355,9 +1367,44 @@ public static partial class FindDisposableMisuseLogic
 
         private enum RunNow { No, BeforeReturn, Later }
 
+        // Whether running `function` disposes the value `reference` reads on every normal path:
+        // a Dispose method group always does. A lambda with an expression body does when no
+        // conditional, `?:`, `??`, `&&` or `||`, lies between the body and the disposal; a
+        // `?.` on the local itself skips only a null local, which holds nothing. A lambda with a
+        // block does when the disposal is a statement of that block, see DisposalStatementOf,
+        // that no earlier statement can leave before. In
+        // `Array.ForEach(xs, _ => { if (dispose) s.Dispose(); })` the callback runs but skips
+        // the disposal when `dispose` is false, so the call does not release `s`.
+        private static bool DisposesOnEveryPathOf(IOperation function, IOperation reference)
+        {
+            if (function is not IAnonymousFunctionOperation { Syntax: AnonymousFunctionExpressionSyntax syntax } lambda)
+                return true;
+
+            if (syntax.Block is not { } block)
+            {
+                for (var node = reference.Parent; node is not null && !ReferenceEquals(node, lambda.Body); node = node.Parent)
+                {
+                    if (node is IConditionalOperation or ICoalesceOperation
+                        || node is IBinaryOperation { OperatorKind: BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr }
+                        || node is IConditionalAccessOperation access && !ReferenceEquals(access.Operation, reference))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            return DisposalStatementOf(reference) is { } statement
+                   && ReferenceEquals(statement.Parent, block)
+                   && !AnyCanLeave(block.Statements, 0, block.Statements.IndexOf(statement));
+        }
+
         // Whether the API a delegate is passed straight to runs it: `List<T>.ForEach`,
-        // `Array.ForEach` and every `System.Threading.Tasks.Parallel` method run it before they
-        // return, `Task.Run` runs it later. A params argument, as in `Parallel.Invoke(a, b)`, is
+        // `Array.ForEach` and the synchronous `System.Threading.Tasks.Parallel` methods, `Invoke`,
+        // `For` and `ForEach`, run it before they return. `Task.Run` and the asynchronous
+        // `Parallel.ForAsync` and `Parallel.ForEachAsync` run it later: an unawaited
+        // `Parallel.ForEachAsync` can return before its callback reads the local. A params argument, as in `Parallel.Invoke(a, b)`, is
         // reached through its implicit array. Matched on the containing type's metadata name, so
         // a user's own `ForEach` or `Run` runs nothing.
         private static RunNow RunsNow(IDelegateCreationOperation creation)
@@ -1375,7 +1422,12 @@ public static partial class FindDisposableMisuseLogic
             {
                 "System.Collections.Generic.List`1" when string.Equals(call.TargetMethod.Name, "ForEach", StringComparison.Ordinal) => RunNow.BeforeReturn,
                 "System.Array" when string.Equals(call.TargetMethod.Name, "ForEach", StringComparison.Ordinal) => RunNow.BeforeReturn,
-                "System.Threading.Tasks.Parallel" => RunNow.BeforeReturn,
+                "System.Threading.Tasks.Parallel" => call.TargetMethod.Name switch
+                {
+                    "Invoke" or "For" or "ForEach" => RunNow.BeforeReturn,
+                    "ForAsync" or "ForEachAsync" => RunNow.Later,
+                    _ => RunNow.No,
+                },
                 "System.Threading.Tasks.Task" when string.Equals(call.TargetMethod.Name, "Run", StringComparison.Ordinal) => RunNow.Later,
                 _ => RunNow.No,
             };

@@ -28,6 +28,13 @@ public class FindDisposableMisuseHolderTests
             private Stream?[]? _items;
             private Stream?[]?[]? _outer;
             private (Stream?, int) _pair;
+            private (Stream?, Stream?) _twoStreams;
+            private Duo? _duo;
+
+            public sealed class Duo(Stream first, Stream second) : IDisposable
+            {
+                public void Dispose() { first.Dispose(); second.Dispose(); }
+            }
 
             private static bool Init(Stream s) => s.CanRead;
             private static bool Retry() => DateTime.Now.Ticks % 2 == 0;
@@ -383,6 +390,103 @@ public class FindDisposableMisuseHolderTests
                 var s = new MemoryStream();
                 if (k) _stream = s; else { Action a = () => s.Dispose(); a(); }
             }
+
+            // Review of 690: the loop never runs, so the declared value, disposed, is the only one.
+            public void DisposedThenReplacedInLoopThatNeverRuns()
+            {
+                var s = new MemoryStream();
+                s.Dispose();
+                while (false) { s = new MemoryStream(); }
+            }
+
+            // Control: the nested deconstruction replaces the disposed value with one nobody
+            // releases.
+            public void DisposedThenReplacedByNestedDeconstructionInLoop(int n)
+            {
+                var s = new MemoryStream();
+                int x, y;
+                do { s.Dispose(); ((s, x), y) = ((new MemoryStream(), 0), n--); } while (n > 0);
+            }
+
+            // Known limit: `items` refers to another array when it is cleared, and `view` stores
+            // the untouched first one, so nothing leaks. The approved conservative rule clears
+            // every array a local was bound to, see StaleReferenceClearedAfterRefill.
+            public void ArrayClearedAfterLocalRebound()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                items = new Stream?[1];
+                items[0] = null;
+                _items = view;
+            }
+
+            // Control: the callback disposes only when `dispose` holds.
+            public void StoredOrGuardedDisposalInArrayForEach(bool k, bool dispose)
+            {
+                var s = new MemoryStream();
+                if (k) _stream = s; else Array.ForEach(new[] { 1 }, _ => { if (dispose) s.Dispose(); });
+            }
+
+            // The callback's block disposes on every path.
+            public void StoredOrDisposedInBlockByArrayForEach(bool k)
+            {
+                var s = new MemoryStream();
+                if (k) _stream = s; else Array.ForEach(new[] { 1 }, _ => { s.Flush(); s.Dispose(); });
+            }
+
+            // Control: the unawaited loop may read `s` after it is cleared.
+            public void StoredOrDisposedByUnawaitedParallelForEachAsyncThenCleared(bool k)
+            {
+                MemoryStream? s = new MemoryStream();
+                if (k) _stream = s;
+                else _ = Parallel.ForEachAsync(new[] { 1 }, (_, _) => { s?.Dispose(); return ValueTask.CompletedTask; });
+                s = null;
+            }
+
+            // Review of 690: the array keeps the first value before the second element replaces it.
+            public void ArrayKeepsValueReplacedByLaterElement()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s, s = new MemoryStream() };
+                _items = items;
+            }
+
+            // Review of 690: the tuple keeps the value through `s`, though `t` was rebound.
+            public void TupleKeepsValueThroughEitherElement()
+            {
+                var s = new MemoryStream();
+                var t = s;
+                t = new MemoryStream();
+                var pair = (s, t);
+                _twoStreams = pair;
+            }
+
+            // The second element writes `s` after the first read it: the tuple holds both values.
+            public void TupleKeepsValueReplacedByLaterElement()
+            {
+                var s = new MemoryStream();
+                var pair = (s, s = new MemoryStream());
+                _twoStreams = pair;
+            }
+
+            // The wrapper holds the value through its first argument, though `t` was rebound.
+            public void WrapperKeepsValueThroughEitherArgument()
+            {
+                var s = new MemoryStream();
+                var t = s;
+                t = new MemoryStream();
+                var duo = new Duo(s, t);
+                _duo = duo;
+            }
+
+            // Control: when the cast fails `f` is null and the value is neither stored nor disposed.
+            public void StoredOnlyThroughTryCast()
+            {
+                Stream s = new MemoryStream();
+                var f = s as FileStream;
+                if (f != null) _stream = f;
+            }
         }
         """;
 
@@ -437,6 +541,11 @@ public class FindDisposableMisuseHolderTests
     [InlineData("TupleCopyStoredAfterOriginalCleared")]
     [InlineData("ArrayRefilledInLaterPass")]
     [InlineData("RotatedThenDisposed")]
+    [InlineData("DisposedThenReplacedInLoopThatNeverRuns")]
+    [InlineData("ArrayKeepsValueReplacedByLaterElement")]
+    [InlineData("TupleKeepsValueThroughEitherElement")]
+    [InlineData("TupleKeepsValueReplacedByLaterElement")]
+    [InlineData("StoredOrDisposedInBlockByArrayForEach")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
@@ -461,6 +570,11 @@ public class FindDisposableMisuseHolderTests
     [InlineData("AliasStoredAfterRefReset", "s = new MemoryStream()")]
     [InlineData("ReturnedFromTaskRunLambda", "s = new MemoryStream()")]
     [InlineData("StoredThenReplacedByDeconstructionInLoop", "s = new MemoryStream()")]
+    [InlineData("DisposedThenReplacedByNestedDeconstructionInLoop", "s = new MemoryStream()")]
+    [InlineData("StoredOrGuardedDisposalInArrayForEach", "s = new MemoryStream()")]
+    [InlineData("StoredOrDisposedByUnawaitedParallelForEachAsyncThenCleared", "s = new MemoryStream()")]
+    [InlineData("StoredOnlyThroughTryCast", "s = new MemoryStream()")]
+    [InlineData("ArrayClearedAfterLocalRebound", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -490,6 +604,12 @@ public class FindDisposableMisuseHolderTests
         Assert.Equal(DisposableMisusePattern.OwnershipTransferred, hit.Pattern);
         Assert.Equal(DisposableMisuseSeverity.Info, hit.Severity);
     }
+
+    // Each argument hands the value it holds to the wrapper, which is stored: neither value is
+    // left behind, see the review of 690.
+    [Fact]
+    public void WrapperFilledThroughEitherArgument_IsNotReportedAsNotDisposed()
+        => Assert.DoesNotContain(HitsIn("WrapperKeepsValueThroughEitherArgument"), h => h.Pattern == DisposableMisusePattern.DisposableNotDisposed);
 
     // More places than a mask can hold: the source order decides, and follows the chain of
     // copies to the store through IsOwned. The store on one branch is still a leak.

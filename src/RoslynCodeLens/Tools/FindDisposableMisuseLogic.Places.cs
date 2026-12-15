@@ -101,9 +101,11 @@ public static partial class FindDisposableMisuseLogic
                 return Places.Count - 1;
             }
 
-            // The object place for what `container` creates from `source`, filled at its
-            // creation, or null past the place limit.
-            public int? ObjectPlace(IOperation container, int source, bool wrapped)
+            // The object place for what `container` creates from `source`, or null past the place
+            // limit. It is filled where `reference` reads the source, so a later element that
+            // writes the source does not change what the container got: in
+            // `new[] { s, s = new MemoryStream() }` the array keeps the first value.
+            public int? ObjectPlace(IOperation container, int source, bool wrapped, IOperation reference)
             {
                 if (_objectKeys.TryGetValue((container, source), out var known))
                     return known;
@@ -111,7 +113,7 @@ public static partial class FindDisposableMisuseLogic
                     return null;
                 Places.Add(new Place(null, -1, container));
                 _objectKeys[(container, source)] = Places.Count - 1;
-                Fills.Add(new Fill(container.Syntax, Places.Count - 1, source, wrapped, KeepsNull: true));
+                Fills.Add(new Fill(reference.Syntax, Places.Count - 1, source, wrapped, KeepsNull: true));
                 return Places.Count - 1;
             }
         }
@@ -137,7 +139,7 @@ public static partial class FindDisposableMisuseLogic
             int filled;
             if (container is not null)
             {
-                if (found.ObjectPlace(container, source, target.Wrapped) is not { } created
+                if (found.ObjectPlace(container, source, target.Wrapped, reference) is not { } created
                     || found.LocalPlace(target.Local, created) is not { } bound)
                 {
                     return false;
@@ -149,8 +151,15 @@ public static partial class FindDisposableMisuseLogic
             }
             else
             {
-                if (found.LocalPlace(target.Local, from.Binding) is not { } copy)
+                // A local is set where its assignment ends, so a write of the source between the
+                // read and there, `var pair = (s, s = new MemoryStream());`, would be taken for
+                // what the local got. The graph cannot place the fill, so the source order decides.
+                if (IsWrittenBetween(from.Local!, reference.Syntax, target.Start)
+                    || found.LocalPlace(target.Local, from.Binding) is not { } copy)
+                {
                     return false;
+                }
+
                 filled = copy;
                 var direct = !target.Wrapped && !target.ThroughCall && target.Container is null && KeepsValue(reference);
                 found.Places[filled].ValueContainer |= target.Container is not null || (direct && from.ValueContainer);
@@ -294,10 +303,13 @@ public static partial class FindDisposableMisuseLogic
                 }
             }
 
+            // Fills of one place at one node are alternatives: `var pair = (s, t);` holds the value
+            // when either element does, so each fill after the first joins it, see PathMark.
+            var filledAt = new HashSet<(int Target, SyntaxNode Node)>();
             foreach (var fill in found.Fills)
             {
                 if (places[fill.Target].Local is not null)
-                    marks.Add(SetOf(fill, places));
+                    marks.Add(SetOf(fill, places) with { Joins = !filledAt.Add((fill.Target, fill.Node)) });
             }
 
             return marks;
@@ -356,6 +368,15 @@ public static partial class FindDisposableMisuseLogic
 
             return hasHandOff;
         }
+
+        // Whether a write of `local` other than `target` itself lies after `read` and inside
+        // `target`, the declarator or assignment that takes the value: the self-wrap
+        // `s = new BufferedStream(s)` is the fill, not a write between.
+        private bool IsWrittenBetween(ILocalSymbol local, SyntaxNode read, SyntaxNode target)
+            => ReferencesOf(local).Exists(r => r.Write is not null
+                                               && !ReferenceEquals(r.Write.Syntax, target)
+                                               && r.Position > read.Span.End
+                                               && target.Span.Contains(r.Reference.Syntax.Span));
 
         private static void AddClears(List<PathMark> marks, SyntaxNode node, List<int> own)
         {
@@ -442,13 +463,18 @@ public static partial class FindDisposableMisuseLogic
 
         // Whether the value read by `reference` reaches its target unchanged: only identity and
         // reference conversions keep it. A user-defined conversion, `Ticket? t = s;`, can return
-        // null or another object.
+        // null or another object, and a try-cast, `var f = s as FileStream;`, gives null when it
+        // fails, so `f` may be null while `s` still holds the value.
         private static bool KeepsValue(IOperation reference)
         {
             for (var node = reference.Parent; node is IConversionOperation conversion; node = conversion.Parent)
             {
-                if (conversion.OperatorMethod is not null || !(conversion.Conversion.IsIdentity || conversion.Conversion.IsReference))
+                if (conversion.OperatorMethod is not null
+                    || conversion.IsTryCast
+                    || !(conversion.Conversion.IsIdentity || conversion.Conversion.IsReference))
+                {
                     return false;
+                }
             }
 
             return true;
