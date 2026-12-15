@@ -920,7 +920,7 @@ public static partial class FindDisposableMisuseLogic
                 if (write is ISimpleAssignmentOperation { Target: ILocalReferenceOperation } assignment
                     && !IsWrapOfItself(assignment, local)
                     && CreatesValue(assignment.Value, interlocked)
-                    && IsOnBackEdgeOfWrite(assignment.Syntax, declarator, references)
+                    && IsInLoopWritingLocal(assignment.Syntax, declarator, references)
                     && !IsOwned(local, assignment.Syntax, everyPath: true))
                 {
                     return true;
@@ -933,17 +933,40 @@ public static partial class FindDisposableMisuseLogic
         // The worst outcome over the normal paths from `start` for the value the local holds
         // there, or null when the source order decides: the value is disposed on every path by a
         // statement the source order places, see IsDisposedOnEveryPathFrom, no reference hands
-        // it on, or the graph cannot place `start` or a mark.
+        // it on and none is read on a later pass of a loop that writes the local, see
+        // IsReadOnLaterPass, or the graph cannot place `start` or a mark.
         private PathOutcome? PathOutcomeFrom(ILocalSymbol local, SyntaxNode start)
         {
             if (IsDisposedOnEveryPathFrom(local, start)
-                || MarksOf(local, start) is not { HasHandOff: true } marks)
+                || MarksOf(local, start) is not { } marks
+                || !(marks.HasHandOff || IsReadOnLaterPass(local, start)))
             {
                 return null;
             }
 
             return paths.WorstPath(local, start, marks.Marks, marks.Places);
         }
+
+        // Whether a reference of the local is read on a later pass of a loop, which only the graph
+        // tells apart from a read of the value at `start`: one after `start` in a loop that writes
+        // the local and does not hold `start`, see IsInLoopWritingLocal, or one before an
+        // assignment `start` in a loop that holds it, which reads the value on the next pass. In
+        // `var current = new X(); for (...) { var previous = current; current = new X();
+        // previous.Dispose(); } current.Dispose();` nothing hands the value on, but the source
+        // order would take `previous.Dispose()` for a release of a later value only, and
+        // `var previous = current` reads the value of `current = new X()` from the pass before.
+        private bool IsReadOnLaterPass(ILocalSymbol local, SyntaxNode start)
+        {
+            var references = ReferencesOf(local);
+            return references.Exists(r => r.Position > start.Span.End
+                ? IsInLoopWritingLocal(r.Reference.Syntax, start, references)
+                : r.Position < start.SpanStart && IsInLoopAround(r.Reference.Syntax, start));
+        }
+
+        // Whether a loop holds both `reference` and `start`.
+        private static bool IsInLoopAround(SyntaxNode reference, SyntaxNode start)
+            => start.Ancestors().Any(a => a is WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or CommonForEachStatementSyntax
+                                          && a.Span.Contains(reference.Span));
 
         // The answer from the source order alone: whether a reference to the value, before
         // anything is written to the local again, disposes it on every path, hands it to a
@@ -976,7 +999,7 @@ public static partial class FindDisposableMisuseLogic
                 if (IsInDroppingWriteOfItself(reference, local))
                     continue;
 
-                var proven = !reassigned && !IsOnBackEdgeOfWrite(reference.Syntax, declarator, references);
+                var proven = !reassigned && !IsInLoopWritingLocal(reference.Syntax, declarator, references);
 
                 // A value passed to a constructor goes where the wrapper goes.
                 if (ResultConsumerOf(reference).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation })
@@ -998,13 +1021,14 @@ public static partial class FindDisposableMisuseLogic
         }
 
         // Whether a reference after `start` that the source order proves reads the value from
-        // `start`, before any write that replaces it and not on the back edge of a loop that
-        // writes the local, disposes it on every path, see IsDisposedOnEveryPath. That is proven
-        // without the graph, so the source order's answer stands.
+        // `start`, before any write that replaces it, disposes it on every path, see
+        // IsDisposedOnEveryPath. That is proven without the graph, so the source order's answer
+        // stands. A local read on a later pass of a loop that writes it is left to the graph, see
+        // IsReadOnLaterPass.
         private bool IsDisposedOnEveryPathFrom(ILocalSymbol local, SyntaxNode start)
         {
             var references = ReferencesOf(local);
-            if (IsWrittenOutOfOrder(local, references))
+            if (IsWrittenOutOfOrder(local, references) || IsReadOnLaterPass(local, start))
                 return false;
 
             foreach (var (reference, write, position) in references)
@@ -1018,9 +1042,7 @@ public static partial class FindDisposableMisuseLogic
                     return false;
                 }
 
-                if (!IsOnBackEdgeOfWrite(reference.Syntax, start, references)
-                    && !IsInDroppingWriteOfItself(reference, local)
-                    && IsDisposedOnEveryPath(reference, start))
+                if (!IsInDroppingWriteOfItself(reference, local) && IsDisposedOnEveryPath(reference, start))
                 {
                     return true;
                 }
@@ -1575,7 +1597,7 @@ public static partial class FindDisposableMisuseLogic
                     return false;
                 }
 
-                if (IsOnBackEdgeOfWrite(reference.Syntax, start, references)
+                if (IsInLoopWritingLocal(reference.Syntax, start, references)
                     || IsInDroppingWriteOfItself(reference, local))
                 {
                     continue;
@@ -1813,7 +1835,7 @@ public static partial class FindDisposableMisuseLogic
 
             foreach (var (reference, write, position) in references)
             {
-                if (position <= store.Span.End || IsOnBackEdgeOfWrite(reference.Syntax, store, references))
+                if (position <= store.Span.End || IsInLoopWritingLocal(reference.Syntax, store, references))
                     continue;
                 if (write is not null)
                     return false;
@@ -1902,7 +1924,7 @@ public static partial class FindDisposableMisuseLogic
             if (creation.FirstAncestorOrSelf<StatementSyntax>() is not { Parent: BlockSyntax or SwitchSectionSyntax } anchor
                 || StatementIn(store, anchor.Parent) is not { } storeStatement
                 || storeStatement.SpanStart <= anchor.SpanStart
-                || IsOnBackEdgeOfWrite(store, creation, references)
+                || IsInLoopWritingLocal(store, creation, references)
                 || !SymbolEqualityComparer.Default.Equals(semanticModel.GetEnclosingSymbol(store.SpanStart), local.ContainingSymbol)
                 || anchor.Parent.ChildNodes().OfType<LabeledStatementSyntax>()
                     .Any(label => label.SpanStart > anchor.SpanStart && label.SpanStart <= storeStatement.SpanStart))
@@ -2129,8 +2151,10 @@ public static partial class FindDisposableMisuseLogic
         }
 
         // Whether a loop holding `reference` but not `start` writes to the local too: from the
-        // second pass on, the reference reads the value written.
-        private static bool IsOnBackEdgeOfWrite(SyntaxNode reference, SyntaxNode start, List<LocalReference> references)
+        // second pass on, the reference reads the value written. The graph uses it only to
+        // route, see IsReadOnLaterPass; the source order skips such a reference, see
+        // ClassifyInSourceOrder.
+        private static bool IsInLoopWritingLocal(SyntaxNode reference, SyntaxNode start, List<LocalReference> references)
         {
             for (var ancestor = reference.Parent;
                  ancestor is not null && !ancestor.Span.Contains(start.Span);

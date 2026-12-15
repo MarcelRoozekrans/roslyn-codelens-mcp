@@ -47,6 +47,22 @@ public class FindDisposableMisuseHolderTests
                 _stream = current;
             }
 
+            // 690 shape 10: the rotation with no hand-off, the last value disposed.
+            public void RotatedThenDisposed(int n)
+            {
+                var current = new MemoryStream();
+                for (var i = 0; i < n; i++) { var previous = current; current = new MemoryStream(); previous.Dispose(); }
+                current.Dispose();
+            }
+
+            // Control: without the disposal in the loop each pass drops the previous value.
+            public void RotatedWithoutDisposeThenDisposed(int n)
+            {
+                var current = new MemoryStream();
+                for (var i = 0; i < n; i++) { var previous = current; current = new MemoryStream(); }
+                current.Dispose();
+            }
+
             // 690 shape 2: stored on success, disposed and replaced on failure.
             public void RetriedUntilStored()
             {
@@ -367,12 +383,14 @@ public class FindDisposableMisuseHolderTests
     [InlineData("NestedArrayStoredThenCleared")]
     [InlineData("TupleCopyStoredAfterOriginalCleared")]
     [InlineData("ArrayRefilledInLaterPass")]
+    [InlineData("RotatedThenDisposed")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
     [InlineData("StoredOrDisposedByTaskRunThenCleared", "s = new MemoryStream()")]
     [InlineData("StoredOrDisposedByInvokedLocalDelegate", "s = new MemoryStream()")]
     [InlineData("RotatedWithoutDisposeThenStored", "current = new MemoryStream()")]
+    [InlineData("RotatedWithoutDisposeThenDisposed", "current = new MemoryStream()")]
     [InlineData("RetriedWithoutDispose", "s = new MemoryStream()")]
     [InlineData("CopyClearedWithoutDispose", "s = new MemoryStream()")]
     [InlineData("AliasBypassWithoutDispose", "s = new MemoryStream()")]
