@@ -35,6 +35,14 @@ public class DeadCodeFiltersTests
     [InlineData(MSTestNs, "TestInitialize")]
     [InlineData(MSTestNs, "ClassCleanup")]
     [InlineData(TUnitNs, "Test")]
+    [InlineData(TUnitNs, "Arguments")]
+    [InlineData(TUnitNs, "MethodDataSource")]
+    [InlineData(TUnitNs, "InstanceMethodDataSource")]
+    [InlineData(TUnitNs, "ClassDataSource")]
+    [InlineData(TUnitNs, "Before")]
+    [InlineData(TUnitNs, "After")]
+    [InlineData(TUnitNs, "BeforeEvery")]
+    [InlineData(TUnitNs, "AfterEvery")]
     public void Classify_TestMethodAttribute_ReturnsTestMethod(string ns, string attrName)
     {
         var src = $$"""
@@ -856,6 +864,149 @@ public class DeadCodeFiltersTests
             StringComparer.Ordinal);
     }
 
+    // --- TUnit data sources and hooks (issue 656) ---
+
+    private const string TUnitStubs = """
+        namespace TUnit.Core
+        {
+            public enum HookType { Test, Class, Assembly }
+            public class BeforeAttribute : System.Attribute { public BeforeAttribute(HookType t) {} }
+            public class AfterEveryAttribute : System.Attribute { public AfterEveryAttribute(HookType t) {} }
+            public class ClassDataSourceAttribute<T> : System.Attribute {}
+            public class MethodDataSourceAttribute : System.Attribute
+            {
+                public MethodDataSourceAttribute(string methodNameProvidingDataSource) {}
+                public MethodDataSourceAttribute(System.Type classProvidingDataSource, string methodNameProvidingDataSource) {}
+                public object[] Arguments { get; set; }
+            }
+            public class MethodDataSourceAttribute<T> : MethodDataSourceAttribute
+            {
+                public MethodDataSourceAttribute(string methodNameProvidingDataSource) : base(typeof(T), methodNameProvidingDataSource) {}
+            }
+            public class InstanceMethodDataSourceAttribute : MethodDataSourceAttribute
+            {
+                public InstanceMethodDataSourceAttribute(string methodNameProvidingDataSource) : base(methodNameProvidingDataSource) {}
+            }
+        }
+        """;
+
+    // A global hook class holds hooks only, and no [Test]: TUnit still runs them.
+    [Fact]
+    public void Classify_TUnitHookInClassWithoutTests_ReturnsTestMethod()
+    {
+        var src = TUnitStubs + """
+            namespace N
+            {
+                using TUnit.Core;
+                static class GlobalHooks
+                {
+                    [Before(HookType.Assembly)] public static void Start() {}
+                    [AfterEvery(HookType.Test)] public static void Each() {}
+                }
+            }
+            """;
+        Assert.Equal(DeadCodeFilters.Reason.TestMethod, DeadCodeFilters.Classify(GetMethod(src, "N.GlobalHooks", "Start")));
+        Assert.Equal(DeadCodeFilters.Reason.TestMethod, DeadCodeFilters.Classify(GetMethod(src, "N.GlobalHooks", "Each")));
+    }
+
+    [Fact]
+    public void Classify_TUnitGenericClassDataSource_ReturnsTestMethod()
+    {
+        var src = TUnitStubs + """
+            namespace N { class Db {} class C { [TUnit.Core.ClassDataSource<Db>] public void M(Db db) {} } }
+            """;
+        Assert.Equal(DeadCodeFilters.Reason.TestMethod, DeadCodeFilters.Classify(GetMethod(src, "N.C", "M")));
+    }
+
+    [Theory]
+    [InlineData("""[MethodDataSource("Data")]""", "Tests.Data")]
+    [InlineData("""[InstanceMethodDataSource("Data")]""", "Tests.Data")]
+    [InlineData("""[MethodDataSource(typeof(Shared), "Rows")]""", "Shared.Rows")]
+    [InlineData("""[MethodDataSource<Shared>("Rows")]""", "Shared.Rows")]
+    [InlineData("""[MethodDataSource(typeof(Shared), "Cases", Arguments = new object[] { "label" })]""", "Shared.Cases")]
+    public void AddSourceMembers_TUnitMethodDataSource_NamesTheMember(string attribute, string expected)
+    {
+        var src = TUnitStubs + $$"""
+            namespace N
+            {
+                using TUnit.Core;
+                class Shared
+                {
+                    public static int[] Rows() => new int[0];
+                    public static int[] Cases => new int[0];
+                    public static int[] Unused() => new int[0];
+                }
+                class Tests
+                {
+                    public int[] Data() => new int[0];
+                    {{attribute}} public void Run(int value) {}
+                }
+            }
+            """;
+        Assert.Contains(expected, CollectSourceMembersOf(src));
+        Assert.DoesNotContain("Shared.Unused", CollectSourceMembersOf(src));
+    }
+
+    // TUnit's source generator calls the member itself, so any member kind and accessibility counts,
+    // on the class for its constructor, on a property and on a parameter too.
+    [Fact]
+    public void AddSourceMembers_TUnitMethodDataSourceOnClassPropertyAndParameter_NamesEveryKindOfMember()
+    {
+        var src = TUnitStubs + """
+            namespace N
+            {
+                using TUnit.Core;
+                class Shared
+                {
+                    internal static int[] ForClass() => new int[0];
+                    private static readonly int[] ForProperty = new int[0];
+                    internal static int[] ForParameter { get; } = new int[0];
+                }
+                [MethodDataSource(typeof(Shared), "ForClass")]
+                class Tests
+                {
+                    public Tests(int value) {}
+                    [MethodDataSource(typeof(Shared), "ForProperty")] public int Injected { get; set; }
+                    public void Run([MethodDataSource(typeof(Shared), "ForParameter")] int value) {}
+                }
+            }
+            """;
+        Assert.Equal(
+            ["Shared.ForClass", "Shared.ForParameter", "Shared.ForProperty"],
+            CollectSourceMembersOf(src).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void AddSourceMembers_TUnitMethodDataSourceInBaseClass_NamesTheMemberOfTheDerivedClass()
+    {
+        var src = TUnitStubs + """
+            namespace N
+            {
+                using TUnit.Core;
+                abstract class Base { [MethodDataSource("Data")] public void Run(int value) {} }
+                class Derived : Base { public static int[] Data() => new int[0]; }
+            }
+            """;
+        Assert.Equal(["Derived.Data"], CollectSourceMembersOf(src));
+    }
+
+    [Fact]
+    public void AddSourceMembers_SameNamedMethodDataSourceOutsideTUnit_NamesNoMember()
+    {
+        var src = """
+            namespace App
+            {
+                class MethodDataSourceAttribute : System.Attribute { public MethodDataSourceAttribute(string name) {} }
+                class Tests
+                {
+                    public static int[] Data() => new int[0];
+                    [MethodDataSource("Data")] public void Run(int value) {}
+                }
+            }
+            """;
+        Assert.Empty(CollectSourceMembersOf(src));
+    }
+
     // --- Helpers ---
 
     private static List<string> CollectSourceMembers(string attribute)
@@ -978,7 +1129,7 @@ public class DeadCodeFiltersTests
     {
         var compilation = Compile(src);
         var into = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
-        var sources = new DeadCodeFilters.BenchmarkSources();
+        var sources = new DeadCodeFilters.SourceMembers();
 
         foreach (var type in SymbolResolver.GetAllTypes(compilation.Assembly.GlobalNamespace))
             sources.AddSourceMembers(type, into);

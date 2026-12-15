@@ -27,6 +27,7 @@ internal static class DeadCodeFilters
     private const string XunitNamespace = "Xunit";
     private const string NUnitNamespace = "NUnit.Framework";
     private const string MSTestNamespace = "Microsoft.VisualStudio.TestTools.UnitTesting";
+    private const string TUnitNamespace = "TUnit.Core";
 
     private static readonly FrameworkAttributes[] TestMethodAttributes =
     [
@@ -49,8 +50,13 @@ internal static class DeadCodeFilters
             "ClassInitializeAttribute", "ClassCleanupAttribute",
             "AssemblyInitializeAttribute", "AssemblyCleanupAttribute",
         ]),
-        // TUnit: only [Test], which was matched before by sharing NUnit's name.
-        new("TUnit.Core", ["TestAttribute"]),
+        // TUnit: a test, the data sources that feed one, and the hooks that run around tests.
+        new(TUnitNamespace,
+        [
+            "TestAttribute", "ArgumentsAttribute", "MethodDataSourceAttribute",
+            "InstanceMethodDataSourceAttribute", "ClassDataSourceAttribute",
+            "BeforeAttribute", "AfterAttribute", "BeforeEveryAttribute", "AfterEveryAttribute",
+        ]),
     ];
 
     private static readonly FrameworkAttributes[] TestContainerAttributes =
@@ -212,21 +218,34 @@ internal static class DeadCodeFilters
     }
 
     /// <summary>
-    /// Finds the members that BenchmarkDotNet's <c>[ArgumentsSource]</c> and <c>[ParamsSource]</c>
-    /// attributes name. BenchmarkDotNet reads the name by reflection, from the type given by the
+    /// A member that a framework reads by name: <paramref name="Name"/> is looked up in
+    /// <paramref name="Type"/>, or with none in the concrete type. <paramref name="AnyMember"/> takes
+    /// every member of that name in the nearest type that has one, for TUnit; otherwise
+    /// BenchmarkDotNet's own lookup rule applies.
+    /// </summary>
+    private readonly record struct NamedSource(string Name, INamedTypeSymbol? Type, bool AnyMember);
+
+    /// <summary>
+    /// Finds the members that a framework reads by a name given in an attribute: those that
+    /// BenchmarkDotNet's <c>[ArgumentsSource]</c> and <c>[ParamsSource]</c> name, and those that
+    /// TUnit's <c>[MethodDataSource]</c> names. A name written with <c>nameof</c> is already a
+    /// reference; this covers a name written as a string.
+    /// <para>
+    /// BenchmarkDotNet reads the name by reflection, from the type given by the
     /// <c>typeof</c> argument or else from the concrete benchmark type, so an attribute declared in
     /// a base class can name a member of the derived class. The attribute is recognised by its
     /// class or a base class, as BenchmarkDotNet also accepts a subclass, and read from its bound
     /// constructor arguments, so an alias, a named argument such as <c>Priority</c>, and named
     /// constructor arguments in any order are all handled.
+    /// </para>
     /// <para>
     /// The attributes a type declares are read once per type and cached, so a base type that many
     /// types share, such as a framework base class, is not decoded again for each of them.
     /// </para>
     /// </summary>
-    internal sealed class BenchmarkSources
+    internal sealed class SourceMembers
     {
-        private readonly Dictionary<INamedTypeSymbol, (string Name, INamedTypeSymbol? Type)[]> _declared =
+        private readonly Dictionary<INamedTypeSymbol, NamedSource[]> _declared =
             new(SymbolEqualityComparer.Default);
 
         /// <summary>
@@ -237,12 +256,18 @@ internal static class DeadCodeFilters
         {
             for (var declaring = type; declaring != null; declaring = declaring.BaseType)
             {
-                foreach (var (name, sourceType) in Declared(declaring))
-                    AddMemberByName(sourceType ?? type, name, into);
+                foreach (var source in Declared(declaring))
+                {
+                    var target = source.Type ?? type;
+                    if (source.AnyMember)
+                        AddNearestNamed(target, source.Name, into);
+                    else
+                        AddMemberByName(target, source.Name, into);
+                }
             }
         }
 
-        private (string Name, INamedTypeSymbol? Type)[] Declared(INamedTypeSymbol type)
+        private NamedSource[] Declared(INamedTypeSymbol type)
         {
             // Attributes cannot depend on type arguments, so every construction of a generic
             // type shares the entry of its definition.
@@ -250,11 +275,28 @@ internal static class DeadCodeFilters
             if (_declared.TryGetValue(definition, out var cached))
                 return cached;
 
-            List<(string Name, INamedTypeSymbol? Type)>? sources = null;
+            List<NamedSource>? sources = null;
+
+            // TUnit takes a data source on the class, for its constructor, as well as on a member.
+            foreach (var attribute in definition.GetAttributes())
+                ReadTUnitSource(attribute, ref sources);
+
             foreach (var member in definition.GetMembers())
             {
                 foreach (var attribute in member.GetAttributes())
+                {
                     ReadBenchmarkSource(attribute, ref sources);
+                    ReadTUnitSource(attribute, ref sources);
+                }
+
+                if (member is IMethodSymbol method)
+                {
+                    foreach (var parameter in method.Parameters)
+                    {
+                        foreach (var attribute in parameter.GetAttributes())
+                            ReadTUnitSource(attribute, ref sources);
+                    }
+                }
             }
 
             var result = sources?.ToArray() ?? [];
@@ -285,8 +327,7 @@ internal static class DeadCodeFilters
     /// names no member, and a fixed <c>typeof</c> type is not looked in.
     /// </para>
     /// </summary>
-    private static void ReadBenchmarkSource(
-        AttributeData attribute, ref List<(string Name, INamedTypeSymbol? Type)>? sources)
+    private static void ReadBenchmarkSource(AttributeData attribute, ref List<NamedSource>? sources)
     {
         if (!IsBenchmarkSourceAttribute(attribute.AttributeClass))
             return;
@@ -304,7 +345,7 @@ internal static class DeadCodeFilters
             if (types.Count > 0 && (sourceType = types[0] as INamedTypeSymbol) is null)
                 return;
             foreach (var name in names)
-                (sources ??= []).Add((name, sourceType));
+                (sources ??= []).Add(new NamedSource(name, sourceType, AnyMember: false));
             return;
         }
 
@@ -319,14 +360,84 @@ internal static class DeadCodeFilters
             }
         }
 
+        AddCandidates(names, types, anyMember: false, ref sources);
+    }
+
+    /// <summary>
+    /// Adds the member names that TUnit's <c>[MethodDataSource]</c> gives to
+    /// <paramref name="sources"/>: <c>MethodDataSource("Data")</c>,
+    /// <c>MethodDataSource(typeof(Shared), "Data")</c>, <c>MethodDataSource&lt;Shared&gt;("Data")</c>
+    /// and <c>InstanceMethodDataSource("Data")</c>, or a subclass of one of them. As for a
+    /// BenchmarkDotNet subclass, every string argument is a candidate name, looked up in the
+    /// concrete test type, in every <c>typeof</c> type among the arguments and in every type
+    /// argument of the attribute class and its base classes. TUnit's source generator calls the
+    /// member directly, so a method, a property and a field all count, whatever their accessibility.
+    /// </summary>
+    private static void ReadTUnitSource(AttributeData attribute, ref List<NamedSource>? sources)
+    {
+        if (!IsTUnitMethodDataSource(attribute.AttributeClass))
+            return;
+
+        var names = new List<string>();
+        var types = new List<ITypeSymbol>();
+        foreach (var argument in attribute.ConstructorArguments)
+            CollectArgument(argument, names, types);
+
+        for (var cls = attribute.AttributeClass; cls is not null; cls = cls.BaseType)
+        {
+            for (var declaring = cls; declaring is not null; declaring = declaring.ContainingType)
+            {
+                foreach (var typeArgument in declaring.TypeArguments)
+                    types.Add(typeArgument);
+            }
+        }
+
+        AddCandidates(names, types, anyMember: true, ref sources);
+    }
+
+    private static void AddCandidates(
+        List<string> names, List<ITypeSymbol> types, bool anyMember, ref List<NamedSource>? sources)
+    {
         foreach (var name in names)
         {
-            (sources ??= []).Add((name, null));
+            (sources ??= []).Add(new NamedSource(name, null, anyMember));
             foreach (var type in types)
             {
                 if (type is INamedTypeSymbol named)
-                    sources.Add((name, named));
+                    sources.Add(new NamedSource(name, named, anyMember));
             }
+        }
+    }
+
+    private static bool IsTUnitMethodDataSource(INamedTypeSymbol? attributeClass)
+    {
+        for (var cls = attributeClass; cls != null; cls = cls.BaseType)
+        {
+            if (cls is { Name: "MethodDataSourceAttribute" or "InstanceMethodDataSourceAttribute", ContainingType: null } &&
+                string.Equals(cls.ContainingNamespace.ToDisplayString(), TUnitNamespace, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Adds every member called <paramref name="name"/> in <paramref name="target"/>, or else in
+    /// the nearest base type that has one. A nested type of that name is not a data source.
+    /// </summary>
+    private static void AddNearestNamed(INamedTypeSymbol target, string name, HashSet<ISymbol> into)
+    {
+        for (var type = target; type != null; type = type.BaseType)
+        {
+            var found = false;
+            foreach (var member in type.GetMembers(name))
+            {
+                if (member is INamedTypeSymbol)
+                    continue;
+                into.Add(member);
+                into.Add(member.OriginalDefinition);
+                found = true;
+            }
+            if (found) return;
         }
     }
 
