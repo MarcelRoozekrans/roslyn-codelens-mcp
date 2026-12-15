@@ -29,7 +29,7 @@ public static class FindGodObjectsTool
         string? project = null,
         [Description("Min lines for size axis. Default 300.")]
         int minLines = 300,
-        [Description("Min member count for size axis. Default 15.")]
+        [Description("Min member count for size axis. A property, indexer or event counts as one member, together with its accessors. Default 15.")]
         int minMembers = 15,
         [Description("Min field count for size axis. Default 10.")]
         int minFields = 10,
