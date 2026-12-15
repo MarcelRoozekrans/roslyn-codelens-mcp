@@ -1030,6 +1030,68 @@ public class DeadCodeFiltersTests
             CollectSourceMembersOf(src).Order(StringComparer.Ordinal));
     }
 
+    // A subclass may forward any argument, so its strings are looked up in the test class and in
+    // every type argument of the attribute class, its base classes and the classes it is nested in.
+    [Theory]
+    [InlineData("""[FromSource<Shared>("Rows")]""")]
+    [InlineData("""[Outer<Shared>.Source("Rows")]""")]
+    public void AddSourceMembers_TUnitMethodDataSourceSubclass_NamesTheMemberInEveryCandidateType(string attribute)
+    {
+        var src = TUnitStubs + $$"""
+            namespace N
+            {
+                using TUnit.Core;
+                class FromSource<T> : MethodDataSourceAttribute<T> { public FromSource(string name) : base(name) {} }
+                class Outer<T>
+                {
+                    public class Source : MethodDataSourceAttribute { public Source(string name) : base(typeof(T), name) {} }
+                }
+                class Shared { public static int[] Rows() => new int[0]; }
+                class Tests
+                {
+                    public static int[] Rows() => new int[0];
+                    {{attribute}} public void Run(int value) {}
+                }
+            }
+            """;
+        Assert.Equal(
+            ["Shared.Rows", "Tests.Rows"],
+            CollectSourceMembersOf(src).Order(StringComparer.Ordinal));
+    }
+
+    // A source type that is not a named type, such as an array, has no members to call, and TUnit's
+    // own attribute does not fall back to the test class then.
+    [Fact]
+    public void AddSourceMembers_TUnitMethodDataSourceWithArraySourceType_NamesNoMember()
+    {
+        var src = TUnitStubs + """
+            namespace N
+            {
+                using TUnit.Core;
+                class Tests
+                {
+                    public static int[] Data() => new int[0];
+                    [MethodDataSource(typeof(int[]), "Data")] public void Run(int value) {}
+                }
+            }
+            """;
+        Assert.Empty(CollectSourceMembersOf(src));
+    }
+
+    [Fact]
+    public void AddSourceMembers_TUnitMethodDataSourceNamingANestedType_NamesNoMember()
+    {
+        var src = TUnitStubs + """
+            namespace N
+            {
+                using TUnit.Core;
+                class Shared { public class Data {} }
+                class Tests { [MethodDataSource(typeof(Shared), "Data")] public void Run(int value) {} }
+            }
+            """;
+        Assert.Empty(CollectSourceMembersOf(src));
+    }
+
     [Fact]
     public void AddSourceMembers_SameNamedMethodDataSourceOutsideTUnit_NamesNoMember()
     {
