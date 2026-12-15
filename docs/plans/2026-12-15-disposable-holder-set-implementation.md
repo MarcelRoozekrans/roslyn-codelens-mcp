@@ -8,12 +8,12 @@
 
 **Tech Stack:** C# / .NET, Roslyn `ControlFlowGraph` and `IOperation`, xUnit 2.
 
-**Spec:** `docs/plans/2026-12-15-disposable-holder-set-design.md` (approved 2026-12-15). Read it before any task: the event table, the container rules and the origin-rerun rule are not repeated here.
+**Spec:** `docs/plans/2026-12-15-disposable-holder-set-design.md` (approved 2026-12-15). Plan approved 2026-12-15, execution: native (inline, superpowers:executing-plans), then one whole-branch review. Read it before any task: the event table, the container rules and the origin-rerun rule are not repeated here.
 
 ## Global Constraints
 
 - **A missed leak is worse than a false warning.** Where the model cannot tell whether a place holds the value, take the answer that reports, or hand the local to the source order. Never the answer that hides a leak.
-- The existing suites must pass **without edits to their expectations**: `FindDisposableMisusePathTests`, `…OwnershipTests`, `…FlowTests`, `…FluentTests`, `…TaskTests`, `…TypeParameterTests`, `…ToolTests`, `GetProjectHealthDisposableInfoTests`. If one has to change, stop and raise it with the operator. The one known exception is listed in Task 3, Step 1.
+- The existing suites must pass **without edits to their expectations**: `FindDisposableMisusePathTests`, `…OwnershipTests`, `…FlowTests`, `…FluentTests`, `…TaskTests`, `…TypeParameterTests`, `…ToolTests`, `GetProjectHealthDisposableInfoTests`. If one has to change, stop and raise it with the operator. The one approved exception is `ReturnedThenWrappedInItselfAndReturned`, see Task 3, Step 1.
 - `HandOffPathsTests` builds marks by hand. Translating its marks to the new kinds is allowed. Changing its expected outcomes is not.
 - `HandOffPaths.DefaultBudget` stays at 100 000. One `HandOffPaths` per method body.
 - At most 64 places. With more, or with a place that `IsWrittenOutOfOrder` rejects, the source order decides for the whole local.
@@ -152,7 +152,7 @@ The search learns places, `Set`, `Clear`, requires masks and the origin-rerun ru
   - Every reference of every place becomes an event, wherever it is in source order. The `position <= start` skip, the `IsOnBackEdgeOfWrite` skip and `IsInDroppingWriteOfItself` go away from `MarksOf`. All three stay in `ClassifyInSourceOrder` and `IsDisposedOnEveryPathFrom`.
 - `Classify`: `(PathOutcome.Released, _) => Ownership.Released`, with no `IsWrappedInItselfBefore` check. That method stays for `ClassifyInSourceOrder` only.
 
-- [ ] **Step 1: Raise the shape-4 conflict before writing code.** `FindDisposableMisusePathTests.ReturnedThenWrappedInItselfAndReturned` is shape 4's exact code, listed under `Released_IsNotReported`, while the approved spec wants `OwnershipTransferred` Info for it. With the operator's ruling (asked at plan review), move that row from `Released_IsNotReported` to a new `[InlineData]` of a transferred theory in that class, and update the comment above the method. Do not touch any other expectation.
+- [ ] **Step 1: Raise the shape-4 conflict before writing code.** `FindDisposableMisusePathTests.ReturnedThenWrappedInItselfAndReturned` is shape 4's exact code, listed under `Released_IsNotReported`, while the approved spec wants `OwnershipTransferred` Info for it. The operator ruled on 2026-12-15 that shape 4 wins. Move that row from `Released_IsNotReported` to a new `[InlineData]` of a transferred theory in that class, and update the comment above the method. Do not touch any other expectation.
 
 - [ ] **Step 2: Write the failing tests.** Add to `FindDisposableMisuseHolderTests.Source`, with each code taken from the spec's Goals table or #690. Shapes not reported, in `Released_IsNotReported`:
   - `RotatedThenStored(int n)` (1), `RetriedUntilStored()` (2, with `private static bool Init(Stream s)`), `CopyClearedOnDisposingBranch(bool k)` (3), `AliasStoredPastBypassedWrite(bool k, Stream other)` (6), `NestedArrayStoredThenCleared(bool j, bool keep)` (7, with `private Stream[]?[]? _outer;`), `TupleCopyStoredAfterOriginalCleared()` (8, with `private (Stream?, int) _pair;`), `ArrayRefilledInLaterPass()` (9, with `private static bool Retry()`).
