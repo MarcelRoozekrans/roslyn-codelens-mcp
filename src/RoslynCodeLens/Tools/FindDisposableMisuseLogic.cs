@@ -1075,7 +1075,12 @@ public static class FindDisposableMisuseLogic
 
                     if (write is not null)
                     {
-                        marks.Add(new PathMark(write.Syntax, IsWrapOfItself(write, local) ? PathMarkKind.SelfWrap : PathMarkKind.Write));
+                        // A self-wrap keeps the value in the local, so it is a Set of the local from
+                        // itself. It is not marked as wrapped: Classify's IsWrappedInItselfBefore
+                        // decides whether a later release hands on a wrapper.
+                        marks.Add(IsWrapOfItself(write, local)
+                            ? new PathMark(write.Syntax, PathMarkKind.Set, Place: 0, From: 1)
+                            : new PathMark(write.Syntax, PathMarkKind.Clear));
                         continue;
                     }
 
@@ -1208,7 +1213,7 @@ public static class FindDisposableMisuseLogic
                 return null;
 
             // A self-wrap of the other local changes what it holds, not what `local` holds.
-            inner.Marks.RemoveAll(m => m.Kind == PathMarkKind.SelfWrap);
+            inner.Marks.RemoveAll(m => m.Kind == PathMarkKind.Set);
             // A drop from a container nested further in stays a drop of its own group: it is not
             // a hand-off, and the outer group does not apply to it.
             var marks = target.Wrapped
@@ -1224,7 +1229,7 @@ public static class FindDisposableMisuseLogic
                     return null;
                 var group = 1UL << _groups++;
                 marks = marks.ConvertAll(m => m.Kind == PathMarkKind.Drop ? m : m with { Groups = m.Groups | group });
-                marks.AddRange(changes.Select(change => new PathMark(change, PathMarkKind.Drop, group)));
+                marks.AddRange(changes.Select(change => new PathMark(change, PathMarkKind.Drop, Groups: group)));
             }
 
             return target.Wrapped

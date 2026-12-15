@@ -12,8 +12,9 @@ namespace RoslynCodeLens.Tools;
 internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = HandOffPaths.DefaultBudget)
 {
     // The states one search may visit, over the main walk and the walks through finally
-    // regions together. Each container drop group doubles the states a join can reach, so a
-    // method with many independently cleared containers could otherwise need millions.
+    // regions together. Each place and each container drop group can double the states a join
+    // can reach, so a method with many independently cleared containers could otherwise need
+    // millions.
     internal const int DefaultBudget = 100_000;
 
     private readonly Dictionary<ISymbol, ControlFlowGraph?> _graphs = new(SymbolEqualityComparer.Default);
@@ -21,16 +22,21 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
     // The worst outcome over every normal path from just after `start` (a declarator or an
     // assignment) in the function declaring `local`, or null when `start` or a mark cannot be
     // mapped onto that function's graph. A guess would turn into a finding nobody can justify,
-    // so the caller keeps its own answer then. `aliases` are other locals that hold the value
-    // itself wherever they are read, as `t` in `var t = s;`, so a null test of one of them is a
-    // null test of the value.
+    // so the caller keeps its own answer then. `places` says which locals hold the value on a
+    // path, see PlaceMap; without it `local` is the only place. `aliases` are other locals that
+    // hold the value itself wherever they are read while `local` does, as `t` in `var t = s;`,
+    // so a null test of one of them is a null test of the value.
     public PathOutcome? WorstPath(
-        ILocalSymbol local, SyntaxNode start, IReadOnlyList<PathMark> marks, IReadOnlyCollection<ILocalSymbol>? aliases = null)
+        ILocalSymbol local,
+        SyntaxNode start,
+        IReadOnlyList<PathMark> marks,
+        IReadOnlyCollection<ILocalSymbol>? aliases = null,
+        PlaceMap? places = null)
     {
         if (GraphOf(local.ContainingSymbol, start) is not { } graph || Locate(graph, start) is not { } origin)
             return null;
 
-        var located = new List<(int Block, int Index, int Position, PathMarkKind Kind, bool Nulls, ulong Groups)>(marks.Count);
+        var located = new List<(int Block, int Position, Located Mark)>(marks.Count);
         foreach (var mark in marks)
         {
             // A mark at the origin's own operation, as in `Use(s = Make())`, cannot be ordered
@@ -40,25 +46,37 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
             // Within one operation a write takes effect where it ends, after its right-hand side
             // and arguments: `s = Keep(s)` reads `s` before it replaces it.
-            var position = mark.Kind is PathMarkKind.Write or PathMarkKind.SelfWrap or PathMarkKind.Drop ? mark.Node.Span.End : mark.Node.SpanStart;
-            located.Add((at.Block, at.Index, position, mark.Kind, mark.Kind == PathMarkKind.Write && IsNullWrite(mark.Node), mark.Groups));
+            var position = mark.Kind is PathMarkKind.Set or PathMarkKind.Clear or PathMarkKind.Drop ? mark.Node.Span.End : mark.Node.SpanStart;
+            var nulls = mark.Kind == PathMarkKind.Clear && IsNullWrite(mark.Node);
+            located.Add((at.Block, position, new Located(at.Index, mark.Kind, mark.Place, mark.From, mark.Requires, mark.Wrapped, nulls, mark.Groups)));
         }
 
         var marksByBlock = located
             .GroupBy(m => m.Block)
             .ToDictionary(
                 g => g.Key,
-                g => g.OrderBy(m => m.Index).ThenBy(m => m.Position).Select(m => (m.Index, m.Kind, m.Nulls, m.Groups)).ToList());
-        var held = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default) { local };
+                g => g.OrderBy(m => m.Mark.Index).ThenBy(m => m.Position).Select(m => m.Mark).ToList());
+        var held = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
         if (aliases is not null)
             held.UnionWith(aliases);
-        return new Search(graph, local, held, origin, marksByBlock, budget).Worst();
+        return new Search(graph, places ?? PlaceMap.Single(local), held, origin, marksByBlock, budget).Worst();
     }
 
-    // Whether the write `node` stores a null constant, `s = null` or `s = default`, so that the
-    // local is known to be null after it.
+    // A mark placed in its block: the operation index it runs at, and its effect, with `Nulls`
+    // set on a Clear that writes a null constant to a local.
+    [StructLayout(LayoutKind.Auto)]
+    private readonly record struct Located(
+        int Index, PathMarkKind Kind, int Place, ulong From, ulong Requires, bool Wrapped, bool Nulls, ulong Groups);
+
+    // Whether the write `node` stores a null constant in a local, `s = null` or `s = default`,
+    // so that the local is known to be null after it. A null stored in an array element,
+    // `items[0] = null`, says nothing about any local.
     private bool IsNullWrite(SyntaxNode node)
-        => semanticModel.GetOperation(node) is ISimpleAssignmentOperation { Value.ConstantValue: { HasValue: true, Value: null } };
+        => semanticModel.GetOperation(node) is ISimpleAssignmentOperation
+        {
+            Target: ILocalReferenceOperation,
+            Value.ConstantValue: { HasValue: true, Value: null },
+        };
 
     // The graph of the innermost function that declares the local: the member's own graph, or
     // the graph of the lambda or local function nested in it. A local declared in a lambda has
@@ -171,10 +189,10 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
     // up with null, the same answer as a path it cannot model, unless a leak was proven first.
     private sealed class Search(
         ControlFlowGraph graph,
-        ILocalSymbol local,
-        HashSet<ILocalSymbol> held,
+        PlaceMap places,
+        HashSet<ILocalSymbol> aliases,
         (int Block, int Index) origin,
-        Dictionary<int, List<(int Index, PathMarkKind Kind, bool Nulls, ulong Groups)>> marks,
+        Dictionary<int, List<Located>> marks,
         int budget)
     {
         private readonly Dictionary<(ControlFlowRegion Region, Holding Holding), HashSet<PathEnd>> _finallyEnds = [];
@@ -196,7 +214,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             var unmodelled = false;
             var visited = new HashSet<(int Block, bool Transferred, Holding Holding)>();
             var pending = new Stack<(BasicBlock Block, int From, bool Transferred, Holding Holding)>();
-            pending.Push((graph.Blocks[origin.Block], origin.Index + 1, false, default(Holding)));
+            pending.Push((graph.Blocks[origin.Block], origin.Index + 1, false, new Holding(Held: 1, Wrapped: 0, KnownNull: 0, Dropped: 0)));
 
             while (pending.Count > 0)
             {
@@ -235,72 +253,136 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         }
 
         // How a path ends, or with None and a destination, where it goes on, whether it has
-        // passed a wrapper hand-off by then, and what the local holds.
+        // passed a wrapper hand-off by then, and which places hold the value.
         private readonly record struct PathEnd(
             Ending Ending, bool Transferred, Holding Holding = default, BasicBlock? Destination = null);
 
         private enum Ending { None, Released, Lost, Unmodelled }
 
-        // What the local holds on a path: the value from the origin, or, after a write that
-        // replaced it, another value or a null constant.
-        private enum Content { Original, Replaced, Null }
-
-        // What the local holds on a path, and the groups of folded marks whose container has
-        // dropped the value there, as bits, see PathMark.Groups.
+        // Which places hold the value on a path, as masks over place indexes: `Held`, the places
+        // that hold it; `Wrapped`, those of them that hold a wrapper of it, as `s` after
+        // `s = new BufferedStream(s)`; `KnownNull`, the places whose local is known to be null
+        // after a write of a null constant; and `Dropped`, the groups of folded marks whose
+        // container has dropped the value, see PathMark.Groups.
         [StructLayout(LayoutKind.Auto)]
-        private readonly record struct Holding(Content Content, ulong Dropped);
+        private readonly record struct Holding(ulong Held, ulong Wrapped, ulong KnownNull, ulong Dropped);
 
-        // Walks the marks of `block` from operation index `from` and says how the path ends
-        // there, or None when it goes on out of the block. Reaching the exit loses the value, and
-        // so does reaching the origin's block again before the origin: the next run of the
-        // declaration overwrites a value nothing released.
-        //
-        // A write replaces the value, so the releases and hand-offs after it are of the new value
-        // and the path no longer looks at them; only later writes still say what the local
-        // holds. A drop removes the value from a container whose releases were folded in, so
-        // the releases of that group no longer count on the path, while the local's own do. The loss counts where the path ends: a path that goes on to a throw nothing in
-        // the function catches has no outcome, and one that completes normally is lost,
-        // whatever it does with the new value.
-        private Ending Walk(BasicBlock block, int from, ref bool transferred, ref Holding holding)
+        // Whether the value reaches the path: some local place holds it together with every
+        // place it needs, see PlaceMap.Reaches. A path the value no longer reaches cannot release
+        // it any more, so its throws follow the catches and its normal end is a loss.
+        private bool Reaches(in Holding holding)
         {
-            var reentered = block.Ordinal == origin.Block && from == 0;
-            var until = reentered ? origin.Index : int.MaxValue;
-            if (marks.TryGetValue(block.Ordinal, out var here))
+            foreach (var needed in places.Reaches)
             {
-                foreach (var (index, kind, nulls, groups) in here)
-                {
-                    if (index < from || index >= until)
-                        continue;
-                    switch (kind)
-                    {
-                        case PathMarkKind.Write:
-                            holding = holding with { Content = nulls ? Content.Null : Content.Replaced };
-                            continue;
-                        case PathMarkKind.SelfWrap:
-                            // The wrapper is not null, but it does not bring back a value already
-                            // lost.
-                            if (holding.Content == Content.Null)
-                                holding = holding with { Content = Content.Replaced };
-                            continue;
-                        case PathMarkKind.Drop:
-                            holding = holding with { Dropped = holding.Dropped | groups };
-                            continue;
-                    }
-
-                    if (holding.Content != Content.Original || (groups & holding.Dropped) != 0)
-                        continue;
-                    if (kind == PathMarkKind.FullRelease)
-                        return Ending.Released;
-                    transferred = true;
-                }
+                if ((needed & ~holding.Held) == 0)
+                    return true;
             }
 
-            return reentered || block.Kind == BasicBlockKind.Exit ? Ending.Lost : Ending.None;
+            return false;
+        }
+
+        // Walks the marks of `block` from operation index `from` and says how the path ends
+        // there, or None when it goes on out of the block. Reaching the exit loses the value.
+        //
+        // Reaching the origin's block again runs the origin again, which writes a new value into
+        // place 0: for the value being followed that is a Clear of place 0. The path goes on with
+        // the other places, as `previous` in a loop that runs `var previous = current;
+        // current = new();`, and has lost the value only when no place still reaches it.
+        //
+        // A Set and a Clear change which places hold the value, so a release counts only while
+        // every place it requires holds it. A drop removes the value from a container whose
+        // releases were folded in, so the releases of that group no longer count on the path.
+        // The loss counts where the path ends: a path that goes on to a throw nothing in the
+        // function catches has no outcome, and one that completes normally is lost, whatever it
+        // does with a new value.
+        private Ending Walk(BasicBlock block, int from, ref bool transferred, ref Holding holding)
+        {
+            marks.TryGetValue(block.Ordinal, out var here);
+            if (block.Ordinal == origin.Block && from == 0)
+            {
+                if (Apply(here, 0, origin.Index, ref transferred, ref holding) is not Ending.None and var before)
+                    return before;
+                holding = Cleared(holding, 0, nulls: false);
+                if (!Reaches(holding))
+                    return Ending.Lost;
+                from = origin.Index + 1;
+            }
+
+            if (Apply(here, from, int.MaxValue, ref transferred, ref holding) is not Ending.None and var ending)
+                return ending;
+            return block.Kind == BasicBlockKind.Exit ? Ending.Lost : Ending.None;
+        }
+
+        // Applies the marks of one block whose operation index is in [from, until), and says
+        // whether a full release ended the path there.
+        private static Ending Apply(List<Located>? here, int from, int until, ref bool transferred, ref Holding holding)
+        {
+            if (here is null)
+                return Ending.None;
+
+            foreach (var mark in here)
+            {
+                if (mark.Index < from || mark.Index >= until)
+                    continue;
+                switch (mark.Kind)
+                {
+                    case PathMarkKind.Set:
+                        holding = Filled(holding, mark);
+                        continue;
+                    case PathMarkKind.Clear:
+                        holding = Cleared(holding, mark.Place, mark.Nulls);
+                        continue;
+                    case PathMarkKind.Drop:
+                        holding = holding with { Dropped = holding.Dropped | mark.Groups };
+                        continue;
+                }
+
+                if ((mark.Requires & ~holding.Held) != 0 || (mark.Groups & holding.Dropped) != 0)
+                    continue;
+
+                // A full release through a place that holds a wrapper hands the wrapper on: the
+                // value goes with it, so the path is transferred, not released.
+                if (mark.Kind == PathMarkKind.FullRelease && (mark.Requires & holding.Wrapped) == 0)
+                    return Ending.Released;
+                transferred = true;
+            }
+
+            return Ending.None;
+        }
+
+        // `t = s`, `new[] { s }` or `s = new BufferedStream(s)`: the place holds the value exactly
+        // when every place it is filled from does, and holds a wrapper of it when the fill wraps
+        // or a place it is filled from holds one. The wrapper is not null, but it does not bring
+        // back a value already lost.
+        private static Holding Filled(in Holding holding, in Located mark)
+        {
+            var bit = 1UL << mark.Place;
+            var holds = (mark.From & ~holding.Held) == 0;
+            var wrapped = holds && (mark.Wrapped || (mark.From & holding.Wrapped) != 0);
+            return holding with
+            {
+                Held = holds ? holding.Held | bit : holding.Held & ~bit,
+                Wrapped = wrapped ? holding.Wrapped | bit : holding.Wrapped & ~bit,
+                KnownNull = holding.KnownNull & ~bit,
+            };
+        }
+
+        // Any other write to a place's local, or a change that empties a container: the place no
+        // longer holds the value, and after a write of a null constant its local is known null.
+        private static Holding Cleared(in Holding holding, int place, bool nulls)
+        {
+            var bit = 1UL << place;
+            return holding with
+            {
+                Held = holding.Held & ~bit,
+                Wrapped = holding.Wrapped & ~bit,
+                KnownNull = nulls ? holding.KnownNull | bit : holding.KnownNull & ~bit,
+            };
         }
 
         // How the paths that leave `block` end, one or more per branch taken. A throw ends the
-        // path with no outcome, because exception paths are not followed. After a write that
-        // replaced the value, though, a throw that a catch in this function may take goes on in
+        // path with no outcome, because exception paths are not followed. Once the value no
+        // longer reaches the path, see Reaches, though, a throw that a catch in this function may take goes on in
         // that catch, see HandlersOf, where the loss counts if the catch completes normally, and
         // a throw whose route HandlersOf does not model is unmodelled. A
         // branch that leaves a try region first runs its finally regions, see ThroughFinallies;
@@ -313,7 +395,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                 switch (branch.Semantics)
                 {
                     case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
-                        when holding.Content != Content.Original:
+                        when !Reaches(holding):
                         if (HandlersOf(block, branch.Semantics) is not { } handlers)
                         {
                             ends.Add(new PathEnd(Ending.Unmodelled, transferred, holding));
@@ -442,7 +524,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
         // The paths through the finally regions `branch` runs, innermost first, for a path
         // that enters them with `transferred` and `holding`. A path through a finally is walked
-        // like any other: a full release ends it as released, a write replaces the value, and a
+        // like any other: a full release ends it as released, a Set or Clear changes the holders, and a
         // wrapper hand-off sets the transferred flag. A path that comes out of the last region
         // ends with None.
         private HashSet<PathEnd> ThroughFinallies(ControlFlowBranch branch, bool transferred, in Holding holding)
@@ -473,11 +555,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         }
 
         // How the paths through one finally region end for a path that enters it without a
-        // wrapper hand-off and with `entry` in the local. Cached, because every branch that
-        // leaves the same try runs the same region. A throw after a write that a catch inside
+        // wrapper hand-off and with `entry` as its holding. Cached, because every branch that
+        // leaves the same try runs the same region. A throw the value no longer reaches that a catch inside
         // the region takes goes on in that catch. One that a catch outside the region takes
-        // leaves the finally for a path the search cannot follow from here, and is lost: the
-        // write has already dropped the value, whatever the catch does.
+        // leaves the finally for a path the search cannot follow from here, and is lost: no
+        // place reaches the value any more, whatever the catch does.
         private HashSet<PathEnd> FinallyEnds(ControlFlowRegion region, in Holding entry)
         {
             if (_finallyEnds.TryGetValue((region, entry), out var known))
@@ -507,7 +589,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                     switch (branch.Semantics)
                     {
                         case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
-                            when holding.Content != Content.Original:
+                            when !Reaches(holding):
                             ThrowInFinally(region, block, branch.Semantics, (transferred, holding), ends, visited, pending);
                             continue;
                         case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
@@ -546,7 +628,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             return ends;
         }
 
-        // Follows a throw after a write inside the finally `region` into each catch that may take
+        // Follows a throw the value no longer reaches inside the finally `region` into each catch that may take
         // it: one inside the region goes on there, and one outside loses the value. A route that
         // HandlersOf does not model is unmodelled.
         private void ThrowInFinally(
@@ -573,12 +655,12 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             }
         }
 
-        // The branches a path out of `block` can take. While the local holds the value, a
-        // conditional branch is not followed on the edge where the local is null: nothing is
-        // held there, so there is nothing to release. This is what lets `s?.Dispose()` and
-        // `if (s != null) s.Dispose();` release. Once a write has replaced the value, a null
-        // test of the local tests the new value, so both edges are followed, or only the edge
-        // where it is null after a write of null. A null test of an alias says nothing then.
+        // The branches a path out of `block` can take. A null test of a local whose place holds
+        // the value takes only the edge where the local is not null: nothing is held on the other
+        // edge, so there is nothing to release. This is what lets `s?.Dispose()` and
+        // `if (s != null) s.Dispose();` release. A null test of a local known to be null, as `s`
+        // after `s = null;`, takes only the edge where it is null. Any other null test, as one of
+        // `s` after `s = Other();`, which tests the new value, takes both edges.
         private IEnumerable<ControlFlowBranch> BranchesTaken(BasicBlock block, Holding holding)
         {
             if (block.ConditionKind == ControlFlowConditionKind.None)
@@ -589,54 +671,80 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             }
 
             var conditionalWhen = block.ConditionKind == ControlFlowConditionKind.WhenTrue;
-            var nullWhen = holding.Content switch
-            {
-                Content.Original => NullWhen(block.BranchValue!, aliases: true),
-                Content.Null => NullWhen(block.BranchValue!, aliases: false),
-                _ => null,
-            };
-            var nullTaken = holding.Content != Content.Null;
-            if ((nullWhen is null || (nullWhen == conditionalWhen) != nullTaken) && block.ConditionalSuccessor is { } conditional)
+            bool? taken = null;
+            if (NullTestOf(block.BranchValue!) is var (operand, nullWhen) && IsNullOn(operand, holding) is { } isNull)
+                taken = (isNull ? nullWhen : !nullWhen) == conditionalWhen;
+
+            if (taken != false && block.ConditionalSuccessor is { } conditional)
                 yield return conditional;
-            if ((nullWhen is null || (nullWhen == !conditionalWhen) != nullTaken) && block.FallThroughSuccessor is { } fallThrough)
+            if (taken != true && block.FallThroughSuccessor is { } fallThrough)
                 yield return fallThrough;
         }
 
-        // The value of `condition` when the local is null, or null when it is not a null test of
-        // the local or one of its aliases: `s == null`, `s != null`, `s is null`,
-        // `s is not null`, `s is { }`, or the null check the graph makes for `?.` and `??` on a
-        // capture of the local.
-        private bool? NullWhen(IOperation condition, bool aliases) => WithoutConversions(condition) switch
+        // The operand of a null test and the test's value when the operand is null, or null when
+        // `condition` is not a null test: `s == null`, `s != null`, `s is null`, `s is not null`,
+        // `s is { }`, or the null check the graph makes for `?.` and `??` on a capture.
+        private static (IOperation Operand, bool NullWhen)? NullTestOf(IOperation condition) => WithoutConversions(condition) switch
         {
-            IIsNullOperation test when IsLocal(test.Operand, aliases) => true,
+            IIsNullOperation test => (test.Operand, true),
             IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals, OperatorMethod: null } comparison
-                when IsNullLiteral(comparison.RightOperand) && IsLocal(comparison.LeftOperand, aliases)
-                     || IsNullLiteral(comparison.LeftOperand) && IsLocal(comparison.RightOperand, aliases) =>
-                comparison.OperatorKind == BinaryOperatorKind.Equals,
-            IIsPatternOperation test when IsLocal(test.Value, aliases) => test.Pattern switch
+                when IsNullLiteral(comparison.RightOperand) =>
+                (comparison.LeftOperand, comparison.OperatorKind == BinaryOperatorKind.Equals),
+            IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals, OperatorMethod: null } comparison
+                when IsNullLiteral(comparison.LeftOperand) =>
+                (comparison.RightOperand, comparison.OperatorKind == BinaryOperatorKind.Equals),
+            IIsPatternOperation test => test.Pattern switch
             {
-                IConstantPatternOperation constant when IsNullLiteral(constant.Value) => true,
-                INegatedPatternOperation { Pattern: IConstantPatternOperation constant } when IsNullLiteral(constant.Value) => false,
+                IConstantPatternOperation constant when IsNullLiteral(constant.Value) => (test.Value, true),
+                INegatedPatternOperation { Pattern: IConstantPatternOperation constant } when IsNullLiteral(constant.Value) => (test.Value, false),
                 IRecursivePatternOperation { DeclaredSymbol: null, DeconstructionSubpatterns.IsEmpty: true, PropertySubpatterns.IsEmpty: true } empty
-                    when SymbolEqualityComparer.Default.Equals(empty.MatchedType, empty.InputType) => false,
+                    when SymbolEqualityComparer.Default.Equals(empty.MatchedType, empty.InputType) => (test.Value, false),
                 _ => null,
             },
             _ => null,
         };
 
-        // Whether `operand` reads the local, or with `aliases` an alias of it, directly or
-        // through a flow capture whose every captured value is one of them.
-        private bool IsLocal(IOperation operand, bool aliases) => WithoutConversions(operand) switch
+        // Whether `operand` is null on the path: false when it reads a local whose place holds
+        // the value, true when it reads a local known to be null, null when the path does not
+        // say. A flow capture answers only when every captured value gives the same answer.
+        private bool? IsNullOn(IOperation operand, in Holding holding)
         {
-            ILocalReferenceOperation read => Reads(read, aliases),
-            IFlowCaptureReferenceOperation capture => Captures[capture.Id] is var values
-                && values.Any()
-                && values.All(v => WithoutConversions(v) is ILocalReferenceOperation read && Reads(read, aliases)),
-            _ => false,
-        };
+            switch (WithoutConversions(operand))
+            {
+                case ILocalReferenceOperation read:
+                    return IsNullOn(read.Local, holding);
+                case IFlowCaptureReferenceOperation capture:
+                    bool? answer = null;
+                    foreach (var value in Captures[capture.Id])
+                    {
+                        if (WithoutConversions(value) is not ILocalReferenceOperation read
+                            || IsNullOn(read.Local, holding) is not { } each
+                            || (answer is { } known && known != each))
+                        {
+                            return null;
+                        }
 
-        private bool Reads(ILocalReferenceOperation read, bool aliases)
-            => aliases ? held.Contains(read.Local) : SymbolEqualityComparer.Default.Equals(read.Local, local);
+                        answer = each;
+                    }
+
+                    return answer;
+                default:
+                    return null;
+            }
+        }
+
+        private bool? IsNullOn(ILocalSymbol tested, in Holding holding)
+        {
+            if (places.LocalPlaces.TryGetValue(tested, out var mask) && mask != 0)
+            {
+                if ((holding.Held & mask) != 0)
+                    return false;
+                if ((holding.KnownNull & mask) == mask)
+                    return true;
+            }
+
+            return (holding.Held & 1) != 0 && aliases.Contains(tested) ? false : null;
+        }
 
         private ILookup<CaptureId, IOperation> Captures => _captures ??= graph.Blocks
             .SelectMany(b => b.Operations)
