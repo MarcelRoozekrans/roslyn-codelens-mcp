@@ -437,6 +437,12 @@ public class HandOffPathsTests
 
             private Stream[]? _items;
 
+            public void StoredInWhileTrue()
+            {
+                var s = Make();
+                while (true) { _f = s; break; }
+            }
+
             public void Rotate(int n)
             {
                 var s = Make();
@@ -627,11 +633,16 @@ public class HandOffPathsTests
             ("s = Other()", PathMarkKind.Clear), ("s.Dispose()", PathMarkKind.FullRelease)));
 
     // Only the back edge can reach the declaration again here: `for (;;)` has no condition, so
-    // no false edge, and the other path stores the value and leaves. `while (true)` would not do:
-    // the graph keeps its condition and a false edge to the exit, which leaks on its own.
+    // no false edge, and the other path stores the value and leaves.
     [Fact]
     public void DeclaredInEndlessLoop_ReachedAgainWithoutRelease_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("DeclaredInEndlessLoop", ("_f = s", PathMarkKind.FullRelease)));
+
+    // The graph keeps the condition of `while (true)` and a false edge to the exit, which a
+    // constant true condition never takes.
+    [Fact]
+    public void StoreInWhileTrue_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("StoredInWhileTrue", ("_f = s", PathMarkKind.FullRelease)));
 
     // A constructor without `: base(...)` starts with an implicit base call whose syntax is the
     // whole constructor; nothing may map to it.
@@ -710,25 +721,25 @@ public class HandOffPathsTests
     public void CaughtThrowAfterWrite_AndSkippedStore_IsLeakedInEitherOrder(string method)
         => Assert.Equal(PathOutcome.Leaked, Outcome(method, ("s = null", PathMarkKind.Clear), ("_f = s", PathMarkKind.FullRelease)));
 
-    // A drop stops only the marks of its own group: the container's store after the clear no
-    // longer releases the value, while the local's own store still does.
+    // A clear empties only the array: the store through the array after the clear no longer
+    // releases the value, while the local's own store still does. Place 1 is the array object.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void DropStopsOnlyItsGroup(bool dropped)
     {
         var expected = dropped ? PathOutcome.Leaked : PathOutcome.Released;
-        var (model, declarator, local) = Declaration("ContainerClearedThenOwnOrContainerStore");
         var body = Method("ContainerClearedThenOwnOrContainerStore");
         var marks = new List<PathMark>
         {
+            new(Node(body, "new[] { s }"), PathMarkKind.Set, Place: 1, From: 1),
             new(Node(body, "_f = s"), PathMarkKind.FullRelease),
-            new(Node(body, "_g = items[0]"), PathMarkKind.FullRelease, Groups: 1),
+            new(Node(body, "_g = items[0]"), PathMarkKind.FullRelease, Requires: 2),
         };
         if (dropped)
-            marks.Add(new PathMark(Node(body, "Array.Clear(items)"), PathMarkKind.Drop, Groups: 1));
+            marks.Add(new PathMark(Node(body, "Array.Clear(items)"), PathMarkKind.Clear, Place: 1));
 
-        Assert.Equal(expected, new HandOffPaths(model).WorstPath(local, declarator, marks));
+        Assert.Equal(expected, HolderOutcome("ContainerClearedThenOwnOrContainerStore", [], [1], marks));
     }
 
     // Each independent drop group doubles the states a join can reach: twelve give 4096 masks
@@ -754,10 +765,13 @@ public class HandOffPathsTests
         var (model, declarator, local) = Declaration(method);
         var body = Method(method);
         var marks = new List<PathMark> { new(Node(body, "_f = s"), PathMarkKind.FullRelease) };
-        for (var i = 0; i < 12; i++)
-            marks.Add(new PathMark(Node(body, $"Array.Clear(items, {i}, 1)"), PathMarkKind.Drop, Groups: 1UL << i));
+        for (var i = 1; i <= 12; i++)
+        {
+            marks.Add(new PathMark(Node(body, "new[] { s }"), PathMarkKind.Set, Place: i, From: 1));
+            marks.Add(new PathMark(Node(body, $"Array.Clear(items, {i - 1}, 1)"), PathMarkKind.Clear, Place: i));
+        }
 
-        return new HandOffPaths(model, budget).WorstPath(local, declarator, marks);
+        return new HandOffPaths(model, budget).WorstPath(local, declarator, marks, PlaceMap.Single(local));
     }
 
     // `s is not null` and `s is { }` are null tests: the edge where the local is null holds
@@ -1015,20 +1029,18 @@ public class HandOffPathsTests
         return new HandOffPaths(model).WorstPath(local, declarator, pathMarks);
     }
 
-    // The outcome for `s` with the store and the disposal of its alias `t` as full releases,
-    // and `t` named as an alias of `s` or not.
+    // The outcome for `s` with the store and the disposal of its copy `t` as full releases,
+    // and `t` named as a local place a null test can read, or not.
     private static PathOutcome? AliasOutcome(string method, bool aliased)
     {
-        var (model, declarator, local) = Declaration(method);
         var body = Method(method);
-        var alias = body.DescendantNodes().OfType<VariableDeclaratorSyntax>().Single(d => string.Equals(d.Identifier.Text, "t", StringComparison.Ordinal));
         var marks = new List<PathMark>
         {
-            new(Node(body, "_f = t"), PathMarkKind.FullRelease),
-            new(Node(body, "t.Dispose()"), PathMarkKind.FullRelease),
+            new(Node(body, "t = s"), PathMarkKind.Set, Place: 1, From: 1),
+            new(Node(body, "_f = t"), PathMarkKind.FullRelease, Requires: 2),
+            new(Node(body, "t.Dispose()"), PathMarkKind.FullRelease, Requires: 2),
         };
-        return new HandOffPaths(model).WorstPath(
-            local, declarator, marks, aliased ? [(ILocalSymbol)model.GetDeclaredSymbol(alias)!] : null);
+        return HolderOutcome(method, aliased ? [("t", 2)] : [], [1, 2], marks);
     }
 
     private static (SemanticModel Model, VariableDeclaratorSyntax Declarator, ILocalSymbol Local) Declaration(string method)

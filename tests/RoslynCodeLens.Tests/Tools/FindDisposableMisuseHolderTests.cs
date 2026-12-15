@@ -24,6 +24,247 @@ public class FindDisposableMisuseHolderTests
         public sealed class Cases
         {
             private Stream? _stream;
+            private Stream?[]? _items;
+            private Stream?[]?[]? _outer;
+            private (Stream?, int) _pair;
+
+            private static bool Init(Stream s) => s.CanRead;
+            private static bool Retry() => DateTime.Now.Ticks % 2 == 0;
+
+            // 690 shape 1: the previous value is disposed in each pass, the last one stored.
+            public void RotatedThenStored(int n)
+            {
+                var current = new MemoryStream();
+                for (var i = 0; i < n; i++) { var previous = current; current = new MemoryStream(); previous.Dispose(); }
+                _stream = current;
+            }
+
+            // Control: without the disposal each pass drops the previous value.
+            public void RotatedWithoutDisposeThenStored(int n)
+            {
+                var current = new MemoryStream();
+                for (var i = 0; i < n; i++) { var previous = current; current = new MemoryStream(); }
+                _stream = current;
+            }
+
+            // 690 shape 2: stored on success, disposed and replaced on failure.
+            public void RetriedUntilStored()
+            {
+                var s = new MemoryStream();
+                while (true) { if (Init(s)) { _stream = s; return; } s.Dispose(); s = new MemoryStream(); }
+            }
+
+            // Control: the failed value is replaced without a disposal.
+            public void RetriedWithoutDispose()
+            {
+                var s = new MemoryStream();
+                while (true) { if (Init(s)) { _stream = s; return; } s = new MemoryStream(); }
+            }
+
+            // 690 shape 3: the copy is cleared on the branch that disposes the value.
+            public void CopyClearedOnDisposingBranch(bool k)
+            {
+                var s = new MemoryStream();
+                Stream? t = s;
+                if (k) { t = null; s.Dispose(); } else { _stream = t; }
+            }
+
+            // Control: the copy is cleared and nothing disposes the value.
+            public void CopyClearedWithoutDispose(bool k)
+            {
+                var s = new MemoryStream();
+                Stream? t = s;
+                if (k) { t = null; } else { _stream = t; }
+            }
+
+            // 690 shape 4: the wrapper that replaces the value is returned on one path.
+            public Stream ReturnedOrWrappedInItselfAndReturned(bool k)
+            {
+                Stream s = new MemoryStream();
+                if (k) return s;
+                s = new BufferedStream(s);
+                return s;
+            }
+
+            // 690 shape 6: the jump bypasses the write to the alias, which still holds the value.
+            public void AliasStoredPastBypassedWrite(bool k, Stream other)
+            {
+                var s = new MemoryStream();
+                Stream t = s;
+                if (k) goto Publish;
+                t = other;
+                s.Dispose();
+                Publish: _stream = t;
+            }
+
+            // Control: the path through the write stores another value and drops `s`.
+            public void AliasBypassWithoutDispose(bool k, Stream other)
+            {
+                var s = new MemoryStream();
+                Stream t = s;
+                if (k) goto Publish;
+                t = other;
+                Publish: _stream = t;
+            }
+
+            // 690 shape 7: clearing `outer` drops `items` from it, not `s` from `items`.
+            public void NestedArrayStoredThenCleared(bool j, bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var outer = new Stream?[]?[] { items };
+                if (j) _outer = outer;
+                outer[0] = null;
+                if (keep) _items = items; else { s.Dispose(); items[0] = null; }
+            }
+
+            // Control: the path that does not keep `items` clears it without a disposal.
+            public void NestedArrayClearedWithoutDispose(bool j, bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var outer = new Stream?[]?[] { items };
+                if (j) _outer = outer;
+                outer[0] = null;
+                if (keep) _items = items; else { items[0] = null; }
+            }
+
+            // 690 shape 8: the copy is a value of its own, so clearing the original leaves it.
+            public void TupleCopyStoredAfterOriginalCleared()
+            {
+                var s = new MemoryStream();
+                var pair = ((Stream?)s, 0);
+                var copy = pair;
+                pair.Item1 = null;
+                _pair = copy;
+            }
+
+            // Control: cleared before the copy, so the copy holds nothing.
+            public void TupleClearedBeforeCopy()
+            {
+                var s = new MemoryStream();
+                var pair = ((Stream?)s, 0);
+                pair.Item1 = null;
+                var copy = pair;
+                _pair = copy;
+            }
+
+            // 690 shape 9: the next pass fills a new array, which is stored.
+            public void ArrayRefilledInLaterPass()
+            {
+                var s = new MemoryStream();
+                for (;;)
+                {
+                    var items = new[] { s };
+                    if (Retry()) { Array.Clear(items); continue; }
+                    _items = items;
+                    break;
+                }
+            }
+
+            // Control: the array is cleared and then stored in the same pass.
+            public void ArrayClearedThenStoredInSamePass()
+            {
+                var s = new MemoryStream();
+                for (;;) { var items = new[] { s }; Array.Clear(items); _items = items; break; }
+            }
+
+            // Control: `view` refers to the same array, so its clear empties `items` too.
+            public void ArrayClearedThroughOtherReference(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                view[0] = null;
+                if (keep) _items = items; else s.Dispose();
+            }
+
+            // Control: on one branch `items` refers to another array.
+            public void ArrayLocalReplacedOnOneBranch(bool k, Stream other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                if (k) items = new[] { other };
+                _items = items;
+            }
+
+            // Control: the next pass declares `t` again, so the disposal there finds it null and
+            // the value the first pass copied into it is lost.
+            public void CopyRedeclaredInLaterPass()
+            {
+                var s = new MemoryStream();
+                for (;;)
+                {
+                    Stream? t = null;
+                    t?.Dispose();
+                    t = s;
+                    s = null!;
+                    if (Retry()) { _stream = t; break; }
+                }
+            }
+
+            // Control: the second pass makes a new array, but `view` still refers to the first
+            // one, which the first pass cleared, so the store through it stores an empty array.
+            public void StaleViewStoredAfterRefill()
+            {
+                var s = new MemoryStream();
+                Stream?[]? view;
+                view = null;
+                for (;;)
+                {
+                    var items = new Stream?[] { s };
+                    if (view == null) view = items;
+                    if (Retry()) { _items = view; break; }
+                    Array.Clear(view);
+                }
+            }
+
+            // Control: when `k` holds, `t` is rebound from `a` to `b`, whose clear empties it.
+            public void ArrayCopyRebound(bool k)
+            {
+                var s = new MemoryStream();
+                var a = new Stream?[] { s };
+                var b = new Stream?[] { s };
+                var t = a;
+                if (k) t = b;
+                Array.Clear(b);
+                _items = t;
+            }
+
+            // Control: the lambda may clear the stored array after the store, so `items` is not
+            // a place, and the store on one branch decides alone.
+            public void ArrayClearedInLambdaStoredOrDisposed(bool keep)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                if (keep) _items = items; else s.Dispose();
+                Action clear = () => items[0] = null;
+                clear();
+            }
+
+            // A wrapper kept in a local hands the value on when the local itself is disposed,
+            // even with no store anywhere.
+            public void WrapperInLocalDisposedOrValueDisposed(bool k)
+            {
+                var s = new MemoryStream();
+                var h = new BufferedStream(s);
+                if (k) s.Dispose(); else h.Dispose();
+            }
+
+            // Control: `last` still refers to the array of an earlier pass, and its clear counts.
+            public void StaleReferenceClearedAfterRefill()
+            {
+                var s = new MemoryStream();
+                Stream[]? last = null;
+                for (;;)
+                {
+                    var items = new[] { s };
+                    if (Retry()) { last = items; continue; }
+                    if (last != null) Array.Clear(last);
+                    _items = items;
+                    break;
+                }
+            }
 
             // A delegate passed straight to Task.Run, List<T>.ForEach, Array.ForEach or a
             // Parallel method runs, so the disposal in it releases the value at that call.
@@ -119,17 +360,89 @@ public class FindDisposableMisuseHolderTests
     [InlineData("StoredOrDisposedByArrayForEach")]
     [InlineData("StoredOrDisposedByParallelInvokeGroup")]
     [InlineData("DisposedByForEachThenCleared")]
+    [InlineData("RotatedThenStored")]
+    [InlineData("RetriedUntilStored")]
+    [InlineData("CopyClearedOnDisposingBranch")]
+    [InlineData("AliasStoredPastBypassedWrite")]
+    [InlineData("NestedArrayStoredThenCleared")]
+    [InlineData("TupleCopyStoredAfterOriginalCleared")]
+    [InlineData("ArrayRefilledInLaterPass")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
     [InlineData("StoredOrDisposedByTaskRunThenCleared", "s = new MemoryStream()")]
     [InlineData("StoredOrDisposedByInvokedLocalDelegate", "s = new MemoryStream()")]
+    [InlineData("RotatedWithoutDisposeThenStored", "current = new MemoryStream()")]
+    [InlineData("RetriedWithoutDispose", "s = new MemoryStream()")]
+    [InlineData("CopyClearedWithoutDispose", "s = new MemoryStream()")]
+    [InlineData("AliasBypassWithoutDispose", "s = new MemoryStream()")]
+    [InlineData("NestedArrayClearedWithoutDispose", "s = new MemoryStream()")]
+    [InlineData("TupleClearedBeforeCopy", "s = new MemoryStream()")]
+    [InlineData("ArrayClearedThenStoredInSamePass", "s = new MemoryStream()")]
+    [InlineData("ArrayClearedThroughOtherReference", "s = new MemoryStream()")]
+    [InlineData("ArrayLocalReplacedOnOneBranch", "s = new MemoryStream()")]
+    [InlineData("StaleReferenceClearedAfterRefill", "s = new MemoryStream()")]
+    [InlineData("CopyRedeclaredInLaterPass", "s = new MemoryStream()")]
+    [InlineData("StaleViewStoredAfterRefill", "s = new MemoryStream()")]
+    [InlineData("ArrayCopyRebound", "s = new MemoryStream()")]
+    [InlineData("ArrayClearedInLambdaStoredOrDisposed", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
         Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
         Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
         Assert.Equal(snippet, hit.Snippet);
+    }
+
+    [Theory]
+    [InlineData("ReturnedOrWrappedInItselfAndReturned", "s = new MemoryStream()")]
+    public void Transferred_IsReportedAsInfo(string method, string snippet)
+    {
+        var hit = Assert.Single(HitsIn(method));
+        Assert.Equal(DisposableMisusePattern.OwnershipTransferred, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Info, hit.Severity);
+        Assert.Equal(snippet, hit.Snippet);
+    }
+
+    // The disposal of `h` hands the value on inside the wrapper. The wrapper itself is not
+    // released on the path that disposes `s`, so it is reported on its own.
+    [Fact]
+    public void WrapperInLocalDisposed_IsTransferred()
+    {
+        var hit = Assert.Single(HitsIn("WrapperInLocalDisposedOrValueDisposed"), h => string.Equals(h.Snippet, "s = new MemoryStream()", StringComparison.Ordinal));
+        Assert.Equal(DisposableMisusePattern.OwnershipTransferred, hit.Pattern);
+        Assert.Equal(DisposableMisuseSeverity.Info, hit.Severity);
+    }
+
+    // More places than a mask can hold: the source order decides, and follows the chain of
+    // copies to the store through IsOwned.
+    [Fact]
+    public void SixtyFiveCopies_SourceOrderDecides()
+    {
+        var copies = string.Join("\n", Enumerable.Range(1, 65).Select(i => $"        var t{i} = {(i == 1 ? "s" : $"t{i - 1}")};"));
+        var source = $$"""
+            using System.IO;
+
+            namespace Holders;
+
+            public sealed class Chain
+            {
+                private Stream? _stream;
+
+                public void Copied()
+                {
+                    var s = new MemoryStream();
+            {{copies}}
+                    _stream = t65;
+                }
+            }
+            """;
+        var loaded = Load(source);
+        Assert.Empty(Errors(loaded));
+
+        var result = FindDisposableMisuseLogic.Execute(loaded, new SymbolResolver(loaded));
+
+        Assert.DoesNotContain(result.Violations, v => string.Equals(v.ContainingMethod, "Chain.Copied", StringComparison.Ordinal));
     }
 
     private static List<DisposableMisuseViolation> HitsIn(string method)

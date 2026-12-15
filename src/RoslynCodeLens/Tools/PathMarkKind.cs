@@ -6,7 +6,6 @@ namespace RoslynCodeLens.Tools;
 // transferred. A wrapper hand-off passes the value to a wrapper the method owns, so the path is
 // transferred unless a full release follows. A Set makes a place hold the value exactly when
 // every place it is filled from does, as `var t = s;` or `var items = new[] { s };`. A Clear makes
-// a place stop holding it, as any other write to its local. A drop removes the value from a
-// container, `items.Clear()`, so after it the releases folded in through that container no
-// longer count.
-internal enum PathMarkKind { FullRelease, WrapperHandOff, Set, Clear, Drop }
+// a place stop holding it, as any other write to its local or a change that empties a
+// container, `Array.Clear(items)`.
+internal enum PathMarkKind { FullRelease, WrapperHandOff, Set, Clear }

@@ -11,8 +11,7 @@ namespace RoslynCodeLens.Tools;
 //   t.Dispose();      FullRelease, Requires 2    releases it when t holds it
 //   s = new X(s);     Set, Place 0, From 1, Wrapped: true   s now holds a wrapper of it
 //
-// `Groups` has a bit for each container a release was folded in through, as in
-// `var items = new[] { s }; _items = items;`, so that a Drop from that container stops the
-// release from counting on the paths through the drop.
+// A container that loses the value, `Array.Clear(items)`, is a Clear of its object place, so a
+// release through it stops counting on the paths through the clear.
 internal readonly record struct PathMark(
-    SyntaxNode Node, PathMarkKind Kind, int Place = 0, ulong From = 0, ulong Requires = 1, bool Wrapped = false, ulong Groups = 0);
+    SyntaxNode Node, PathMarkKind Kind, int Place = 0, ulong From = 0, ulong Requires = 1, bool Wrapped = false);

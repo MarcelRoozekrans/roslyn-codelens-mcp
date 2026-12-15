@@ -195,8 +195,8 @@ public class FindDisposableMisusePathTests
             }
 
             // The first pass stores the declared value, but each pass then writes a new one, and
-            // the value written by the last pass is never released. A release on the back edge
-            // of a loop that writes the local does not count, as in the source-order rule.
+            // the value written by the last pass is never released. Only declarations are
+            // classified, so the declaration stands for the values its local takes in the loop.
             public void StoredThenReplacedInDoLoop(int n)
             {
                 var s = new MemoryStream();
@@ -414,8 +414,8 @@ public class FindDisposableMisusePathTests
                 _stream = t;
             }
 
-            // Control: the early return releases the value before the wrap, and the wrapper that
-            // replaces it is returned on the other path.
+            // 690 shape 4: the early return releases the value, and on the other path the wrapper
+            // that replaces it is returned, which hands the value on inside the wrapper.
             public Stream ReturnedThenWrappedInItselfAndReturned(bool k)
             {
                 Stream s = new MemoryStream();
@@ -1371,7 +1371,6 @@ public class FindDisposableMisusePathTests
     [InlineData("AliasStoredOrValueDisposedThenCleared")]
     [InlineData("AliasStoredOrValueDisposedThenLocalCleared")]
     [InlineData("AliasStoredThenLocalClearedNullConditionalDisposeInFinally")]
-    [InlineData("ReturnedThenWrappedInItselfAndReturned")]
     [InlineData("StoredOrAliasReturnedAfterLocalCleared")]
     [InlineData("StoredOrAliasReturnedAfterLocalClearedInTry")]
     [InlineData("ReturnedOrAliasReturnedAfterLocalReplaced")]
@@ -1417,6 +1416,7 @@ public class FindDisposableMisusePathTests
     [InlineData("WrapperOnOneBranchDisposedOnOther", 1)]
     [InlineData("WrapperReturnedOrValueDisposed", 2)]
     [InlineData("WrapperInLocalStoredOrValueDisposed", 2)]
+    [InlineData("ReturnedThenWrappedInItselfAndReturned", 1)]
     public void HandedToAWrapper_IsTransferred(string method, int hits)
     {
         var all = HitsIn(method);
