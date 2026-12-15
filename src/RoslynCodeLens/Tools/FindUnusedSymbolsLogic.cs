@@ -157,7 +157,7 @@ public static class FindUnusedSymbolsLogic
         var implicitSymbols = new List<ISymbol>();
 
         // Shared by every compilation, so a base type they share is read once.
-        var benchmarkSources = new DeadCodeFilters.BenchmarkSources();
+        var sourceMembers = new DeadCodeFilters.SourceMembers();
 
         foreach (var (_, compilation) in loaded.Compilations)
         {
@@ -209,9 +209,10 @@ public static class FindUnusedSymbolsLogic
             }
 
             // BenchmarkDotNet reads the members that [ArgumentsSource] and [ParamsSource] name by
-            // reflection, in the concrete benchmark type, so they count as referenced.
+            // reflection, in the concrete benchmark type, and TUnit calls the member that
+            // [MethodDataSource] names, so they count as referenced.
             foreach (var type in SymbolResolver.GetAllTypes(compilation.Assembly.GlobalNamespace))
-                benchmarkSources.AddSourceMembers(type, referencedSymbols);
+                sourceMembers.AddSourceMembers(type, referencedSymbols);
         }
 
         AddOverriddenMembers(referencedSymbols);

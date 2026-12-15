@@ -434,6 +434,72 @@ public class HandOffPathsTests
                 s = null;
                 if (s != null) throw new InvalidOperationException();
             }
+
+            private Stream[]? _items;
+
+            public void StoredInWhileTrue()
+            {
+                var s = Make();
+                while (true) { _f = s; break; }
+            }
+
+            public void Rotate(int n)
+            {
+                var s = Make();
+                for (var i = 0; i < n; i++) { var p = s; s = Other(); p.Dispose(); }
+                _f = s;
+            }
+
+            public void DeclaredInLoopKeptByCopy(int n)
+            {
+                Stream? keep = null;
+                for (var i = 0; i < n; i++) { var s = Make(); keep?.Dispose(); keep = s; }
+                keep?.Dispose();
+            }
+
+            public void StoredOrWrappedThenStored(bool k)
+            {
+                Stream s = Make();
+                if (k) { _f = s; return; }
+                s = new BufferedStream(s);
+                _g = s;
+            }
+
+            public void ClearedWhileCopyHoldsThenCaughtThrow(bool k)
+            {
+                var s = Make();
+                var t = s;
+                s = null!;
+                try { if (k) throw new InvalidOperationException(); } catch (InvalidOperationException) { return; }
+                _f = t;
+            }
+
+            public void CopyAndValueClearedThenCaughtThrow(bool k)
+            {
+                var s = Make();
+                var t = s;
+                s = null!;
+                t = null!;
+                try { if (k) throw new InvalidOperationException(); } catch (InvalidOperationException) { return; }
+                _f = t;
+            }
+
+            public void ArrayKeptAfterLocalsCleared(bool k)
+            {
+                var s = Make();
+                var items = new[] { s };
+                s = null!;
+                items = null!;
+                try { if (k) throw new InvalidOperationException(); } catch (InvalidOperationException) { return; }
+                _items = items;
+            }
+
+            public void ArrayDroppedInLoop(int n)
+            {
+                Stream[]? last = null;
+                for (var i = 0; i < n; i++) { var s = Make(); _items = last!; var items = new[] { s }; last = items; s = null!; items = null!; }
+                _items = last;
+            }
         }
 
         public sealed class Built
@@ -501,7 +567,7 @@ public class HandOffPathsTests
     [Fact]
     public void NullConditionalDisposeInFinally_AfterConditionalStore_IsReleased()
         => Assert.Equal(PathOutcome.Released, Outcome("NullConditionalDisposeInFinally",
-            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write), ("s?.Dispose()", PathMarkKind.FullRelease)));
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Clear), ("s?.Dispose()", PathMarkKind.FullRelease)));
 
     [Fact]
     public void NullGuardedDisposeOnOtherPath_IsReleased()
@@ -534,12 +600,12 @@ public class HandOffPathsTests
     [Fact]
     public void ReleaseInsideTheWriteOfTheLocal_IsReleased()
         => Assert.Equal(PathOutcome.Released, Outcome("ReleasedByItsOwnWrite",
-            ("s = Keep(s)", PathMarkKind.Write), ("Keep(s)", PathMarkKind.FullRelease)));
+            ("s = Keep(s)", PathMarkKind.Clear), ("Keep(s)", PathMarkKind.FullRelease)));
 
     [Fact]
     public void WriteBeforeRelease_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("WriteBeforeRelease",
-            ("return s;", PathMarkKind.FullRelease), ("s = Other()", PathMarkKind.Write)));
+            ("return s;", PathMarkKind.FullRelease), ("s = Other()", PathMarkKind.Clear)));
 
     [Fact]
     public void WrapperOnly_IsTransferred()
@@ -564,21 +630,26 @@ public class HandOffPathsTests
     [Fact]
     public void WriteInFinally_BeforeLaterDispose_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("WriteInFinallyThenDispose",
-            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write), ("s?.Dispose()", PathMarkKind.FullRelease)));
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Clear), ("s?.Dispose()", PathMarkKind.FullRelease)));
 
     // The condition block has two branches: one leaves the try through the releasing finally,
     // the other goes on to the write. The released branch must not end the other one.
     [Fact]
     public void ReleasingFinallyOnOneBranch_DoesNotEndTheOther_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("ReleasingFinallyOnOneBranchWriteOnOther",
-            ("s = Other()", PathMarkKind.Write), ("s.Dispose()", PathMarkKind.FullRelease)));
+            ("s = Other()", PathMarkKind.Clear), ("s.Dispose()", PathMarkKind.FullRelease)));
 
     // Only the back edge can reach the declaration again here: `for (;;)` has no condition, so
-    // no false edge, and the other path stores the value and leaves. `while (true)` would not do:
-    // the graph keeps its condition and a false edge to the exit, which leaks on its own.
+    // no false edge, and the other path stores the value and leaves.
     [Fact]
     public void DeclaredInEndlessLoop_ReachedAgainWithoutRelease_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("DeclaredInEndlessLoop", ("_f = s", PathMarkKind.FullRelease)));
+
+    // The graph keeps the condition of `while (true)` and a false edge to the exit, which a
+    // constant true condition never takes.
+    [Fact]
+    public void StoreInWhileTrue_IsReleased()
+        => Assert.Equal(PathOutcome.Released, Outcome("StoredInWhileTrue", ("_f = s", PathMarkKind.FullRelease)));
 
     // A constructor without `: base(...)` starts with an implicit base call whose syntax is the
     // whole constructor; nothing may map to it.
@@ -625,7 +696,7 @@ public class HandOffPathsTests
     [InlineData("DeclaredInFinallyWriteOrSkippedStore")]
     [InlineData("DeclaredInFinallySkippedStoreOrWrite")]
     public void DeclaredInFinally_WriteOnOneBranch_IsLeakedInEitherOrder(string method)
-        => Assert.Equal(PathOutcome.Leaked, Outcome(method, ("s = Other()", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+        => Assert.Equal(PathOutcome.Leaked, Outcome(method, ("s = Other()", PathMarkKind.Clear), ("_f = s", PathMarkKind.FullRelease)));
 
     // The normal end of the finally that declares the local leaves the local's scope.
     [Fact]
@@ -640,14 +711,14 @@ public class HandOffPathsTests
     [Fact]
     public void WriteThenThrow_IsReleased()
         => Assert.Equal(PathOutcome.Released, Outcome("WriteThenThrow",
-            ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+            ("s = null", PathMarkKind.Clear), ("_f = s", PathMarkKind.FullRelease)));
 
     // A throw the method catches does not end the path: it goes on in the catch, which here
     // completes normally without the value.
     [Fact]
     public void WriteThenCaughtThrow_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("WriteThenCaughtThrow",
-            ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+            ("s = null", PathMarkKind.Clear), ("_f = s", PathMarkKind.FullRelease)));
 
     // The verdict must not depend on the order: one branch writes and throws into a catch that
     // completes, the other skips the store.
@@ -655,27 +726,27 @@ public class HandOffPathsTests
     [InlineData("CaughtThrowAfterWriteOrSkippedStore")]
     [InlineData("SkippedStoreOrCaughtThrowAfterWrite")]
     public void CaughtThrowAfterWrite_AndSkippedStore_IsLeakedInEitherOrder(string method)
-        => Assert.Equal(PathOutcome.Leaked, Outcome(method, ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+        => Assert.Equal(PathOutcome.Leaked, Outcome(method, ("s = null", PathMarkKind.Clear), ("_f = s", PathMarkKind.FullRelease)));
 
-    // A drop stops only the marks of its own group: the container's store after the clear no
-    // longer releases the value, while the local's own store still does.
+    // A clear empties only the array: the store through the array after the clear no longer
+    // releases the value, while the local's own store still does. Place 1 is the array object.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void DropStopsOnlyItsGroup(bool dropped)
     {
         var expected = dropped ? PathOutcome.Leaked : PathOutcome.Released;
-        var (model, declarator, local) = Declaration("ContainerClearedThenOwnOrContainerStore");
         var body = Method("ContainerClearedThenOwnOrContainerStore");
         var marks = new List<PathMark>
         {
+            new(Node(body, "new[] { s }"), PathMarkKind.Set, Place: 1, From: 1),
             new(Node(body, "_f = s"), PathMarkKind.FullRelease),
-            new(Node(body, "_g = items[0]"), PathMarkKind.FullRelease, Groups: 1),
+            new(Node(body, "_g = items[0]"), PathMarkKind.FullRelease, Requires: 2),
         };
         if (dropped)
-            marks.Add(new PathMark(Node(body, "Array.Clear(items)"), PathMarkKind.Drop, Groups: 1));
+            marks.Add(new PathMark(Node(body, "Array.Clear(items)"), PathMarkKind.Clear, Place: 1));
 
-        Assert.Equal(expected, new HandOffPaths(model).WorstPath(local, declarator, marks));
+        Assert.Equal(expected, HolderOutcome("ContainerClearedThenOwnOrContainerStore", [], [1], marks));
     }
 
     // Each independent drop group doubles the states a join can reach: twelve give 4096 masks
@@ -701,10 +772,13 @@ public class HandOffPathsTests
         var (model, declarator, local) = Declaration(method);
         var body = Method(method);
         var marks = new List<PathMark> { new(Node(body, "_f = s"), PathMarkKind.FullRelease) };
-        for (var i = 0; i < 12; i++)
-            marks.Add(new PathMark(Node(body, $"Array.Clear(items, {i}, 1)"), PathMarkKind.Drop, Groups: 1UL << i));
+        for (var i = 1; i <= 12; i++)
+        {
+            marks.Add(new PathMark(Node(body, "new[] { s }"), PathMarkKind.Set, Place: i, From: 1));
+            marks.Add(new PathMark(Node(body, $"Array.Clear(items, {i - 1}, 1)"), PathMarkKind.Clear, Place: i));
+        }
 
-        return new HandOffPaths(model, budget).WorstPath(local, declarator, marks);
+        return new HandOffPaths(model, budget).WorstPath(local, declarator, marks, PlaceMap.Single(local));
     }
 
     // `s is not null` and `s is { }` are null tests: the edge where the local is null holds
@@ -749,13 +823,13 @@ public class HandOffPathsTests
     // A throw after a write in a finally, into a try whose catch has a filter, is not modelled.
     [Fact]
     public void FinallyThrowAfterWriteIntoFilteredCatch_IsNull()
-        => Assert.Null(Outcome("FinallyClearsThenThrowsIntoFilteredCatch", ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+        => Assert.Null(Outcome("FinallyClearsThenThrowsIntoFilteredCatch", ("s = null", PathMarkKind.Clear), ("_f = s", PathMarkKind.FullRelease)));
 
     // A throw after a write in a finally that a catch outside the finally takes has already
     // dropped the value.
     [Fact]
     public void FinallyThrowAfterWriteOutOfTheFinally_IsLeaked()
-        => Assert.Equal(PathOutcome.Leaked, Outcome("FinallyClearsThenThrowsOutOfIt", ("s = null", PathMarkKind.Write), ("_f = s", PathMarkKind.FullRelease)));
+        => Assert.Equal(PathOutcome.Leaked, Outcome("FinallyClearsThenThrowsOutOfIt", ("s = null", PathMarkKind.Clear), ("_f = s", PathMarkKind.FullRelease)));
 
     // A local in a lambda that initializes a field or property gets its graph from the
     // initializer's graph.
@@ -782,20 +856,20 @@ public class HandOffPathsTests
     [Fact]
     public void WriteNullThenNullTestedThrow_IsReleased()
         => Assert.Equal(PathOutcome.Released, Outcome("WriteNullThenNullTestedThrow",
-            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write)));
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Clear)));
 
     // A later write of another value ends what was known of the null.
     [Fact]
     public void WriteNullThenOtherThenNullTestedThrow_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("WriteNullThenOtherThenNullTestedThrow",
-            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write), ("s = Other()", PathMarkKind.Write)));
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Clear), ("s = Other()", PathMarkKind.Clear)));
 
     // After the write, a null test of the local tests the new value, so the edge where it is
     // null is still followed.
     [Fact]
     public void WriteThenNullTestedThrow_IsLeaked()
         => Assert.Equal(PathOutcome.Leaked, Outcome("WriteThenNullTestedThrow",
-            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Write)));
+            ("_f = s", PathMarkKind.FullRelease), ("s = null", PathMarkKind.Clear)));
 
     // The mark is the call that holds the origin's assignment, so both map to one operation and
     // the mark cannot be ordered after the origin.
@@ -819,6 +893,166 @@ public class HandOffPathsTests
         Assert.Null(new HandOffPaths(model).WorstPath(local, declarator, [new PathMark(elsewhere, PathMarkKind.FullRelease)]));
     }
 
+    // A copy holds the value after the local is written, so its disposal in a later pass
+    // releases it; without that disposal the store after the loop has a replaced value.
+    [Fact]
+    public void HolderRotation_IsReleased() => Assert.Equal(PathOutcome.Released, RotationOutcome(disposed: true));
+
+    [Fact]
+    public void HolderRotationWithoutDispose_IsLeaked() => Assert.Equal(PathOutcome.Leaked, RotationOutcome(disposed: false));
+
+    private static PathOutcome? RotationOutcome(bool disposed)
+    {
+        var body = Method("Rotate");
+        var marks = new List<PathMark>
+        {
+            new(Node(body, "p = s"), PathMarkKind.Set, Place: 1, From: 1),
+            new(Node(body, "s = Other()"), PathMarkKind.Clear),
+            new(Node(body, "_f = s"), PathMarkKind.FullRelease),
+        };
+        if (disposed)
+            marks.Add(new PathMark(Node(body, "p.Dispose()"), PathMarkKind.FullRelease, Requires: 2));
+
+        return HolderOutcome("Rotate", [("p", 2)], [1, 2], marks);
+    }
+
+    // Reaching the origin again writes a new value into `s`, but `keep` still holds the old one,
+    // so the path goes on; once nothing holds it, the path has lost it.
+    [Fact]
+    public void OriginReenteredWhileCopyHolds_GoesOn() => Assert.Equal(PathOutcome.Released, ReenteredOutcome(disposedInLoop: true));
+
+    [Fact]
+    public void OriginReenteredAfterCopyDropped_IsLeaked() => Assert.Equal(PathOutcome.Leaked, ReenteredOutcome(disposedInLoop: false));
+
+    private static PathOutcome? ReenteredOutcome(bool disposedInLoop)
+    {
+        var body = Method("DeclaredInLoopKeptByCopy");
+        var disposals = Nodes(body, "keep?.Dispose()");
+        var marks = new List<PathMark>
+        {
+            new(Node(body, "keep = s"), PathMarkKind.Set, Place: 1, From: 1),
+            new(disposals[^1], PathMarkKind.FullRelease, Requires: 2),
+        };
+        if (disposedInLoop)
+            marks.Add(new PathMark(disposals[0], PathMarkKind.FullRelease, Requires: 2));
+
+        return HolderOutcome("DeclaredInLoopKeptByCopy", [("keep", 2)], [1, 2], marks);
+    }
+
+    // `s = new BufferedStream(s)` wraps the value in itself, so storing `s` afterwards hands on
+    // the wrapper, not the value.
+    [Fact]
+    public void ReleaseThroughWrappedPlace_IsTransferred()
+    {
+        var body = Method("StoredOrWrappedThenStored");
+        var marks = new List<PathMark>
+        {
+            new(Node(body, "_f = s"), PathMarkKind.FullRelease),
+            new(Node(body, "s = new BufferedStream(s)"), PathMarkKind.Set, Place: 0, From: 1, Wrapped: true),
+            new(Node(body, "_g = s"), PathMarkKind.FullRelease),
+        };
+
+        Assert.Equal(PathOutcome.Transferred, HolderOutcome("StoredOrWrappedThenStored", [], [1], marks));
+    }
+
+    // While the copy `t` holds the value, a throw is an exception path with no outcome. Once
+    // every holder is cleared, the throw follows the catch, which returns and loses the value.
+    [Fact]
+    public void ThrowWhileCopyHolds_HasNoOutcome()
+        => Assert.Equal(PathOutcome.Released, ThrowOutcome("ClearedWhileCopyHoldsThenCaughtThrow"));
+
+    [Fact]
+    public void ThrowAfterEveryHolderCleared_FollowsCatch()
+        => Assert.Equal(PathOutcome.Leaked, ThrowOutcome("CopyAndValueClearedThenCaughtThrow"));
+
+    private static PathOutcome? ThrowOutcome(string method)
+    {
+        var body = Method(method);
+        var marks = new List<PathMark>
+        {
+            new(Node(body, "t = s"), PathMarkKind.Set, Place: 1, From: 1),
+            new(Node(body, "s = null!"), PathMarkKind.Clear),
+            new(Node(body, "_f = t"), PathMarkKind.FullRelease, Requires: 2),
+        };
+        if (Nodes(body, "t = null!").Count > 0)
+            marks.Add(new PathMark(Node(body, "t = null!"), PathMarkKind.Clear, Place: 1));
+
+        return HolderOutcome(method, [("t", 2)], [1, 2], marks);
+    }
+
+    // Places: 0 is `s`, 1 the array object, 2 the local `items`, which reaches the value only
+    // through the object. An array no local refers to does not reach the value, so a throw
+    // follows the catch. The store requires only the object, so that the path without the throw
+    // releases and only the throw rule can make the outcome Leaked.
+    [Fact]
+    public void ObjectPlaceAloneDoesNotReach() => Assert.Equal(PathOutcome.Leaked, ObjectPlaceOutcome(localCleared: true));
+
+    [Fact]
+    public void ObjectPlaceWithItsLocal_Reaches() => Assert.Equal(PathOutcome.Released, ObjectPlaceOutcome(localCleared: false));
+
+    private static PathOutcome? ObjectPlaceOutcome(bool localCleared)
+    {
+        var body = Method("ArrayKeptAfterLocalsCleared");
+        var marks = new List<PathMark>
+        {
+            new(Node(body, "new[] { s }"), PathMarkKind.Set, Place: 1, From: 1),
+            new(Node(body, "items = new[] { s }"), PathMarkKind.Set, Place: 2, From: 2),
+            new(Node(body, "s = null!"), PathMarkKind.Clear),
+            new(Node(body, "_items = items"), PathMarkKind.FullRelease, Requires: localCleared ? 2UL : 6UL),
+        };
+        if (localCleared)
+            marks.Add(new PathMark(Node(body, "items = null!"), PathMarkKind.Clear, Place: 2));
+
+        return HolderOutcome("ArrayKeptAfterLocalsCleared", [("items", 4)], [1, 6], marks);
+    }
+
+    // Reaching the origin again in the next pass: an array that no local refers to any more
+    // does not reach the value, so the pass loses it. While `items` still refers to it, the
+    // path goes on to the store at the top of the pass, before `new[] { s }` runs again. The
+    // stores require only the object, as above, so only the reentry rule decides.
+    [Fact]
+    public void ReenteredWithOnlyObjectPlace_IsLeaked() => Assert.Equal(PathOutcome.Leaked, ReenteredObjectOutcome(localCleared: true));
+
+    [Fact]
+    public void ReenteredWithObjectAndItsLocal_GoesOn() => Assert.Equal(PathOutcome.Released, ReenteredObjectOutcome(localCleared: false));
+
+    private static PathOutcome? ReenteredObjectOutcome(bool localCleared)
+    {
+        var body = Method("ArrayDroppedInLoop");
+        var marks = new List<PathMark>
+        {
+            new(Node(body, "new[] { s }"), PathMarkKind.Set, Place: 1, From: 1),
+            new(Node(body, "items = new[] { s }"), PathMarkKind.Set, Place: 2, From: 2),
+            new(Node(body, "s = null!"), PathMarkKind.Clear),
+            new(Node(body, "_items = last!"), PathMarkKind.FullRelease, Requires: 2),
+            new(Node(body, "_items = last"), PathMarkKind.FullRelease, Requires: 2),
+        };
+        if (localCleared)
+            marks.Add(new PathMark(Node(body, "items = null!"), PathMarkKind.Clear, Place: 2));
+
+        return HolderOutcome("ArrayDroppedInLoop", [("items", 4)], [1, 6], marks);
+    }
+
+    // The outcome for `s` with hand-built marks over places: `s` is place 0 (mask 1), and each
+    // other local named in `locals` is a local place with its mask.
+    private static PathOutcome? HolderOutcome(
+        string method, (string Name, ulong Mask)[] locals, ulong[] reaches, List<PathMark> marks)
+    {
+        var (model, declarator, local) = Declaration(method);
+        var body = Method(method);
+        var localPlaces = new Dictionary<ILocalSymbol, ulong>(SymbolEqualityComparer.Default) { [local] = 1 };
+        foreach (var (name, mask) in locals)
+        {
+            var other = body.DescendantNodes().OfType<VariableDeclaratorSyntax>().Single(d => string.Equals(d.Identifier.Text, name, StringComparison.Ordinal));
+            localPlaces[(ILocalSymbol)model.GetDeclaredSymbol(other)!] = mask;
+        }
+
+        return new HandOffPaths(model).WorstPath(local, declarator, marks, places: new PlaceMap(localPlaces, reaches));
+    }
+
+    private static List<SyntaxNode> Nodes(SyntaxNode within, string text)
+        => within.DescendantNodes().Where(n => string.Equals(n.ToString(), text, StringComparison.Ordinal)).ToList();
+
     // The worst outcome for the method's first declarator of `s`, with each mark at the smallest
     // node of the method whose text is the mark's text, the first one when several match.
     private static PathOutcome? Outcome(string method, params (string Text, PathMarkKind Kind)[] marks)
@@ -829,20 +1063,18 @@ public class HandOffPathsTests
         return new HandOffPaths(model).WorstPath(local, declarator, pathMarks);
     }
 
-    // The outcome for `s` with the store and the disposal of its alias `t` as full releases,
-    // and `t` named as an alias of `s` or not.
+    // The outcome for `s` with the store and the disposal of its copy `t` as full releases,
+    // and `t` named as a local place a null test can read, or not.
     private static PathOutcome? AliasOutcome(string method, bool aliased)
     {
-        var (model, declarator, local) = Declaration(method);
         var body = Method(method);
-        var alias = body.DescendantNodes().OfType<VariableDeclaratorSyntax>().Single(d => string.Equals(d.Identifier.Text, "t", StringComparison.Ordinal));
         var marks = new List<PathMark>
         {
-            new(Node(body, "_f = t"), PathMarkKind.FullRelease),
-            new(Node(body, "t.Dispose()"), PathMarkKind.FullRelease),
+            new(Node(body, "t = s"), PathMarkKind.Set, Place: 1, From: 1),
+            new(Node(body, "_f = t"), PathMarkKind.FullRelease, Requires: 2),
+            new(Node(body, "t.Dispose()"), PathMarkKind.FullRelease, Requires: 2),
         };
-        return new HandOffPaths(model).WorstPath(
-            local, declarator, marks, aliased ? [(ILocalSymbol)model.GetDeclaredSymbol(alias)!] : null);
+        return HolderOutcome(method, aliased ? [("t", 2)] : [], [1, 2], marks);
     }
 
     private static (SemanticModel Model, VariableDeclaratorSyntax Declarator, ILocalSymbol Local) Declaration(string method)
