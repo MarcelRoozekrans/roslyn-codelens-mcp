@@ -911,23 +911,54 @@ public static partial class FindDisposableMisuseLogic
         // `var s = new MemoryStream(); do { _stream = s; s = new MemoryStream(); } while (--n > 0);`
         // the declared value is stored on the first pass, but the value the last pass creates is
         // never released, so `s` is reported. Each such value is judged from its assignment as
-        // a value kept in a local is, see IsOwned(ILocalSymbol).
+        // a value kept in a local is, see IsOwned(ILocalSymbol). A deconstruction,
+        // `(s, n) = (new MemoryStream(), n - 1);`, assigns the element at the local's position.
         private bool LeaksValueCreatedInLoop(ILocalSymbol local, SyntaxNode declarator)
         {
             var references = ReferencesOf(local);
             foreach (var (_, write, _) in references)
             {
-                if (write is ISimpleAssignmentOperation { Target: ILocalReferenceOperation } assignment
-                    && !IsWrapOfItself(assignment, local)
-                    && CreatesValue(assignment.Value, interlocked)
-                    && IsInLoopWritingLocal(assignment.Syntax, declarator, references)
-                    && !IsOwned(local, assignment.Syntax, everyPath: true))
+                if (write is not null
+                    && !IsWrapOfItself(write, local)
+                    && AssignedValueOf(write, local) is { } value
+                    && CreatesValue(value, interlocked)
+                    && IsInLoopWritingLocal(write.Syntax, declarator, references)
+                    && !IsOwned(local, write.Syntax, everyPath: true))
                 {
                     return true;
                 }
             }
 
             return false;
+        }
+
+        // The value a simple assignment or a deconstruction into a tuple of the same shape
+        // gives the local, or null.
+        private static IOperation? AssignedValueOf(IOperation write, ILocalSymbol local)
+        {
+            switch (write)
+            {
+                case ISimpleAssignmentOperation { Target: ILocalReferenceOperation } assignment:
+                    return assignment.Value;
+                case IDeconstructionAssignmentOperation { Target: ITupleOperation targets } deconstruction:
+                    var values = deconstruction.Value;
+                    while (values is IConversionOperation conversion)
+                        values = conversion.Operand;
+                    if (values is not ITupleOperation tuple || tuple.Elements.Length != targets.Elements.Length)
+                        return null;
+                    for (var i = 0; i < targets.Elements.Length; i++)
+                    {
+                        if (targets.Elements[i] is ILocalReferenceOperation target
+                            && SymbolEqualityComparer.Default.Equals(target.Local, local))
+                        {
+                            return tuple.Elements[i];
+                        }
+                    }
+
+                    return null;
+                default:
+                    return null;
+            }
         }
 
         // The worst outcome over the normal paths from `start` for the value the local holds
@@ -1285,10 +1316,13 @@ public static partial class FindDisposableMisuseLogic
         // see RunsNow: `xs.ForEach(_ => s.Dispose());`, `Array.ForEach(xs, _ => s.Dispose());` and
         // `Parallel.Invoke(s.Dispose);` run it before they return, so a later write does not
         // matter. `Task.Run(() => s.Dispose());` runs it later, so the no-write rule still holds.
+        // Only a disposing delegate releases by running: `Task.Run(() => s)` puts the value in a
+        // task, which takes it along only when the task is returned, stored or handed on.
         private bool IsReleasedByDelegate(IOperation reference, ILocalSymbol local, SyntaxNode start)
         {
             var (child, consumer) = ConsumerOf(reference);
             IOperation? function = null;
+            var disposes = true;
             if (consumer is IMethodReferenceOperation group
                 && ReferenceEquals(group.Instance, child)
                 && group.Method.Name is "Dispose" or "DisposeAsync"
@@ -1305,12 +1339,13 @@ public static partial class FindDisposableMisuseLogic
                             && SymbolEqualityComparer.Default.Equals(FunctionOf(returned), lambda.Symbol)))
             {
                 function = lambda;
+                disposes = DisposalOf(child, consumer) is not null;
             }
 
             if (function?.Parent is not IDelegateCreationOperation creation)
                 return false;
 
-            var runs = RunsNow(creation);
+            var runs = disposes ? RunsNow(creation) : RunNow.No;
             if (runs == RunNow.BeforeReturn)
                 return true;
 
@@ -1338,10 +1373,10 @@ public static partial class FindDisposableMisuseLogic
             var name = type.ContainingNamespace?.ToDisplayString() + "." + type.MetadataName;
             return name switch
             {
-                "System.Collections.Generic.List`1" when call.TargetMethod.Name == "ForEach" => RunNow.BeforeReturn,
-                "System.Array" when call.TargetMethod.Name == "ForEach" => RunNow.BeforeReturn,
+                "System.Collections.Generic.List`1" when string.Equals(call.TargetMethod.Name, "ForEach", StringComparison.Ordinal) => RunNow.BeforeReturn,
+                "System.Array" when string.Equals(call.TargetMethod.Name, "ForEach", StringComparison.Ordinal) => RunNow.BeforeReturn,
                 "System.Threading.Tasks.Parallel" => RunNow.BeforeReturn,
-                "System.Threading.Tasks.Task" when call.TargetMethod.Name == "Run" => RunNow.Later,
+                "System.Threading.Tasks.Task" when string.Equals(call.TargetMethod.Name, "Run", StringComparison.Ordinal) => RunNow.Later,
                 _ => RunNow.No,
             };
         }

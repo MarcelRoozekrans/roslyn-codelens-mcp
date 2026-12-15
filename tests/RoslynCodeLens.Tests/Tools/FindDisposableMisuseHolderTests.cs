@@ -17,6 +17,7 @@ public class FindDisposableMisuseHolderTests
         using System;
         using System.Collections.Generic;
         using System.IO;
+        using System.IO.Compression;
         using System.Threading.Tasks;
 
         namespace Holders;
@@ -30,6 +31,8 @@ public class FindDisposableMisuseHolderTests
 
             private static bool Init(Stream s) => s.CanRead;
             private static bool Retry() => DateTime.Now.Ticks % 2 == 0;
+            private static MemoryStream? Pass(MemoryStream m) => m.CanRead ? m : null;
+            private static void Reset(ref Stream?[] items) => items[0] = null;
 
             // 690 shape 1: the previous value is disposed in each pass, the last one stored.
             public void RotatedThenStored(int n)
@@ -93,13 +96,63 @@ public class FindDisposableMisuseHolderTests
                 if (k) { t = null; } else { _stream = t; }
             }
 
-            // 690 shape 4: the wrapper that replaces the value is returned on one path.
-            public Stream ReturnedOrWrappedInItselfAndReturned(bool k)
+            // The value is wrapped in itself on one arm and kept as it is on the other, and
+            // either way returned: the wrapper hands it on.
+            public Stream CompressedOrPlainReturned(bool compress)
             {
                 Stream s = new MemoryStream();
-                if (k) return s;
-                s = new BufferedStream(s);
+                s = compress ? new BufferedStream(s) : s;
                 return s;
+            }
+
+            public Stream GZippedOrPlainReturned(bool compress)
+            {
+                Stream s = new MemoryStream();
+                s = compress ? new GZipStream(s, CompressionMode.Compress) : s;
+                return s;
+            }
+
+            public Stream WrappedBySwitchReturned(int mode)
+            {
+                Stream s = new MemoryStream();
+                s = mode switch { 0 => new BufferedStream(s), _ => s };
+                return s;
+            }
+
+            // Control: the call may give null, so `s` may lose the value it was filled from at
+            // the null test, and the path that returns drops it.
+            public void OriginRefilledThroughCallUnderNullTest()
+            {
+                var s = new MemoryStream();
+                var t = s;
+                s = Pass(t);
+                if (s == null) return;
+                _stream = s;
+            }
+
+            // Control: a callee that takes the array by `ref` may empty it, and `view` still
+            // refers to that array.
+            public void AliasStoredAfterRefReset()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                Reset(ref items);
+                _items = view;
+            }
+
+            // Control: the lambda returns the value into a task nobody keeps.
+            public void ReturnedFromTaskRunLambda()
+            {
+                var s = new MemoryStream();
+                Task.Run(() => s);
+            }
+
+            // Control: each pass drops the value of the pass before through a deconstruction.
+            public void StoredThenReplacedByDeconstructionInLoop(int n)
+            {
+                var s = new MemoryStream();
+                do { _stream = s; (s, n) = (new MemoryStream(), n - 1); } while (n > 0);
             }
 
             // 690 shape 6: the jump bypasses the write to the alias, which still holds the value.
@@ -404,6 +457,10 @@ public class FindDisposableMisuseHolderTests
     [InlineData("StaleViewStoredAfterRefill", "s = new MemoryStream()")]
     [InlineData("ArrayCopyRebound", "s = new MemoryStream()")]
     [InlineData("ArrayClearedInLambdaStoredOrDisposed", "s = new MemoryStream()")]
+    [InlineData("OriginRefilledThroughCallUnderNullTest", "s = new MemoryStream()")]
+    [InlineData("AliasStoredAfterRefReset", "s = new MemoryStream()")]
+    [InlineData("ReturnedFromTaskRunLambda", "s = new MemoryStream()")]
+    [InlineData("StoredThenReplacedByDeconstructionInLoop", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -413,7 +470,9 @@ public class FindDisposableMisuseHolderTests
     }
 
     [Theory]
-    [InlineData("ReturnedOrWrappedInItselfAndReturned", "s = new MemoryStream()")]
+    [InlineData("CompressedOrPlainReturned", "s = new MemoryStream()")]
+    [InlineData("GZippedOrPlainReturned", "s = new MemoryStream()")]
+    [InlineData("WrappedBySwitchReturned", "s = new MemoryStream()")]
     public void Transferred_IsReportedAsInfo(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -433,7 +492,7 @@ public class FindDisposableMisuseHolderTests
     }
 
     // More places than a mask can hold: the source order decides, and follows the chain of
-    // copies to the store through IsOwned.
+    // copies to the store through IsOwned. The store on one branch is still a leak.
     [Fact]
     public void SixtyFiveCopies_SourceOrderDecides()
     {
@@ -453,6 +512,13 @@ public class FindDisposableMisuseHolderTests
             {{copies}}
                     _stream = t65;
                 }
+
+                public void CopiedThenStoredOnOneBranch(bool k)
+                {
+                    var s = new MemoryStream();
+            {{copies}}
+                    if (k) _stream = t65;
+                }
             }
             """;
         var loaded = Load(source);
@@ -461,6 +527,8 @@ public class FindDisposableMisuseHolderTests
         var result = FindDisposableMisuseLogic.Execute(loaded, new SymbolResolver(loaded));
 
         Assert.DoesNotContain(result.Violations, v => string.Equals(v.ContainingMethod, "Chain.Copied", StringComparison.Ordinal));
+        var hit = Assert.Single(result.Violations, v => string.Equals(v.ContainingMethod, "Chain.CopiedThenStoredOnOneBranch", StringComparison.Ordinal));
+        Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
     }
 
     private static List<DisposableMisuseViolation> HitsIn(string method)

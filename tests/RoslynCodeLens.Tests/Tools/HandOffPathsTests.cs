@@ -493,6 +493,13 @@ public class HandOffPathsTests
                 try { if (k) throw new InvalidOperationException(); } catch (InvalidOperationException) { return; }
                 _items = items;
             }
+
+            public void ArrayDroppedInLoop(int n)
+            {
+                Stream[]? last = null;
+                for (var i = 0; i < n; i++) { var s = Make(); _items = last!; var items = new[] { s }; last = items; s = null!; items = null!; }
+                _items = last;
+            }
         }
 
         public sealed class Built
@@ -997,6 +1004,33 @@ public class HandOffPathsTests
             marks.Add(new PathMark(Node(body, "items = null!"), PathMarkKind.Clear, Place: 2));
 
         return HolderOutcome("ArrayKeptAfterLocalsCleared", [("items", 4)], [1, 6], marks);
+    }
+
+    // Reaching the origin again in the next pass: an array that no local refers to any more
+    // does not reach the value, so the pass loses it. While `items` still refers to it, the
+    // path goes on to the store at the top of the pass, before `new[] { s }` runs again. The
+    // stores require only the object, as above, so only the reentry rule decides.
+    [Fact]
+    public void ReenteredWithOnlyObjectPlace_IsLeaked() => Assert.Equal(PathOutcome.Leaked, ReenteredObjectOutcome(localCleared: true));
+
+    [Fact]
+    public void ReenteredWithObjectAndItsLocal_GoesOn() => Assert.Equal(PathOutcome.Released, ReenteredObjectOutcome(localCleared: false));
+
+    private static PathOutcome? ReenteredObjectOutcome(bool localCleared)
+    {
+        var body = Method("ArrayDroppedInLoop");
+        var marks = new List<PathMark>
+        {
+            new(Node(body, "new[] { s }"), PathMarkKind.Set, Place: 1, From: 1),
+            new(Node(body, "items = new[] { s }"), PathMarkKind.Set, Place: 2, From: 2),
+            new(Node(body, "s = null!"), PathMarkKind.Clear),
+            new(Node(body, "_items = last!"), PathMarkKind.FullRelease, Requires: 2),
+            new(Node(body, "_items = last"), PathMarkKind.FullRelease, Requires: 2),
+        };
+        if (localCleared)
+            marks.Add(new PathMark(Node(body, "items = null!"), PathMarkKind.Clear, Place: 2));
+
+        return HolderOutcome("ArrayDroppedInLoop", [("items", 4)], [1, 6], marks);
     }
 
     // The outcome for `s` with hand-built marks over places: `s` is place 0 (mask 1), and each

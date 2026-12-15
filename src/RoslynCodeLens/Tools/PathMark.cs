@@ -4,7 +4,7 @@ namespace RoslynCodeLens.Tools;
 
 // A node on a path from a disposable value's origin, and what it does to the places that hold
 // the value, see PlaceMap. `Place` is the place a Set or Clear writes, 0 being the origin local.
-// `From`, `Requires` and `Groups` are masks over place indexes, so place 1 is mask 2:
+// `From` and `Requires` are masks over place indexes, so place 1 is mask 2:
 //
 //   var t = s;        Set,  Place 1, From 1      t holds the value exactly when s does
 //   s = Other();      Clear, Place 0             s no longer holds it

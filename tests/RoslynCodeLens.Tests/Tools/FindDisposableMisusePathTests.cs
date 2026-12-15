@@ -618,6 +618,16 @@ public class FindDisposableMisusePathTests
                 if (t != null) _ticket = t;
             }
 
+            // A copy of the converted value is null exactly when the conversion gave null, so its
+            // null test is no null test of the value either.
+            public void CopyOfConvertedStoredUnderNullTest()
+            {
+                var s = new Resource();
+                Ticket? t = s;
+                var u = t;
+                if (u != null) _ticket = u;
+            }
+
             // Control: the converted value is stored on every path.
             public void ConvertedStored()
             {
@@ -1469,6 +1479,7 @@ public class FindDisposableMisusePathTests
     [InlineData("AliasReplacedOnOneBranchThenReturned", "s = new MemoryStream()")]
     [InlineData("AliasStoredAfterJumpBackPastItsWrite", "s = new MemoryStream()")]
     [InlineData("ConvertedStoredUnderNullTest", "s = new Resource()")]
+    [InlineData("CopyOfConvertedStoredUnderNullTest", "s = new Resource()")]
     [InlineData("ArrayStoredConditionally", "s = new MemoryStream()")]
     [InlineData("DeclaredInFinallyStoredConditionally", "s = new MemoryStream()")]
     [InlineData("ClearedThenReturnOrStored", "s = new MemoryStream()")]

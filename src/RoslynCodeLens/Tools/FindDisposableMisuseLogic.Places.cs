@@ -16,21 +16,23 @@ public static partial class FindDisposableMisuseLogic
         // `Binding` is the object place a local place refers to, `items` to the array in
         // `var items = new[] { s };`, or -1. `ValueContainer` is set for a local that holds the
         // value inside a value of its own, a tuple: `pair.Item1 = null` empties it. `Requires` is
-        // the place itself and the object places it reaches the value through.
+        // the place itself and the object places it reaches the value through. `NonNull` is set
+        // when the local is null exactly when it does not hold the value, see NonNullOf.
         private sealed class Place(ILocalSymbol? local, int binding, IOperation? creation)
         {
             public ILocalSymbol? Local { get; } = local;
             public int Binding { get; } = binding;
             public IOperation? Creation { get; } = creation;
             public bool ValueContainer { get; set; }
-            public bool DirectCopiesOnly { get; set; } = true;
+            public bool NonNull { get; set; } = true;
             public bool ViaConstructor { get; set; }
             public ulong Requires { get; set; }
         }
 
         // A fill found by place discovery: `Target` holds the value exactly when `Source` does,
-        // from where `Node` ends on. For an object place `Node` is its creation.
-        private readonly record struct Fill(SyntaxNode Node, int Target, int Source, bool Wrapped);
+        // from where `Node` ends on. For an object place `Node` is its creation. `KeepsNull` is
+        // set when the target is null exactly when the source is, see NonNullOf.
+        private readonly record struct Fill(SyntaxNode Node, int Target, int Source, bool Wrapped, bool KeepsNull);
 
         // The places that hold the value created at `start` in `local`, and the events that
         // change them, as marks for the path search, or null when the source order decides.
@@ -53,93 +55,121 @@ public static partial class FindDisposableMisuseLogic
         // IsWrittenOutOfOrder, leave the decision to the source order.
         private LocalMarks? PlacesOf(ILocalSymbol local, SyntaxNode start)
         {
-            var places = new List<Place> { new(local, -1, null) };
-            var localKeys = new Dictionary<(ILocalSymbol Local, int Binding), int> { [(local, -1)] = 0 };
-            var objectKeys = new Dictionary<(IOperation Creation, int Source), int>();
-            var assigned = new Dictionary<int, int>();
-            var fills = new List<Fill>();
-            var feeds = new HashSet<IOperation>();
-            var starts = new Dictionary<ILocalSymbol, HashSet<SyntaxNode>>(SymbolEqualityComparer.Default);
-            var pending = new Queue<int>([0]);
-
-            int? LocalPlace(ILocalSymbol target, int binding)
+            var found = new Discovery(local);
+            while (found.Pending.Count > 0)
             {
-                if (localKeys.TryGetValue((target, binding), out var known))
-                    return known;
-                if (places.Count == MaxPlaces)
-                    return null;
-                places.Add(new Place(target, binding, null));
-                localKeys[(target, binding)] = places.Count - 1;
-                pending.Enqueue(places.Count - 1);
-                return places.Count - 1;
-            }
-
-            while (pending.Count > 0)
-            {
-                var source = pending.Dequeue();
-                var from = places[source];
-                foreach (var (reference, write, _) in ReferencesOf(from.Local!))
+                var source = found.Pending.Dequeue();
+                foreach (var (reference, write, _) in ReferencesOf(found.Places[source].Local!))
                 {
-                    if (write is not null
-                        || TargetOf(reference, wrapped: false) is not { } target
-                        || !SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, local.ContainingSymbol)
-                        || (SymbolEqualityComparer.Default.Equals(target.Local, local) && ReferenceEquals(target.Start, start)))
-                    {
-                        continue;
-                    }
-
-                    var container = target.Container is { Type.IsValueType: false } ? target.Container : null;
-                    if ((target.Contained || from.Binding >= 0 || from.ValueContainer) && IsChangedElsewhere(target.Local))
-                        continue;
-                    if (IsWrittenOutOfOrder(target.Local, ReferencesOf(target.Local)))
+                    if (write is null && !AddTargetOf(found, start, source, reference))
                         return null;
-
-                    int filled;
-                    if (container is not null)
-                    {
-                        if (!objectKeys.TryGetValue((container, source), out var created))
-                        {
-                            if (places.Count == MaxPlaces)
-                                return null;
-                            places.Add(new Place(null, -1, container));
-                            created = objectKeys[(container, source)] = places.Count - 1;
-                            fills.Add(new Fill(container.Syntax, created, source, target.Wrapped));
-                        }
-
-                        if (LocalPlace(target.Local, created) is not { } bound)
-                            return null;
-                        assigned[created] = bound;
-                        fills.Add(new Fill(target.Start, bound, created, Wrapped: false));
-                        filled = bound;
-                        places[filled].DirectCopiesOnly = false;
-                    }
-                    else
-                    {
-                        if (LocalPlace(target.Local, from.Binding) is not { } copy)
-                            return null;
-                        filled = copy;
-                        var direct = !target.Wrapped && !target.ThroughCall && target.Container is null && KeepsValue(reference);
-                        places[filled].DirectCopiesOnly &= direct;
-                        places[filled].ValueContainer |= target.Container is not null || (direct && from.ValueContainer);
-                        fills.Add(new Fill(target.Start, filled, source, target.Wrapped));
-                    }
-
-                    // A self-wrap, `s = new BufferedStream(s)`, does not make `s` a place reached
-                    // through a constructor: it still holds the value, inside the wrapper.
-                    if (filled != source)
-                        places[filled].ViaConstructor |= target.Wrapped || from.ViaConstructor;
-                    feeds.Add(reference);
-                    if (!starts.TryGetValue(target.Local, out var at))
-                        starts[target.Local] = at = [];
-                    at.Add(target.Start);
                 }
             }
 
-            RequiresOf(places, fills);
-            return new LocalMarks(
-                EventsOf(local, start, places, fills, assigned, feeds, starts, out var hasHandOff),
-                hasHandOff,
-                PlaceMapOf(local, places));
+            RequiresOf(found.Places, found.Fills);
+            NonNullOf(found.Places, found.Fills);
+            return new LocalMarks(EventsOf(local, start, found, out var hasHandOff), hasHandOff, PlaceMapOf(found.Places));
+        }
+
+        // What place discovery has found so far for the origin local, place 0, see PlacesOf.
+        // `Assigned` maps an object place to the local place its creation is assigned to, and
+        // `Starts` each place local to the nodes where a fill sets it.
+        private sealed class Discovery(ILocalSymbol origin)
+        {
+            private readonly Dictionary<(ILocalSymbol Local, int Binding), int> _localKeys = new() { [(origin, -1)] = 0 };
+            private readonly Dictionary<(IOperation Creation, int Source), int> _objectKeys = new();
+
+            public ILocalSymbol Origin { get; } = origin;
+            public List<Place> Places { get; } = [new(origin, -1, null)];
+            public Dictionary<int, int> Assigned { get; } = new();
+            public List<Fill> Fills { get; } = new();
+            public HashSet<IOperation> Feeds { get; } = new();
+            public Dictionary<ILocalSymbol, HashSet<SyntaxNode>> Starts { get; } = new(SymbolEqualityComparer.Default);
+            public Queue<int> Pending { get; } = new([0]);
+
+            // The local place of `target` bound to `binding`, new ones queued for discovery, or
+            // null past the place limit.
+            public int? LocalPlace(ILocalSymbol target, int binding)
+            {
+                if (_localKeys.TryGetValue((target, binding), out var known))
+                    return known;
+                if (Places.Count == MaxPlaces)
+                    return null;
+                Places.Add(new Place(target, binding, null));
+                _localKeys[(target, binding)] = Places.Count - 1;
+                Pending.Enqueue(Places.Count - 1);
+                return Places.Count - 1;
+            }
+
+            // The object place for what `container` creates from `source`, filled at its
+            // creation, or null past the place limit.
+            public int? ObjectPlace(IOperation container, int source, bool wrapped)
+            {
+                if (_objectKeys.TryGetValue((container, source), out var known))
+                    return known;
+                if (Places.Count == MaxPlaces)
+                    return null;
+                Places.Add(new Place(null, -1, container));
+                _objectKeys[(container, source)] = Places.Count - 1;
+                Fills.Add(new Fill(container.Syntax, Places.Count - 1, source, wrapped, KeepsNull: true));
+                return Places.Count - 1;
+            }
+        }
+
+        // Adds the place that `reference`, a read of place `source`, fills, if any, see PlacesOf.
+        // False when the source order decides.
+        private bool AddTargetOf(Discovery found, SyntaxNode start, int source, ILocalReferenceOperation reference)
+        {
+            var from = found.Places[source];
+            if (TargetOf(reference, wrapped: false) is not { } target
+                || !SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, found.Origin.ContainingSymbol)
+                || (SymbolEqualityComparer.Default.Equals(target.Local, found.Origin) && ReferenceEquals(target.Start, start)))
+            {
+                return true;
+            }
+
+            var container = target.Container is { Type.IsValueType: false } ? target.Container : null;
+            if ((target.Contained || from.Binding >= 0 || from.ValueContainer) && IsChangedElsewhere(target.Local))
+                return true;
+            if (IsWrittenOutOfOrder(target.Local, ReferencesOf(target.Local)))
+                return false;
+
+            int filled;
+            if (container is not null)
+            {
+                if (found.ObjectPlace(container, source, target.Wrapped) is not { } created
+                    || found.LocalPlace(target.Local, created) is not { } bound)
+                {
+                    return false;
+                }
+
+                found.Assigned[created] = bound;
+                found.Fills.Add(new Fill(target.Start, bound, created, Wrapped: false, KeepsNull: false));
+                filled = bound;
+            }
+            else
+            {
+                if (found.LocalPlace(target.Local, from.Binding) is not { } copy)
+                    return false;
+                filled = copy;
+                var direct = !target.Wrapped && !target.ThroughCall && target.Container is null && KeepsValue(reference);
+                found.Places[filled].ValueContainer |= target.Container is not null || (direct && from.ValueContainer);
+
+                // A self-wrap of the origin, `s = new BufferedStream(s)`, keeps it non-null:
+                // a constructor never gives null.
+                var keepsNull = filled == 0 ? !target.ThroughCall && KeepsValue(reference) : direct;
+                found.Fills.Add(new Fill(target.Start, filled, source, target.Wrapped, keepsNull));
+            }
+
+            // A self-wrap, `s = new BufferedStream(s)`, does not make `s` a place reached
+            // through a constructor: it still holds the value, inside the wrapper.
+            if (filled != source)
+                found.Places[filled].ViaConstructor |= target.Wrapped || from.ViaConstructor;
+            found.Feeds.Add(reference);
+            if (!found.Starts.TryGetValue(target.Local, out var at))
+                found.Starts[target.Local] = at = [];
+            at.Add(target.Start);
+            return true;
         }
 
         // A place needs itself and the object places it reaches the value through: in
@@ -172,6 +202,33 @@ public static partial class FindDisposableMisuseLogic
             }
         }
 
+        // Whether each local place is null exactly when it does not hold the value: the origin
+        // holds what its creation gave, and every fill keeps that only when it is a direct copy,
+        // see KeepsValue, of a place that keeps it too. A copy of a value that came through a
+        // call or a user-defined conversion may hold null as well:
+        //
+        //   Ticket? t = s;     the conversion may give null
+        //   var u = t;         so u may be null while it holds the value
+        //
+        // Worked out to a fixpoint, because a place may be filled from several places. An object
+        // place is never null.
+        private static void NonNullOf(List<Place> places, List<Fill> fills)
+        {
+            for (var changed = true; changed;)
+            {
+                changed = false;
+                foreach (var fill in fills)
+                {
+                    var target = places[fill.Target];
+                    if (target.Local is not null && target.NonNull && !(fill.KeepsNull && places[fill.Source].NonNull))
+                    {
+                        target.NonNull = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         // The events on the places, in the order the search applies events that share a node.
         // A fill is a Set of its target from the places its source requires. A second run of a
         // creation site makes a new object, so its Set is followed by a Clear of every other
@@ -182,94 +239,143 @@ public static partial class FindDisposableMisuseLogic
         // Every other write to a place local, an initialized declaration included, is a Clear of
         // each of its places: `Stream? t = null;` in a loop drops what `t` held in the pass
         // before. A declaration without an initializer runs no operation the graph can place,
-        // and needs no Clear: the local is written before any read in the same pass. A visible change through a place local, see VisibleChangeAt, clears each
-        // object it is bound to, whether or not it still refers to that object on the path, and
-        // a tuple local's own place. Every other reference that releases, hands on or wraps the
+        // and needs no Clear: the local is written before any read in the same pass.
+        //
+        // A visible change through a place local, see VisibleChangeAt, clears each object it is
+        // bound to, whether or not it still refers to that object on the path, and a tuple
+        // local's own place. Every other reference that releases, hands on or wraps the
         // value, see ReleaseOf, is a release that requires the place it reads.
-        private List<PathMark> EventsOf(
-            ILocalSymbol local,
-            SyntaxNode start,
-            List<Place> places,
-            List<Fill> fills,
-            Dictionary<int, int> assigned,
-            HashSet<IOperation> feeds,
-            Dictionary<ILocalSymbol, HashSet<SyntaxNode>> starts,
-            out bool hasHandOff)
+        private List<PathMark> EventsOf(ILocalSymbol local, SyntaxNode start, Discovery found, out bool hasHandOff)
         {
-            var marks = new List<PathMark>();
-            foreach (var fill in fills.Where(f => places[f.Target].Local is null))
-            {
-                marks.Add(SetOf(fill, places));
-                for (var i = 0; i < places.Count; i++)
-                {
-                    if (places[i].Binding == fill.Target && i != assigned.GetValueOrDefault(fill.Target, -1))
-                        marks.Add(new PathMark(fill.Node, PathMarkKind.Clear, Place: i));
-                }
-            }
-
-            foreach (var group in fills.Where(f => places[f.Target].Local is not null).GroupBy(f => (places[f.Target].Local!, f.Node)))
-            {
-                var set = group.Select(f => f.Target).ToHashSet();
-                foreach (var other in PlacesOfLocal(places, group.Key.Item1))
-                {
-                    if (!set.Contains(other))
-                        marks.Add(new PathMark(group.Key.Node, PathMarkKind.Clear, Place: other));
-                }
-
-                marks.AddRange(group.Select(f => SetOf(f, places)));
-            }
-
+            var places = found.Places;
+            var marks = SetsOf(found);
             hasHandOff = false;
-            foreach (var holder in places.Select(p => p.Local).OfType<ILocalSymbol>().Distinct<ILocalSymbol>(SymbolEqualityComparer.Default))
+            var seen = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
+            foreach (var place in places)
             {
-                var own = PlacesOfLocal(places, holder);
-                var setAt = starts.GetValueOrDefault(holder) ?? [];
-                foreach (var declaration in holder.DeclaringSyntaxReferences.Select(r => r.GetSyntax()))
-                {
-                    if (declaration is VariableDeclaratorSyntax { Initializer: not null } or SingleVariableDesignationSyntax
-                        && !setAt.Contains(declaration) && !ReferenceEquals(declaration, start))
-                    {
-                        marks.AddRange(own.Select(p => new PathMark(declaration, PathMarkKind.Clear, Place: p)));
-                    }
-                }
-
-                var releaseStart = SymbolEqualityComparer.Default.Equals(holder, local)
-                    ? start
-                    : setAt.OrderBy(n => n.SpanStart).FirstOrDefault() ?? start;
-                foreach (var (reference, write, _) in ReferencesOf(holder))
-                {
-                    if (write is not null)
-                    {
-                        if (!setAt.Contains(write.Syntax) && !ReferenceEquals(write.Syntax, start))
-                            marks.AddRange(own.Select(p => new PathMark(write.Syntax, PathMarkKind.Clear, Place: p)));
-                        continue;
-                    }
-
-                    if (VisibleChangeAt(reference) is { } change)
-                    {
-                        foreach (var p in own)
-                        {
-                            if (places[p].Binding >= 0)
-                                marks.Add(new PathMark(change, PathMarkKind.Clear, Place: places[p].Binding));
-                            if (places[p].ValueContainer)
-                                marks.Add(new PathMark(change, PathMarkKind.Clear, Place: p));
-                        }
-                    }
-
-                    if (feeds.Contains(reference) || ReleaseOf(reference, holder, releaseStart) is not { } release)
-                        continue;
-                    foreach (var p in own)
-                    {
-                        marks.Add(new PathMark(reference.Syntax, release.Kind, Requires: places[p].Requires));
-                        hasHandOff |= release.HandOff || places[p].ViaConstructor;
-                    }
-                }
+                if (place.Local is { } holder && seen.Add(holder))
+                    hasHandOff |= AddEventsOfHolder(marks, holder, local, start, found);
             }
 
             return marks;
         }
 
-        private static PathMark SetOf(Fill fill, List<Place> places)
+        // The Sets of every fill, each object Set with the Clears of the other local places bound
+        // to the object, and each local Set with the Clears of the local's places not set there.
+        private static List<PathMark> SetsOf(Discovery found)
+        {
+            var places = found.Places;
+            var marks = new List<PathMark>();
+            var setsAt = new Dictionary<(ILocalSymbol Local, SyntaxNode Node), List<int>>();
+            foreach (var fill in found.Fills)
+            {
+                if (places[fill.Target].Local is { } target)
+                {
+                    if (!setsAt.TryGetValue((target, fill.Node), out var targets))
+                        setsAt[(target, fill.Node)] = targets = [];
+                    targets.Add(fill.Target);
+                    continue;
+                }
+
+                marks.Add(SetOf(fill, places));
+                for (var i = 0; i < places.Count; i++)
+                {
+                    if (places[i].Binding == fill.Target && i != found.Assigned.GetValueOrDefault(fill.Target, -1))
+                        marks.Add(new PathMark(fill.Node, PathMarkKind.Clear, Place: i));
+                }
+            }
+
+            foreach (var ((target, node), targets) in setsAt)
+            {
+                foreach (var other in PlacesOfLocal(places, target))
+                {
+                    if (!targets.Contains(other))
+                        marks.Add(new PathMark(node, PathMarkKind.Clear, Place: other));
+                }
+            }
+
+            foreach (var fill in found.Fills)
+            {
+                if (places[fill.Target].Local is not null)
+                    marks.Add(SetOf(fill, places));
+            }
+
+            return marks;
+        }
+
+        // The Clears and releases of one place local, see EventsOf, and whether a release among
+        // them hands the value on.
+        private bool AddEventsOfHolder(List<PathMark> marks, ILocalSymbol holder, ILocalSymbol local, SyntaxNode start, Discovery found)
+        {
+            var places = found.Places;
+            var own = PlacesOfLocal(places, holder);
+            var setAt = found.Starts.GetValueOrDefault(holder) ?? [];
+            foreach (var reference in holder.DeclaringSyntaxReferences)
+            {
+                var declaration = reference.GetSyntax();
+                if (declaration is VariableDeclaratorSyntax { Initializer: not null } or SingleVariableDesignationSyntax
+                    && !setAt.Contains(declaration) && !ReferenceEquals(declaration, start))
+                {
+                    AddClears(marks, declaration, own);
+                }
+            }
+
+            var releaseStart = SymbolEqualityComparer.Default.Equals(holder, local) ? start : EarliestOf(setAt) ?? start;
+            var hasHandOff = false;
+            foreach (var (reference, write, _) in ReferencesOf(holder))
+            {
+                // A `ref` argument is a write of the local and a visible change of the object
+                // it referred to before: `Reset(ref items)` may empty that array, which
+                // another local can still refer to.
+                if (VisibleChangeAt(reference) is { } change)
+                {
+                    foreach (var p in own)
+                    {
+                        if (places[p].Binding >= 0)
+                            marks.Add(new PathMark(change, PathMarkKind.Clear, Place: places[p].Binding));
+                        if (places[p].ValueContainer)
+                            marks.Add(new PathMark(change, PathMarkKind.Clear, Place: p));
+                    }
+                }
+
+                if (write is not null)
+                {
+                    if (!setAt.Contains(write.Syntax) && !ReferenceEquals(write.Syntax, start))
+                        AddClears(marks, write.Syntax, own);
+                    continue;
+                }
+
+                if (found.Feeds.Contains(reference) || ReleaseOf(reference, holder, releaseStart) is not { } release)
+                    continue;
+                foreach (var p in own)
+                {
+                    marks.Add(new PathMark(reference.Syntax, release.Kind, Requires: places[p].Requires));
+                    hasHandOff |= release.HandOff || places[p].ViaConstructor;
+                }
+            }
+
+            return hasHandOff;
+        }
+
+        private static void AddClears(List<PathMark> marks, SyntaxNode node, List<int> own)
+        {
+            foreach (var p in own)
+                marks.Add(new PathMark(node, PathMarkKind.Clear, Place: p));
+        }
+
+        private static SyntaxNode? EarliestOf(HashSet<SyntaxNode> nodes)
+        {
+            SyntaxNode? earliest = null;
+            foreach (var node in nodes)
+            {
+                if (earliest is null || node.SpanStart < earliest.SpanStart)
+                    earliest = node;
+            }
+
+            return earliest;
+        }
+
+        private static PathMark SetOf(in Fill fill, List<Place> places)
             => new(fill.Node, PathMarkKind.Set, Place: fill.Target, From: places[fill.Source].Requires, Wrapped: fill.Wrapped);
 
         private static List<int> PlacesOfLocal(List<Place> places, ILocalSymbol local)
@@ -284,12 +390,11 @@ public static partial class FindDisposableMisuseLogic
             return own;
         }
 
-        // What a null test can read: the origin local, and each local whose every fill is a
-        // direct copy, see KeepsValue, so that it is null exactly when it does not hold the
-        // value. A local that got the value through a call or a user-defined conversion may
-        // hold null or another object at a null test. Every local place reaches the value with
-        // what it requires.
-        private static PlaceMap PlaceMapOf(ILocalSymbol local, List<Place> places)
+        // What a null test can read: each local whose places are null exactly when they do not
+        // hold the value, see NonNullOf. A local that got the value through a call or a
+        // user-defined conversion, directly or through a copy, may hold null or another object
+        // at a null test. Every local place reaches the value with what it requires.
+        private static PlaceMap PlaceMapOf(List<Place> places)
         {
             var localPlaces = new Dictionary<ILocalSymbol, ulong>(SymbolEqualityComparer.Default);
             var mixed = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
@@ -299,7 +404,7 @@ public static partial class FindDisposableMisuseLogic
                 if (places[i].Local is not { } holder)
                     continue;
                 reaches.Add(places[i].Requires);
-                if (!places[i].DirectCopiesOnly && !SymbolEqualityComparer.Default.Equals(holder, local))
+                if (!places[i].NonNull)
                     mixed.Add(holder);
                 localPlaces[holder] = localPlaces.GetValueOrDefault(holder) | (1UL << i);
             }
