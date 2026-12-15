@@ -1,5 +1,7 @@
 # find_disposable_misuse: per-path holder set (#690)
 
+**Status:** approved by the operator on 2026-12-15.
+
 ## Why
 
 `find_disposable_misuse` gives false `DisposableNotDisposed` Warnings for correct code in which the value moves between locals, loop passes and containers, and it misses one `OwnershipTransferred` Info. Every case listed in #690 has the same cause. The path search in `HandOffPaths` follows one local, and everything about the other locals that hold the value is settled per method before the search starts, when it has to be settled per path:
@@ -58,7 +60,7 @@ The operator picked 1, and asked for shape 10 to be in scope.
 A **place** is one thing that can hold the value created at the origin (the declarator or assignment being classified):
 
 - **Local place:** a local of the origin's function that holds the value itself (`var t = s;`) or a wrapper of it (`var h = new Holder(s);`). The origin local is place 0.
-- **Container place:** an array, collection or tuple that holds the value and is kept in a local of that function. A *value-type* container (a tuple) is a place per local: `var copy = pair;` makes a new place, and a drop through `pair` leaves `copy` alone (shape 8). A *reference-type* container (an array or a collection) has two kinds of place. There is one **object place** per creation site (`new[] { s }`, `new List<Stream> { s }`, a collection expression). Each local that references the object also gets a **local place** that says whether the local still refers to it. (Builder-check answer, my call.) The rules for reference-type containers:
+- **Container place:** an array, collection or tuple that holds the value and is kept in a local of that function. A *value-type* container (a tuple) is a place per local: `var copy = pair;` makes a new place, and a drop through `pair` leaves `copy` alone (shape 8). A *reference-type* container (an array or a collection) has two kinds of place. There is one **object place** per creation site (`new[] { s }`, `new List<Stream> { s }`, a collection expression). Each local that references the object also gets a **local place** that says whether the local still refers to it. (Builder-check answer, approved by the operator on 2026-12-15.) The rules for reference-type containers:
   - A creation that fills the object is `Set(object, from)`, and the assignment that puts it in a local is `Set(local, {object})`. A copy `b = a` is `Set(b, {a})`, and any other write to `b` is `Clear(b)` and leaves the object alone.
   - A release through a local requires both the local's place and the object's place.
   - A visible change through any local that is ever bound to the object clears the object place, whether or not the local still holds it on that path. A local that no longer holds the tracked object may hold it by a route the search does not follow, such as `b = Get(a)`, so clearing always is the side that reports. This matches today's drop group.
@@ -84,7 +86,7 @@ A self-wrap is a `Set` of a place from itself with `wrapped` set, so a later ful
 
 The search starts just after the origin with only place 0 holding the value. When a path reaches the origin again, the origin writes a new value into place 0, so for the value being followed that is `Clear(0)`. Place 0 also stops being wrapped and known null, and the transferred flag stays as it is, because it belongs to the followed value's path. The path goes on with the other places. It no longer ends as lost there. A value still held by another place, such as `previous` in rotation 1, is followed further. One held by no place is lost, because no place can get it back. The controls depend on this: in the retry loop without `s.Dispose()`, the next pass's `s = new()` clears the only place, and the path is lost.
 
-This is what makes per-pass tracking sound for a creation. Every run of the origin starts the new value in the same state as the first one (only place 0 holds it), so the search from that state already covers every later value. A search that starts at a copy, such as `t = s` reached through `IsOwned(local, start, everyPath)`, uses the same `Clear(0)` rule. That under-counts the places holding the value, which can only add a report, never hide one. (Builder-check answer, my call.)
+This is what makes per-pass tracking sound for a creation. Every run of the origin starts the new value in the same state as the first one (only place 0 holds it), so the search from that state already covers every later value. A search that starts at a copy, such as `t = s` reached through `IsOwned(local, start, everyPath)`, uses the same `Clear(0)` rule. That under-counts the places holding the value, which can only add a report, never hide one. (Builder-check answer, approved by the operator on 2026-12-15.)
 
 ### Path state and outcomes
 
