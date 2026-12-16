@@ -102,6 +102,24 @@ public static partial class FindDisposableMisuseLogic
             // var outer = new[] { mid };` the `mid` array is 1 read into `outer` and the `items`
             // array 2, so `outer[0][0] = null` empties `outer` and `mid` but leaves `items`. A
             // depth is never taken for more than it is, so a change is never missed.
+            // `depth` capped at the depth of the deepest object place within `container`: a
+            // deeper change empties the same places, and the cap keeps an alias that refers to
+            // itself a read deeper, `b = (object[])b[0];`, from growing without end.
+            public int CappedDepth(int container, int depth)
+            {
+                var seen = new List<int>();
+                var at = 0;
+                var deepest = 0;
+                for (var o = container; o >= 0 && !seen.Contains(o); o = Places[_sourceOf[o].Source].Binding)
+                {
+                    seen.Add(o);
+                    deepest = at;
+                    at += _sourceOf[o].Depth;
+                }
+
+                return Math.Min(depth, deepest);
+            }
+
             public List<int> ObjectsAt(int container, int depth)
             {
                 var within = new List<int>();
@@ -139,6 +157,8 @@ public static partial class FindDisposableMisuseLogic
             {
                 if (_objectKeys.TryGetValue((container, source), out var known))
                 {
+                    // A shallower read of the same source can be changed by a shallower write.
+                    _sourceOf[known] = (source, Math.Min(depth, _sourceOf[known].Depth));
                     Fills.Add(new Fill(reference.Syntax, known, source, wrapped, KeepsNull: true, Joins: true));
                     return known;
                 }
@@ -239,7 +259,7 @@ public static partial class FindDisposableMisuseLogic
                     found.Aliases[alias] = known = [];
                 var grew = false;
                 foreach (var (o, depth) in objects)
-                    grew |= known.Add((o, depth + reads));
+                    grew |= known.Add((o, found.CappedDepth(o, depth + reads)));
                 if (grew)
                     pending.Enqueue(alias);
             }

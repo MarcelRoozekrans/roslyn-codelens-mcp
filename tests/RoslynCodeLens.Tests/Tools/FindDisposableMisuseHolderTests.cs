@@ -32,6 +32,7 @@ public class FindDisposableMisuseHolderTests
             private List<List<Stream?>>? _lists;
             private (Stream?[], int) _arrayPair;
             private (Stream?, string) _namedPair;
+            private object?[]? _objects;
             private (Stream?, Stream?) _twoStreams;
             private Duo? _duo;
 
@@ -731,6 +732,39 @@ public class FindDisposableMisuseHolderTests
                 _namedPair = pair;
             }
 
+            // 741: `items` is 2 reads into `outer` and also 1 read in, so the write empties it.
+            public void ReusedPlaceShallowerReadCleared()
+            {
+                var s = new MemoryStream();
+                var items = new object?[] { s };
+                var outer = new object?[][] { new object?[] { items }, items };
+                outer[1][0] = null;
+                _objects = items;
+            }
+
+            // 741: the alias refers to itself one read deeper, which must not loop.
+            public void AliasCycleClearedThenStored(bool flag)
+            {
+                var s = new MemoryStream();
+                var items = new object?[] { s };
+                var outer = new object?[][] { items };
+                var b = outer[0];
+                if (flag) b = (object?[])b[0]!;
+                b[0] = null;
+                _objects = items;
+            }
+
+            // Control: the cycling alias is only read.
+            public void AliasCycleReadThenStored(bool flag)
+            {
+                var s = new MemoryStream();
+                var items = new object?[] { s };
+                var outer = new object?[][] { items };
+                var b = outer[0];
+                if (flag) b = (object?[])b[0]!;
+                _objects = items;
+            }
+
             // Control: the nested element is only read.
             public void NestedElementReadThenStored()
             {
@@ -847,6 +881,7 @@ public class FindDisposableMisuseHolderTests
     [InlineData("TupleArrayStored")]
     [InlineData("ArmAliasInLambda")]
     [InlineData("TupleTextReadThenStored")]
+    [InlineData("AliasCycleReadThenStored")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
@@ -893,6 +928,8 @@ public class FindDisposableMisuseHolderTests
     [InlineData("TupleArrayAliasClearedThenStored", "s = new MemoryStream()")]
     [InlineData("TupleArrayCopyClearedThenStored", "s = new MemoryStream()")]
     [InlineData("ArmAliasRebound", "s = new MemoryStream()")]
+    [InlineData("ReusedPlaceShallowerReadCleared", "s = new MemoryStream()")]
+    [InlineData("AliasCycleClearedThenStored", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
