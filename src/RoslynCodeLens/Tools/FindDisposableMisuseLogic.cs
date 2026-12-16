@@ -1102,7 +1102,7 @@ public static partial class FindDisposableMisuseLogic
         // a local, as the value itself or through a call or user-defined conversion whose result
         // can hold it, and `Wrapped` is set once a constructor takes it on the way. `Contained`
         // is set once an array, collection or tuple takes it, and `Container` is the outermost
-        // such creation on the way, the one the local gets. `ThroughCall` is set once a call or
+        // such creation on the way that is not a value, see ContainerTargetOf. `ThroughCall` is set once a call or
         // a user-defined conversion was on the way, whose result may be another object.
         private readonly record struct LocalTarget(
             ILocalSymbol Local, SyntaxNode Start, bool Wrapped, bool Contained = false, IOperation? Container = null, bool ThroughCall = false);
@@ -1158,9 +1158,13 @@ public static partial class FindDisposableMisuseLogic
             };
         }
 
-        // As TargetOf for an array, collection or tuple that holds the value.
+        // As TargetOf for an array, collection or tuple that holds the value. `Container` is the
+        // outermost one that is not a value: in `var pair = (new[] { s }, 0);` the array, which a
+        // copy of `pair` still shares.
         private LocalTarget? ContainerTargetOf(IOperation container, bool wrapped)
-            => TargetOf(container, wrapped) is { } held ? held with { Contained = true, Container = held.Container ?? container } : null;
+            => TargetOf(container, wrapped) is { } held
+                ? held with { Contained = true, Container = held.Container ?? (container.Type is { IsValueType: false } ? container : null) }
+                : null;
 
         // Known limit: a change the method cannot see, inside another call such as
         // `Mutate(items)`, a call on it that is not known to mutate, or a lambda or local function
@@ -1170,10 +1174,10 @@ public static partial class FindDisposableMisuseLogic
         // such as `Touch(items); if (keep) _items = items; else s.Dispose();`.
         //
         // The node that visibly changes the contents of the container `reference` reads, or null.
-        // `Nested` is set when the change goes through an element the container holds, as in
-        // `outer[0][0] = null`, `Array.Clear(outer[0])` or `outer[0].Item1 = null`: it changes
+        // `Depth` counts the element reads the change goes through, see ElementReadOf: 1 in
+        // `outer[0][0] = null`, `Array.Clear(outer[0])` or `outer[0].Item1 = null`, which change
         // an array, collection or tuple inside the container rather than the container itself.
-        private static (SyntaxNode Node, bool Nested)? VisibleChangeAt(ILocalReferenceOperation reference)
+        private static (SyntaxNode Node, int Depth)? VisibleChangeAt(ILocalReferenceOperation reference)
         {
             var (child, consumer) = ConsumerOf(reference);
             // A `ref readonly` alias cannot replace the container, but one of a reference type,
@@ -1181,13 +1185,13 @@ public static partial class FindDisposableMisuseLogic
             if (reference.Syntax.Parent is RefExpressionSyntax refExpression
                 && (!IsReadOnlyRef(refExpression) || reference.Type is not { IsValueType: true }))
             {
-                return (refExpression, false);
+                return (refExpression, 0);
             }
 
-            for (var nested = false; ; nested = true)
+            for (var depth = 0; ; depth++)
             {
                 if (ChangeAt(child, consumer) is { } change)
-                    return (change, nested);
+                    return (change, depth);
                 if (ElementReadOf(child, consumer) is not { } element)
                     return null;
                 (child, consumer) = ConsumerOf(element);
@@ -1209,7 +1213,8 @@ public static partial class FindDisposableMisuseLogic
 
         // The read of an element of `child` that `consumer` is, when that element can itself hold
         // the value in its contents: an array element, an indexer result or a tuple element that
-        // is an array, a collection or a tuple. An element that is the value, `items[0]` of a
+        // is an array, a collection or a tuple, as read or after a built-in conversion such as
+        // `(Stream?[])outer[0]` of an `object[]`. An element that is the value, `items[0]` of a
         // `Stream[]`, is not one: `items[0].Position = 0` changes the stream, not the array.
         private static IOperation? ElementReadOf(IOperation child, IOperation? consumer)
         {
@@ -1220,7 +1225,7 @@ public static partial class FindDisposableMisuseLogic
                 IFieldReferenceOperation read when ReferenceEquals(read.Instance, child) && child.Type is { IsTupleType: true } => read,
                 _ => (IOperation?)null,
             };
-            return element is not null && CanContain(element.Type) ? element : null;
+            return element is not null && (CanContain(element.Type) || CanContain(ConsumerOf(element).Child.Type)) ? element : null;
         }
 
         // Whether a value of `type` can hold another value in its contents: an array, a tuple, or

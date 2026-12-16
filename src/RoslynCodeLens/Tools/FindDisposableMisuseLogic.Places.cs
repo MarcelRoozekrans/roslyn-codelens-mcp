@@ -92,17 +92,26 @@ public static partial class FindDisposableMisuseLogic
             public HashSet<IOperation> Feeds { get; } = new();
             public Dictionary<ILocalSymbol, HashSet<SyntaxNode>> Starts { get; } = new(SymbolEqualityComparer.Default);
             public Queue<int> Pending { get; } = new([0]);
-            public Dictionary<ILocalSymbol, HashSet<int>> Aliases { get; } = new(SymbolEqualityComparer.Default);
-            private readonly Dictionary<int, int> _sourceOf = new();
+            public Dictionary<ILocalSymbol, HashSet<(int Object, int Depth)>> Aliases { get; } = new(SymbolEqualityComparer.Default);
+            private readonly Dictionary<int, (int Source, int Depth)> _sourceOf = new();
 
-            // The object place `container` and each object place it holds, through the arrays,
-            // collections and tuples its source refers to: in `var items = new[] { s };
-            // var outer = new[] { items };` the `outer` array holds the `items` array.
-            public List<int> ObjectsWithin(int container)
+            // The object places that a change `depth` element reads into the object place
+            // `container` may empty, see VisibleChangeAt: the container and each object place it
+            // holds, through the arrays, collections and tuples its source refers to, no deeper
+            // than `depth`. In `var items = new[] { s }; var mid = new[] { items };
+            // var outer = new[] { mid };` the `mid` array is 1 read into `outer` and the `items`
+            // array 2, so `outer[0][0] = null` empties `outer` and `mid` but leaves `items`. A
+            // depth is never taken for more than it is, so a change is never missed.
+            public List<int> ObjectsAt(int container, int depth)
             {
                 var within = new List<int>();
-                for (var o = container; o >= 0 && !within.Contains(o); o = Places[_sourceOf[o]].Binding)
+                var at = 0;
+                for (var o = container; o >= 0 && at <= depth && !within.Contains(o); o = Places[_sourceOf[o].Source].Binding)
+                {
                     within.Add(o);
+                    at += _sourceOf[o].Depth;
+                }
+
                 return within;
             }
 
@@ -120,13 +129,13 @@ public static partial class FindDisposableMisuseLogic
                 return Places.Count - 1;
             }
 
-            // The object place for what `container` creates from `source`, or null past the place
-            // limit. It is filled where `reference` reads the source, so a later element that
+            // The object place for what `container` creates from `source`, `depth` element reads
+            // into it, or null past the place limit. It is filled where `reference` reads the source, so a later element that
             // writes the source does not change what the container got: in
             // `new[] { s, s = new MemoryStream() }` the array keeps the first value. Each later
             // read of the same source joins the first, so in `new[] { s, s = t, s }` the array
             // holds the value when any read saw it.
-            public int? ObjectPlace(IOperation container, int source, bool wrapped, IOperation reference)
+            public int? ObjectPlace(IOperation container, int source, int depth, bool wrapped, IOperation reference)
             {
                 if (_objectKeys.TryGetValue((container, source), out var known))
                 {
@@ -138,7 +147,7 @@ public static partial class FindDisposableMisuseLogic
                     return null;
                 Places.Add(new Place(null, -1, container));
                 _objectKeys[(container, source)] = Places.Count - 1;
-                _sourceOf[Places.Count - 1] = source;
+                _sourceOf[Places.Count - 1] = (source, depth);
                 Fills.Add(new Fill(reference.Syntax, Places.Count - 1, source, wrapped, KeepsNull: true));
                 return Places.Count - 1;
             }
@@ -165,7 +174,7 @@ public static partial class FindDisposableMisuseLogic
             int filled;
             if (container is not null)
             {
-                if (found.ObjectPlace(container, source, target.Wrapped, reference) is not { } created
+                if (found.ObjectPlace(container, source, ContainerDepth(reference, container), target.Wrapped, reference) is not { } created
                     || found.LocalPlace(target.Local, created) is not { } bound)
                 {
                     return false;
@@ -187,8 +196,8 @@ public static partial class FindDisposableMisuseLogic
                 }
 
                 filled = copy;
-                var direct = !target.Wrapped && !target.ThroughCall && target.Container is null && KeepsValue(reference);
-                found.Places[filled].ValueContainer |= target.Container is not null || (direct && from.ValueContainer);
+                var direct = !target.Wrapped && !target.ThroughCall && !target.Contained && KeepsValue(reference);
+                found.Places[filled].ValueContainer |= target.Contained || (direct && from.ValueContainer);
 
                 // A self-wrap of the origin, `s = new BufferedStream(s)`, keeps it non-null:
                 // a constructor never gives null.
@@ -212,8 +221,8 @@ public static partial class FindDisposableMisuseLogic
         // clears it, see EventsOf, but nothing else the local does counts for the value:
         //
         //   var b = k ? items : other;   b may refer to the `items` array, see IsArmOnTheWay
-        //   var inner = outer[0];        inner refers to an array that `outer` holds, so it may
-        //                                be any object within the one `outer` refers to
+        //   var inner = outer[0];        inner refers to what `outer` holds 1 read in, so a
+        //                                change through it is 1 read deeper, see ObjectsAt
         //   var c = b;                   c may refer to what b may refer to
         //
         // A release through such a local does not count: in `var b = k ? items : other;
@@ -224,13 +233,13 @@ public static partial class FindDisposableMisuseLogic
         private void AliasesOf(Discovery found)
         {
             var pending = new Queue<ILocalSymbol>();
-            void Add(ILocalSymbol alias, IEnumerable<int> objects)
+            void Add(ILocalSymbol alias, List<(int Object, int Depth)> objects, int reads)
             {
                 if (!found.Aliases.TryGetValue(alias, out var known))
                     found.Aliases[alias] = known = [];
                 var grew = false;
-                foreach (var o in objects)
-                    grew |= known.Add(o);
+                foreach (var (o, depth) in objects)
+                    grew |= known.Add((o, depth + reads));
                 if (grew)
                     pending.Enqueue(alias);
             }
@@ -242,31 +251,31 @@ public static partial class FindDisposableMisuseLogic
                 foreach (var (reference, write, _) in ReferencesOf(holder))
                 {
                     if (write is null && AliasTargetOf(reference, found.Origin, copies: false) is { } alias)
-                        Add(alias.Local, alias.Element ? found.ObjectsWithin(place.Binding) : [place.Binding]);
+                        Add(alias.Local, [(place.Binding, 0)], alias.Reads);
                 }
             }
 
             while (pending.Count > 0)
             {
                 var holder = pending.Dequeue();
-                var objects = found.Aliases[holder].ToList();
+                var objects = new List<(int Object, int Depth)>(found.Aliases[holder]);
                 foreach (var (reference, write, _) in ReferencesOf(holder))
                 {
                     if (write is null && AliasTargetOf(reference, found.Origin, copies: true) is { } alias)
-                        Add(alias.Local, alias.Element ? objects.SelectMany(found.ObjectsWithin) : objects);
+                        Add(alias.Local, objects, alias.Reads);
                 }
             }
         }
 
         // The local of the origin's function that what `reference` reads goes into through a
         // conditional, `??` or switch arm, or as the container an element read gives, see
-        // ElementReadOf, and whether an element read was on the way. A direct copy counts only
+        // ElementReadOf, and how many element reads were on the way. A direct copy counts only
         // with `copies`: a place local's copies are places themselves.
-        private static (ILocalSymbol Local, bool Element)? AliasTargetOf(ILocalReferenceOperation reference, ILocalSymbol origin, bool copies)
+        private static (ILocalSymbol Local, int Reads)? AliasTargetOf(ILocalReferenceOperation reference, ILocalSymbol origin, bool copies)
         {
             IOperation node = reference;
             var arm = false;
-            var element = false;
+            var reads = 0;
             while (node.Parent is { } parent)
             {
                 if (parent is IConversionOperation { OperatorMethod: null })
@@ -287,7 +296,7 @@ public static partial class FindDisposableMisuseLogic
                 else if (ElementReadOf(node, parent) is { } read)
                 {
                     node = read;
-                    element = true;
+                    reads++;
                 }
                 else
                 {
@@ -295,11 +304,31 @@ public static partial class FindDisposableMisuseLogic
                 }
             }
 
-            return (arm || element || copies)
+            return (arm || reads > 0 || copies)
                    && LocalTargetOf(node, node.Parent, wrapped: false) is { } target
                    && SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, origin.ContainingSymbol)
-                ? (target.Local, element)
+                ? (target.Local, reads)
                 : null;
+        }
+
+        // How many arrays, collections and tuples lie between `reference` and `container`, the
+        // creation that holds what it reads, the creation itself included: 1 in
+        // `new[] { items }`, 2 in `new[] { (items, 0) }`. A wrapper on the way, as in
+        // `new[] { new Holder(items) }`, is not counted.
+        private static int ContainerDepth(IOperation reference, IOperation container)
+        {
+            var depth = 0;
+            for (IOperation node = reference, parent = reference.Parent!; ; node = parent, parent = parent.Parent!)
+            {
+                if (parent is IArrayCreationOperation or ICollectionExpressionOperation or ITupleOperation
+                    || parent is IObjectCreationOperation creation && ReferenceEquals(creation.Initializer, node))
+                {
+                    depth++;
+                }
+
+                if (ReferenceEquals(parent, container))
+                    return depth;
+            }
         }
 
         // A place needs itself and the object places it reaches the value through: in
@@ -374,7 +403,7 @@ public static partial class FindDisposableMisuseLogic
         // A visible change through a place local, see VisibleChangeAt, clears each object it is
         // bound to, whether or not it still refers to that object on the path, and a tuple
         // local's own place. A change through an element, `outer[0][0] = null`, clears each
-        // object within, see Discovery.ObjectsWithin. A change through an alias, see AliasesOf,
+        // object it may empty, see Discovery.ObjectsAt. A change through an alias, see AliasesOf,
         // clears the objects it may refer to in the same way. Every other reference that releases, hands on or wraps the
         // value, see ReleaseOf, is a release that requires the place it reads.
         private List<PathMark> EventsOf(ILocalSymbol local, SyntaxNode start, Discovery found, out bool hasHandOff)
@@ -397,8 +426,8 @@ public static partial class FindDisposableMisuseLogic
                     // limit VisibleChangeAt describes.
                     if (VisibleChangeAt(reference) is { } change && IsInHome(reference, alias))
                     {
-                        foreach (var o in objects)
-                            AddObjectClears(marks, change, o, found);
+                        foreach (var (o, depth) in objects)
+                            AddObjectClears(marks, change with { Depth = change.Depth + depth }, o, found);
                     }
                 }
             }
@@ -518,9 +547,9 @@ public static partial class FindDisposableMisuseLogic
                                                && target.Span.Contains(r.Reference.Syntax.Span));
 
         // The Clears of a change of the object place `container`, see EventsOf.
-        private static void AddObjectClears(List<PathMark> marks, (SyntaxNode Node, bool Nested) change, int container, Discovery found)
+        private static void AddObjectClears(List<PathMark> marks, (SyntaxNode Node, int Depth) change, int container, Discovery found)
         {
-            foreach (var o in change.Nested ? found.ObjectsWithin(container) : [container])
+            foreach (var o in found.ObjectsAt(container, change.Depth))
                 marks.Add(new PathMark(change.Node, PathMarkKind.Clear, Place: o));
         }
 
