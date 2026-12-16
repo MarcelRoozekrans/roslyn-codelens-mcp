@@ -52,7 +52,7 @@ Each attribute is matched **by class name and namespace**, never by its name alo
 - xUnit, `Xunit`: `Fact`, `Theory`, `InlineData`, `MemberData`, `ClassData`
 - NUnit, `NUnit.Framework`: `Test`, `Theory`, `TestCase`, `TestCaseSource`, `Values`, `ValueSource`, `Range`, `Random`, `Combinatorial`, `Pairwise`, `Sequential`, `Datapoint`, `DatapointSource`, `SetUp`, `TearDown`, `OneTimeSetUp`, `OneTimeTearDown`
 - MSTest, `Microsoft.VisualStudio.TestTools.UnitTesting`: `TestMethod`, `DataTestMethod`, `DataRow`, `DynamicData`, `TestInitialize`, `TestCleanup`, `ClassInitialize`, `ClassCleanup`, `AssemblyInitialize`, `AssemblyCleanup`
-- TUnit, `TUnit.Core`: `Test` only. It was matched before because it shares NUnit's name; TUnit's other attributes are not covered.
+- TUnit, `TUnit.Core`: `Test`, `Arguments`, `MethodDataSource`, `InstanceMethodDataSource`, `ClassDataSource`, `Before`, `After`, `BeforeEvery`, `AfterEvery`. The member that `[MethodDataSource]` names with a string, on a member, a parameter or the class, counts as referenced, as the BenchmarkDotNet source members do (#656).
 
 **TestContainer attributes** (type-level → filter the type AND its members):
 - xUnit, `Xunit`: `Collection`, `CollectionDefinition`

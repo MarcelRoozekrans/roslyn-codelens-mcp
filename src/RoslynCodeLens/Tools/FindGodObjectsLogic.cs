@@ -41,8 +41,8 @@ public static class FindGodObjectsLogic
             if (!IsCandidate(type, testProjectIds, projectIdsByName, resolver, project))
                 continue;
 
-            var lineCount = GetLineCount(type);
-            var memberCount = type.GetMembers().Count(m => !m.IsImplicitlyDeclared);
+            var lineCount = TypeSizeMetrics.CountLines(type);
+            var memberCount = TypeSizeMetrics.CountMembers(type);
             var fieldCount = type.GetMembers().OfType<IFieldSymbol>().Count(f => !f.IsImplicitlyDeclared);
 
             var sizeAxes =
@@ -246,20 +246,5 @@ public static class FindGodObjectsLogic
         // Top-level statement in the global namespace — represent as empty string so it can
         // still be added to the incoming-namespace set (and won't equal any real namespace).
         return string.Empty;
-    }
-
-    private static int GetLineCount(INamedTypeSymbol type)
-    {
-        // Sum line counts across all partial declarations. A 400-line partial split into two
-        // 200-line files is just as much code to maintain as a single 400-line file.
-        var total = 0;
-        foreach (var syntaxRef in type.DeclaringSyntaxReferences)
-        {
-            var span = syntaxRef.Span;
-            var tree = syntaxRef.SyntaxTree;
-            var lineSpan = tree.GetLineSpan(span);
-            total += lineSpan.EndLinePosition.Line - lineSpan.StartLinePosition.Line + 1;
-        }
-        return total;
     }
 }

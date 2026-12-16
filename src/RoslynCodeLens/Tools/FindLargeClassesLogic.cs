@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 
 namespace RoslynCodeLens.Tools;
@@ -23,14 +24,10 @@ public static class FindLargeClassesLogic
                 !projectName.Equals(project, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            var memberCount = 0;
-            foreach (var m in type.GetMembers())
-            {
-                if (!m.IsImplicitlyDeclared) memberCount++;
-            }
-            var lineCount = GetLineCount(type);
+            var memberCount = TypeSizeMetrics.CountMembers(type);
+            var lineCount = TypeSizeMetrics.CountLines(type);
 
-            if (memberCount >= maxMembers || lineCount >= maxLines)
+            if (memberCount > maxMembers || lineCount > maxLines)
             {
                 var (file, line) = resolver.GetFileAndLine(type);
                 results.Add(new LargeClassInfo(type.ToDisplayString(), memberCount, lineCount, file, line, projectName));
@@ -38,17 +35,5 @@ public static class FindLargeClassesLogic
         }
 
         return results.OrderByDescending(r => r.MemberCount).ToList();
-    }
-
-    private static int GetLineCount(INamedTypeSymbol type)
-    {
-        var syntaxRef = type.DeclaringSyntaxReferences.FirstOrDefault();
-        if (syntaxRef == null) return 0;
-        var span = syntaxRef.Span;
-        var tree = syntaxRef.SyntaxTree;
-        var lineSpan = tree.GetLineSpan(span);
-        var startLine = lineSpan.StartLinePosition.Line;
-        var endLine = lineSpan.EndLinePosition.Line;
-        return endLine - startLine + 1;
     }
 }

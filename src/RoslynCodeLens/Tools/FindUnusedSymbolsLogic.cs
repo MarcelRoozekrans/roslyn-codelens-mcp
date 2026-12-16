@@ -11,13 +11,15 @@ public static class FindUnusedSymbolsLogic
         LoadedSolution loaded, SymbolResolver resolver, string? project, bool includeInternal)
     {
         var referencedSymbols = CollectReferencedSymbols(loaded, resolver);
-        var (items, counts) = FindUnusedTypesWithFilterCounts(resolver, referencedSymbols, project, includeInternal);
+        var (items, counts) = FindUnusedTypesWithFilterCounts(
+            resolver, referencedSymbols, new SharedDeclarations(FilesOfSeveralCompilations(loaded), resolver), project, includeInternal);
         return (items, counts);
     }
 
     private static (List<UnusedSymbolInfo> items, Dictionary<string, int> counts)
         FindUnusedTypesWithFilterCounts(
-            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, string? project, bool includeInternal)
+            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, SharedDeclarations shared, string? project,
+            bool includeInternal)
     {
         var results = new List<UnusedSymbolInfo>();
         var counts = NewCounts();
@@ -50,14 +52,14 @@ public static class FindUnusedSymbolsLogic
                 continue;
             }
 
-            if (!referencedSymbols.Contains(type))
+            if (!IsUsed(type, referencedSymbols, interfaceImplementations, shared))
             {
                 // BenchmarkDotNet discovers a benchmark class by reflection. Count it as filtered,
                 // then still walk its members so a dead helper inside it is reported.
                 if (DeadCodeFilters.IsBenchmarkType(type))
                 {
                     counts[KeyFor(DeadCodeFilters.Reason.Benchmark)]++;
-                    CollectUnusedMembers(type, referencedSymbols, interfaceImplementations, includeInternal, projectName, resolver, results, counts);
+                    CollectUnusedMembers(type, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results, counts);
                     continue;
                 }
 
@@ -69,7 +71,8 @@ public static class FindUnusedSymbolsLogic
             }
 
             CollectUnusedMembers(
-                type, referencedSymbols, interfaceImplementations, includeInternal, projectName, resolver, results, counts);
+                type, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results,
+                counts);
         }
 
         return (results, counts);
@@ -77,7 +80,7 @@ public static class FindUnusedSymbolsLogic
 
     private static void CollectUnusedMembers(
         INamedTypeSymbol type, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
-        bool includeInternal, string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
+        SharedDeclarations shared, bool includeInternal, string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
         Dictionary<string, int> counts)
     {
         foreach (var member in type.GetMembers())
@@ -91,7 +94,7 @@ public static class FindUnusedSymbolsLogic
                 continue;
             }
 
-            if (!referencedSymbols.Contains(member))
+            if (!IsUsed(member, referencedSymbols, interfaceImplementations, shared))
             {
                 var (file, line) = resolver.GetFileAndLine(member);
                 var kind = member switch
@@ -108,6 +111,64 @@ public static class FindUnusedSymbolsLogic
                     resolver.GetMarkupSource(file)));
             }
         }
+    }
+
+    /// <summary>
+    /// True when <paramref name="symbol"/> is referenced, or another instance of its declaration is used. A file that
+    /// several projects compile, such as a linked file, declares its types and members once per compilation, and a
+    /// reference binds to the instance of its own compilation. The declaration is unused only when no instance of it is
+    /// used: referenced, an interface implementation, or filtered by <see cref="DeadCodeFilters.Classify"/>, which the
+    /// symbol itself was checked for before. An interface or attribute that only one project adds, through a derived
+    /// type or a partial part of its own, makes its instance used.
+    /// Instances are matched by their declaration, not their name, so <c>#if</c> can give them different namespaces; two
+    /// projects that generate a document with the same path share nothing. They are looked up only for a symbol declared
+    /// in a file that several compilations have.
+    /// </summary>
+    private static bool IsUsed(
+        ISymbol symbol, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
+        SharedDeclarations shared)
+    {
+        if (referencedSymbols.Contains(symbol))
+            return true;
+
+        return shared.InstancesOf(symbol).Any(instance =>
+            referencedSymbols.Contains(instance)
+            || interfaceImplementations.Contains(instance)
+            || DeadCodeFilters.Classify(instance) != DeadCodeFilters.Reason.None);
+    }
+
+    /// <summary>
+    /// The paths of the syntax trees that more than one compilation has: files linked into several projects, the files
+    /// of a project with several target frameworks, and generated documents that several projects give the same path.
+    /// </summary>
+    private static HashSet<string> FilesOfSeveralCompilations(LoadedSolution loaded)
+    {
+        var seen = new HashSet<string>(SolutionLoader.PathComparer);
+        var shared = new HashSet<string>(SolutionLoader.PathComparer);
+        foreach (var compilation in loaded.Compilations.Values)
+        {
+            foreach (var tree in compilation.SyntaxTrees)
+            {
+                if (!string.IsNullOrEmpty(tree.FilePath) && !seen.Add(tree.FilePath))
+                    shared.Add(tree.FilePath);
+            }
+        }
+        return shared;
+    }
+
+    /// <summary>
+    /// The declarations of the files several compilations have, and the instances of each across them. One run shares
+    /// the index, so the candidates of a name are built once however many declarations have that name.
+    /// </summary>
+    private sealed class SharedDeclarations(HashSet<string> files, SymbolResolver resolver)
+    {
+        private readonly LogicalMemberGroups.LinkedInstanceIndex _instances = new(resolver);
+
+        /// <summary>The instances of <paramref name="symbol"/>'s declaration, none for a symbol outside the shared files.</summary>
+        public IReadOnlyList<ISymbol> InstancesOf(ISymbol symbol)
+            => symbol.DeclaringSyntaxReferences.Any(r => files.Contains(r.SyntaxTree.FilePath))
+                ? _instances.Instances(symbol)
+                : [];
     }
 
     private static Dictionary<string, int> NewCounts() => new(StringComparer.Ordinal)
@@ -157,7 +218,7 @@ public static class FindUnusedSymbolsLogic
         var implicitSymbols = new List<ISymbol>();
 
         // Shared by every compilation, so a base type they share is read once.
-        var benchmarkSources = new DeadCodeFilters.BenchmarkSources();
+        var sourceMembers = new DeadCodeFilters.SourceMembers();
 
         foreach (var (_, compilation) in loaded.Compilations)
         {
@@ -209,13 +270,48 @@ public static class FindUnusedSymbolsLogic
             }
 
             // BenchmarkDotNet reads the members that [ArgumentsSource] and [ParamsSource] name by
-            // reflection, in the concrete benchmark type, so they count as referenced.
+            // reflection, in the concrete benchmark type, and TUnit calls the member that
+            // [MethodDataSource] names, so they count as referenced.
             foreach (var type in SymbolResolver.GetAllTypes(compilation.Assembly.GlobalNamespace))
-                benchmarkSources.AddSourceMembers(type, referencedSymbols);
+                sourceMembers.AddSourceMembers(type, referencedSymbols);
         }
 
+        AddOverriddenMembers(referencedSymbols);
         return referencedSymbols;
     }
+
+    /// <summary>
+    /// Counts the members that each referenced override overrides, up the chain. A call on a receiver whose type
+    /// declares an override binds to the override, which <see cref="ShouldSkipMember"/> never reports for a method or a
+    /// property, so the abstract or virtual member it overrides would look unreferenced: yet the call goes through it,
+    /// and deleting it breaks every override with CS0115. A member hidden with <c>new</c> overrides nothing and adds
+    /// nothing.
+    /// </summary>
+    private static void AddOverriddenMembers(HashSet<ISymbol> referencedSymbols)
+    {
+        foreach (var symbol in referencedSymbols.ToList())
+        {
+            // The chain is walked from definitions: Roslyn gives a constructed generic method, such as Create<int>(),
+            // no overridden method, and the set may hold only that one. An overridden member can still be constructed,
+            // such as Rule<string>.Pick(string) for a class that closes Rule<T>. Only its definition is added, as for
+            // the members bound implicitly above: SymbolComparer ignores the containing type's type arguments and
+            // IsStatic.
+            for (var overridden = OverriddenMember(symbol.OriginalDefinition);
+                 overridden != null;
+                 overridden = OverriddenMember(overridden.OriginalDefinition))
+            {
+                referencedSymbols.Add(overridden.OriginalDefinition);
+            }
+        }
+    }
+
+    private static ISymbol? OverriddenMember(ISymbol symbol) => symbol switch
+    {
+        IMethodSymbol method => method.OverriddenMethod,
+        IPropertySymbol property => property.OverriddenProperty,
+        IEventSymbol @event => @event.OverriddenEvent,
+        _ => null,
+    };
 
     /// <summary>
     /// Counts <paramref name="symbol"/> and its containing type as referenced, except a

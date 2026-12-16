@@ -69,16 +69,8 @@ internal static class LogicalMemberGroups
         if (keys.Count == 0)
             return result;
 
-        // A linked declaration has the same simple name in every compilation; only its containing namespace can differ.
-        // The indexes hold one instance per assembly name, and only another target framework's copy of it may share the
-        // declaration, so each candidate is checked with its copies.
-        var sameName = symbol is INamedTypeSymbol
-            ? resolver.TypesBySimpleName.GetValueOrDefault(symbol.Name)?.Cast<ISymbol>()
-            : resolver.MembersBySimpleName.GetValueOrDefault(symbol.Name);
-        var pending = (sameName ?? [])
-            .SelectMany(s => resolver.GetTargetFrameworkCopies(s).Prepend(s))
-            .Where(s => s.Kind == symbol.Kind && string.Equals(s.Name, symbol.Name, StringComparison.Ordinal)
-                && !result.Contains(s, SymbolEqualityComparer.Default))
+        var pending = SameNameCandidates(symbol, resolver)
+            .Where(s => !result.Contains(s, SymbolEqualityComparer.Default))
             .Select(s => (Symbol: s, Keys: DeclarationKeys(s, resolver).ToList()))
             .ToList();
 
@@ -113,6 +105,19 @@ internal static class LogicalMemberGroups
                 keys.UnionWith(DeclarationKeys(s, resolver));
             }
         }
+    }
+
+    // A linked declaration has the same simple name in every compilation; only its containing namespace can differ.
+    // The indexes hold one instance per assembly name, and only another target framework's copy of it may share the
+    // declaration, so each candidate is checked with its copies.
+    private static IEnumerable<ISymbol> SameNameCandidates(ISymbol symbol, SymbolResolver resolver)
+    {
+        var sameName = symbol is INamedTypeSymbol
+            ? resolver.TypesBySimpleName.GetValueOrDefault(symbol.Name)?.Cast<ISymbol>()
+            : resolver.MembersBySimpleName.GetValueOrDefault(symbol.Name);
+        return (sameName ?? [])
+            .SelectMany(s => resolver.GetTargetFrameworkCopies(s).Prepend(s))
+            .Where(s => s.Kind == symbol.Kind && string.Equals(s.Name, symbol.Name, StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -324,6 +329,106 @@ internal static class LogicalMemberGroups
 
         public override int GetHashCode()
             => HashCode.Combine(SolutionLoader.PathComparer.GetHashCode(FilePath), Span, SynthesizedSignature, GeneratedIn);
+    }
+
+    /// <summary>
+    /// <see cref="LinkedInstances"/> for many symbols of one resolver. It finds the same instances, as a set, whenever the
+    /// copies of a symbol in the other target frameworks are transitive; the order is not defined. They are not transitive
+    /// for two overloads whose parameter types share a full name but come from different assemblies, which only extern
+    /// aliases allow and <see cref="SymbolSignatureComparer"/> lists as a known limitation. Then which instances a result holds
+    /// depends on the order in which they are reached, here and in <see cref="LinkedInstances"/>, whose order is that of
+    /// the documents. <see cref="LinkedInstances"/> rebuilds the candidates of a symbol's name on every call, so asking it
+    /// for each of a thousand declarations with one name costs a million key constructions. This index builds the
+    /// candidates of a name once, groups them by declaration key, and walks from a symbol along the keys it shares, so a
+    /// lookup costs the instances that share a key with the symbol, not every candidate of its name. Instances are not
+    /// rediscovered when the solution changes: use one index per resolver. The caches are not thread-safe.
+    /// </summary>
+    internal sealed class LinkedInstanceIndex(SymbolResolver resolver)
+    {
+        private readonly Dictionary<(bool IsType, SymbolKind Kind, string Name), Dictionary<DeclarationKey, List<ISymbol>>> _candidatesByKey = [];
+        private readonly Dictionary<ISymbol, DeclarationKey[]> _keys = new(SymbolEqualityComparer.Default);
+        private readonly Dictionary<ISymbol, IReadOnlyList<ISymbol>> _copies = new(SymbolEqualityComparer.Default);
+
+        /// <summary>
+        /// <paramref name="symbol"/>, the instances that share a declaration with it directly or through each other, and the
+        /// copies of each in the other target frameworks, as <see cref="LinkedInstances"/> returns them when copies are
+        /// transitive.
+        /// </summary>
+        /// <param name="symbol">A type or member.</param>
+        /// <returns>The symbols of one declaration, starting with <paramref name="symbol"/>.</returns>
+        public IReadOnlyList<ISymbol> Instances(ISymbol symbol)
+        {
+            var result = new List<ISymbol>();
+            var seen = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+            var expanded = new HashSet<DeclarationKey>();
+            var candidatesByKey = CandidatesByKey(symbol);
+            Add(symbol);
+
+            // The list grows while it is walked: each instance that shares a key with an earlier one is added with its copies.
+            // The instances of one declaration share its keys, so each key's candidates are added once.
+            for (var i = 0; i < result.Count; i++)
+            {
+                foreach (var key in KeysOf(result[i]))
+                {
+                    if (!expanded.Add(key) || !candidatesByKey.TryGetValue(key, out var sharing))
+                        continue;
+
+                    foreach (var candidate in sharing)
+                        Add(candidate);
+                }
+            }
+
+            return result;
+
+            void Add(ISymbol instance)
+            {
+                // Copies are not transitive: a copy that matches an unrelated overload in its own framework would bring that
+                // overload in when it is expanded again. LinkedInstances expands only the candidates it adds, so an instance
+                // that is already present is not expanded. Which instance reaches a copy first can still decide the result.
+                if (seen.Contains(instance))
+                    return;
+
+                foreach (var s in CopiesOf(instance).Prepend(instance))
+                {
+                    if (seen.Add(s))
+                        result.Add(s);
+                }
+            }
+        }
+
+        private Dictionary<DeclarationKey, List<ISymbol>> CandidatesByKey(ISymbol symbol)
+        {
+            var bucket = (symbol is INamedTypeSymbol, symbol.Kind, symbol.Name);
+            if (_candidatesByKey.TryGetValue(bucket, out var byKey))
+                return byKey;
+
+            byKey = [];
+            foreach (var candidate in SameNameCandidates(symbol, resolver))
+            {
+                foreach (var key in KeysOf(candidate).Distinct())
+                {
+                    if (!byKey.TryGetValue(key, out var list))
+                        byKey[key] = list = [];
+                    list.Add(candidate);
+                }
+            }
+
+            return _candidatesByKey[bucket] = byKey;
+        }
+
+        private DeclarationKey[] KeysOf(ISymbol symbol)
+        {
+            if (!_keys.TryGetValue(symbol, out var keys))
+                _keys[symbol] = keys = DeclarationKeys(symbol, resolver).ToArray();
+            return keys;
+        }
+
+        private IReadOnlyList<ISymbol> CopiesOf(ISymbol symbol)
+        {
+            if (!_copies.TryGetValue(symbol, out var copies))
+                _copies[symbol] = copies = resolver.GetTargetFrameworkCopies(symbol);
+            return copies;
+        }
     }
 
     private sealed class LogicalTargetComparer(SymbolResolver resolver) : IEqualityComparer<ISymbol>
