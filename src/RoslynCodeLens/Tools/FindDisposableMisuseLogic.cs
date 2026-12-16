@@ -1102,7 +1102,7 @@ public static partial class FindDisposableMisuseLogic
         // a local, as the value itself or through a call or user-defined conversion whose result
         // can hold it, and `Wrapped` is set once a constructor takes it on the way. `Contained`
         // is set once an array, collection or tuple takes it, and `Container` is the outermost
-        // such creation on the way, the one the local gets. `ThroughCall` is set once a call or
+        // such creation on the way that is not a value, see ContainerTargetOf. `ThroughCall` is set once a call or
         // a user-defined conversion was on the way, whose result may be another object.
         private readonly record struct LocalTarget(
             ILocalSymbol Local, SyntaxNode Start, bool Wrapped, bool Contained = false, IOperation? Container = null, bool ThroughCall = false);
@@ -1158,9 +1158,13 @@ public static partial class FindDisposableMisuseLogic
             };
         }
 
-        // As TargetOf for an array, collection or tuple that holds the value.
+        // As TargetOf for an array, collection or tuple that holds the value. `Container` is the
+        // outermost one that is not a value: in `var pair = (new[] { s }, 0);` the array, which a
+        // copy of `pair` still shares.
         private LocalTarget? ContainerTargetOf(IOperation container, bool wrapped)
-            => TargetOf(container, wrapped) is { } held ? held with { Contained = true, Container = held.Container ?? container } : null;
+            => TargetOf(container, wrapped) is { } held
+                ? held with { Contained = true, Container = held.Container ?? (container.Type is { IsValueType: false } ? container : null) }
+                : null;
 
         // Known limit: a change the method cannot see, inside another call such as
         // `Mutate(items)`, a call on it that is not known to mutate, or a lambda or local function
@@ -1170,7 +1174,10 @@ public static partial class FindDisposableMisuseLogic
         // such as `Touch(items); if (keep) _items = items; else s.Dispose();`.
         //
         // The node that visibly changes the contents of the container `reference` reads, or null.
-        private static SyntaxNode? VisibleChangeAt(ILocalReferenceOperation reference)
+        // `Depth` counts the element reads the change goes through, see ElementReadOf: 1 in
+        // `outer[0][0] = null`, `Array.Clear(outer[0])` or `outer[0].Item1 = null`, which change
+        // an array, collection or tuple inside the container rather than the container itself.
+        private static (SyntaxNode Node, int Depth)? VisibleChangeAt(ILocalReferenceOperation reference)
         {
             var (child, consumer) = ConsumerOf(reference);
             // A `ref readonly` alias cannot replace the container, but one of a reference type,
@@ -1178,21 +1185,57 @@ public static partial class FindDisposableMisuseLogic
             if (reference.Syntax.Parent is RefExpressionSyntax refExpression
                 && (!IsReadOnlyRef(refExpression) || reference.Type is not { IsValueType: true }))
             {
-                return refExpression;
+                return (refExpression, 0);
             }
 
-            return consumer switch
+            for (var depth = 0; ; depth++)
             {
-                IArrayElementReferenceOperation element when ReferenceEquals(element.ArrayReference, child) && IsWrittenThrough(element) =>
-                    element.Parent!.Syntax,
-                IMemberReferenceOperation member when ReferenceEquals(member.Instance, child) && IsWrittenThrough(member) =>
-                    member.Parent!.Syntax,
-                IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } argument => argument.Parent!.Syntax,
-                IArgumentOperation { Parent: IInvocationOperation call } argument when IsKnownMutation(call, argument.Parameter) => call.Syntax,
-                IInvocationOperation call when ReferenceEquals(call.Instance, child) && IsKnownMutation(call, null) => call.Syntax,
-                _ => null,
-            };
+                if (ChangeAt(child, consumer) is { } change)
+                    return (change, depth);
+                if (ElementReadOf(child, consumer) is not { } element)
+                    return null;
+                (child, consumer) = ConsumerOf(element);
+            }
         }
+
+        // The node where `consumer` visibly changes the contents of `child`, or null.
+        private static SyntaxNode? ChangeAt(IOperation child, IOperation? consumer) => consumer switch
+        {
+            IArrayElementReferenceOperation element when ReferenceEquals(element.ArrayReference, child) && IsWrittenThrough(element) =>
+                element.Parent!.Syntax,
+            IMemberReferenceOperation member when ReferenceEquals(member.Instance, child) && IsWrittenThrough(member) =>
+                member.Parent!.Syntax,
+            IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } argument => argument.Parent!.Syntax,
+            IArgumentOperation { Parent: IInvocationOperation call } argument when IsKnownMutation(call, argument.Parameter) => call.Syntax,
+            IInvocationOperation call when ReferenceEquals(call.Instance, child) && IsKnownMutation(call, null) => call.Syntax,
+            _ => null,
+        };
+
+        // The read of an element of `child` that `consumer` is, when that element can itself hold
+        // the value in its contents: an array element, an indexer result or a tuple element that
+        // is an array, a collection or a tuple, as read or after a built-in conversion such as
+        // `(Stream?[])outer[0]` of an `object[]`. An element that is the value, `items[0]` of a
+        // `Stream[]`, is not one: `items[0].Position = 0` changes the stream, not the array.
+        private static IOperation? ElementReadOf(IOperation child, IOperation? consumer)
+        {
+            var element = consumer switch
+            {
+                IArrayElementReferenceOperation read when ReferenceEquals(read.ArrayReference, child) => read,
+                IPropertyReferenceOperation { Property.IsIndexer: true } read when ReferenceEquals(read.Instance, child) => read,
+                IFieldReferenceOperation read when ReferenceEquals(read.Instance, child) && child.Type is { IsTupleType: true } => read,
+                _ => (IOperation?)null,
+            };
+            return element is not null && (CanContain(element.Type) || CanContain(ConsumerOf(element).Child.Type)) ? element : null;
+        }
+
+        // Whether a value of `type` can hold another value in its contents: an array, a tuple, or
+        // an enumerable other than a string.
+        private static bool CanContain(ITypeSymbol? type) => type switch
+        {
+            null or { SpecialType: SpecialType.System_String } => false,
+            IArrayTypeSymbol or { IsTupleType: true } => true,
+            _ => type.AllInterfaces.Any(i => i.SpecialType == SpecialType.System_Collections_IEnumerable),
+        };
 
         // Whether `call` can drop or overwrite an element of the collection it gets as its
         // receiver, or as the argument for `parameter`: a removing method of a collection or
