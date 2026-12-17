@@ -72,7 +72,7 @@ public static class FindCallersLogic
         if (constructorType != null)
         {
             var constructors = source.FindNamedTypes(constructorType)
-                .SelectMany(t => t.InstanceConstructors)
+                .SelectMany(source.FindInstanceConstructors)
                 .ToList();
             if (constructors.Count > 0)
                 return constructors;
@@ -100,7 +100,8 @@ public static class FindCallersLogic
     }
 
     /// <summary>
-    /// The type part of a constructor request ("Ns.Type.Type" or "Ns.Type..ctor"), or null for any other name.
+    /// The type part of a constructor request ("Ns.Type.Type" or "Ns.Type..ctor"), or null for any other name. A
+    /// generic type may be named with its type parameters: "Ns.Box&lt;T&gt;.Box".
     /// </summary>
     private static string? GetConstructorTypeName(string symbol)
     {
@@ -116,7 +117,28 @@ public static class FindCallersLogic
 
         var typePart = symbol[..lastDot];
         var memberPart = symbol[(lastDot + 1)..];
-        return string.Equals(typePart.Split('.')[^1], memberPart, StringComparison.Ordinal) ? typePart : null;
+        var typeSimpleName = StripTypeArguments(typePart).Split('.')[^1];
+        return string.Equals(typeSimpleName, memberPart, StringComparison.Ordinal) ? typePart : null;
+    }
+
+    /// <summary>
+    /// The name without the type argument list that ends it: "Ns.Box&lt;Ns.Item&gt;" becomes "Ns.Box".
+    /// </summary>
+    private static string StripTypeArguments(string typeName)
+    {
+        if (!typeName.EndsWith('>'))
+            return typeName;
+
+        var depth = 0;
+        for (var i = typeName.Length - 1; i >= 0; i--)
+        {
+            if (typeName[i] == '>')
+                depth++;
+            else if (typeName[i] == '<' && --depth == 0)
+                return typeName[..i];
+        }
+
+        return typeName;
     }
 
     /// <summary>

@@ -69,6 +69,18 @@ public class FindCallersToolTests
         => string.Equals(info.Caller, caller, StringComparison.Ordinal)
            && string.Equals(info.Snippet, snippet, StringComparison.Ordinal);
 
+    [Theory]
+    [InlineData("TestLib.CallerBox<T>.CallerBox")]
+    [InlineData("TestLib.CallerBox.CallerBox")]
+    [InlineData("TestLib.CallerBox<T>..ctor")]
+    public void FindCallers_GenericTypeConstructor_ReturnsCreationSites(string symbol)
+    {
+        var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, symbol);
+
+        Assert.True(result.Found);
+        Assert.Contains(result.Callers, r => IsCaller(r, "CallerWidgetFactory.Box", "new CallerBox<int>(3)"));
+    }
+
     [Fact]
     public void FindCallers_Constructor_IsFound()
     {

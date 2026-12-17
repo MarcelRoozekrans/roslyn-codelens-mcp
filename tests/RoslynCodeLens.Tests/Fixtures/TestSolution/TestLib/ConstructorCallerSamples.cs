@@ -11,6 +11,13 @@ public sealed class CallerWidget
     public int Size { get; }
 }
 
+public sealed class CallerBox<T>
+{
+    public CallerBox(T value) { Value = value; }
+
+    public T Value { get; }
+}
+
 public static class CallerWidgetFactory
 {
     public static CallerWidget Make() => new CallerWidget(1);
@@ -22,6 +29,8 @@ public static class CallerWidgetFactory
     }
 
     public static CallerWidget MakeFromLabel() => new CallerWidget("label");
+
+    public static CallerBox<int> Box() => new CallerBox<int>(3);
 
     // A constructor defined in metadata: resolved through the metadata fallback.
     public static string Describe() => new System.Text.StringBuilder("widget").ToString();
