@@ -23,7 +23,7 @@ public class FindCallersToolTests
     [Fact]
     public void FindCallers_ForMethod_ReturnsCallSites()
     {
-        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "IGreeter.Greet");
+        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "IGreeter.Greet").Callers;
 
         Assert.Contains(results, r => r.Caller.Contains("GreeterConsumer", StringComparison.Ordinal));
     }
@@ -33,7 +33,7 @@ public class FindCallersToolTests
     {
         var results = FindCallersLogic.Execute(
             _loaded, _resolver, _metadata,
-            "Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddScoped");
+            "Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddScoped").Callers;
 
         Assert.NotEmpty(results);
     }
@@ -44,9 +44,68 @@ public class FindCallersToolTests
         // IGreeter.Greet is defined in TestLib; GreeterConsumer in TestLib2 calls it via the interface.
         // Without cross-compilation symbol normalisation, the interface dispatch check uses
         // reference-equality symbols, missing callers from other projects.
-        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "IGreeter.Greet");
+        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "IGreeter.Greet").Callers;
 
         Assert.Contains(results, r => r.File.Contains("TestLib2", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Theory]
+    [InlineData("CallerWidget.CallerWidget")]
+    [InlineData("TestLib.CallerWidget.CallerWidget")]
+    [InlineData("TestLib.CallerWidget..ctor")]
+    public void FindCallers_Constructor_ReturnsCreationSitesOfEveryOverload(string symbol)
+    {
+        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, symbol).Callers;
+
+        Assert.Contains(results, r => IsCaller(r, "CallerWidgetFactory.Make", "new CallerWidget(1)"));
+        Assert.Contains(results, r => IsCaller(r, "CallerWidgetFactory.MakeTargetTyped", "new(2)"));
+        Assert.Contains(results, r => IsCaller(r, "CallerWidgetFactory.MakeFromLabel", "new CallerWidget(\"label\")"));
+        // The `: this(label.Length)` initializer of the string overload calls the int overload.
+        Assert.Contains(results, r => IsCaller(r, "CallerWidget..ctor", ": this(label.Length)"));
+        Assert.Equal(4, results.Count(r => r.File.EndsWith("ConstructorCallerSamples.cs", StringComparison.Ordinal)));
+    }
+
+    private static bool IsCaller(CallerInfo info, string caller, string snippet)
+        => string.Equals(info.Caller, caller, StringComparison.Ordinal)
+           && string.Equals(info.Snippet, snippet, StringComparison.Ordinal);
+
+    [Fact]
+    public void FindCallers_Constructor_IsFound()
+    {
+        var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "TestLib.CallerWidget.CallerWidget");
+
+        Assert.True(result.Found);
+    }
+
+    [Fact]
+    public void FindCallers_MetadataConstructor_ReturnsSourceCreationSites()
+    {
+        var results = FindCallersLogic.Execute(
+            _loaded, _resolver, _metadata, "System.Text.StringBuilder.StringBuilder").Callers;
+
+        Assert.Contains(results, r => IsCaller(r, "CallerWidgetFactory.Describe", "new System.Text.StringBuilder(\"widget\")"));
+    }
+
+    [Theory]
+    [InlineData("..ctor")]
+    [InlineData("TestLib.CallerWidget.NoSuchMethod")]
+    [InlineData("NoSuchType.NoSuchMethod")]
+    [InlineData("NoSuchType.NoSuchType")]
+    public void FindCallers_UnknownName_IsReportedNotFound(string symbol)
+    {
+        var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, symbol);
+
+        Assert.False(result.Found);
+        Assert.Empty(result.Callers);
+    }
+
+    [Fact]
+    public void FindCallers_MethodWithoutCallers_IsFoundWithNoCallers()
+    {
+        var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "OverloadSamples.Paint");
+
+        Assert.True(result.Found);
+        Assert.Empty(result.Callers);
     }
 
     [Fact]
@@ -77,10 +136,19 @@ public class FindCallersToolTests
             new("Caller", "b.cs", 1, "x", "Bar"),
         };
 
-        var summary = FindCallersTool.BuildSummary(input);
+        var summary = FindCallersTool.BuildSummary(new FindCallersResult(true, input));
         var json = System.Text.Json.JsonSerializer.Serialize(summary);
 
         Assert.Contains("\"Foo\":2", json, StringComparison.Ordinal);
         Assert.Contains("\"Bar\":1", json, StringComparison.Ordinal);
+        Assert.Contains("\"status\":\"ok\"", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildSummary_NotFound_ReportsStatus()
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(FindCallersTool.BuildSummary(FindCallersResult.NotFound));
+
+        Assert.Contains("\"status\":\"notFound\"", json, StringComparison.Ordinal);
     }
 }

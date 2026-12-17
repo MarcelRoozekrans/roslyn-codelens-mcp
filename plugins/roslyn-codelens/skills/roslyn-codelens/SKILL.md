@@ -25,7 +25,8 @@ Tools that include a `summary` aggregate:
 
 - `get_diagnostics` — `{ error, warning, info, hidden }` counts
 - `find_references` — `{ byProject: { name: count }, byKind: { kind: count } }`
-- `find_callers`, `find_attribute_usages` — `{ byProject: { name: count } }`
+- `find_callers` — `{ status, byProject: { name: count } }`; `status` is `notFound` when the name resolves to no method, `ok` otherwise
+- `find_attribute_usages` — `{ byProject: { name: count } }`
 - `search_symbols`, `find_reflection_usage` — `{ byKind: {...} }`
 - `find_unused_symbols` — `{ byKind: {...}, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop, benchmark } }`
 - `find_naming_violations` — `{ byRule: {...}, bySource: { editorconfig, built-in } }`
@@ -190,7 +191,7 @@ Inspect an arbitrary DLL           → add a <ProjectReference> to a throwaway
 **Reference kinds** — `read`, `write` (assignment target, `out` argument), `readwrite` (compound assignment, `++`/`--`, `ref` argument), `invocation`, `method_group` (method used as a delegate, not called), `object_creation`, `cast` (`(T)x`, `x as T`), `type_check` (`x is T`, `is T v`, `case T v:`), `typeof`, `base_type`, `type_constraint`, `type_argument`, `declaration` (variable/parameter/return/field type positions), `attribute`, `nameof`, `xml_doc` (`<see cref=...>`); `usage` is a rare fallback. Note a receiver reads: in `_map[k] = v` the field `_map` is `read` (its contents change, the field isn't reassigned) — same as `_map.Add(k, v)`.
 
 ### Finding Dependencies and Usage
-- `find_callers` — every call site for a method.
+- `find_callers` — every call site for a method, or for a constructor via `Type.Type` (creation sites of every overload, target-typed `new(...)` included).
 - `find_event_subscribers` — every += / -= site for an event symbol, with resolved handler name and subscribe/unsubscribe tag. Use for UI-event audits or memory-leak hunts (compare subscribe/unsubscribe pairs).
 - `find_implementations` — all implementors of an interface / extenders of a class.
 - `find_tests_for_symbol` — xUnit/NUnit/MSTest methods that exercise a production symbol; opt-in transitive walk through helpers. A test that reaches the symbol only through an interface member the symbol implements or a base member the symbol overrides has `viaDispatch: true`: it runs the symbol only when the runtime type matches. The flag covers every route the walk finds: `viaDispatch: false` means at least one route binds directly at every call. In transitive mode that route can go through a helper, even for a test listed as direct, and a transitive test's `callChain` shows that route.

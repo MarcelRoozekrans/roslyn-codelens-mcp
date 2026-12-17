@@ -8,25 +8,14 @@ namespace RoslynCodeLens.Tools;
 
 public static class FindCallersLogic
 {
-    public static IReadOnlyList<CallerInfo> Execute(
+    private const string ConstructorSuffix = "..ctor";
+
+    public static FindCallersResult Execute(
         LoadedSolution loaded, SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
     {
-        var targetMethods = source.FindMethods(symbol);
+        var targetMethods = ResolveTargets(source, metadata, symbol);
         if (targetMethods.Count == 0)
-        {
-            var resolved = metadata.Resolve(symbol);
-            if (resolved?.Symbol is IMethodSymbol m)
-            {
-                // Include all overloads with the same name from the same containing type
-                // so that generic overloads (e.g. AddScoped<T1,T2>) are all matched.
-                var allOverloads = (IReadOnlyList<IMethodSymbol>)(m.ContainingType?.GetMembers(m.Name)
-                    .OfType<IMethodSymbol>()
-                    .ToArray() ?? []);
-                targetMethods = allOverloads.Count > 0 ? allOverloads : [m];
-            }
-            else
-                return [];
-        }
+            return FindCallersResult.NotFound;
 
         var results = new List<CallerInfo>();
         var seen = new HashSet<(string, int)>();
@@ -54,9 +43,9 @@ public static class FindCallersLogic
                         continue;
 
                     var node = sourceTree.GetRoot().FindNode(location.SourceSpan);
-                    var invocation = node.FirstAncestorOrSelf<InvocationExpressionSyntax>();
-                    var snippet = (invocation ?? node).ToString();
-                    var callerName = GetCallerName(callerInfo.CallingSymbol, invocation ?? node);
+                    var call = FindCallExpression(node, target);
+                    var snippet = (call ?? node).ToString();
+                    var callerName = GetCallerName(callerInfo.CallingSymbol, call ?? node);
 
                     var document = loaded.Solution.GetDocument(sourceTree);
                     var projectName = document != null
@@ -69,7 +58,78 @@ public static class FindCallersLogic
             }
         }
 
-        return results;
+        return new FindCallersResult(true, results);
+    }
+
+    /// <summary>
+    /// The methods a name refers to. "Ns.Type.Type" and "Ns.Type..ctor" name the instance constructors of the type:
+    /// a constructor's member name is ".ctor", so a member lookup under the type's name never finds it.
+    /// </summary>
+    private static IReadOnlyList<IMethodSymbol> ResolveTargets(
+        SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
+    {
+        var constructorType = GetConstructorTypeName(symbol);
+        if (constructorType != null)
+        {
+            var constructors = source.FindNamedTypes(constructorType)
+                .SelectMany(t => t.InstanceConstructors)
+                .ToList();
+            if (constructors.Count > 0)
+                return constructors;
+        }
+
+        var methods = source.FindMethods(symbol);
+        if (methods.Count > 0)
+            return methods;
+
+        var resolved = metadata.Resolve(constructorType ?? symbol);
+        switch (resolved?.Symbol)
+        {
+            case INamedTypeSymbol type when constructorType != null && type.InstanceConstructors.Length > 0:
+                return type.InstanceConstructors;
+            case IMethodSymbol m:
+                // Include all overloads with the same name from the same containing type
+                // so that generic overloads (e.g. AddScoped<T1,T2>) are all matched.
+                var allOverloads = (IReadOnlyList<IMethodSymbol>)(m.ContainingType?.GetMembers(m.Name)
+                    .OfType<IMethodSymbol>()
+                    .ToArray() ?? []);
+                return allOverloads.Count > 0 ? allOverloads : [m];
+            default:
+                return [];
+        }
+    }
+
+    /// <summary>
+    /// The type part of a constructor request ("Ns.Type.Type" or "Ns.Type..ctor"), or null for any other name.
+    /// </summary>
+    private static string? GetConstructorTypeName(string symbol)
+    {
+        if (symbol.EndsWith(ConstructorSuffix, StringComparison.Ordinal))
+        {
+            var typeName = symbol[..^ConstructorSuffix.Length];
+            return typeName.Length > 0 ? typeName : null;
+        }
+
+        var lastDot = symbol.LastIndexOf('.');
+        if (lastDot <= 0)
+            return null;
+
+        var typePart = symbol[..lastDot];
+        var memberPart = symbol[(lastDot + 1)..];
+        return string.Equals(typePart.Split('.')[^1], memberPart, StringComparison.Ordinal) ? typePart : null;
+    }
+
+    /// <summary>
+    /// The expression that makes the call at a caller location: the invocation for a method, and for a constructor
+    /// the object creation (`new T(...)`, a target-typed `new(...)`) or the `this(...)`/`base(...)` initializer.
+    /// </summary>
+    private static SyntaxNode? FindCallExpression(SyntaxNode node, ISymbol target)
+    {
+        if (target is not IMethodSymbol { MethodKind: MethodKind.Constructor })
+            return node.FirstAncestorOrSelf<InvocationExpressionSyntax>();
+
+        return (SyntaxNode?)node.FirstAncestorOrSelf<BaseObjectCreationExpressionSyntax>()
+            ?? node.FirstAncestorOrSelf<ConstructorInitializerSyntax>();
     }
 
     private static string GetCallerName(ISymbol? callingSymbol, SyntaxNode node)

@@ -190,7 +190,7 @@ public class IncrementalRebuildTests
     private static int CountCallers(SolutionManager manager, string symbol)
     {
         var (loaded, resolver, metadata) = manager.GetAnalysisContext();
-        return FindCallersLogic.Execute(loaded, resolver, metadata, symbol).Count;
+        return FindCallersLogic.Execute(loaded, resolver, metadata, symbol).Callers.Count;
     }
 
     /// <summary>
