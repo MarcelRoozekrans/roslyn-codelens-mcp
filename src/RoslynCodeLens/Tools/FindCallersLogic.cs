@@ -22,7 +22,8 @@ public static class FindCallersLogic
 
         // SymbolFinder handles cross-compilation identity, virtual dispatch and interface implementations, but matches a
         // forwarded framework method only where its assembly is visible: one query per instance (SymbolResolver.GetInstances).
-        foreach (var target in targetMethods.SelectMany(source.GetInstances))
+        foreach (var (target, isConstructor) in targetMethods.SelectMany(m =>
+                     source.GetInstances(m).Select(i => (i, m.MethodKind == MethodKind.Constructor))))
         {
             var callerInfos = SymbolFinder.FindCallersAsync(target, loaded.Solution)
                 .GetAwaiter().GetResult();
@@ -43,7 +44,7 @@ public static class FindCallersLogic
                         continue;
 
                     var node = sourceTree.GetRoot().FindNode(location.SourceSpan);
-                    var call = FindCallExpression(node, target);
+                    var call = FindCallExpression(node, isConstructor);
                     var snippet = (call ?? node).ToString();
                     var callerName = GetCallerName(callerInfo.CallingSymbol, call ?? node);
 
@@ -145,9 +146,9 @@ public static class FindCallersLogic
     /// The expression that makes the call at a caller location: the invocation for a method, and for a constructor
     /// the object creation (`new T(...)`, a target-typed `new(...)`) or the `this(...)`/`base(...)` initializer.
     /// </summary>
-    private static SyntaxNode? FindCallExpression(SyntaxNode node, ISymbol target)
+    private static SyntaxNode? FindCallExpression(SyntaxNode node, bool isConstructor)
     {
-        if (target is not IMethodSymbol { MethodKind: MethodKind.Constructor })
+        if (!isConstructor)
             return node.FirstAncestorOrSelf<InvocationExpressionSyntax>();
 
         return (SyntaxNode?)node.FirstAncestorOrSelf<BaseObjectCreationExpressionSyntax>()

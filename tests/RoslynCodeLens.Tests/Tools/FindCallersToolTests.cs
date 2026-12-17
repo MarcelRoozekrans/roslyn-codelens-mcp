@@ -98,8 +98,36 @@ public class FindCallersToolTests
         Assert.Contains(results, r => IsCaller(r, "CallerWidgetFactory.Describe", "new System.Text.StringBuilder(\"widget\")"));
     }
 
+    [Fact]
+    public void FindCallers_ConstructorByMetadataName_ReturnsCreationSites()
+    {
+        // The display-name index knows List<T>; only the metadata fallback reaches the List`1 spelling.
+        var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "System.Collections.Generic.List`1..ctor");
+
+        Assert.True(result.Found);
+        Assert.Contains(result.Callers, r => string.Equals(r.Snippet, "new List<Entry>()", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void FindCallers_MethodByMetadataName_IsFound()
+    {
+        var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "System.Collections.Generic.List`1.Add");
+
+        Assert.True(result.Found);
+    }
+
+    [Fact]
+    public void FindCallers_MethodGroupReference_ReportsTheReference()
+    {
+        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "EventSubscriberSamples.OnClicked").Callers;
+
+        Assert.Contains(results, r => IsCaller(r, "EventSubscriberSamples.SubscribeMethodGroup", "OnClicked"));
+    }
+
     [Theory]
     [InlineData("..ctor")]
+    [InlineData("CallerWidget")]
+    [InlineData("TestLib.CallerBox>.CallerBox")]
     [InlineData("TestLib.CallerWidget.NoSuchMethod")]
     [InlineData("NoSuchType.NoSuchMethod")]
     [InlineData("NoSuchType.NoSuchType")]
@@ -154,6 +182,30 @@ public class FindCallersToolTests
         Assert.Contains("\"Foo\":2", json, StringComparison.Ordinal);
         Assert.Contains("\"Bar\":1", json, StringComparison.Ordinal);
         Assert.Contains("\"status\":\"ok\"", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildResult_UnknownName_IsAnEmptyEnvelopeWithNotFoundStatus()
+    {
+        var result = FindCallersTool.BuildResult(
+            FindCallersLogic.Execute(_loaded, _resolver, _metadata, "TestLib.CallerWidget.NoSuchMethod"), limit: 500);
+
+        Assert.Empty(result.Items);
+        Assert.Equal(0, result.TotalCount);
+        Assert.Contains("\"status\":\"notFound\"", System.Text.Json.JsonSerializer.Serialize(result.Summary), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildResult_Constructor_ReturnsSortedCreationSitesWithOkStatus()
+    {
+        var result = FindCallersTool.BuildResult(
+            FindCallersLogic.Execute(_loaded, _resolver, _metadata, "TestLib.CallerWidget.CallerWidget"), limit: 2);
+
+        Assert.True(result.Truncated);
+        Assert.Equal(4, result.TotalCount);
+        Assert.Equal(2, result.Items.Count);
+        Assert.True(result.Items[0].Line < result.Items[1].Line);
+        Assert.Contains("\"status\":\"ok\"", System.Text.Json.JsonSerializer.Serialize(result.Summary), StringComparison.Ordinal);
     }
 
     [Fact]

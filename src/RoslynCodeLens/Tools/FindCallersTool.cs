@@ -25,11 +25,11 @@ public static class FindCallersTool
         sm.EnsureLoaded();
         var context = sm.GetAnalysisContext();
         var result = FindCallersLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
-
-        var sorted = Sort(result.Callers);
-        var summary = BuildSummary(result);
-        return ToolListResult.Create(sorted, limit ?? DefaultLimit, summary);
+        return BuildResult(result, limit ?? DefaultLimit);
     }
+
+    internal static ToolListResult<CallerInfo> BuildResult(FindCallersResult result, int limit)
+        => ToolListResult.Create(Sort(result.Callers), limit, BuildSummary(result));
 
     internal static IReadOnlyList<CallerInfo> Sort(IReadOnlyList<CallerInfo> items)
         => items
