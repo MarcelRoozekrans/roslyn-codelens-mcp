@@ -39,6 +39,19 @@ public class FindReferencesToolTests
     }
 
     [Fact]
+    public void FindReferences_GenericInterfaceImplementation_DropsReferencesThroughAnotherConstruction()
+    {
+        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "TestLib.CallerBag.GetEnumerator");
+        var samples = results
+            .Where(r => r.File.EndsWith("GenericInterfaceCallerSamples.cs", StringComparison.Ordinal))
+            .ToList();
+
+        Assert.Contains(samples, r => r.Snippet.Contains("in bag", StringComparison.Ordinal));
+        Assert.Contains(samples, r => r.Snippet.Contains("s in seq) n += s;", StringComparison.Ordinal));
+        Assert.DoesNotContain(samples, r => r.Snippet.Contains("s.Length", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void FindReferences_UnknownSymbol_ReturnsEmpty()
     {
         var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "NonExistent");
