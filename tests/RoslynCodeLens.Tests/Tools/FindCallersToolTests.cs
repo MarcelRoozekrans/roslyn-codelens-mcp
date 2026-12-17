@@ -75,6 +75,10 @@ public class FindCallersToolTests
     [InlineData("TestLib.CallerBox<T>..ctor")]
     [InlineData("CallerBox<T>.CallerBox")]
     [InlineData("CallerBox<Dictionary<string, int>>.CallerBox")]
+    [InlineData("CallerBox<(int, int)>.CallerBox")]
+    [InlineData("CallerBox<(int, int)>..ctor")]
+    [InlineData("CallerBox<int[,]>.CallerBox")]
+    [InlineData("CallerBox<int[,]>..ctor")]
     public void FindCallers_GenericTypeConstructor_ReturnsCreationSites(string symbol)
     {
         var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, symbol);

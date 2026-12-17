@@ -116,7 +116,8 @@ public static class FindCallersLogic
     }
 
     /// <summary>
-    /// The number of type arguments in a type argument list such as "&lt;K, List&lt;V&gt;&gt;".
+    /// The number of type arguments in a type argument list such as "&lt;K, List&lt;V&gt;&gt;". Only the commas of the
+    /// outer list separate arguments: those of a nested generic, a tuple "(int, int)" or an array rank "[,]" do not.
     /// </summary>
     private static int CountTypeArguments(string typeArgumentList)
     {
@@ -124,12 +125,18 @@ public static class FindCallersLogic
         var depth = 0;
         foreach (var c in typeArgumentList)
         {
-            if (c == '<')
-                depth++;
-            else if (c == '>')
-                depth--;
-            else if (c == ',' && depth == 1)
-                count++;
+            switch (c)
+            {
+                case '<' or '(' or '[':
+                    depth++;
+                    break;
+                case '>' or ')' or ']':
+                    depth--;
+                    break;
+                case ',' when depth == 1:
+                    count++;
+                    break;
+            }
         }
 
         return count;
