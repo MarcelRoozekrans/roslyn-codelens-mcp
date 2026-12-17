@@ -71,6 +71,51 @@ public class InterfaceConstructionFilterTests
         Assert.False(filter.IsUnreachable(call, model));
     }
 
+    [Theory]
+    // Bag's own GetEnumerator is the call. The loop's IEnumerator<int>.Current does not reject it, although Bag
+    // implements IEnumerator<string> as well.
+    [InlineData("Bag", "Bag.GetEnumerator()", false)]
+    // Through IEnumerable<string>, which Bag does not implement.
+    [InlineData("System.Collections.Generic.IEnumerable<string>", "Bag.GetEnumerator()", true)]
+    // The explicit IEnumerator<string>.Current implementation stands for IEnumerator<T>.Current.
+    [InlineData("System.Collections.Generic.IEnumerable<int>", "Bag.System.Collections.Generic.IEnumerator<string>.Current", true)]
+    [InlineData("System.Collections.Generic.IEnumerable<string>", "Bag.System.Collections.Generic.IEnumerator<string>.Current", false)]
+    public void IsUnreachable_Foreach_IsJudgedByTheMemberThatStandsForTheTarget(
+        string collectionType, string targetName, bool expected)
+    {
+        var source = $$"""
+            using System.Collections;
+            using System.Collections.Generic;
+            public sealed class Bag : IEnumerable<int>, IEnumerator<string>
+            {
+                public IEnumerator<int> GetEnumerator() => null!;
+                IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+                string IEnumerator<string>.Current => "";
+                object IEnumerator.Current => "";
+                public bool MoveNext() => false;
+                public void Reset() { }
+                public void Dispose() { }
+            }
+            public static class User
+            {
+                public static void Use({{collectionType}} items) { foreach (var item in items) { } }
+            }
+            """;
+        var tree = CSharpSyntaxTree.ParseText(source);
+        var refs = new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) };
+        var compilation = CSharpCompilation.Create("C", [tree], refs,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var model = compilation.GetSemanticModel(tree);
+        var target = compilation.GetTypeByMetadataName("Bag")!.GetMembers()
+            .Single(m => string.Equals(m.ToDisplayString(), targetName, StringComparison.Ordinal));
+        var loop = tree.GetRoot().DescendantNodes().OfType<ForEachStatementSyntax>().Single();
+
+        var filter = InterfaceConstructionFilter.Create(target, Comparer(model));
+
+        Assert.NotNull(filter);
+        Assert.Equal(expected, filter.IsUnreachable(loop, model));
+    }
+
     [Fact]
     public void Create_TypeTarget_IsNull()
     {

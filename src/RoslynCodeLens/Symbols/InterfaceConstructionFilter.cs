@@ -24,11 +24,14 @@ internal sealed class InterfaceConstructionFilter
 {
     private readonly NamedTypeSignatureComparer _comparer;
     private readonly IReadOnlyList<INamedTypeSymbol> _implemented;
+    private readonly IReadOnlySet<string> _memberNames;
 
-    private InterfaceConstructionFilter(NamedTypeSignatureComparer comparer, IReadOnlyList<INamedTypeSymbol> implemented)
+    private InterfaceConstructionFilter(
+        NamedTypeSignatureComparer comparer, IReadOnlyList<INamedTypeSymbol> implemented, IReadOnlySet<string> memberNames)
     {
         _comparer = comparer;
         _implemented = implemented;
+        _memberNames = memberNames;
     }
 
     /// <summary>
@@ -45,7 +48,24 @@ internal sealed class InterfaceConstructionFilter
             interfaces = interfaces.Prepend(type);
 
         var implemented = interfaces.Where(i => i.IsGenericType).ToList();
-        return implemented.Count > 0 ? new InterfaceConstructionFilter(comparer, implemented) : null;
+        return implemented.Count > 0 ? new InterfaceConstructionFilter(comparer, implemented, MemberNames(target)) : null;
+    }
+
+    /// <summary>
+    /// The names under which an interface member can stand for the target: its own name, and for an explicit
+    /// implementation, whose name is qualified, the names of the members it implements.
+    /// </summary>
+    private static HashSet<string> MemberNames(ISymbol target)
+    {
+        var explicitImplementations = target switch
+        {
+            IMethodSymbol m => m.ExplicitInterfaceImplementations.Cast<ISymbol>(),
+            IPropertySymbol p => p.ExplicitInterfaceImplementations,
+            IEventSymbol e => e.ExplicitInterfaceImplementations,
+            _ => [],
+        };
+
+        return explicitImplementations.Select(i => i.Name).Append(target.Name).ToHashSet(StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -73,6 +93,11 @@ internal sealed class InterfaceConstructionFilter
 
     private bool IsUnreachableThrough(ISymbol called)
     {
+        // A loop is judged only by the member that stands for the target: for Bag.GetEnumerator its GetEnumerator,
+        // not the Current of an enumerator interface that Bag may implement as well.
+        if (!_memberNames.Contains(called.Name))
+            return false;
+
         if (called.ContainingType is not { TypeKind: TypeKind.Interface, IsGenericType: true } calledInterface)
             return false;
 
