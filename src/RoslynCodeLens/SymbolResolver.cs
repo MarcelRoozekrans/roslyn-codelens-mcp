@@ -480,6 +480,15 @@ public class SymbolResolver
         return results;
     }
 
+    /// <summary>
+    /// The instance constructors of a type, merged over its instances and target-framework counterparts: a
+    /// multi-targeted type can declare a constructor on one target framework only.
+    /// </summary>
+    public IReadOnlyList<IMethodSymbol> FindInstanceConstructors(INamedTypeSymbol type)
+        => GetMembersOfAllInstances(type, WellKnownMemberNames.InstanceConstructorName)
+            .OfType<IMethodSymbol>()
+            .ToList();
+
     public IReadOnlyList<IEventSymbol> FindEvents(string symbol)
     {
         var results = new List<IEventSymbol>();

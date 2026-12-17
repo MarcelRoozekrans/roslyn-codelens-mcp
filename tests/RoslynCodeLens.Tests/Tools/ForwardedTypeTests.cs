@@ -88,7 +88,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindCallers_FrameworkMethod_ReportsEveryProject()
     {
-        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "System.Console.WriteLine");
+        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "System.Console.WriteLine").Callers;
 
         Assert.Equal(
             ["Net10AppUsages.Write", "Net48LibUsages.Write", "NetStdLibUsages.Write"],
@@ -128,7 +128,7 @@ public class ForwardedTypeTests
     public void FindCallers_OverloadMissingOnFirstScannedFramework_ReportsCaller()
     {
         // Only Net10App calls String.Contains, through an overload the net48 instance lacks.
-        var results = FindCallersLogic.Execute(_loaded, ResolverScanningNet48First(), _metadata, "System.String.Contains");
+        var results = FindCallersLogic.Execute(_loaded, ResolverScanningNet48First(), _metadata, "System.String.Contains").Callers;
 
         var caller = Assert.Single(results);
         Assert.Equal("Net10AppUsages.Mentions", caller.Caller);

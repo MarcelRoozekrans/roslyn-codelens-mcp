@@ -92,7 +92,7 @@ public class CodeGraphBenchmarks
     [Benchmark(Description = "find_callers: IGreeter.Greet")]
     public object FindCallers()
     {
-        return FindCallersLogic.Execute(_loaded, _resolver, _metadata, "IGreeter.Greet");
+        return FindCallersLogic.Execute(_loaded, _resolver, _metadata, "IGreeter.Greet").Callers;
     }
 
     [Benchmark(Description = "find_event_subscribers: Clicked")]

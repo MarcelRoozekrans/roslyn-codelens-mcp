@@ -10,11 +10,13 @@ public static class FindCallersTool
     private const int DefaultLimit = 500;
 
     [McpServerTool(Name = "find_callers"),
-     Description("Find every call site for a method. " +
-                 "Returns an envelope with items, totalCount, truncated, limit, and a byProject summary.")]
+     Description("Find every call site for a method or constructor. For a constructor pass `Type.Type` (or " +
+                 "`Type..ctor`): creation sites of every overload are returned, target-typed `new(...)` included. " +
+                 "Returns an envelope with items, totalCount, truncated, limit, and a summary with byProject and " +
+                 "status: `ok`, or `notFound` when the name resolves to no method (unlike `ok` with no items).")]
     public static ToolListResult<CallerInfo> Execute(
         MultiSolutionManager manager,
-        [Description("Method name as Type.Method (simple or fully qualified)")] string symbol,
+        [Description("Method name as Type.Method, or Type.Type for a constructor (simple or fully qualified)")] string symbol,
         [Description("Maximum number of items to return (default: 500). Items are sorted by file, then line.")]
             int? limit = null,
         [Description(SolutionArgument.Description)] string? solution = null)
@@ -22,12 +24,12 @@ public static class FindCallersTool
         var sm = manager.Resolve(solution);
         sm.EnsureLoaded();
         var context = sm.GetAnalysisContext();
-        var raw = FindCallersLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
-
-        var sorted = Sort(raw);
-        var summary = BuildSummary(raw);
-        return ToolListResult.Create(sorted, limit ?? DefaultLimit, summary);
+        var result = FindCallersLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
+        return BuildResult(result, limit ?? DefaultLimit);
     }
+
+    internal static ToolListResult<CallerInfo> BuildResult(FindCallersResult result, int limit)
+        => ToolListResult.Create(Sort(result.Callers), limit, BuildSummary(result));
 
     internal static IReadOnlyList<CallerInfo> Sort(IReadOnlyList<CallerInfo> items)
         => items
@@ -35,11 +37,12 @@ public static class FindCallersTool
             .ThenBy(c => c.Line)
             .ToList();
 
-    internal static object BuildSummary(IReadOnlyList<CallerInfo> items)
+    internal static object BuildSummary(FindCallersResult result)
     {
-        var byProject = items
+        var status = result.Found ? "ok" : "notFound";
+        var byProject = result.Callers
             .GroupBy(c => c.Project, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
-        return new { byProject };
+        return new { status, byProject };
     }
 }
