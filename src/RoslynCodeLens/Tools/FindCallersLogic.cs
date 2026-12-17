@@ -72,7 +72,7 @@ public static class FindCallersLogic
         var constructorType = GetConstructorTypeName(symbol);
         if (constructorType != null)
         {
-            var constructors = source.FindNamedTypes(constructorType)
+            var constructors = FindConstructorTypes(source, constructorType)
                 .SelectMany(source.FindInstanceConstructors)
                 .ToList();
             if (constructors.Count > 0)
@@ -98,6 +98,41 @@ public static class FindCallersLogic
             default:
                 return [];
         }
+    }
+
+    /// <summary>
+    /// The types a constructor request names. The simple-name index holds generic types without their type parameters,
+    /// so a simple generic name ("Box&lt;T&gt;") is looked up as "Box" and kept to the types of the same arity.
+    /// </summary>
+    private static IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(SymbolResolver source, string typeName)
+    {
+        var types = source.FindNamedTypes(typeName);
+        var stripped = StripTypeArguments(typeName);
+        if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal) || stripped.Contains('.'))
+            return types;
+
+        var arity = CountTypeArguments(typeName[stripped.Length..]);
+        return source.FindNamedTypes(stripped).Where(t => t.Arity == arity).ToList();
+    }
+
+    /// <summary>
+    /// The number of type arguments in a type argument list such as "&lt;K, List&lt;V&gt;&gt;".
+    /// </summary>
+    private static int CountTypeArguments(string typeArgumentList)
+    {
+        var count = 1;
+        var depth = 0;
+        foreach (var c in typeArgumentList)
+        {
+            if (c == '<')
+                depth++;
+            else if (c == '>')
+                depth--;
+            else if (c == ',' && depth == 1)
+                count++;
+        }
+
+        return count;
     }
 
     /// <summary>

@@ -73,6 +73,8 @@ public class FindCallersToolTests
     [InlineData("TestLib.CallerBox<T>.CallerBox")]
     [InlineData("TestLib.CallerBox.CallerBox")]
     [InlineData("TestLib.CallerBox<T>..ctor")]
+    [InlineData("CallerBox<T>.CallerBox")]
+    [InlineData("CallerBox<Dictionary<string, int>>.CallerBox")]
     public void FindCallers_GenericTypeConstructor_ReturnsCreationSites(string symbol)
     {
         var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, symbol);
@@ -128,6 +130,8 @@ public class FindCallersToolTests
     [InlineData("..ctor")]
     [InlineData("CallerWidget")]
     [InlineData("TestLib.CallerBox>.CallerBox")]
+    [InlineData("CallerBox<K, V>.CallerBox")]
+    [InlineData("TestLib.CallerBox<K, V>.CallerBox")]
     [InlineData("TestLib.CallerWidget.NoSuchMethod")]
     [InlineData("NoSuchType.NoSuchMethod")]
     [InlineData("NoSuchType.NoSuchType")]
