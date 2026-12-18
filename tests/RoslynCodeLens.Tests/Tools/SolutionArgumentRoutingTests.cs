@@ -7,6 +7,7 @@ using RoslynCodeLens;
 using RoslynCodeLens.BackgroundTasks;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Security;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Tools;
 
@@ -112,7 +113,7 @@ public class SolutionArgumentRoutingTests
         var workspace = new AdhocWorkspace();
         var project = workspace.AddProject("Placeholder", LanguageNames.CSharp)
             .WithCompilationOptions(new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
-            .AddMetadataReference(MetadataReference.CreateFromFile(typeof(object).Assembly.Location));
+            .AddMetadataReference(TestReferences.CoreLib);
         project = project.AddDocument("Placeholder.cs", "public class Placeholder { public void Run() { } }").Project;
         var compilation = project.GetCompilationAsync().GetAwaiter().GetResult()!;
         return new LoadedSolution

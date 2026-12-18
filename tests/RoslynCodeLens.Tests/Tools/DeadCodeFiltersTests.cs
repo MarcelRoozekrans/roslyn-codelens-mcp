@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens.Tools;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Tools;
 
@@ -1264,11 +1265,6 @@ public class DeadCodeFiltersTests
     private static CSharpCompilation Compile(string source)
     {
         var tree = CSharpSyntaxTree.ParseText(source);
-        var refs = AppDomain.CurrentDomain.GetAssemblies()
-            .Where(a => !a.IsDynamic && !string.IsNullOrEmpty(a.Location))
-            .Select(a => MetadataReference.CreateFromFile(a.Location))
-            .Cast<MetadataReference>()
-            .ToList();
-        return CSharpCompilation.Create("Test", new[] { tree }, refs);
+        return CSharpCompilation.Create("Test", new[] { tree }, TestReferences.TrustedPlatformAssemblies);
     }
 }

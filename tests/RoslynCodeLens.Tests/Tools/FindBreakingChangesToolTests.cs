@@ -249,14 +249,10 @@ public class FindBreakingChangesToolTests
                 }
             }
             """;
-        var refs = AppDomain.CurrentDomain.GetAssemblies()
-            .Where(a => !a.IsDynamic && !string.IsNullOrEmpty(a.Location))
-            .Select(a => MetadataReference.CreateFromFile(a.Location))
-            .ToArray();
         var compilation = CSharpCompilation.Create(
             "baseline-test",
             new[] { CSharpSyntaxTree.ParseText(src) },
-            refs,
+            TestReferences.TrustedPlatformAssemblies,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
         var dllPath = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".dll");
@@ -311,6 +307,24 @@ public class FindBreakingChangesToolTests
             var ex = Assert.Throws<McpToolException>(() =>
                 FindBreakingChangesLogic.Execute(_loaded, _resolver, path));
             Assert.Equal(ToolErrorCode.InvalidArgument, ex.Code);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void MalformedBaselineAssembly_ThrowsInvalidArgument()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".dll");
+        File.WriteAllText(path, "this is not a portable executable");
+        try
+        {
+            var ex = Assert.Throws<McpToolException>(() =>
+                FindBreakingChangesLogic.Execute(_loaded, _resolver, path));
+            Assert.Equal(ToolErrorCode.InvalidArgument, ex.Code);
+            Assert.StartsWith("Failed to load assembly", ex.Message, StringComparison.Ordinal);
         }
         finally
         {

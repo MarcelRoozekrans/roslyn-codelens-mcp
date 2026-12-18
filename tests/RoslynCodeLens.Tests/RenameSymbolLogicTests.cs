@@ -60,7 +60,7 @@ public class RenameSymbolLogicTests
     private static (LoadedSolution Loaded, SymbolResolver Resolver) WithRetargetedProject(
         string libSource, string gammaSource, string gammaPath = "Gamma/Helper.cs")
     {
-        var corlib = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var corlib = TestReferences.CoreLib;
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
         var solution = new AdhocWorkspace().CurrentSolution;
         var ids = new List<ProjectId>();

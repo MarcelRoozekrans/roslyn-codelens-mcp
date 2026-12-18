@@ -44,4 +44,14 @@
     <ProjectReference Include="..\..\src\RoslynCodeLens\RoslynCodeLens.csproj" />
   </ItemGroup>
 
+  <!-- Bans MetadataReference.CreateFromFile, see BannedSymbols.txt and #763. RS0030 is an error so a
+       new call fails the build instead of adding a warning nobody reads. -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.BannedApiAnalyzers" Version="5.6.0" PrivateAssets="all" />
+    <AdditionalFiles Include="$(MSBuildThisFileDirectory)../../BannedSymbols.txt" Link="BannedSymbols.txt" />
+  </ItemGroup>
+  <PropertyGroup>
+    <WarningsAsErrors>$(WarningsAsErrors);RS0030</WarningsAsErrors>
+  </PropertyGroup>
+
 </Project>

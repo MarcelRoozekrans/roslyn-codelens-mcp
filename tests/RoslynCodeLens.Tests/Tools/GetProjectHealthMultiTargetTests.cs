@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tools;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Tools;
 
@@ -247,7 +248,7 @@ public class GetProjectHealthMultiTargetTests
                     id, VersionStamp.Create(), name, assemblyName: "Core", LanguageNames.CSharp, filePath: filePath,
                     compilationOptions: new CSharpCompilationOptions(
                         OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable))
-                .WithMetadataReferences([MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]));
+                .WithMetadataReferences([TestReferences.CoreLib]));
             foreach (var (path, source) in files)
                 solution = solution.AddDocument(DocumentId.CreateNewId(id), Path.GetFileName(path), source, filePath: path);
         }
