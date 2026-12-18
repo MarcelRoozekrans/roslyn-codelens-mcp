@@ -391,4 +391,74 @@ public class SolutionChangeWriterTests : IDisposable
         Assert.Equal(ids.ToHashSet(), result.Documents.Select(d => d.Id).ToHashSet());
         Assert.All(result.Documents, d => Assert.Contains("Older(", d.Text.ToString(), StringComparison.Ordinal));
     }
+
+    [Fact]
+    public async Task Preview_UnmergeableFile_ListsAChangeBothDocumentsMakeOnce()
+    {
+        var (loaded, _, splitPath) = await MultiTargetedAsync();
+        var ids = loaded.Solution.GetDocumentIdsWithFilePath(splitPath);
+        var shared = Split.Replace("Both(", "Common(", StringComparison.Ordinal);
+        var changed = loaded.Solution
+            .WithDocumentText(ids[0], SourceText.From(shared.Replace("worker.Run(1)", "worker.Run(11)", StringComparison.Ordinal)))
+            .WithDocumentText(ids[1], SourceText.From(shared.Replace("worker.Run(1)", "worker.Run(12)", StringComparison.Ordinal)));
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.Equal(
+            ["1@10:58", "2@10:58", "Common@10:23"],
+            edits.Select(e => $"{e.NewText}@{e.StartLine}:{e.StartColumn}").Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task Preview_DocumentsWithDifferentOriginals_PlaceEachChangeInItsOwnText()
+    {
+        // One path loaded with different text per project, as when the file changed between two
+        // projects' loads. Each change has to be located in the text it was made against.
+        var path = PathOf("Drift.cs");
+        const string first = "class Drift { }\n";
+        const string second = "// one\n// two\nclass Drift { }\n";
+        var (loaded, _) = RenameTestWorkspace.CreateCompilations(
+            ("Demo(net48)", "Demo", ["NET48"], [(path, first)]),
+            ("Demo(net10.0)", "Demo", [], [(path, second)]));
+        var changed = loaded.Solution;
+        foreach (var id in loaded.Solution.GetDocumentIdsWithFilePath(path))
+        {
+            var text = (await loaded.Solution.GetDocument(id)!.GetTextAsync()).ToString();
+            changed = changed.WithDocumentText(id, SourceText.From(text.Replace("Drift", "Moved", StringComparison.Ordinal)));
+        }
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.Equal([1, 3], edits.Select(e => e.StartLine).Order());
+        Assert.All(edits, e => Assert.Equal(7, e.StartColumn));
+    }
+
+    [NonWindowsFact]
+    public async Task Written_CommitsOnlyToTheDocumentWithTheExactPath()
+    {
+        // Foo.cs and foo.cs are two files on a case-sensitive file system; the text written to one
+        // must not be committed to the other.
+        var upper = PathOf("Foo.cs");
+        var lower = PathOf("foo.cs");
+        await File.WriteAllTextAsync(upper, Source("Upper"));
+        await File.WriteAllTextAsync(lower, Source("Lower"));
+        var (loaded, _) = RenameTestWorkspace.Create((upper, Source("Upper")), (lower, Source("Lower")));
+        var upperId = loaded.Solution.Projects.Single().Documents.Single(d => string.Equals(d.FilePath, upper, StringComparison.Ordinal)).Id;
+        var changed = loaded.Solution.WithDocumentText(upperId, SourceText.From(Source("Upper2")));
+
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.True(result.Written);
+        Assert.Equal(upperId, Assert.Single(result.Documents).Id);
+        Assert.Equal(Source("Lower"), await File.ReadAllTextAsync(lower));
+    }
+
+    private sealed class NonWindowsFactAttribute : FactAttribute
+    {
+        public NonWindowsFactAttribute()
+        {
+            if (OperatingSystem.IsWindows())
+                Skip = "Paths that differ only in casing name one file on Windows.";
+        }
+    }
 }

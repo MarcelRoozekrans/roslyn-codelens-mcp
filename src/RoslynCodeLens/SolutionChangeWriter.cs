@@ -122,28 +122,46 @@ public static class SolutionChangeWriter
                 continue;
             }
 
-            IReadOnlyList<IReadOnlyList<TextChange>> changeSets = file.Merged != null ? [file.Merged] : file.PerDocument;
-            foreach (var changeSet in changeSets)
+            if (file.Merged != null)
             {
-                foreach (var change in changeSet)
-                {
-                    var startPos = file.OriginalText!.Lines.GetLinePosition(change.Span.Start);
-                    var endPos = file.OriginalText.Lines.GetLinePosition(change.Span.End);
-                    edits.Add(new TextEdit(
-                        file.FilePath,
-                        startPos.Line + 1, startPos.Character + 1,
-                        endPos.Line + 1, endPos.Character + 1,
-                        change.NewText ?? ""));
-                }
+                AddEdits(edits, file.FilePath, file.OriginalText!, file.Merged);
+                continue;
+            }
+
+            // Unmergeable: list what each document wants, each against its own original text,
+            // and a change several documents make once.
+            var fileEdits = new List<TextEdit>();
+            foreach (var (original, changes) in file.PerDocument)
+                AddEdits(fileEdits, file.FilePath, original, changes);
+            var seen = new HashSet<TextEdit>();
+            foreach (var edit in fileEdits)
+            {
+                if (seen.Add(edit))
+                    edits.Add(edit);
             }
         }
 
         return edits;
     }
 
+    private static void AddEdits(
+        List<TextEdit> edits, string filePath, SourceText original, IEnumerable<TextChange> changes)
+    {
+        foreach (var change in changes)
+        {
+            var startPos = original.Lines.GetLinePosition(change.Span.Start);
+            var endPos = original.Lines.GetLinePosition(change.Span.End);
+            edits.Add(new TextEdit(
+                filePath,
+                startPos.Line + 1, startPos.Character + 1,
+                endPos.Line + 1, endPos.Character + 1,
+                change.NewText ?? ""));
+        }
+    }
+
     /// <summary>
     /// The change to one file path. A changed file has its original text, the changes each of its
-    /// documents makes (<see cref="PerDocument"/>), and their merge (<see cref="Merged"/>, null when
+    /// documents makes against that document's own original (<see cref="PerDocument"/>), and their merge (<see cref="Merged"/>, null when
     /// the documents overlap with different text). An added file has <see cref="AddedTexts"/>, each
     /// distinct text once, and is mergeable (<see cref="Merged"/> empty) when there is one.
     /// <see cref="DocumentIds"/> are the documents the written text belongs to: every document of
@@ -153,7 +171,7 @@ public static class SolutionChangeWriter
         string FilePath,
         bool IsAdded,
         SourceText? OriginalText,
-        IReadOnlyList<IReadOnlyList<TextChange>> PerDocument,
+        IReadOnlyList<(SourceText Original, IReadOnlyList<TextChange> Changes)> PerDocument,
         IReadOnlyList<TextChange>? Merged,
         SourceText? NewText,
         Encoding? Encoding,
@@ -163,8 +181,8 @@ public static class SolutionChangeWriter
     private static async Task<List<FileChange>> CollectFileChangesAsync(
         Solution changedSolution, Solution originalSolution, CancellationToken ct)
     {
-        var changedByPath = new Dictionary<string, List<DocumentId>>(StringComparer.Ordinal);
-        var addedByPath = new Dictionary<string, List<DocumentId>>(StringComparer.Ordinal);
+        var changedByPath = new Dictionary<string, List<DocumentId>>(SolutionLoader.PathComparer);
+        var addedByPath = new Dictionary<string, List<DocumentId>>(SolutionLoader.PathComparer);
         var unnamed = new List<FileChange>();
 
         foreach (var projectChange in changedSolution.GetChanges(originalSolution).GetProjectChanges())
@@ -237,7 +255,7 @@ public static class SolutionChangeWriter
         Solution changedSolution, Solution originalSolution, CancellationToken ct)
     {
         SourceText? originalText = null;
-        var perDocument = new List<IReadOnlyList<TextChange>>();
+        var perDocument = new List<(SourceText Original, IReadOnlyList<TextChange> Changes)>();
         var originalsAgree = true;
 
         foreach (var id in ids)
@@ -257,14 +275,27 @@ public static class SolutionChangeWriter
             // what changed. SourceText.GetTextChanges does that only for a text derived from the
             // other one; for a rewritten document it returns one change spanning the whole file.
             var changes = await changedDoc.GetTextChangesAsync(originalDoc, ct).ConfigureAwait(false);
-            perDocument.Add(new List<TextChange>(changes));
+            perDocument.Add((text, new List<TextChange>(changes)));
         }
 
         if (originalText == null)
             return null;
 
         var merged = originalsAgree ? Merge(perDocument) : null;
-        var documentIds = path.Length == 0 ? ids : originalSolution.GetDocumentIdsWithFilePath(path);
+
+        // GetDocumentIdsWithFilePath ignores case on every platform; on a case-sensitive one,
+        // Foo.cs and foo.cs are two files and must not receive each other's text.
+        var documentIds = ids;
+        if (path.Length > 0)
+        {
+            var samePath = new List<DocumentId>();
+            foreach (var id in originalSolution.GetDocumentIdsWithFilePath(path))
+            {
+                if (SolutionLoader.PathComparer.Equals(originalSolution.GetDocument(id)?.FilePath, path))
+                    samePath.Add(id);
+            }
+            documentIds = samePath;
+        }
         return new FileChange(
             path, IsAdded: false, originalText, perDocument, merged,
             merged == null ? null : originalText.WithChanges(merged),
@@ -276,9 +307,10 @@ public static class SolutionChangeWriter
     /// Null when two changes touch the same span with different results, so no one text holds both.
     /// A change both documents make, such as a call outside any <c>#if</c>, is one change.
     /// </summary>
-    private static List<TextChange>? Merge(IReadOnlyList<IReadOnlyList<TextChange>> perDocument)
+    private static List<TextChange>? Merge(
+        IReadOnlyList<(SourceText Original, IReadOnlyList<TextChange> Changes)> perDocument)
     {
-        var all = perDocument.SelectMany(c => c)
+        var all = perDocument.SelectMany(d => d.Changes)
             .Distinct()
             .OrderBy(c => c.Span.Start)
             .ThenBy(c => c.Span.Length)
