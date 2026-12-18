@@ -453,6 +453,122 @@ public class SolutionChangeWriterTests : IDisposable
         Assert.Equal(Source("Lower"), await File.ReadAllTextAsync(lower));
     }
 
+    private static Solution AddToEveryProject(Solution solution, string path, Func<int, string> textOf)
+    {
+        var index = 0;
+        foreach (var projectId in solution.ProjectIds.ToList())
+        {
+            solution = solution.AddDocument(
+                DocumentId.CreateNewId(projectId), Path.GetFileName(path), SourceText.From(textOf(index)), filePath: path);
+            index++;
+        }
+        return solution;
+    }
+
+    [Fact]
+    public async Task AddedFile_InEveryTargetFramework_IsPreviewedAndWrittenOnce()
+    {
+        var (loaded, _, _) = await MultiTargetedAsync();
+        var path = PathOf("Added.cs");
+        var changed = AddToEveryProject(loaded.Solution, path, _ => Source("Added"));
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        var edit = Assert.Single(edits);
+        Assert.Equal((path, Source("Added")), (edit.FilePath, edit.NewText));
+        Assert.True(result.Written);
+        Assert.Equal(2, result.Documents.Count);
+        Assert.Equal(Source("Added"), await File.ReadAllTextAsync(path));
+    }
+
+    [Fact]
+    public async Task AddedFile_WithADifferentTextPerTargetFramework_IsPreviewedPerTextAndRefused()
+    {
+        var (loaded, _, _) = await MultiTargetedAsync();
+        var path = PathOf("Added.cs");
+        var changed = AddToEveryProject(loaded.Solution, path, i => Source($"Added{i}"));
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.Equal([Source("Added0"), Source("Added1")], edits.Select(e => e.NewText).Order(StringComparer.Ordinal));
+        Assert.False(result.Written);
+        Assert.Equal([path], result.ConflictingFiles);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public async Task AddedFile_OverAnExistingFile_IsStale()
+    {
+        var path = PathOf("Existing.cs");
+        await File.WriteAllTextAsync(path, "// already here\n");
+        var (loaded, _) = RenameTestWorkspace.Create((PathOf("Other.cs"), Source("Other")));
+        var changed = AddToEveryProject(loaded.Solution, path, _ => Source("Existing"));
+
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.False(result.Written);
+        Assert.Equal([path], result.StaleFiles);
+        Assert.Equal("// already here\n", await File.ReadAllTextAsync(path));
+    }
+
+    [Fact]
+    public async Task DocumentWithoutAFilePath_IsPreviewedButNotWritten()
+    {
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var projectId = ProjectId.CreateNewId();
+        solution = solution.AddProject(projectId, "NoPath", "NoPath", LanguageNames.CSharp);
+        var docId = DocumentId.CreateNewId(projectId);
+        solution = solution.AddDocument(docId, "Script.cs", SourceText.From(Source("Script")));
+        var changed = solution.WithDocumentText(docId, SourceText.From(Source("Script2")));
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, solution, CancellationToken.None);
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, solution, CancellationToken.None);
+
+        Assert.All(edits, e => Assert.Equal("", e.FilePath));
+        Assert.Equal(Source("Script2"), TextEdits.Apply(Source("Script"), edits));
+        Assert.True(result.Written);
+        Assert.Empty(result.Documents);
+    }
+
+    [Fact]
+    public void RefusalReason_NamesStaleThenConflictingFiles()
+    {
+        var result = new SolutionWriteResult(false, ["a.cs"], [], ["b.cs"]);
+
+        Assert.Equal(
+            "1 file(s) changed on disk after the solution snapshot was taken: a.cs. Run rebuild_solution and retry. "
+                + "1 file(s) belong to several target frameworks whose edits overlap with different text, "
+                + "so no single file holds them all: b.cs.",
+            result.RefusalReason());
+    }
+
+    [Fact]
+    public async Task ApplyCodeAction_OverAFileChangedOnDisk_IsRefusedWithTheStaleFile()
+    {
+        const string source = "namespace Demo;\npublic class Calc\n{\n    public int Value() => 1;\n}\n";
+        var path = PathOf("Calc.cs");
+        await File.WriteAllTextAsync(path, source);
+        var (loaded, _) = RenameTestWorkspace.Create((path, source));
+        await File.WriteAllTextAsync(path, source + "// concurrent edit\n");
+        var project = loaded.Solution.Projects.Single();
+        var document = project.Documents.Single();
+        var compilation = loaded.Compilations[project.Id];
+        const string title = "Replace 'Value' with property";
+
+        var result = await CodeActionRunner.ApplyActionAsync(
+            project, document, compilation, line: 4, column: 16, endLine: null, endColumn: null,
+            title, preview: false, commitToMemory: null, CancellationToken.None);
+
+        Assert.False(result.Success);
+        Assert.Equal(
+            $"Refused to write: no files were written. 1 file(s) changed on disk after the solution snapshot was taken: {path}. "
+                + "Run rebuild_solution and retry.",
+            result.ErrorMessage);
+        Assert.EndsWith("// concurrent edit\n", await File.ReadAllTextAsync(path), StringComparison.Ordinal);
+    }
+
     private sealed class NonWindowsFactAttribute : FactAttribute
     {
         public NonWindowsFactAttribute()

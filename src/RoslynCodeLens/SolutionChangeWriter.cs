@@ -192,9 +192,7 @@ public static class SolutionChangeWriter
                 var path = originalSolution.GetDocument(id)?.FilePath;
                 if (path == null)
                 {
-                    var single = await ChangedFileAsync("", [id], changedSolution, originalSolution, ct).ConfigureAwait(false);
-                    if (single != null)
-                        unnamed.Add(single);
+                    unnamed.Add(await ChangedFileAsync("", [id], changedSolution, originalSolution, ct).ConfigureAwait(false));
                     continue;
                 }
 
@@ -214,11 +212,7 @@ public static class SolutionChangeWriter
 
         var files = new List<FileChange>(unnamed);
         foreach (var (path, ids) in changedByPath)
-        {
-            var file = await ChangedFileAsync(path, ids, changedSolution, originalSolution, ct).ConfigureAwait(false);
-            if (file != null)
-                files.Add(file);
-        }
+            files.Add(await ChangedFileAsync(path, ids, changedSolution, originalSolution, ct).ConfigureAwait(false));
 
         foreach (var (path, ids) in addedByPath)
             files.Add(await AddedFileAsync(path, ids, changedSolution, ct).ConfigureAwait(false));
@@ -250,25 +244,23 @@ public static class SolutionChangeWriter
             texts[0], texts[0].Encoding, ids, texts);
     }
 
-    private static async Task<FileChange?> ChangedFileAsync(
+    private static async Task<FileChange> ChangedFileAsync(
         string path, IReadOnlyList<DocumentId> ids,
         Solution changedSolution, Solution originalSolution, CancellationToken ct)
     {
-        SourceText? originalText = null;
+        // Every id comes from a changed document of this path, so there is at least one, and a
+        // changed document exists in both solutions.
+        var originalText = await originalSolution.GetDocument(ids[0])!.GetTextAsync(ct).ConfigureAwait(false);
         var perDocument = new List<(SourceText Original, IReadOnlyList<TextChange> Changes)>();
         var originalsAgree = true;
 
         foreach (var id in ids)
         {
             var originalDoc = originalSolution.GetDocument(id)!;
-            var changedDoc = changedSolution.GetDocument(id);
-            if (changedDoc == null)
-                continue;
+            var changedDoc = changedSolution.GetDocument(id)!;
 
             var text = await originalDoc.GetTextAsync(ct).ConfigureAwait(false);
-            if (originalText == null)
-                originalText = text;
-            else if (!text.ContentEquals(originalText))
+            if (!text.ContentEquals(originalText))
                 originalsAgree = false;
 
             // Document.GetTextChangesAsync diffs the two documents, so each change covers only
@@ -277,9 +269,6 @@ public static class SolutionChangeWriter
             var changes = await changedDoc.GetTextChangesAsync(originalDoc, ct).ConfigureAwait(false);
             perDocument.Add((text, new List<TextChange>(changes)));
         }
-
-        if (originalText == null)
-            return null;
 
         var merged = originalsAgree ? Merge(perDocument) : null;
 
@@ -296,6 +285,7 @@ public static class SolutionChangeWriter
             }
             documentIds = samePath;
         }
+
         return new FileChange(
             path, IsAdded: false, originalText, perDocument, merged,
             merged == null ? null : originalText.WithChanges(merged),
