@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 
@@ -19,6 +20,7 @@ public static class FindCallersLogic
 
         var results = new List<CallerInfo>();
         var seen = new HashSet<(string, int)>();
+        var models = new Dictionary<DocumentId, SemanticModel?>();
 
         // SymbolFinder handles cross-compilation identity, virtual dispatch and interface implementations, but matches a
         // forwarded framework method only where its assembly is visible: one query per instance (SymbolResolver.GetInstances).
@@ -27,6 +29,7 @@ public static class FindCallersLogic
         {
             var callerInfos = SymbolFinder.FindCallersAsync(target, loaded.Solution)
                 .GetAwaiter().GetResult();
+            var filter = InterfaceConstructionFilter.Create(target, source.TypeComparer);
 
             foreach (var callerInfo in callerInfos)
             {
@@ -40,15 +43,19 @@ public static class FindCallersLogic
                     var file = lineSpan.Path;
                     var line = lineSpan.StartLinePosition.Line + 1;
 
+                    var node = sourceTree.GetRoot().FindNode(location.SourceSpan);
+                    var document = loaded.Solution.GetDocument(sourceTree);
+                    if (filter != null && document != null
+                        && GetModel(models, document) is { } model && filter.IsUnreachable(node, model))
+                        continue;
+
                     if (!seen.Add((file, line)))
                         continue;
 
-                    var node = sourceTree.GetRoot().FindNode(location.SourceSpan);
                     var call = FindCallExpression(node, isConstructor);
-                    var snippet = (call ?? node).ToString();
+                    var snippet = call is CommonForEachStatementSyntax loop ? LoopHeader(loop) : (call ?? node).ToString();
                     var callerName = GetCallerName(callerInfo.CallingSymbol, call ?? node);
 
-                    var document = loaded.Solution.GetDocument(sourceTree);
                     var projectName = document != null
                         ? source.GetProjectName(document.Project.Id)
                         : string.Empty;
@@ -190,11 +197,33 @@ public static class FindCallersLogic
     /// </summary>
     private static SyntaxNode? FindCallExpression(SyntaxNode node, bool isConstructor)
     {
+        // A foreach calls GetEnumerator, MoveNext and Current without an invocation: the loop is the call.
+        if (node is CommonForEachStatementSyntax)
+            return node;
+
         if (!isConstructor)
             return node.FirstAncestorOrSelf<InvocationExpressionSyntax>();
 
         return (SyntaxNode?)node.FirstAncestorOrSelf<BaseObjectCreationExpressionSyntax>()
             ?? node.FirstAncestorOrSelf<ConstructorInitializerSyntax>();
+    }
+
+    /// <summary>
+    /// A loop's header, `foreach (var x in items)` or `await foreach (...)`, without the body that would swamp the
+    /// snippet.
+    /// </summary>
+    private static string LoopHeader(CommonForEachStatementSyntax loop)
+        => loop.SyntaxTree.GetText().ToString(TextSpan.FromBounds(loop.SpanStart, loop.CloseParenToken.Span.End));
+
+    private static SemanticModel? GetModel(Dictionary<DocumentId, SemanticModel?> cache, Document document)
+    {
+        if (!cache.TryGetValue(document.Id, out var model))
+        {
+            model = document.GetSemanticModelAsync().GetAwaiter().GetResult();
+            cache[document.Id] = model;
+        }
+
+        return model;
     }
 
     private static string GetCallerName(ISymbol? callingSymbol, SyntaxNode node)
