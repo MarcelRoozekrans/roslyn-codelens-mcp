@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Analysis;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests;
 
@@ -18,7 +19,7 @@ public class ReferenceClassifierTests
             ? new CSharpParseOptions(documentationMode: DocumentationMode.Parse)
             : new CSharpParseOptions(documentationMode: DocumentationMode.None);
         var tree = CSharpSyntaxTree.ParseText(source, parseOptions);
-        var refs = new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) };
+        var refs = new[] { TestReferences.CoreLib };
         var comp = CSharpCompilation.Create("C", [tree], refs,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         var model = comp.GetSemanticModel(tree);
@@ -103,7 +104,7 @@ public class ReferenceClassifierTests
         // `: this(0)` names its target with a keyword, so the classifier sees no SimpleName.
         const string source = "class C { public C() : this(0) { } public C(int x) { } }";
         var tree = CSharpSyntaxTree.ParseText(source);
-        var refs = new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) };
+        var refs = new[] { TestReferences.CoreLib };
         var comp = CSharpCompilation.Create("C", [tree], refs,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         var model = comp.GetSemanticModel(tree);
@@ -212,7 +213,7 @@ public class ReferenceClassifierTests
     {
         var tree = CSharpSyntaxTree.ParseText(source);
         var comp = CSharpCompilation.Create("C", [tree],
-            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            [TestReferences.CoreLib],
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         return (tree.GetRoot().DescendantNodes().OfType<T>().Single(), comp.GetSemanticModel(tree));
     }
@@ -223,7 +224,7 @@ public class ReferenceClassifierTests
         const string source = Foo + "class C { Foo U() => new Foo(); }";
         var tree = CSharpSyntaxTree.ParseText(source);
         var comp = CSharpCompilation.Create("C", [tree],
-            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            [TestReferences.CoreLib],
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         var model = comp.GetSemanticModel(tree);
         var creation = tree.GetRoot().DescendantNodes().OfType<ObjectCreationExpressionSyntax>().Single();

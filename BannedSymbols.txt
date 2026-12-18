@@ -1,0 +1,1 @@
+M:Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(System.String,Microsoft.CodeAnalysis.MetadataReferenceProperties,Microsoft.CodeAnalysis.DocumentationProvider); Copies the whole assembly into native memory the GC cannot see (#763). Use AssemblyMetadata.CreateFromFile and dispose it, or, in tests, TestReferences.

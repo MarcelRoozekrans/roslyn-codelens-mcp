@@ -43,7 +43,7 @@ internal static class UnreferencedProjectWorkspace
             if (referenced)
             {
                 info = info.WithMetadataReferences(
-                    [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]);
+                    [TestReferences.CoreLib]);
             }
 
             solution = solution

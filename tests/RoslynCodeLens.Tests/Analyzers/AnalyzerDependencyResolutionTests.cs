@@ -2,6 +2,7 @@ using System.Reflection;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens.Analyzers;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Analyzers;
 
@@ -138,7 +139,7 @@ public class AnalyzerDependencyResolutionTests : IDisposable
     private static string BuildAnalyzer(string dir, string dependencyPath, string typeName) =>
         Emit(dir, "Analyzer", $$"""
             public static class Probe { public static string Run() => Dep.{{typeName}}.Id; }
-            """, [MetadataReference.CreateFromFile(dependencyPath)]);
+            """, [MetadataReference.CreateFromImage(File.ReadAllBytes(dependencyPath))]);
 
     private static string Emit(string dir, string assemblyName, string source, MetadataReference[] extra)
     {
@@ -146,7 +147,7 @@ public class AnalyzerDependencyResolutionTests : IDisposable
         var compilation = CSharpCompilation.Create(
             assemblyName,
             [CSharpSyntaxTree.ParseText(source)],
-            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location), .. extra],
+            [TestReferences.CoreLib, .. extra],
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         var path = Path.Combine(dir, assemblyName + ".dll");
         var emit = compilation.Emit(path);

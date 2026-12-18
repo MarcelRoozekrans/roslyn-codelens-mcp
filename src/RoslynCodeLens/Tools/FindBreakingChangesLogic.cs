@@ -173,27 +173,45 @@ public static class FindBreakingChangesLogic
 
     private static IReadOnlyList<PublicApiEntry> LoadBaselineFromAssembly(string path)
     {
-        var reference = MetadataReference.CreateFromFile(path);
-
         // Without BCL references, every signature mentioning a referenced type (string, int,
         // Task<T>, ...) renders as an error type and FQNs diverge from the source-walked
-        // counterpart. Pull the runtime's trusted platform assemblies so signatures resolve.
-        var bclRefs = AppDomain.CurrentDomain.GetAssemblies()
+        // counterpart. Pull the assemblies loaded in this process so signatures resolve.
+        //
+        // AssemblyMetadata.CreateFromFile maps each file instead of copying it, and the metadata is
+        // disposed as soon as the entries are extracted. MetadataReference.CreateFromFile would copy
+        // every loaded assembly into native memory on each call, freed only when a finalizer runs —
+        // memory the GC cannot see, which piled up to gigabytes in the test host (#763).
+        var bclPaths = AppDomain.CurrentDomain.GetAssemblies()
             .Where(a => !a.IsDynamic && !string.IsNullOrEmpty(a.Location))
-            .Select(a => (MetadataReference)MetadataReference.CreateFromFile(a.Location));
+            .Select(a => a.Location);
 
-        var compilation = CSharpCompilation.Create(
-            "baseline-extraction",
-            references: bclRefs.Append(reference));
+        var metadata = new List<AssemblyMetadata>();
+        try
+        {
+            var baseline = AssemblyMetadata.CreateFromFile(path);
+            metadata.Add(baseline);
+            foreach (var bclPath in bclPaths)
+                metadata.Add(AssemblyMetadata.CreateFromFile(bclPath));
 
-        if (compilation.GetAssemblyOrModuleSymbol(reference) is not IAssemblySymbol assembly)
-            throw new McpToolException(
-                ToolErrorCode.InvalidArgument,
-                $"Failed to load assembly: {path}",
-                new { baselinePath = path, reason = "GetAssemblyOrModuleSymbol returned null" });
+            var reference = baseline.GetReference(filePath: path);
+            var compilation = CSharpCompilation.Create(
+                "baseline-extraction",
+                references: metadata.Skip(1).Select(m => m.GetReference()).Append(reference));
 
-        var projectName = Path.GetFileNameWithoutExtension(path);
-        return PublicApiSurfaceExtractor.Extract(assembly, projectName, requireSourceLocation: false);
+            if (compilation.GetAssemblyOrModuleSymbol(reference) is not IAssemblySymbol assembly)
+                throw new McpToolException(
+                    ToolErrorCode.InvalidArgument,
+                    $"Failed to load assembly: {path}",
+                    new { baselinePath = path, reason = "GetAssemblyOrModuleSymbol returned null" });
+
+            var projectName = Path.GetFileNameWithoutExtension(path);
+            return PublicApiSurfaceExtractor.Extract(assembly, projectName, requireSourceLocation: false);
+        }
+        finally
+        {
+            foreach (var item in metadata)
+                item.Dispose();
+        }
     }
 
     private static JsonSerializerOptions CreateJsonOptions()

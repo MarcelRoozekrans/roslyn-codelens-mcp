@@ -217,7 +217,7 @@ public class FindDisposableMisuseFluentTests
 
     private static (LoadedSolution Loaded, SymbolResolver Resolver) CreateMetadataWorkspace()
     {
-        var corlib = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var corlib = TestReferences.CoreLib;
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
 
         var library = CSharpCompilation.Create(

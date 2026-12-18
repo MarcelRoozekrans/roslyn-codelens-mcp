@@ -123,10 +123,9 @@ public class FindAllocationsRetargetingTests(ForwardedTypesSolutionFixture fixtu
     private LoadedSolution LoadLibraryAndApp()
     {
         var netStandard = fixture.Loaded.Solution.Projects.Single(p => p.Name == "NetStdLib");
-        var framework = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
-            .Split(Path.PathSeparator)
-            .Where(p => Path.GetFileName(p).StartsWith("System", StringComparison.Ordinal) || Path.GetFileName(p) == "netstandard.dll")
-            .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p));
+        var framework = TestReferences.TrustedPlatformAssemblies
+            .Where(r => Path.GetFileName(((PortableExecutableReference)r).FilePath!) is { } name
+                && (name.StartsWith("System", StringComparison.Ordinal) || name == "netstandard.dll"));
 
         var libraryId = ProjectId.CreateNewId();
         var appId = ProjectId.CreateNewId();
