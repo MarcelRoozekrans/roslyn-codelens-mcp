@@ -45,8 +45,20 @@ jobs:
       # which writes every module's hits when the test session ends. With the runsettings
       # file alone, hits are written only by ProcessExit handlers, and vstest kills a test
       # host that has not exited 100 ms after the run, so a module can read 0 at random.
+      # The memory sampler prints to the step log because a runner that dies takes its files with it.
       - name: Test
-        run: dotnet test --no-build -c Release --verbosity normal --collect "XPlat Code Coverage" --settings coverage.runsettings --results-directory TestResults
+        run: |
+          (
+            while true; do
+              read -r total used avail <<< "$(free -m | awk '/^Mem:/ {print $2, $3, $7}')"
+              top=$(ps -eo rss=,args= --sort=-rss | head -3 | awk '{n=$2; for (i=3; i<=NF; i++) if ($i ~ /\.dll$/) {n=$i; break}; sub(/.*\//, "", n); t=""; if (match($0, /net[0-9]+\.0/)) t=substr($0, RSTART, RLENGTH); printf "%dMB %s %s | ", $1/1024, n, t}')
+              echo "[mem] $(date -u +%T) used=${used}MB avail=${avail}MB/${total}MB load=$(cut -d' ' -f1 /proc/loadavg) top: $top"
+              sleep 5
+            done
+          ) &
+          sampler=$!
+          trap 'kill $sampler' EXIT
+          dotnet test --no-build -c Release --verbosity normal --collect "XPlat Code Coverage" --settings coverage.runsettings --results-directory TestResults
 
       # Merges the Cobertura reports and fails below the line-coverage floor, or when codecov.yml would let a drop in
       # coverage pass quietly.
