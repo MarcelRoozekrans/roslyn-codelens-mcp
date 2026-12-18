@@ -148,6 +148,28 @@ public class FindCallersToolTests
     }
 
     [Fact]
+    public void FindCallers_GenericInterfaceImplementation_DropsCallsThroughAnotherConstruction()
+    {
+        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "TestLib.CallerBag.GetEnumerator").Callers;
+        var samples = results
+            .Where(r => r.File.EndsWith("GenericInterfaceCallerSamples.cs", StringComparison.Ordinal))
+            .ToList();
+
+        Assert.Contains(samples, r => string.Equals(r.Caller, "CallerBagUsers.SumBag", StringComparison.Ordinal));
+        Assert.Contains(samples, r => string.Equals(r.Caller, "CallerBagUsers.CountInts", StringComparison.Ordinal));
+        Assert.DoesNotContain(samples, r => string.Equals(r.Caller, "CallerBagUsers.CountSequence", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void FindCallers_Foreach_SnippetIsTheLoopHeader()
+    {
+        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "TestLib.CallerBag.GetEnumerator").Callers;
+
+        var sumBag = Assert.Single(results, r => string.Equals(r.Caller, "CallerBagUsers.SumBag", StringComparison.Ordinal));
+        Assert.Equal("foreach (var i in bag)", sumBag.Snippet);
+    }
+
+    [Fact]
     public void FindCallers_MethodWithoutCallers_IsFoundWithNoCallers()
     {
         var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "OverloadSamples.Paint");
