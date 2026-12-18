@@ -596,16 +596,48 @@ public class SolutionChangeWriterTests : IDisposable
         Assert.Equal(use, await File.ReadAllTextAsync(usePath));
     }
 
+    [Fact]
+    public async Task FileLoadedWithDifferentTextPerProject_IsRefusedAsStale_EvenIfOnlyOneDocumentChanged()
+    {
+        // The file changed on disk between the two projects' loads. The change edits only the
+        // document that still matches disk, but the written text would also reach the other one,
+        // so the write is refused as stale, with rebuild_solution as the way out.
+        var path = PathOf("Drift.cs");
+        const string current = "class Drift { }\n";
+        const string older = "// older\nclass Drift { }\n";
+        await File.WriteAllTextAsync(path, current);
+        var (loaded, _) = RenameTestWorkspace.CreateCompilations(
+            ("Demo(net48)", "Demo", ["NET48"], [(path, older)]),
+            ("Demo(net10.0)", "Demo", [], [(path, current)]));
+        var net10 = loaded.Solution.Projects.Single(p => string.Equals(p.Name, "Demo(net10.0)", StringComparison.Ordinal));
+        var changed = loaded.Solution.WithDocumentText(
+            net10.Documents.Single().Id, SourceText.From("class Moved { }\n"));
+
+        var outcome = await SolutionChangeSafety.PreviewOrApplyAsync(
+            loaded, changed, "edit", preview: false, force: true,
+            _ => "applied", commitToMemory: null, CancellationToken.None);
+
+        Assert.False(outcome.Applied);
+        Assert.Equal(
+            $"Refused to apply: no files were written. 1 file(s) changed on disk after the solution snapshot was taken: {path}. "
+                + "Run rebuild_solution and retry.",
+            outcome.Message);
+        Assert.Equal(current, await File.ReadAllTextAsync(path));
+    }
+
     /// <summary>
-    /// Runs only where the temp volume keeps two paths that differ only in case apart. The OS is
-    /// not enough to tell: macOS volumes are usually case-insensitive and Windows directories can
-    /// be case-sensitive. Elsewhere the test is reported as Skipped, not as a pass that checked nothing.
+    /// Runs only off Windows, where the server treats paths as case-sensitive, and only where the temp
+    /// volume keeps two paths that differ only in case apart: macOS volumes usually do not.
+    /// Elsewhere the test is reported as Skipped, not as a pass that checked nothing.
     /// </summary>
     private sealed class CaseSensitiveVolumeFactAttribute : FactAttribute
     {
         public CaseSensitiveVolumeFactAttribute()
         {
-            if (!TempVolumeIsCaseSensitive())
+            // SolutionLoader.PathComparer ignores case on Windows whatever the volume does.
+            if (OperatingSystem.IsWindows())
+                Skip = "Paths that differ only in case name one file on Windows.";
+            else if (!TempVolumeIsCaseSensitive())
                 Skip = "The temp volume treats paths that differ only in case as one file.";
         }
 

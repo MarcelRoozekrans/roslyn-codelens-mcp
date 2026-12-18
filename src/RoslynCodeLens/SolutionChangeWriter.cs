@@ -190,6 +190,8 @@ public static class SolutionChangeWriter
     /// distinct text once, and is mergeable (<see cref="Merged"/> empty) when there is one.
     /// <see cref="DocumentIds"/> are the documents the written text belongs to: every document of
     /// the file in the solution, including target frameworks whose document did not change.
+    /// <see cref="SnapshotDrift"/> marks a file whose documents were loaded with different text, so
+    /// the snapshot no longer agrees with itself about the file and nothing can be merged into it.
     /// </summary>
     private sealed record FileChange(
         string FilePath,
@@ -200,7 +202,8 @@ public static class SolutionChangeWriter
         SourceText? NewText,
         Encoding? Encoding,
         IReadOnlyList<DocumentId> DocumentIds,
-        IReadOnlyList<SourceText> AddedTexts);
+        IReadOnlyList<SourceText> AddedTexts,
+        bool SnapshotDrift = false);
 
     private static async Task<List<FileChange>> CollectFileChangesAsync(
         Solution changedSolution, Solution originalSolution, CancellationToken ct)
@@ -276,7 +279,6 @@ public static class SolutionChangeWriter
         // changed document exists in both solutions.
         var originalText = await originalSolution.GetDocument(ids[0])!.GetTextAsync(ct).ConfigureAwait(false);
         var perDocument = new List<(SourceText Original, IReadOnlyList<TextChange> Changes)>();
-        var originalsAgree = true;
 
         foreach (var id in ids)
         {
@@ -284,8 +286,6 @@ public static class SolutionChangeWriter
             var changedDoc = changedSolution.GetDocument(id)!;
 
             var text = await originalDoc.GetTextAsync(ct).ConfigureAwait(false);
-            if (!text.ContentEquals(originalText))
-                originalsAgree = false;
 
             // Document.GetTextChangesAsync diffs the two documents, so each change covers only
             // what changed. SourceText.GetTextChanges does that only for a text derived from the
@@ -293,8 +293,6 @@ public static class SolutionChangeWriter
             var changes = await changedDoc.GetTextChangesAsync(originalDoc, ct).ConfigureAwait(false);
             perDocument.Add((text, new List<TextChange>(changes)));
         }
-
-        var merged = originalsAgree ? Merge(perDocument) : null;
 
         // GetDocumentIdsWithFilePath ignores case on every platform; on a case-sensitive one,
         // Foo.cs and foo.cs are two files and must not receive each other's text.
@@ -310,10 +308,23 @@ public static class SolutionChangeWriter
             documentIds = samePath;
         }
 
+        // Every document of the file, changed or not, must have been loaded with the same text.
+        // If one differs, the file changed on disk between two projects' loads: that is a stale
+        // snapshot, not two target frameworks competing for one span, and rebuild_solution is the
+        // way out. The documents the change left alone count too, because the written text
+        // reaches them.
+        var drift = false;
+        foreach (var id in documentIds)
+        {
+            var text = await originalSolution.GetDocument(id)!.GetTextAsync(ct).ConfigureAwait(false);
+            drift |= !text.ContentEquals(originalText);
+        }
+
+        var merged = drift ? null : Merge(perDocument);
         return new FileChange(
             path, IsAdded: false, originalText, perDocument, merged,
             merged == null ? null : originalText.WithChanges(merged),
-            originalText.Encoding, documentIds, AddedTexts: []);
+            originalText.Encoding, documentIds, AddedTexts: [], drift);
     }
 
     /// <summary>
@@ -396,6 +407,12 @@ public static class SolutionChangeWriter
         {
             if (file.FilePath.Length == 0)
                 continue;
+
+            if (file.SnapshotDrift)
+            {
+                staleFiles.Add(file.FilePath);
+                continue;
+            }
 
             if (file.Merged == null)
             {
