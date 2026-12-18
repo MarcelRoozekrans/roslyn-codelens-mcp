@@ -100,13 +100,12 @@ public static class SolutionChangeSafety
         if (!write.Written)
         {
             // Freshness refusal: something edited these files after the solution snapshot was
-            // taken, so writing snapshot-derived text would clobber those edits. Deliberately NOT
-            // overridable by force — unlike conflicts, this is not a risk the caller can accept,
-            // because the text that would be written was computed from something else entirely.
+            // taken, so writing snapshot-derived text would clobber those edits. Or a
+            // multi-targeted file's target frameworks rewrite one span differently, so no one
+            // text holds them all. Deliberately NOT overridable by force — unlike conflicts, this
+            // is not a risk the caller can accept, because no correct text exists to write.
             return new SolutionChangeOutcome(false, false, edits, filesChanged, conflicts,
-                $"Refused to apply: {write.StaleFiles.Count} file(s) changed on disk after the solution " +
-                $"snapshot was taken: {string.Join(", ", write.StaleFiles)}. No files were written. " +
-                "Run rebuild_solution and retry.");
+                $"Refused to apply: no files were written. {write.RefusalReason()}");
         }
 
         var message = describeApplied(filesChanged);

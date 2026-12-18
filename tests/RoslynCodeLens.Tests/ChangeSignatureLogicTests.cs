@@ -816,7 +816,11 @@ public class ChangeSignatureLogicTests
 
         Assert.True(result.Success, result.Message);
         Assert.Equal(3, result.FilesChanged);
-        // Each linked document reports the same change, so the edits are compared without duplicates.
+        // The linked file is one document per project; its change is reported once.
+        var originals = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Alpha/Helper.cs"] = alpha, ["Beta/Helper.cs"] = beta, ["Shared/Helper.Impl.cs"] = shared,
+        };
         Assert.Equal(
             [
                 ("Alpha/Helper.cs", "namespace Demo; public partial class Helper { public partial int Compute(int value); }"),
@@ -825,7 +829,7 @@ public class ChangeSignatureLogicTests
                 ("Shared/Helper.Impl.cs", "namespace Demo; public partial class Helper { public partial int Compute(int value) => value; "
                     + "public int Use() => Compute(1); }"),
             ],
-            result.Edits.Select(e => (e.FilePath, e.NewText)).Distinct().Order());
+            TextEdits.ApplyPerFile(result.Edits, path => originals[path]));
     }
 
     [Fact]
