@@ -66,8 +66,7 @@ public static class CodeActionRunner
             if (!write.Written)
             {
                 return new CodeActionResult(false, matchedAction.Title, edits,
-                    $"Refused to write: {write.StaleFiles.Count} file(s) changed on disk after the solution snapshot was loaded: " +
-                    $"{string.Join(", ", write.StaleFiles)}. Run rebuild_solution and retry.");
+                    $"Refused to write: no files were written. {write.RefusalReason()}");
             }
 
             var warning = await SolutionChangeWriter.CommitAsync(commitToMemory, write, ct).ConfigureAwait(false);

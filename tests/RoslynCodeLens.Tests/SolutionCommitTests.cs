@@ -17,7 +17,7 @@ public class SolutionCommitTests
         var documents = contents
             .Select(c => (Id: DocumentId.CreateNewId(projectId), Text: SourceText.From(c)))
             .ToList();
-        return new SolutionWriteResult(Written: true, StaleFiles: [], Documents: documents);
+        return new SolutionWriteResult(Written: true, StaleFiles: [], Documents: documents, ConflictingFiles: []);
     }
 
     [Fact]
@@ -42,7 +42,7 @@ public class SolutionCommitTests
     public async Task NothingWritten_SkipsTheHook()
     {
         var called = false;
-        var empty = new SolutionWriteResult(Written: true, StaleFiles: [], Documents: []);
+        var empty = new SolutionWriteResult(Written: true, StaleFiles: [], Documents: [], ConflictingFiles: []);
 
         var warning = await SolutionChangeWriter.CommitAsync(
             (_, _) => { called = true; return Task.CompletedTask; }, empty, CancellationToken.None);

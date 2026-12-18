@@ -63,36 +63,8 @@ public static class CodeFixRunner
         var applyOp = operations.OfType<ApplyChangesOperation>().FirstOrDefault();
         if (applyOp == null) return [];
 
-        var changedSolution = applyOp.ChangedSolution;
-        var edits = new List<TextEdit>();
-
-        foreach (var projectChange in changedSolution.GetChanges(project.Solution).GetProjectChanges())
-        {
-            foreach (var changedDocId in projectChange.GetChangedDocuments())
-            {
-                var originalDoc = project.Solution.GetDocument(changedDocId);
-                var changedDoc = changedSolution.GetDocument(changedDocId);
-                if (originalDoc == null || changedDoc == null) continue;
-
-                var originalText = await originalDoc.GetTextAsync(ct).ConfigureAwait(false);
-                var changedText = await changedDoc.GetTextAsync(ct).ConfigureAwait(false);
-                var changes = changedText.GetTextChanges(originalText);
-
-                foreach (var change in changes)
-                {
-                    var startLine = originalText.Lines.GetLinePosition(change.Span.Start);
-                    var endLine = originalText.Lines.GetLinePosition(change.Span.End);
-
-                    edits.Add(new TextEdit(
-                        originalDoc.FilePath ?? "",
-                        startLine.Line + 1, startLine.Character + 1,
-                        endLine.Line + 1, endLine.Character + 1,
-                        change.NewText ?? ""));
-                }
-            }
-        }
-
-        return edits;
+        return await SolutionChangeWriter.ExtractTextEditsAsync(
+            applyOp.ChangedSolution, project.Solution, ct).ConfigureAwait(false);
     }
 
     private static List<CodeFixProvider> GetCodeFixProviders(Project project, string diagnosticId)

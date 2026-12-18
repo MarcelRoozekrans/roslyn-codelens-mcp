@@ -2,7 +2,9 @@ using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens;
+using RoslynCodeLens.Models;
 using RoslynCodeLens.Tests.Fixtures;
+using RoslynCodeLens.Tools;
 
 namespace RoslynCodeLens.Tests;
 
@@ -62,6 +64,9 @@ public class SolutionChangeWriterTests : IDisposable
         Assert.False(result.Written);
         Assert.Contains(pathB, result.StaleFiles);
         Assert.Empty(result.Documents);
+        Assert.Equal(
+            $"1 file(s) changed on disk after the solution snapshot was taken: {pathB}. Run rebuild_solution and retry.",
+            result.RefusalReason());
         // The whole batch aborts: A (which WAS fresh) must not have been written either.
         Assert.Equal(Source("Alpha"), await File.ReadAllTextAsync(pathA));
         Assert.Equal(drifted, await File.ReadAllTextAsync(pathB));
@@ -171,7 +176,7 @@ public class SolutionChangeWriterTests : IDisposable
         await File.WriteAllTextAsync(blocker, "not a directory");
 
         static SolutionChangeWriter.WritePlan Plan(string path, string content, byte[]? originalBytes)
-            => new(path, DocumentId.CreateNewId(ProjectId.CreateNewId()),
+            => new(path, [DocumentId.CreateNewId(ProjectId.CreateNewId())],
                 SourceText.From(content), new UTF8Encoding(false), originalBytes);
 
         var plans = new List<SolutionChangeWriter.WritePlan>
@@ -268,5 +273,386 @@ public class SolutionChangeWriterTests : IDisposable
         var doc = Assert.Single(result.Documents);
         Assert.Equal(loaded.Solution.GetDocumentIdsWithFilePath(pathA).Single(), doc.Id);
         Assert.Contains("class Alpha2", doc.Text.ToString(), StringComparison.Ordinal);
+    }
+
+    private const string Worker = "namespace Demo;\n\npublic class Worker\n{\n    public int Run(int count) => count;\n}\n";
+
+    private const string Split =
+        "namespace Demo;\n\npublic static class Split\n{\n#if NET48\n" +
+        "    public static int Old(Worker worker) => worker.Run(48);\n#else\n" +
+        "    public static int New(Worker worker) => worker.Run(10);\n#endif\n" +
+        "    public static int Both(Worker worker) => worker.Run(1) + worker.Run(2);\n}\n";
+
+    private async Task<(LoadedSolution Loaded, SymbolResolver Resolver, string SplitPath)> MultiTargetedAsync()
+    {
+        var workerPath = PathOf("Worker.cs");
+        var splitPath = PathOf("Split.cs");
+        await File.WriteAllTextAsync(workerPath, Worker).ConfigureAwait(false);
+        await File.WriteAllTextAsync(splitPath, Split).ConfigureAwait(false);
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [("net48", ["NET48"]), ("net10.0", [])],
+            (workerPath, Worker), (splitPath, Split));
+        return (loaded, resolver, splitPath);
+    }
+
+    private static Task<RenameSymbolResult> RenameRunAsync(
+        LoadedSolution loaded, SymbolResolver resolver, bool preview)
+        => RenameSymbolLogic.ExecuteAsync(
+            loaded, resolver, "Worker.Run", "Execute",
+            renameOverloads: true, renameInStrings: false, renameInComments: true,
+            preview, force: false, commitToMemory: null, CancellationToken.None);
+
+    [Fact]
+    public async Task Apply_MultiTargetedFile_KeepsTheEditsOfEveryTargetFramework()
+    {
+        // #752: a multi-targeted file is one document per target framework. Each document holds
+        // the rename of its own #if branch, so writing them one after another kept only the last.
+        var (loaded, resolver, splitPath) = await MultiTargetedAsync();
+
+        var result = await RenameRunAsync(loaded, resolver, preview: false);
+
+        Assert.True(result.Applied, result.Message);
+        var onDisk = await File.ReadAllTextAsync(splitPath);
+        Assert.Equal(Split.Replace("worker.Run(", "worker.Execute(", StringComparison.Ordinal), onDisk);
+    }
+
+    [Fact]
+    public async Task Preview_MultiTargetedFile_ReportsEachChangeOnce()
+    {
+        var (loaded, resolver, splitPath) = await MultiTargetedAsync();
+
+        var result = await RenameRunAsync(loaded, resolver, preview: true);
+
+        var splitEdits = result.Edits.Where(e => string.Equals(e.FilePath, splitPath, StringComparison.Ordinal)).ToList();
+        Assert.Equal(4, splitEdits.Count);
+        Assert.All(splitEdits, e => Assert.Equal("Execute", e.NewText));
+        Assert.Equal([6, 8, 10, 10], splitEdits.Select(e => e.StartLine).Order());
+        Assert.Equal(2, result.FilesChanged);
+    }
+
+    [Fact]
+    public async Task Preview_LargeFile_EditCoversOnlyTheChangedSpan()
+    {
+        // #751: SourceText.GetTextChanges over two unrelated texts returns one change spanning the
+        // whole file, so every edit carried the entire file.
+        var workerPath = PathOf("Worker.cs");
+        var bigPath = PathOf("Big.cs");
+        var big = new StringBuilder("namespace Demo;\n\npublic static class Big\n{\n");
+        big.Append("    public static int Call(Worker worker) => worker.Run(1);\n");
+        for (var i = 0; i < 1000; i++)
+            big.Append("    public static int M").Append(i).Append("(int value) => value + ").Append(i).Append(";\n");
+        big.Append("}\n");
+        var (loaded, resolver) = RenameTestWorkspace.Create((workerPath, Worker), (bigPath, big.ToString()));
+
+        var result = await RenameRunAsync(loaded, resolver, preview: true);
+
+        var edit = Assert.Single(result.Edits, e => string.Equals(e.FilePath, bigPath, StringComparison.Ordinal));
+        Assert.Equal("Execute", edit.NewText);
+        Assert.Equal(5, edit.StartLine);
+        Assert.Equal(5, edit.EndLine);
+    }
+
+    [Fact]
+    public async Task MultiTargetedFile_WithOverlappingDifferentEdits_IsRefusedUntouched()
+    {
+        // Two target frameworks that rewrite the same span differently cannot both be written.
+        var (loaded, _, splitPath) = await MultiTargetedAsync();
+        var ids = loaded.Solution.GetDocumentIdsWithFilePath(splitPath);
+        Assert.Equal(2, ids.Length);
+        var changed = loaded.Solution
+            .WithDocumentText(ids[0], SourceText.From(Split.Replace("Both", "First", StringComparison.Ordinal)))
+            .WithDocumentText(ids[1], SourceText.From(Split.Replace("Both", "Second", StringComparison.Ordinal)));
+
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(
+            changed, loaded.Solution, CancellationToken.None);
+
+        Assert.False(result.Written);
+        Assert.Equal([splitPath], result.ConflictingFiles);
+        Assert.Empty(result.StaleFiles);
+        Assert.Equal(Split, await File.ReadAllTextAsync(splitPath));
+        Assert.Equal(
+            "1 file(s) belong to several target frameworks whose edits overlap with different text, "
+                + $"so no single file holds them all: {splitPath}.",
+            result.RefusalReason());
+    }
+
+    [Fact]
+    public async Task MultiTargetedFile_Written_CommitsTheMergedTextToEveryTargetFramework()
+    {
+        var (loaded, _, splitPath) = await MultiTargetedAsync();
+        var ids = loaded.Solution.GetDocumentIdsWithFilePath(splitPath);
+        var changed = loaded.Solution
+            .WithDocumentText(ids[0], SourceText.From(Split.Replace("Old(", "Older(", StringComparison.Ordinal)));
+
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(
+            changed, loaded.Solution, CancellationToken.None);
+
+        Assert.True(result.Written);
+        Assert.Equal(ids.ToHashSet(), result.Documents.Select(d => d.Id).ToHashSet());
+        Assert.All(result.Documents, d => Assert.Contains("Older(", d.Text.ToString(), StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Preview_UnmergeableFile_ListsAChangeBothDocumentsMakeOnce()
+    {
+        var (loaded, _, splitPath) = await MultiTargetedAsync();
+        var ids = loaded.Solution.GetDocumentIdsWithFilePath(splitPath);
+        var shared = Split.Replace("Both(", "Common(", StringComparison.Ordinal);
+        var changed = loaded.Solution
+            .WithDocumentText(ids[0], SourceText.From(shared.Replace("worker.Run(1)", "worker.Run(11)", StringComparison.Ordinal)))
+            .WithDocumentText(ids[1], SourceText.From(shared.Replace("worker.Run(1)", "worker.Run(12)", StringComparison.Ordinal)));
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.Equal(
+            ["1@10:58", "2@10:58", "Common@10:23"],
+            edits.Select(e => $"{e.NewText}@{e.StartLine}:{e.StartColumn}").Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task Preview_DocumentsWithDifferentOriginals_PlaceEachChangeInItsOwnText()
+    {
+        // One path loaded with different text per project, as when the file changed between two
+        // projects' loads. Each change has to be located in the text it was made against.
+        var path = PathOf("Drift.cs");
+        const string first = "class Drift { }\n";
+        const string second = "// one\n// two\nclass Drift { }\n";
+        var (loaded, _) = RenameTestWorkspace.CreateCompilations(
+            ("Demo(net48)", "Demo", ["NET48"], [(path, first)]),
+            ("Demo(net10.0)", "Demo", [], [(path, second)]));
+        var changed = loaded.Solution;
+        foreach (var id in loaded.Solution.GetDocumentIdsWithFilePath(path))
+        {
+            var text = (await loaded.Solution.GetDocument(id)!.GetTextAsync()).ToString();
+            changed = changed.WithDocumentText(id, SourceText.From(text.Replace("Drift", "Moved", StringComparison.Ordinal)));
+        }
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.Equal([1, 3], edits.Select(e => e.StartLine).Order());
+        Assert.All(edits, e => Assert.Equal(7, e.StartColumn));
+    }
+
+    [CaseSensitiveVolumeFact]
+    public async Task Written_CommitsOnlyToTheDocumentWithTheExactPath()
+    {
+        // Foo.cs and foo.cs are two files on a case-sensitive file system; the text written to one
+        // must not be committed to the other.
+        var upper = PathOf("Foo.cs");
+        var lower = PathOf("foo.cs");
+        await File.WriteAllTextAsync(upper, Source("Upper"));
+        await File.WriteAllTextAsync(lower, Source("Lower"));
+        var (loaded, _) = RenameTestWorkspace.Create((upper, Source("Upper")), (lower, Source("Lower")));
+        var upperId = loaded.Solution.Projects.Single().Documents.Single(d => string.Equals(d.FilePath, upper, StringComparison.Ordinal)).Id;
+        var changed = loaded.Solution.WithDocumentText(upperId, SourceText.From(Source("Upper2")));
+
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.True(result.Written);
+        Assert.Equal(upperId, Assert.Single(result.Documents).Id);
+        Assert.Equal(Source("Lower"), await File.ReadAllTextAsync(lower));
+    }
+
+    private static Solution AddToEveryProject(Solution solution, string path, Func<int, string> textOf)
+    {
+        var index = 0;
+        foreach (var projectId in solution.ProjectIds.ToList())
+        {
+            solution = solution.AddDocument(
+                DocumentId.CreateNewId(projectId), Path.GetFileName(path), SourceText.From(textOf(index)), filePath: path);
+            index++;
+        }
+        return solution;
+    }
+
+    [Fact]
+    public async Task AddedFile_InEveryTargetFramework_IsPreviewedAndWrittenOnce()
+    {
+        var (loaded, _, _) = await MultiTargetedAsync();
+        var path = PathOf("Added.cs");
+        var changed = AddToEveryProject(loaded.Solution, path, _ => Source("Added"));
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        var edit = Assert.Single(edits);
+        Assert.Equal((path, Source("Added")), (edit.FilePath, edit.NewText));
+        Assert.True(result.Written);
+        Assert.Equal(2, result.Documents.Count);
+        Assert.Equal(Source("Added"), await File.ReadAllTextAsync(path));
+    }
+
+    [Fact]
+    public async Task AddedFile_WithADifferentTextPerTargetFramework_IsPreviewedPerTextAndRefused()
+    {
+        var (loaded, _, _) = await MultiTargetedAsync();
+        var path = PathOf("Added.cs");
+        var changed = AddToEveryProject(loaded.Solution, path, i => Source($"Added{i}"));
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.Equal([Source("Added0"), Source("Added1")], edits.Select(e => e.NewText).Order(StringComparer.Ordinal));
+        Assert.False(result.Written);
+        Assert.Equal([path], result.ConflictingFiles);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public async Task AddedFile_OverAnExistingFile_IsStale()
+    {
+        var path = PathOf("Existing.cs");
+        await File.WriteAllTextAsync(path, "// already here\n");
+        var (loaded, _) = RenameTestWorkspace.Create((PathOf("Other.cs"), Source("Other")));
+        var changed = AddToEveryProject(loaded.Solution, path, _ => Source("Existing"));
+
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.False(result.Written);
+        Assert.Equal([path], result.StaleFiles);
+        Assert.Equal("// already here\n", await File.ReadAllTextAsync(path));
+    }
+
+    [Fact]
+    public async Task DocumentWithoutAFilePath_IsPreviewedButNotWritten()
+    {
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var projectId = ProjectId.CreateNewId();
+        solution = solution.AddProject(projectId, "NoPath", "NoPath", LanguageNames.CSharp);
+        var docId = DocumentId.CreateNewId(projectId);
+        solution = solution.AddDocument(docId, "Script.cs", SourceText.From(Source("Script")));
+        var changed = solution.WithDocumentText(docId, SourceText.From(Source("Script2")));
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, solution, CancellationToken.None);
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, solution, CancellationToken.None);
+
+        Assert.All(edits, e => Assert.Equal("", e.FilePath));
+        Assert.Equal(Source("Script2"), TextEdits.Apply(Source("Script"), edits));
+        Assert.True(result.Written);
+        Assert.Empty(result.Documents);
+    }
+
+    [Fact]
+    public void RefusalReason_NamesStaleThenConflictingFiles()
+    {
+        var result = new SolutionWriteResult(false, ["a.cs"], [], ["b.cs"]);
+
+        Assert.Equal(
+            "1 file(s) changed on disk after the solution snapshot was taken: a.cs. Run rebuild_solution and retry. "
+                + "1 file(s) belong to several target frameworks whose edits overlap with different text, "
+                + "so no single file holds them all: b.cs.",
+            result.RefusalReason());
+    }
+
+    [Fact]
+    public async Task ApplyCodeAction_OverAFileChangedOnDisk_IsRefusedWithTheStaleFile()
+    {
+        const string source = "namespace Demo;\npublic class Calc\n{\n    public int Value() => 1;\n}\n";
+        var path = PathOf("Calc.cs");
+        await File.WriteAllTextAsync(path, source);
+        var (loaded, _) = RenameTestWorkspace.Create((path, source));
+        await File.WriteAllTextAsync(path, source + "// concurrent edit\n");
+        var project = loaded.Solution.Projects.Single();
+        var document = project.Documents.Single();
+        var compilation = loaded.Compilations[project.Id];
+        const string title = "Replace 'Value' with property";
+
+        var result = await CodeActionRunner.ApplyActionAsync(
+            project, document, compilation, line: 4, column: 16, endLine: null, endColumn: null,
+            title, preview: false, commitToMemory: null, CancellationToken.None);
+
+        Assert.False(result.Success);
+        Assert.Equal(
+            $"Refused to write: no files were written. 1 file(s) changed on disk after the solution snapshot was taken: {path}. "
+                + "Run rebuild_solution and retry.",
+            result.ErrorMessage);
+        Assert.EndsWith("// concurrent edit\n", await File.ReadAllTextAsync(path), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConflictGate_CompilesTheMergedTextInEveryTargetFramework()
+    {
+        // The change edits only net10.0's document. The merged text is written to the file and so
+        // reaches net48 as well, where OnlyNew does not exist: the gate has to see that error.
+        var onlyNewPath = PathOf("OnlyNew.cs");
+        var usePath = PathOf("Use.cs");
+        const string onlyNew = "#if !NET48\npublic class OnlyNew { }\n#endif\n";
+        const string use = "public class Use { }\n";
+        await File.WriteAllTextAsync(onlyNewPath, onlyNew);
+        await File.WriteAllTextAsync(usePath, use);
+        var (loaded, _) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [("net48", ["NET48"]), ("net10.0", [])], (onlyNewPath, onlyNew), (usePath, use));
+        var net10 = loaded.Solution.Projects.Single(p => string.Equals(p.Name, "Demo(net10.0)", StringComparison.Ordinal));
+        var useId = net10.Documents.Single(d => string.Equals(d.FilePath, usePath, StringComparison.Ordinal)).Id;
+        var changed = loaded.Solution.WithDocumentText(useId, SourceText.From("public class Use { OnlyNew value; }\n"));
+
+        var outcome = await SolutionChangeSafety.PreviewOrApplyAsync(
+            loaded, changed, "edit", preview: false, force: false,
+            _ => "applied", commitToMemory: null, CancellationToken.None);
+
+        Assert.False(outcome.Applied);
+        var conflict = Assert.Single(outcome.Conflicts);
+        Assert.Equal("CS0246", conflict.Id);
+        Assert.Equal(use, await File.ReadAllTextAsync(usePath));
+    }
+
+    [Fact]
+    public async Task FileLoadedWithDifferentTextPerProject_IsRefusedAsStale_EvenIfOnlyOneDocumentChanged()
+    {
+        // The file changed on disk between the two projects' loads. The change edits only the
+        // document that still matches disk, but the written text would also reach the other one,
+        // so the write is refused as stale, with rebuild_solution as the way out.
+        var path = PathOf("Drift.cs");
+        const string current = "class Drift { }\n";
+        const string older = "// older\nclass Drift { }\n";
+        await File.WriteAllTextAsync(path, current);
+        var (loaded, _) = RenameTestWorkspace.CreateCompilations(
+            ("Demo(net48)", "Demo", ["NET48"], [(path, older)]),
+            ("Demo(net10.0)", "Demo", [], [(path, current)]));
+        var net10 = loaded.Solution.Projects.Single(p => string.Equals(p.Name, "Demo(net10.0)", StringComparison.Ordinal));
+        var changed = loaded.Solution.WithDocumentText(
+            net10.Documents.Single().Id, SourceText.From("class Moved { }\n"));
+
+        var outcome = await SolutionChangeSafety.PreviewOrApplyAsync(
+            loaded, changed, "edit", preview: false, force: true,
+            _ => "applied", commitToMemory: null, CancellationToken.None);
+
+        Assert.False(outcome.Applied);
+        Assert.Equal(
+            $"Refused to apply: no files were written. 1 file(s) changed on disk after the solution snapshot was taken: {path}. "
+                + "Run rebuild_solution and retry.",
+            outcome.Message);
+        Assert.Equal(current, await File.ReadAllTextAsync(path));
+    }
+
+    /// <summary>
+    /// Runs only off Windows, where the server treats paths as case-sensitive, and only where the temp
+    /// volume keeps two paths that differ only in case apart: macOS volumes usually do not.
+    /// Elsewhere the test is reported as Skipped, not as a pass that checked nothing.
+    /// </summary>
+    private sealed class CaseSensitiveVolumeFactAttribute : FactAttribute
+    {
+        public CaseSensitiveVolumeFactAttribute()
+        {
+            // SolutionLoader.PathComparer ignores case on Windows whatever the volume does.
+            if (OperatingSystem.IsWindows())
+                Skip = "Paths that differ only in case name one file on Windows.";
+            else if (!TempVolumeIsCaseSensitive())
+                Skip = "The temp volume treats paths that differ only in case as one file.";
+        }
+
+        private static bool TempVolumeIsCaseSensitive()
+        {
+            var dir = Directory.CreateTempSubdirectory("case-probe-").FullName;
+            try
+            {
+                File.WriteAllText(Path.Combine(dir, "probe"), "");
+                return !File.Exists(Path.Combine(dir, "PROBE"));
+            }
+            finally
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
     }
 }

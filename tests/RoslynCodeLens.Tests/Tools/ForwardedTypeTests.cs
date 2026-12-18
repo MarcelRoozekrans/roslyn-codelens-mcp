@@ -258,9 +258,9 @@ public class ForwardedTypeTests
         Assert.True(result.Success, result.Message);
         Assert.Equal("ThreadId(int offset)", result.NewSignature);
         Assert.Equal(1, result.FilesChanged);
-        var edit = Assert.Single(result.Edits.Distinct());
-        Assert.Equal("SharedUsages.cs", Path.GetFileName(edit.FilePath));
-        Assert.Contains("public static int ThreadId(int offset)", edit.NewText, StringComparison.Ordinal);
+        Assert.All(result.Edits, e => Assert.Equal("SharedUsages.cs", Path.GetFileName(e.FilePath)));
+        var changed = TextEdits.Apply(await File.ReadAllTextAsync(result.Edits[0].FilePath), result.Edits);
+        Assert.Contains("public static int ThreadId(int offset)", changed, StringComparison.Ordinal);
     }
 
     // The resolver scans the projects in file path order, Net10App first. Moving Net48Lib to a

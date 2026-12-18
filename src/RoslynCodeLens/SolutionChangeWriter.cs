@@ -7,15 +7,41 @@ namespace RoslynCodeLens;
 
 /// <summary>
 /// Outcome of <see cref="SolutionChangeWriter.WriteChangesToDiskAsync"/>. Either the batch was
-/// refused because files changed on disk after the solution snapshot was taken (<see cref="Written"/>
-/// false, <see cref="StaleFiles"/> lists the offenders and nothing was touched), or every document
-/// was written and <see cref="Documents"/> lists the written (id, text) pairs so callers can commit
-/// them to the in-memory solution.
+/// refused and nothing was touched, or every file was written and <see cref="Documents"/> lists the
+/// written (id, text) pairs so callers can commit them to the in-memory solution. A refusal names
+/// its cause: <see cref="StaleFiles"/> changed on disk after the solution snapshot was taken, and
+/// <see cref="ConflictingFiles"/> are multi-targeted files whose target frameworks rewrite the
+/// same span differently, so no single text holds both.
 /// </summary>
 public sealed record SolutionWriteResult(
     bool Written,
     IReadOnlyList<string> StaleFiles,
-    IReadOnlyList<(DocumentId Id, SourceText Text)> Documents);
+    IReadOnlyList<(DocumentId Id, SourceText Text)> Documents,
+    IReadOnlyList<string> ConflictingFiles)
+{
+    /// <summary>
+    /// Why the batch was refused, for a tool's message: the stale files, then the conflicting
+    /// ones. Neither is overridable by force: the text that would be written is not one the
+    /// snapshot can vouch for.
+    /// </summary>
+    public string RefusalReason()
+    {
+        var reasons = new List<string>();
+        if (StaleFiles.Count > 0)
+        {
+            reasons.Add($"{StaleFiles.Count} file(s) changed on disk after the solution snapshot was taken: " +
+                $"{string.Join(", ", StaleFiles)}. Run rebuild_solution and retry.");
+        }
+
+        if (ConflictingFiles.Count > 0)
+        {
+            reasons.Add($"{ConflictingFiles.Count} file(s) belong to several target frameworks whose edits " +
+                $"overlap with different text, so no single file holds them all: {string.Join(", ", ConflictingFiles)}.");
+        }
+
+        return string.Join(" ", reasons);
+    }
+}
 
 /// <summary>
 /// Optional post-write hook: receives exactly the (documentId, newText) pairs that were written
@@ -74,50 +100,258 @@ public static class SolutionChangeWriter
         }
     }
 
+    /// <summary>
+    /// The edits that turn <paramref name="originalSolution"/> into <paramref name="changedSolution"/>,
+    /// one set per file. Each edit covers only the span that changed (#751), and a multi-targeted
+    /// file, which is one document per target framework, is reported once with the edits of every
+    /// target framework merged (#752). Where those edits overlap and differ, the edits of each
+    /// document are listed as they are, so a preview still shows what every target framework wants;
+    /// <see cref="WriteChangesToDiskAsync"/> refuses such a file.
+    /// </summary>
     public static async Task<List<TextEdit>> ExtractTextEditsAsync(
         Solution changedSolution, Solution originalSolution, CancellationToken ct)
     {
         var edits = new List<TextEdit>();
 
-        foreach (var projectChange in changedSolution.GetChanges(originalSolution).GetProjectChanges())
+        foreach (var file in await CollectFileChangesAsync(changedSolution, originalSolution, ct).ConfigureAwait(false))
         {
-            foreach (var changedDocId in projectChange.GetChangedDocuments())
+            if (file.IsAdded)
             {
-                var originalDoc = originalSolution.GetDocument(changedDocId);
-                var changedDoc = changedSolution.GetDocument(changedDocId);
-                if (originalDoc == null || changedDoc == null) continue;
-
-                var originalText = await originalDoc.GetTextAsync(ct).ConfigureAwait(false);
-                var changedText = await changedDoc.GetTextAsync(ct).ConfigureAwait(false);
-                var changes = changedText.GetTextChanges(originalText);
-
-                foreach (var change in changes)
-                {
-                    var startPos = originalText.Lines.GetLinePosition(change.Span.Start);
-                    var endPos = originalText.Lines.GetLinePosition(change.Span.End);
-
-                    edits.Add(new TextEdit(
-                        originalDoc.FilePath ?? "",
-                        startPos.Line + 1, startPos.Character + 1,
-                        endPos.Line + 1, endPos.Character + 1,
-                        change.NewText ?? ""));
-                }
+                foreach (var text in file.AddedTexts)
+                    edits.Add(new TextEdit(file.FilePath, 1, 1, 1, 1, text.ToString()));
+                continue;
             }
 
-            foreach (var addedDocId in projectChange.GetAddedDocuments())
+            if (file.Merged != null)
             {
-                var addedDoc = changedSolution.GetDocument(addedDocId);
-                if (addedDoc == null) continue;
+                AddEdits(edits, file.FilePath, file.OriginalText!, file.Merged);
+                continue;
+            }
 
-                var text = await addedDoc.GetTextAsync(ct).ConfigureAwait(false);
-                edits.Add(new TextEdit(
-                    addedDoc.FilePath ?? "",
-                    1, 1, 1, 1,
-                    text.ToString()));
+            // Unmergeable: list what each document wants, each against its own original text,
+            // and a change several documents make once.
+            var fileEdits = new List<TextEdit>();
+            foreach (var (original, changes) in file.PerDocument)
+                AddEdits(fileEdits, file.FilePath, original, changes);
+            var seen = new HashSet<TextEdit>();
+            foreach (var edit in fileEdits)
+            {
+                if (seen.Add(edit))
+                    edits.Add(edit);
             }
         }
 
         return edits;
+    }
+
+    /// <summary>
+    /// The solution that writing <paramref name="changedSolution"/> produces: every changed file
+    /// that can be merged carries its merged text in every one of its documents, including target
+    /// frameworks whose document the change left alone. That is what lands on disk and in the
+    /// snapshot, so a check of the change, such as the compiler-error gate, has to look at this
+    /// solution and not at the per-document fork. A file that cannot be merged is left as it is;
+    /// <see cref="WriteChangesToDiskAsync"/> refuses it.
+    /// </summary>
+    public static async Task<Solution> PlanWrittenSolutionAsync(
+        Solution changedSolution, Solution originalSolution, CancellationToken ct)
+    {
+        var planned = changedSolution;
+        foreach (var file in await CollectFileChangesAsync(changedSolution, originalSolution, ct).ConfigureAwait(false))
+        {
+            if (file.IsAdded || file.Merged == null || file.FilePath.Length == 0)
+                continue;
+
+            foreach (var id in file.DocumentIds)
+                planned = planned.WithDocumentText(id, file.NewText!);
+        }
+
+        return planned;
+    }
+
+    private static void AddEdits(
+        List<TextEdit> edits, string filePath, SourceText original, IEnumerable<TextChange> changes)
+    {
+        foreach (var change in changes)
+        {
+            var startPos = original.Lines.GetLinePosition(change.Span.Start);
+            var endPos = original.Lines.GetLinePosition(change.Span.End);
+            edits.Add(new TextEdit(
+                filePath,
+                startPos.Line + 1, startPos.Character + 1,
+                endPos.Line + 1, endPos.Character + 1,
+                change.NewText ?? ""));
+        }
+    }
+
+    /// <summary>
+    /// The change to one file path. A changed file has its original text, the changes each of its
+    /// documents makes against that document's own original (<see cref="PerDocument"/>), and their merge (<see cref="Merged"/>, null when
+    /// the documents overlap with different text). An added file has <see cref="AddedTexts"/>, each
+    /// distinct text once, and is mergeable (<see cref="Merged"/> empty) when there is one.
+    /// <see cref="DocumentIds"/> are the documents the written text belongs to: every document of
+    /// the file in the solution, including target frameworks whose document did not change.
+    /// <see cref="SnapshotDrift"/> marks a file whose documents were loaded with different text, so
+    /// the snapshot no longer agrees with itself about the file and nothing can be merged into it.
+    /// </summary>
+    private sealed record FileChange(
+        string FilePath,
+        bool IsAdded,
+        SourceText? OriginalText,
+        IReadOnlyList<(SourceText Original, IReadOnlyList<TextChange> Changes)> PerDocument,
+        IReadOnlyList<TextChange>? Merged,
+        SourceText? NewText,
+        Encoding? Encoding,
+        IReadOnlyList<DocumentId> DocumentIds,
+        IReadOnlyList<SourceText> AddedTexts,
+        bool SnapshotDrift = false);
+
+    private static async Task<List<FileChange>> CollectFileChangesAsync(
+        Solution changedSolution, Solution originalSolution, CancellationToken ct)
+    {
+        var changedByPath = new Dictionary<string, List<DocumentId>>(SolutionLoader.PathComparer);
+        var addedByPath = new Dictionary<string, List<DocumentId>>(SolutionLoader.PathComparer);
+        var unnamed = new List<FileChange>();
+
+        foreach (var projectChange in changedSolution.GetChanges(originalSolution).GetProjectChanges())
+        {
+            foreach (var id in projectChange.GetChangedDocuments())
+            {
+                var path = originalSolution.GetDocument(id)?.FilePath;
+                if (path == null)
+                {
+                    unnamed.Add(await ChangedFileAsync("", [id], changedSolution, originalSolution, ct).ConfigureAwait(false));
+                    continue;
+                }
+
+                if (!changedByPath.TryGetValue(path, out var ids))
+                    changedByPath[path] = ids = [];
+                ids.Add(id);
+            }
+
+            foreach (var id in projectChange.GetAddedDocuments())
+            {
+                var path = changedSolution.GetDocument(id)?.FilePath ?? "";
+                if (!addedByPath.TryGetValue(path, out var ids))
+                    addedByPath[path] = ids = [];
+                ids.Add(id);
+            }
+        }
+
+        var files = new List<FileChange>(unnamed);
+        foreach (var (path, ids) in changedByPath)
+            files.Add(await ChangedFileAsync(path, ids, changedSolution, originalSolution, ct).ConfigureAwait(false));
+
+        foreach (var (path, ids) in addedByPath)
+            files.Add(await AddedFileAsync(path, ids, changedSolution, ct).ConfigureAwait(false));
+
+        return files;
+    }
+
+    /// <summary>
+    /// The same file added to several target frameworks is written once. Different texts for one
+    /// new path cannot both be written, which is a conflict like overlapping edits.
+    /// </summary>
+    private static async Task<FileChange> AddedFileAsync(
+        string path, IReadOnlyList<DocumentId> ids, Solution changedSolution, CancellationToken ct)
+    {
+        var texts = new List<SourceText>();
+        foreach (var id in ids)
+        {
+            var text = await changedSolution.GetDocument(id)!.GetTextAsync(ct).ConfigureAwait(false);
+            var known = false;
+            foreach (var seen in texts)
+                known |= seen.ContentEquals(text);
+            if (!known)
+                texts.Add(text);
+        }
+
+        return new FileChange(
+            path, IsAdded: true, OriginalText: null,
+            PerDocument: [], Merged: texts.Count == 1 ? [] : null,
+            texts[0], texts[0].Encoding, ids, texts);
+    }
+
+    private static async Task<FileChange> ChangedFileAsync(
+        string path, IReadOnlyList<DocumentId> ids,
+        Solution changedSolution, Solution originalSolution, CancellationToken ct)
+    {
+        // Every id comes from a changed document of this path, so there is at least one, and a
+        // changed document exists in both solutions.
+        var originalText = await originalSolution.GetDocument(ids[0])!.GetTextAsync(ct).ConfigureAwait(false);
+        var perDocument = new List<(SourceText Original, IReadOnlyList<TextChange> Changes)>();
+
+        foreach (var id in ids)
+        {
+            var originalDoc = originalSolution.GetDocument(id)!;
+            var changedDoc = changedSolution.GetDocument(id)!;
+
+            var text = await originalDoc.GetTextAsync(ct).ConfigureAwait(false);
+
+            // Document.GetTextChangesAsync diffs the two documents, so each change covers only
+            // what changed. SourceText.GetTextChanges does that only for a text derived from the
+            // other one; for a rewritten document it returns one change spanning the whole file.
+            var changes = await changedDoc.GetTextChangesAsync(originalDoc, ct).ConfigureAwait(false);
+            perDocument.Add((text, new List<TextChange>(changes)));
+        }
+
+        // GetDocumentIdsWithFilePath ignores case on every platform; on a case-sensitive one,
+        // Foo.cs and foo.cs are two files and must not receive each other's text.
+        var documentIds = ids;
+        if (path.Length > 0)
+        {
+            var samePath = new List<DocumentId>();
+            foreach (var id in originalSolution.GetDocumentIdsWithFilePath(path))
+            {
+                if (SolutionLoader.PathComparer.Equals(originalSolution.GetDocument(id)?.FilePath, path))
+                    samePath.Add(id);
+            }
+            documentIds = samePath;
+        }
+
+        // Every document of the file, changed or not, must have been loaded with the same text.
+        // If one differs, the file changed on disk between two projects' loads: that is a stale
+        // snapshot, not two target frameworks competing for one span, and rebuild_solution is the
+        // way out. The documents the change left alone count too, because the written text
+        // reaches them.
+        var drift = false;
+        foreach (var id in documentIds)
+        {
+            var text = await originalSolution.GetDocument(id)!.GetTextAsync(ct).ConfigureAwait(false);
+            drift |= !text.ContentEquals(originalText);
+        }
+
+        var merged = drift ? null : Merge(perDocument);
+        return new FileChange(
+            path, IsAdded: false, originalText, perDocument, merged,
+            merged == null ? null : originalText.WithChanges(merged),
+            originalText.Encoding, documentIds, AddedTexts: [], drift);
+    }
+
+    /// <summary>
+    /// The union of every document's changes to one file, each distinct change once, in order.
+    /// Null when two changes touch the same span with different results, so no one text holds both.
+    /// A change both documents make, such as a call outside any <c>#if</c>, is one change.
+    /// </summary>
+    private static List<TextChange>? Merge(
+        IReadOnlyList<(SourceText Original, IReadOnlyList<TextChange> Changes)> perDocument)
+    {
+        var all = perDocument.SelectMany(d => d.Changes)
+            .Distinct()
+            .OrderBy(c => c.Span.Start)
+            .ThenBy(c => c.Span.Length)
+            .ToList();
+
+        for (var i = 1; i < all.Count; i++)
+        {
+            var previous = all[i - 1];
+            var current = all[i];
+            var overlaps = current.Span.Start < previous.Span.End
+                || (current.Span.Start == previous.Span.Start && (previous.Span.IsEmpty || current.Span.IsEmpty));
+            if (overlaps)
+                return null;
+        }
+
+        return all;
     }
 
     /// <summary>
@@ -138,80 +372,85 @@ public static class SolutionChangeWriter
     public static async Task<SolutionWriteResult> WriteChangesToDiskAsync(
         Solution changedSolution, Solution originalSolution, CancellationToken ct)
     {
-        var (plans, staleFiles) = await BuildWritePlansAsync(
+        var (plans, staleFiles, conflictingFiles) = await BuildWritePlansAsync(
             changedSolution, originalSolution, ct).ConfigureAwait(false);
 
-        if (staleFiles.Count > 0)
-            return new SolutionWriteResult(false, staleFiles, []);
+        if (staleFiles.Count > 0 || conflictingFiles.Count > 0)
+            return new SolutionWriteResult(false, staleFiles, [], conflictingFiles);
 
         WriteAllWithRollback(plans, ct);
         return new SolutionWriteResult(true, [],
-            plans.Select(p => (p.DocumentId, p.NewText)).ToList());
+            plans.SelectMany(p => p.DocumentIds.Select(id => (id, p.NewText))).ToList(), []);
     }
 
-    /// <summary>One pending file write: target path, new content, encoding to write with, and the
+    /// <summary>One pending file write: target path, the documents that share it (one per target
+    /// framework of a multi-targeted project), new content, encoding to write with, and the
     /// pre-write on-disk bytes for rollback (null for added documents that had no file).
     /// Internal (with <see cref="WriteAllWithRollback"/>) so tests can exercise the rollback
     /// path deterministically — after the freshness precheck, a mid-batch failure is only
     /// reachable through platform-dependent races at the public API level.</summary>
     internal sealed record WritePlan(
-        string FilePath, DocumentId DocumentId, SourceText NewText,
+        string FilePath, IReadOnlyList<DocumentId> DocumentIds, SourceText NewText,
         Encoding Encoding, byte[]? OriginalBytes);
 
-    private static async Task<(List<WritePlan> Plans, List<string> StaleFiles)> BuildWritePlansAsync(
+    private static async Task<(List<WritePlan> Plans, List<string> StaleFiles, List<string> ConflictingFiles)> BuildWritePlansAsync(
         Solution changedSolution, Solution originalSolution, CancellationToken ct)
     {
         var plans = new List<WritePlan>();
         var staleFiles = new List<string>();
+        var conflictingFiles = new List<string>();
+        var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
-        foreach (var projectChange in changedSolution.GetChanges(originalSolution).GetProjectChanges())
+        // One plan per file, not per document: a multi-targeted file is a document in each target
+        // framework, and writing those one after another kept only the last one's edits (#752).
+        foreach (var file in await CollectFileChangesAsync(changedSolution, originalSolution, ct).ConfigureAwait(false))
         {
-            foreach (var changedDocId in projectChange.GetChangedDocuments())
+            if (file.FilePath.Length == 0)
+                continue;
+
+            if (file.SnapshotDrift)
             {
-                var originalDoc = originalSolution.GetDocument(changedDocId);
-                var changedDoc = changedSolution.GetDocument(changedDocId);
-                if (originalDoc?.FilePath == null || changedDoc == null) continue;
-
-                var originalText = await originalDoc.GetTextAsync(ct).ConfigureAwait(false);
-                var changedText = await changedDoc.GetTextAsync(ct).ConfigureAwait(false);
-
-                // Read the current bytes once: they serve both the freshness comparison and,
-                // if the batch later fails, a byte-exact rollback restore.
-                var currentBytes = await TryReadAllBytesAsync(originalDoc.FilePath, ct).ConfigureAwait(false);
-                if (currentBytes == null || !MatchesSnapshot(currentBytes, originalText))
-                {
-                    staleFiles.Add(originalDoc.FilePath);
-                    continue;
-                }
-
-                plans.Add(new WritePlan(
-                    originalDoc.FilePath, changedDocId, changedText,
-                    originalText.Encoding ?? changedText.Encoding ?? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-                    currentBytes));
+                staleFiles.Add(file.FilePath);
+                continue;
             }
 
-            foreach (var addedDocId in projectChange.GetAddedDocuments())
+            if (file.Merged == null)
             {
-                var addedDoc = changedSolution.GetDocument(addedDocId);
-                if (addedDoc?.FilePath == null) continue;
+                conflictingFiles.Add(file.FilePath);
+                continue;
+            }
 
+            if (file.IsAdded)
+            {
                 // An added document has no snapshot original: any file already at its path is
                 // content the snapshot doesn't know about, so writing would clobber it — stale.
-                if (File.Exists(addedDoc.FilePath))
+                if (File.Exists(file.FilePath))
                 {
-                    staleFiles.Add(addedDoc.FilePath);
+                    staleFiles.Add(file.FilePath);
                     continue;
                 }
 
-                var text = await addedDoc.GetTextAsync(ct).ConfigureAwait(false);
                 plans.Add(new WritePlan(
-                    addedDoc.FilePath, addedDocId, text,
-                    text.Encoding ?? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-                    OriginalBytes: null));
+                    file.FilePath, file.DocumentIds, file.NewText!, file.Encoding ?? utf8, OriginalBytes: null));
+                continue;
             }
+
+            // Read the current bytes once: they serve both the freshness comparison and,
+            // if the batch later fails, a byte-exact rollback restore.
+            var currentBytes = await TryReadAllBytesAsync(file.FilePath, ct).ConfigureAwait(false);
+            if (currentBytes == null || !MatchesSnapshot(currentBytes, file.OriginalText!))
+            {
+                staleFiles.Add(file.FilePath);
+                continue;
+            }
+
+            plans.Add(new WritePlan(
+                file.FilePath, file.DocumentIds, file.NewText!,
+                file.Encoding ?? file.NewText!.Encoding ?? utf8,
+                currentBytes));
         }
 
-        return (plans, staleFiles);
+        return (plans, staleFiles, conflictingFiles);
     }
 
     /// <summary>

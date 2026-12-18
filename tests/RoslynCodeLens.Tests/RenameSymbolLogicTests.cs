@@ -378,14 +378,18 @@ public class RenameSymbolLogicTests
 
         Assert.True(result.Success, result.Message);
         Assert.Equal(3, result.FilesChanged);
-        // Each linked document reports the same change, so the edits are compared without duplicates.
+        // The linked file is one document per project; its change is reported once.
+        var originals = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Alpha/Helper.cs"] = alpha, ["Beta/Helper.cs"] = beta, ["Shared/Helper.Impl.cs"] = shared,
+        };
         Assert.Equal(
             [
                 ("Alpha/Helper.cs", alpha.Replace(name, "Renamed", StringComparison.Ordinal)),
                 ("Beta/Helper.cs", beta.Replace(name, "Renamed", StringComparison.Ordinal)),
                 ("Shared/Helper.Impl.cs", shared.Replace(name, "Renamed", StringComparison.Ordinal)),
             ],
-            result.Edits.Select(e => (e.FilePath, e.NewText)).Distinct().Order());
+            TextEdits.ApplyPerFile(result.Edits, path => originals[path]));
     }
 
     [Fact]
