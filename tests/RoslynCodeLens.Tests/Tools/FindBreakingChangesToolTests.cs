@@ -315,6 +315,24 @@ public class FindBreakingChangesToolTests
     }
 
     [Fact]
+    public void MalformedBaselineAssembly_ThrowsInvalidArgument()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".dll");
+        File.WriteAllText(path, "this is not a portable executable");
+        try
+        {
+            var ex = Assert.Throws<McpToolException>(() =>
+                FindBreakingChangesLogic.Execute(_loaded, _resolver, path));
+            Assert.Equal(ToolErrorCode.InvalidArgument, ex.Code);
+            Assert.StartsWith("Failed to load assembly", ex.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void UnknownExtension_ThrowsInvalidOperation()
     {
         var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".xml");
