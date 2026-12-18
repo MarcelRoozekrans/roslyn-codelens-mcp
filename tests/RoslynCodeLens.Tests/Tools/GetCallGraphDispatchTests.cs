@@ -1312,7 +1312,7 @@ public class GetCallGraphDispatchTests
                     id, VersionStamp.Create(), name, assemblyName: "Lib", LanguageNames.CSharp,
                     filePath: "/repo/Lib/Lib.csproj",
                     compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: allowUnsafe))
-                .WithMetadataReferences([MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]));
+                .WithMetadataReferences([TestReferences.CoreLib]));
             solution = solution.AddDocument(DocumentId.CreateNewId(id), "Dispatch.cs", source, filePath: "/repo/Lib/Dispatch.cs");
         }
 

@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Symbols;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Symbols;
 
@@ -102,7 +103,7 @@ public class InterfaceConstructionFilterTests
             }
             """;
         var tree = CSharpSyntaxTree.ParseText(source);
-        var refs = new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) };
+        var refs = new[] { TestReferences.CoreLib };
         var compilation = CSharpCompilation.Create("C", [tree], refs,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         var model = compilation.GetSemanticModel(tree);
@@ -150,7 +151,7 @@ public class InterfaceConstructionFilterTests
             }
             """;
         var tree = CSharpSyntaxTree.ParseText(source);
-        var refs = new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) };
+        var refs = new[] { TestReferences.CoreLib };
         var compilation = CSharpCompilation.Create("C", [tree], refs,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         var model = compilation.GetSemanticModel(tree);

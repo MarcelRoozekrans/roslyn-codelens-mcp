@@ -289,7 +289,7 @@ public class LogicalMemberGroupsTests
                         id, VersionStamp.Create(), name, assembly, LanguageNames.CSharp,
                         compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary),
                         projectReferences: references.Select(r => new ProjectReference(ids[r.Project], [r.Alias])))
-                    .WithMetadataReferences([MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]))
+                    .WithMetadataReferences([TestReferences.CoreLib]))
                 .AddDocument(DocumentId.CreateNewId(id), $"{name}.cs", source, filePath: $"/src/{name}.cs");
         }
 
@@ -360,7 +360,7 @@ public class LogicalMemberGroupsTests
                 .AddProject(ProjectInfo.Create(
                         id, VersionStamp.Create(), $"{assembly}{index}", assembly, LanguageNames.CSharp,
                         compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
-                    .WithMetadataReferences([MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]))
+                    .WithMetadataReferences([TestReferences.CoreLib]))
                 .AddDocument(
                     DocumentId.CreateNewId(id), "Helper.cs", "namespace Duplicate; public partial class Helper { }",
                     filePath: $"{assembly}/Helper.cs");

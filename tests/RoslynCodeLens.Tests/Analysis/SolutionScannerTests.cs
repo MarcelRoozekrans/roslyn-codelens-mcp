@@ -283,7 +283,7 @@ public class SolutionScannerTests
                     filePath: csproj,
                     compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
                     .WithMetadataReferences(
-                        [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]))
+                        [TestReferences.CoreLib]))
                 .AddDocument(
                     DocumentId.CreateNewId(projectId), "Shared.cs",
                     SourceText.From(Linked), filePath: @"C:\sln\Shared.cs");
@@ -312,7 +312,7 @@ public class SolutionScannerTests
         var workspace = new AdhocWorkspace();
         var solution = workspace.CurrentSolution;
         var compilations = new ConcurrentDictionary<ProjectId, Compilation>();
-        var reference = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var reference = TestReferences.CoreLib;
 
         for (var i = 0; i < sourcesPerProject.Length; i++)
         {

@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using RoslynCodeLens.Analyzers;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Analyzers;
 
@@ -18,21 +19,9 @@ public class GeneratorShadowLoadIntegrationTests : IDisposable
     public GeneratorShadowLoadIntegrationTests() => Directory.CreateDirectory(_tmp);
     public void Dispose() { try { Directory.Delete(_tmp, recursive: true); } catch { /* best effort */ } }
 
-    // Reference set that lets an incremental generator compile: every trusted-platform assembly
-    // (framework) plus the Roslyn assemblies the test process already has loaded.
-    private static IReadOnlyList<MetadataReference> GeneratorReferences()
-    {
-        var refs = new List<MetadataReference>();
-        var tpa = (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string ?? "")
-            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
-        foreach (var p in tpa)
-            if (p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-                refs.Add(MetadataReference.CreateFromFile(p));
-        // Ensure the Roslyn generator API assemblies are referenced even if not in the TPA set.
-        refs.Add(MetadataReference.CreateFromFile(typeof(IIncrementalGenerator).Assembly.Location));  // Microsoft.CodeAnalysis
-        refs.Add(MetadataReference.CreateFromFile(typeof(CSharpSyntaxTree).Assembly.Location));        // Microsoft.CodeAnalysis.CSharp
-        return refs;
-    }
+    // Reference set that lets an incremental generator compile: every trusted-platform assembly, which
+    // covers the framework and the Roslyn assemblies the test project deploys.
+    private static IReadOnlyList<MetadataReference> GeneratorReferences() => TestReferences.TrustedPlatformAssemblies;
 
     private string BuildGeneratorDll()
     {
@@ -79,7 +68,7 @@ public class GeneratorShadowLoadIntegrationTests : IDisposable
         var user = CSharpCompilation.Create(
             "User",
             new[] { CSharpSyntaxTree.ParseText("public class C { }") },
-            new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) },
+            new[] { TestReferences.CoreLib },
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
         CSharpGeneratorDriver

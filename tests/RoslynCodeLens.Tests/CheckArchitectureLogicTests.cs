@@ -575,7 +575,7 @@ public class CheckArchitectureLogicTests
             public class Order { public int Id; }
             """;
 
-        var corlib = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var corlib = TestReferences.CoreLib;
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
 
         var domainImage = CSharpCompilation.Create(
