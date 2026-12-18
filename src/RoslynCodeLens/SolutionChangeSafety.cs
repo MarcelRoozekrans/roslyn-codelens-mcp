@@ -73,6 +73,10 @@ public static class SolutionChangeSafety
         Func<int, string> describeApplied,
         CommitWrittenDocuments? commitToMemory, CancellationToken ct)
     {
+        // Judge and write the text that will land on disk: for a file in several target
+        // frameworks that is the merge of their edits, in every framework's document.
+        changed = await SolutionChangeWriter.PlanWrittenSolutionAsync(
+            changed, loaded.Solution, ct).ConfigureAwait(false);
         var edits = await SolutionChangeWriter.ExtractTextEditsAsync(
             changed, loaded.Solution, ct).ConfigureAwait(false);
         var conflicts = await ComputeConflictsAsync(loaded, changed, ct).ConfigureAwait(false);

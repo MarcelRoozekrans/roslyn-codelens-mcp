@@ -144,6 +144,30 @@ public static class SolutionChangeWriter
         return edits;
     }
 
+    /// <summary>
+    /// The solution that writing <paramref name="changedSolution"/> produces: every changed file
+    /// that can be merged carries its merged text in every one of its documents, including target
+    /// frameworks whose document the change left alone. That is what lands on disk and in the
+    /// snapshot, so a check of the change, such as the compiler-error gate, has to look at this
+    /// solution and not at the per-document fork. A file that cannot be merged is left as it is;
+    /// <see cref="WriteChangesToDiskAsync"/> refuses it.
+    /// </summary>
+    public static async Task<Solution> PlanWrittenSolutionAsync(
+        Solution changedSolution, Solution originalSolution, CancellationToken ct)
+    {
+        var planned = changedSolution;
+        foreach (var file in await CollectFileChangesAsync(changedSolution, originalSolution, ct).ConfigureAwait(false))
+        {
+            if (file.IsAdded || file.Merged == null || file.FilePath.Length == 0)
+                continue;
+
+            foreach (var id in file.DocumentIds)
+                planned = planned.WithDocumentText(id, file.NewText!);
+        }
+
+        return planned;
+    }
+
     private static void AddEdits(
         List<TextEdit> edits, string filePath, SourceText original, IEnumerable<TextChange> changes)
     {

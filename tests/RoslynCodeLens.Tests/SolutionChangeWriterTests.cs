@@ -433,7 +433,7 @@ public class SolutionChangeWriterTests : IDisposable
         Assert.All(edits, e => Assert.Equal(7, e.StartColumn));
     }
 
-    [NonWindowsFact]
+    [CaseSensitiveVolumeFact]
     public async Task Written_CommitsOnlyToTheDocumentWithTheExactPath()
     {
         // Foo.cs and foo.cs are two files on a case-sensitive file system; the text written to one
@@ -569,12 +569,58 @@ public class SolutionChangeWriterTests : IDisposable
         Assert.EndsWith("// concurrent edit\n", await File.ReadAllTextAsync(path), StringComparison.Ordinal);
     }
 
-    private sealed class NonWindowsFactAttribute : FactAttribute
+    [Fact]
+    public async Task ConflictGate_CompilesTheMergedTextInEveryTargetFramework()
     {
-        public NonWindowsFactAttribute()
+        // The change edits only net10.0's document. The merged text is written to the file and so
+        // reaches net48 as well, where OnlyNew does not exist: the gate has to see that error.
+        var onlyNewPath = PathOf("OnlyNew.cs");
+        var usePath = PathOf("Use.cs");
+        const string onlyNew = "#if !NET48\npublic class OnlyNew { }\n#endif\n";
+        const string use = "public class Use { }\n";
+        await File.WriteAllTextAsync(onlyNewPath, onlyNew);
+        await File.WriteAllTextAsync(usePath, use);
+        var (loaded, _) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [("net48", ["NET48"]), ("net10.0", [])], (onlyNewPath, onlyNew), (usePath, use));
+        var net10 = loaded.Solution.Projects.Single(p => string.Equals(p.Name, "Demo(net10.0)", StringComparison.Ordinal));
+        var useId = net10.Documents.Single(d => string.Equals(d.FilePath, usePath, StringComparison.Ordinal)).Id;
+        var changed = loaded.Solution.WithDocumentText(useId, SourceText.From("public class Use { OnlyNew value; }\n"));
+
+        var outcome = await SolutionChangeSafety.PreviewOrApplyAsync(
+            loaded, changed, "edit", preview: false, force: false,
+            _ => "applied", commitToMemory: null, CancellationToken.None);
+
+        Assert.False(outcome.Applied);
+        var conflict = Assert.Single(outcome.Conflicts);
+        Assert.Equal("CS0246", conflict.Id);
+        Assert.Equal(use, await File.ReadAllTextAsync(usePath));
+    }
+
+    /// <summary>
+    /// Runs only where the temp volume keeps two paths that differ only in case apart. The OS is
+    /// not enough to tell: macOS volumes are usually case-insensitive and Windows directories can
+    /// be case-sensitive. Elsewhere the test is reported as Skipped, not as a pass that checked nothing.
+    /// </summary>
+    private sealed class CaseSensitiveVolumeFactAttribute : FactAttribute
+    {
+        public CaseSensitiveVolumeFactAttribute()
         {
-            if (OperatingSystem.IsWindows())
-                Skip = "Paths that differ only in casing name one file on Windows.";
+            if (!TempVolumeIsCaseSensitive())
+                Skip = "The temp volume treats paths that differ only in case as one file.";
+        }
+
+        private static bool TempVolumeIsCaseSensitive()
+        {
+            var dir = Directory.CreateTempSubdirectory("case-probe-").FullName;
+            try
+            {
+                File.WriteAllText(Path.Combine(dir, "probe"), "");
+                return !File.Exists(Path.Combine(dir, "PROBE"));
+            }
+            finally
+            {
+                Directory.Delete(dir, recursive: true);
+            }
         }
     }
 }
