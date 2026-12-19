@@ -119,9 +119,8 @@ public sealed partial class SignatureQuery
     /// </summary>
     private bool DocumentationIdMatches(ISymbol symbol)
     {
-        var id = DocumentationCommentId.CreateDeclarationId(symbol);
-        if (id == null)
-            return false;
+        // A symbol without an id, such as a local, gets an empty one, which no requested id equals.
+        var id = DocumentationCommentId.CreateDeclarationId(symbol) ?? "";
 
         var returnType = id.IndexOf('~', StringComparison.Ordinal);
         if (returnType >= 0 && !_documentationId!.Contains('~', StringComparison.Ordinal))

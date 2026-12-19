@@ -21,14 +21,15 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     private static JsonElement Summary(object? summary)
         => JsonDocument.Parse(JsonSerializer.Serialize(summary)).RootElement;
 
-    private Solution SolutionWithProjectWithoutReferences()
+    private Solution SolutionWithProjectWithoutReferences(bool withFilePath = true, string? assemblyPath = null)
     {
         var projectDirectory = Directory.CreateDirectory(Path.Combine(_directory, "Demo")).FullName;
         var workspace = new AdhocWorkspace();
         var projectId = ProjectId.CreateNewId();
         var project = ProjectInfo.Create(
                 projectId, VersionStamp.Create(), "Demo", "Demo", LanguageNames.CSharp,
-                filePath: Path.Combine(projectDirectory, "Demo.csproj"))
+                filePath: withFilePath ? Path.Combine(projectDirectory, "Demo.csproj") : null)
+            .WithCompilationOutputInfo(default(CompilationOutputInfo).WithAssemblyPath(assemblyPath))
             .WithDocuments([
                 DocumentInfo.Create(
                     DocumentId.CreateNewId(projectId), "Use.cs",
@@ -64,6 +65,73 @@ public sealed class DegradedLoadNoticeTests : IDisposable
         Assert.False(dropped.NotRestored);
         Assert.Contains("design-time build dropped references", dropped.Message, StringComparison.Ordinal);
         Assert.True(SolutionLoader.IsRetryable(dropped.Message));
+    }
+
+    [Fact]
+    public void DroppedReferences_AssetsAboveTheIntermediateAssembly_CountAsRestored()
+    {
+        // The artifacts layout puts obj outside the project directory: artifacts/obj/Demo/debug/Demo.dll.
+        var intermediate = Directory.CreateDirectory(Path.Combine(_directory, "artifacts", "obj", "Demo", "debug")).FullName;
+        File.WriteAllText(Path.Combine(_directory, "artifacts", "obj", "Demo", "project.assets.json"), "{}");
+        var solution = SolutionWithProjectWithoutReferences(assemblyPath: Path.Combine(intermediate, "Demo.dll"));
+
+        Assert.False(Assert.Single(SolutionLoader.FindProjectsWithDroppedReferences(solution)).NotRestored);
+    }
+
+    [Fact]
+    public void DroppedReferences_ProjectWithoutAFilePath_CountsAsRestored()
+    {
+        var solution = SolutionWithProjectWithoutReferences(withFilePath: false);
+
+        Assert.False(Assert.Single(SolutionLoader.FindProjectsWithDroppedReferences(solution)).NotRestored);
+    }
+
+    private static readonly SolutionLoader.DroppedReferenceProject NotRestored = new("A", NotRestored: true);
+    private static readonly SolutionLoader.DroppedReferenceProject Dropped = new("B", NotRestored: false);
+
+    [Fact]
+    public void AfterDegradedAttempt_OnlyUnrestoredProjects_StopsWithoutRetrying()
+    {
+        var (retry, message) = SolutionLoader.AfterDegradedAttempt([NotRestored], 1, attempt: 1, maxAttempts: 3);
+
+        Assert.False(retry);
+        Assert.Contains("Not retrying", message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AfterDegradedAttempt_DroppedReferencesWithAttemptsLeft_Retries()
+    {
+        var (retry, message) = SolutionLoader.AfterDegradedAttempt([NotRestored, Dropped], 2, attempt: 1, maxAttempts: 3);
+
+        Assert.True(retry);
+        Assert.Contains("retrying (1/2)", message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AfterDegradedAttempt_LastAttempt_StopsAndReportsTheBestAttempt()
+    {
+        var (retry, message) = SolutionLoader.AfterDegradedAttempt([Dropped], 1, attempt: 3, maxAttempts: 3);
+
+        Assert.False(retry);
+        Assert.Contains("remained degraded after 3 attempt(s); 1 project(s)", message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LoadSolutionNote_SuggestsARetryOnlyWhenARetryCanHelp()
+    {
+        Assert.Equal("", LoadSolutionTool.DegradedNote([]));
+        Assert.DoesNotContain("Retry load_solution", LoadSolutionTool.DegradedNote([NotRestored.Message]), StringComparison.Ordinal);
+        Assert.Contains("Retry load_solution", LoadSolutionTool.DegradedNote([NotRestored.Message, Dropped.Message]), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LoadSolutionNote_ListsAtMostFiveProjects()
+    {
+        var note = LoadSolutionTool.DegradedNote(Enumerable.Range(1, 6).Select(i => $"P{i}: x").ToArray());
+
+        Assert.Contains("6 project(s)", note, StringComparison.Ordinal);
+        Assert.Contains("P5: x …", note, StringComparison.Ordinal);
+        Assert.DoesNotContain("P6", note, StringComparison.Ordinal);
     }
 
     [Fact]

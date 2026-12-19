@@ -164,8 +164,8 @@ public class SignatureQueryTests
 
         foreach (var overload in overloads.Overloads)
         {
-            Assert.NotEmpty(FindReferencesLogic.Execute(loaded, resolver, metadata, overload.Signature).References
-                .Where(r => r.File.EndsWith("Use.cs", StringComparison.Ordinal)));
+            Assert.Contains(FindReferencesLogic.Execute(loaded, resolver, metadata, overload.Signature).References,
+                r => r.File.EndsWith("Use.cs", StringComparison.Ordinal));
         }
     }
 

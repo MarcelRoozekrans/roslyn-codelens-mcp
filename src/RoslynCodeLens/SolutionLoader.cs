@@ -213,27 +213,10 @@ public class SolutionLoader
                 workspace.Dispose();
             }
 
-            // A project without restore output resolves no references on any attempt: retrying cannot help.
-            if (dropped.All(d => d.NotRestored))
-            {
-                await Console.Error.WriteLineAsync(
-                    $"[roslyn-codelens] {dropped.Count} project(s) are not restored (no project.assets.json); run 'dotnet restore'. Not retrying.")
-                    .ConfigureAwait(false);
+            var (retry, message) = AfterDegradedAttempt(dropped, bestDropped.Count, attempt, maxAttempts);
+            await Console.Error.WriteLineAsync($"[roslyn-codelens] {message}").ConfigureAwait(false);
+            if (!retry)
                 break;
-            }
-
-            if (attempt < maxAttempts)
-            {
-                await Console.Error.WriteLineAsync(
-                    $"[roslyn-codelens] {dropped.Count} project(s) loaded with dropped references; retrying ({attempt}/{maxAttempts - 1})...")
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                await Console.Error.WriteLineAsync(
-                    $"[roslyn-codelens] Solution remained degraded after {maxAttempts} attempt(s); {bestDropped.Count} project(s) have unresolved references and will be reported.")
-                    .ConfigureAwait(false);
-            }
         }
 
         var finalSolution = analyzerLoader is not null
@@ -241,7 +224,7 @@ public class SolutionLoader
             : bestSolution!;
         return await WithAnalyzerSkewAsync(
             RemoveUnloadedProjects(
-                new SolutionOpen(finalSolution, bestWorkspace!, [], bestDropped.Select(d => d.Message).ToArray()),
+                new SolutionOpen(finalSolution, bestWorkspace!, [], MessagesOf(bestDropped)),
                 classified, bestFailures))
             .ConfigureAwait(false);
     }
@@ -375,6 +358,25 @@ public class SolutionLoader
               "Run 'dotnet restore', then load_solution again."
             : $"{Name}: no metadata references resolved ({DroppedReferencesCause})";
     }
+
+    /// <summary>
+    /// Whether to load again after an attempt that left <paramref name="dropped"/> projects without references, and
+    /// the line to log. A project without restore output resolves nothing on any attempt, so when every dropped
+    /// project lacks it, retrying cannot help.
+    /// </summary>
+    internal static (bool Retry, string Message) AfterDegradedAttempt(
+        IReadOnlyList<DroppedReferenceProject> dropped, int bestDroppedCount, int attempt, int maxAttempts)
+    {
+        if (dropped.All(d => d.NotRestored))
+            return (false, $"{dropped.Count} project(s) are not restored (no project.assets.json); run 'dotnet restore'. Not retrying.");
+
+        return attempt < maxAttempts
+            ? (true, $"{dropped.Count} project(s) loaded with dropped references; retrying ({attempt}/{maxAttempts - 1})...")
+            : (false, $"Solution remained degraded after {maxAttempts} attempt(s); {bestDroppedCount} project(s) have unresolved references and will be reported.");
+    }
+
+    private static string[] MessagesOf(IReadOnlyList<DroppedReferenceProject> dropped)
+        => dropped.Select(d => d.Message).ToArray();
 
     /// <summary>
     /// Whether a load diagnostic describes a reference drop that loading again may clear: one the design-time build
@@ -664,7 +666,7 @@ public class SolutionLoader
             SolutionId.CreateNewId(), VersionStamp.Create(), solutionPath, finalInfos);
         workspace.AddSolution(solutionInfo);
 
-        var dropped = FindProjectsWithDroppedReferences(workspace.CurrentSolution).Select(d => d.Message).ToArray();
+        var dropped = MessagesOf(FindProjectsWithDroppedReferences(workspace.CurrentSolution));
         return await WithAnalyzerSkewAsync(
             new SolutionOpen(workspace.CurrentSolution, workspace, skipped, dropped)).ConfigureAwait(false);
     }

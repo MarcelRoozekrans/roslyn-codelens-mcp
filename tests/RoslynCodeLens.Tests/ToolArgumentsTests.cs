@@ -120,4 +120,35 @@ public class ToolArgumentsTests
         ToolArguments.Validate(names, Arguments(("symbol", "IWorker"), ("limit", 1), ("kinds", new[] { "read" })));
         ToolArguments.Validate(names, arguments: null);
     }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"type\":\"object\",\"properties\":true}")]
+    [InlineData("[]")]
+    public void ParameterNames_SchemaWithoutAPropertiesObject_IsEmpty(string schema)
+    {
+        Assert.Empty(ToolArguments.ParameterNames(JsonDocument.Parse(schema).RootElement));
+    }
+
+    [Fact]
+    public async Task InvokeAsync_UnknownArgument_ReturnsAnInvalidArgumentErrorWithoutCallingTheTool()
+    {
+        var called = false;
+        var tool = McpServerTool.Create((string symbol) => { called = true; return symbol; },
+            new McpServerToolCreateOptions { Name = "probe" });
+        await using var transport = new StreamServerTransport(new MemoryStream(), new MemoryStream());
+        await using var server = McpServer.Create(transport, new McpServerOptions());
+        var request = new RequestContext<CallToolRequestParams>(server, new JsonRpcRequest { Method = "tools/call" })
+        {
+            Params = new CallToolRequestParams { Name = "probe", Arguments = Arguments(("symbol", "x"), ("limt", 1)) },
+        };
+
+        var result = await new StructuredErrorToolWrapper(tool).InvokeAsync(request, CancellationToken.None);
+
+        Assert.True(result.IsError);
+        var text = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
+        Assert.Contains("InvalidArgument", text, StringComparison.Ordinal);
+        Assert.Contains("'limt'", text, StringComparison.Ordinal);
+        Assert.False(called);
+    }
 }
