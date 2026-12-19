@@ -176,7 +176,7 @@ public class SolutionChangeWriterTests : IDisposable
         await File.WriteAllTextAsync(blocker, "not a directory");
 
         static SolutionChangeWriter.WritePlan Plan(string path, string content, byte[]? originalBytes)
-            => new(path, [DocumentId.CreateNewId(ProjectId.CreateNewId())], OriginalText: null,
+            => new(path, [DocumentId.CreateNewId(ProjectId.CreateNewId())],
                 SourceText.From(content), new UTF8Encoding(false), originalBytes);
 
         var plans = new List<SolutionChangeWriter.WritePlan>
@@ -273,9 +273,9 @@ public class SolutionChangeWriterTests : IDisposable
         var doc = Assert.Single(result.Documents);
         Assert.Equal(loaded.Solution.GetDocumentIdsWithFilePath(pathA).Single(), doc.Id);
         Assert.Contains("class Alpha2", doc.Text.ToString(), StringComparison.Ordinal);
-        // The pre-write text travels along, so the commit can tell whether the snapshot has
-        // been refreshed from disk since (#764).
-        Assert.Equal(Source("Alpha"), doc.Original!.ToString());
+        // The pre-write text version travels along, so the commit can tell whether the snapshot
+        // has been refreshed from disk since (#764).
+        Assert.Equal(await loaded.Solution.GetDocument(doc.Id)!.GetTextVersionAsync(), doc.OriginalVersion);
     }
 
     private const string Worker = "namespace Demo;\n\npublic class Worker\n{\n    public int Run(int count) => count;\n}\n";
@@ -393,8 +393,9 @@ public class SolutionChangeWriterTests : IDisposable
         Assert.True(result.Written);
         Assert.Equal(ids.ToHashSet(), result.Documents.Select(d => d.Id).ToHashSet());
         Assert.All(result.Documents, d => Assert.Contains("Older(", d.Text.ToString(), StringComparison.Ordinal));
-        // Every target framework's document, changed or not, carries the file's pre-write text.
-        Assert.All(result.Documents, d => Assert.Equal(Split, d.Original!.ToString()));
+        // Every target framework's document, changed or not, carries its own pre-write version.
+        foreach (var d in result.Documents)
+            Assert.Equal(await loaded.Solution.GetDocument(d.Id)!.GetTextVersionAsync(), d.OriginalVersion);
     }
 
     [Fact]

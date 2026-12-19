@@ -15,7 +15,7 @@ public class SolutionCommitTests
     {
         var projectId = ProjectId.CreateNewId();
         var documents = contents
-            .Select(c => new WrittenDocument(DocumentId.CreateNewId(projectId), SourceText.From(""), SourceText.From(c)))
+            .Select(c => new WrittenDocument(DocumentId.CreateNewId(projectId), VersionStamp.Create(), SourceText.From(c)))
             .ToList();
         return new SolutionWriteResult(Written: true, StaleFiles: [], Documents: documents, ConflictingFiles: []);
     }

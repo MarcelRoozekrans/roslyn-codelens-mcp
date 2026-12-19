@@ -328,11 +328,13 @@ public sealed class SolutionManager : IDisposable
     /// the changed projects plus their transitive dependents (mirroring the watcher's
     /// transitive staleness), swap the snapshot, and re-map the tracker. Document ids that no
     /// longer exist (a full reload swapped in fresh ids mid-flight) are skipped — that reload
-    /// already read the committed text from disk. So is a document whose snapshot text is no
-    /// longer the pre-write <see cref="WrittenDocument.Original"/>: the watcher's incremental
-    /// rebuild re-read the file after the write, possibly after a newer save, and committing the
-    /// older written text would put the snapshot behind the disk (#764). A document the write
-    /// added has no original to compare; it surfaces through the watcher.
+    /// already read the committed text from disk. So is a document whose text version is no
+    /// longer the pre-write <see cref="WrittenDocument.OriginalVersion"/>: the watcher's
+    /// incremental rebuild re-read the file after the write, and committing the written text
+    /// would put the snapshot out of step with the disk, behind a newer save or ahead of a save
+    /// back to the original text (#764). A skipped document is never lost: the write itself
+    /// raises a watcher event. A document the write added has no original version; it surfaces
+    /// through the watcher.
     /// </summary>
     public async Task CommitDocumentTextsAsync(
         IReadOnlyList<WrittenDocument> documents,
@@ -349,13 +351,13 @@ public sealed class SolutionManager : IDisposable
             foreach (var written in documents)
             {
                 var current = solution.GetDocument(written.Id);
-                if (current == null || written.Original == null)
+                if (current == null || written.OriginalVersion is not { } originalVersion)
                     continue;
 
-                // The snapshot no longer holds the text the write started from: the watcher has
-                // read the file again since, and that text is newer than ours (#764).
-                var snapshotText = await current.GetTextAsync(ct).ConfigureAwait(false);
-                if (!snapshotText.ContentEquals(written.Original))
+                // A new version means the watcher has read the file since the write, and what it
+                // read is at least as new as ours, even when the content equals the original (#764).
+                var snapshotVersion = await current.GetTextVersionAsync(ct).ConfigureAwait(false);
+                if (!snapshotVersion.Equals(originalVersion))
                     continue;
 
                 solution = solution.WithDocumentText(written.Id, written.Text);

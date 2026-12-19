@@ -379,20 +379,32 @@ public static class SolutionChangeWriter
             return new SolutionWriteResult(false, staleFiles, [], conflictingFiles);
 
         WriteAllWithRollback(plans, ct);
-        return new SolutionWriteResult(true, [],
-            plans.SelectMany(p => p.DocumentIds.Select(id => new WrittenDocument(id, p.OriginalText, p.NewText)))
-                .ToList(), []);
+
+        var written = new List<WrittenDocument>();
+        foreach (var plan in plans)
+        {
+            foreach (var id in plan.DocumentIds)
+            {
+                // Read from the snapshot, not the disk, so this cannot fail after the write.
+                var original = originalSolution.GetDocument(id);
+                var version = original == null
+                    ? (VersionStamp?)null
+                    : await original.GetTextVersionAsync(CancellationToken.None).ConfigureAwait(false);
+                written.Add(new WrittenDocument(id, version, plan.NewText));
+            }
+        }
+
+        return new SolutionWriteResult(true, [], written, []);
     }
 
     /// <summary>One pending file write: target path, the documents that share it (one per target
-    /// framework of a multi-targeted project), the snapshot text the change was computed from
-    /// (null for added documents), new content, encoding to write with, and the
+    /// framework of a multi-targeted project), new content, encoding to write with, and the
     /// pre-write on-disk bytes for rollback (null for added documents that had no file).
     /// Internal (with <see cref="WriteAllWithRollback"/>) so tests can exercise the rollback
     /// path deterministically — after the freshness precheck, a mid-batch failure is only
     /// reachable through platform-dependent races at the public API level.</summary>
     internal sealed record WritePlan(
-        string FilePath, IReadOnlyList<DocumentId> DocumentIds, SourceText? OriginalText, SourceText NewText,
+        string FilePath, IReadOnlyList<DocumentId> DocumentIds, SourceText NewText,
         Encoding Encoding, byte[]? OriginalBytes);
 
     private static async Task<(List<WritePlan> Plans, List<string> StaleFiles, List<string> ConflictingFiles)> BuildWritePlansAsync(
@@ -433,8 +445,7 @@ public static class SolutionChangeWriter
                 }
 
                 plans.Add(new WritePlan(
-                    file.FilePath, file.DocumentIds, OriginalText: null, file.NewText!, file.Encoding ?? utf8,
-                    OriginalBytes: null));
+                    file.FilePath, file.DocumentIds, file.NewText!, file.Encoding ?? utf8, OriginalBytes: null));
                 continue;
             }
 
@@ -448,7 +459,7 @@ public static class SolutionChangeWriter
             }
 
             plans.Add(new WritePlan(
-                file.FilePath, file.DocumentIds, file.OriginalText, file.NewText!,
+                file.FilePath, file.DocumentIds, file.NewText!,
                 file.Encoding ?? file.NewText!.Encoding ?? utf8,
                 currentBytes));
         }

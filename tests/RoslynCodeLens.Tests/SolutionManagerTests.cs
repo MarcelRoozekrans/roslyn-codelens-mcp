@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
 
 namespace RoslynCodeLens.Tests;
@@ -130,7 +131,8 @@ public class SolutionManagerTests : IAsyncLifetime
             var newText = SourceText.From(
                 text + "\n\npublic class CommittedProbe { }\n", text.Encoding);
 
-            await manager.CommitDocumentTextsAsync([new WrittenDocument(doc.Id, text, newText)]);
+            await manager.CommitDocumentTextsAsync(
+                [new WrittenDocument(doc.Id, await doc.GetTextVersionAsync(), newText)]);
 
             var after = manager.GetAnalysisContext();
             // Resolver rebuilt from the committed snapshot sees the new type immediately.
@@ -162,7 +164,7 @@ public class SolutionManagerTests : IAsyncLifetime
             var foreignId = Microsoft.CodeAnalysis.DocumentId.CreateNewId(
                 Microsoft.CodeAnalysis.ProjectId.CreateNewId());
             await manager.CommitDocumentTextsAsync(
-                [new WrittenDocument(foreignId, SourceText.From(""), SourceText.From("public class Ghost { }"))]);
+                [new WrittenDocument(foreignId, VersionStamp.Create(), SourceText.From("public class Ghost { }"))]);
 
             var after = manager.GetAnalysisContext();
             Assert.Same(before.Loaded, after.Loaded);   // nothing applied — no snapshot swap
@@ -173,12 +175,15 @@ public class SolutionManagerTests : IAsyncLifetime
         }
     }
 
-    [Fact]
-    public async Task CommitDocumentTexts_SnapshotRefreshedSinceTheWrite_KeepsTheNewerText()
+    // #764: a tool wrote a file, the file was saved again, and the watcher's incremental rebuild
+    // read it (same document id) before the tool's commit got the gate. The commit must leave the
+    // refreshed snapshot alone, also when the file was saved back to the text the write started
+    // from: the snapshot then matches the disk, and the written text would put it ahead of it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommitDocumentTexts_SnapshotRefreshedSinceTheWrite_KeepsTheRefreshedText(bool revertedToOriginal)
     {
-        // #764: a tool wrote a file, the file was saved again, and the watcher's incremental
-        // rebuild read the newer text (same document id) before the tool's commit got the gate.
-        // The commit must not put the older written text back over it.
         var manager = await SolutionManager.CreateAsync(_solutionPath);
         try
         {
@@ -187,20 +192,22 @@ public class SolutionManagerTests : IAsyncLifetime
                 .First(p => string.Equals(p.Name, "TestLib", StringComparison.Ordinal))
                 .Documents.First(d => d.FilePath != null);
             var original = await doc.GetTextAsync();
+            var originalVersion = await doc.GetTextVersionAsync();
             var written = SourceText.From(original + "\n\npublic class WrittenProbe { }\n", original.Encoding);
-            var newer = SourceText.From(original + "\n\npublic class NewerProbe { }\n", original.Encoding);
+            var refreshedText = revertedToOriginal
+                ? SourceText.From(original.ToString(), original.Encoding)
+                : SourceText.From(original + "\n\npublic class NewerProbe { }\n", original.Encoding);
 
-            // Stands in for the watcher's refresh: the snapshot now holds the newer text.
-            await manager.CommitDocumentTextsAsync([new WrittenDocument(doc.Id, original, newer)]);
+            // Stands in for the watcher's refresh: the snapshot now holds what the disk read gave.
+            await manager.CommitDocumentTextsAsync([new WrittenDocument(doc.Id, originalVersion, refreshedText)]);
             var refreshed = manager.GetAnalysisContext();
 
-            await manager.CommitDocumentTextsAsync([new WrittenDocument(doc.Id, original, written)]);
+            await manager.CommitDocumentTextsAsync([new WrittenDocument(doc.Id, originalVersion, written)]);
 
             var after = manager.GetAnalysisContext();
             Assert.Same(refreshed.Loaded, after.Loaded);   // skipped — no snapshot swap
-            var text = (await after.Loaded.Solution.GetDocument(doc.Id)!.GetTextAsync()).ToString();
-            Assert.Contains("NewerProbe", text, StringComparison.Ordinal);
-            Assert.DoesNotContain("WrittenProbe", text, StringComparison.Ordinal);
+            var text = await after.Loaded.Solution.GetDocument(doc.Id)!.GetTextAsync();
+            Assert.True(text.ContentEquals(refreshedText));
         }
         finally
         {
