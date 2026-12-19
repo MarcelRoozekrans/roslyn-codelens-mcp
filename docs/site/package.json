@@ -29,7 +29,7 @@
     "@docusaurus/tsconfig": "3.10.2",
     "@docusaurus/types": "3.10.2",
     "@types/react": "^19.0.0",
-    "typescript": "~7.0.0"
+    "typescript": "~7.1.0"
   },
   "//overrides": "Pin patched versions of transitive dev/build-time deps flagged by Dependabot until Docusaurus bumps them upstream. All are build-toolchain deps, not shipped runtime code.",
   "overrides": {
