@@ -132,6 +132,10 @@ public class ResolveStackTraceLogicTests
         }
         public class Outer<T> { public class Inner { public void Go() { } } }
         public class Outer<T1, T2> { public class Inner { public void Go() { } } }
+        public class Host
+        {
+            public void Work() { void Local<T>(T x) { } Local(1); }
+        }
         """;
 
     // A namespace that shares its name with the types it holds.
@@ -163,6 +167,7 @@ public class ResolveStackTraceLogicTests
     private const int RunnerPickTwoLine = 48;
     private const int OuterOneGoLine = 50;
     private const int OuterTwoGoLine = 51;
+    private const int HostWorkLine = 54;
     private const int CrateLine = 2;
     private const int GenericCrateLine = 3;
 
@@ -610,5 +615,67 @@ public class ResolveStackTraceLogicTests
                at Demo.Data.Store.Run()
             """);
         Assert.Equal(["metadata", "source", "source", "source"], frames.Select(f => f.Origin), StringComparer.Ordinal);
+    }
+
+    // A frame that names no type parameters on a method names a non-generic one; the metadata
+    // fallback must not hand back the generic method the arity filter rejected.
+    [Theory]
+    [InlineData("at Demo.Data.Runner.Run(T x)")]
+    [InlineData("at void Demo.Data.Runner.Run(T x)")]
+    public void NonGenericMethodFrame_DoesNotResolveToTheGenericMethod(string trace)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.NotEqual(RunnerRunLine, f.Line);
+        Assert.DoesNotContain("Run<T>", f.Symbol, StringComparison.Ordinal);
+    }
+
+    // A runtime local-function frame writes the generated method's type parameters, not the
+    // enclosing method's: "[T]" belongs to Local<T>, and Work is not generic.
+    [Fact]
+    public void GenericLocalFunctionFrame_ResolvesToTheNonGenericEnclosingMethod()
+    {
+        var f = Assert.Single(Resolve("at Demo.Data.Host.<Work>g__Local|0_0[T](T x)"));
+        Assert.Equal("localFunction", f.Kind);
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(HostWorkLine, f.Line);
+        Assert.Contains("Work(", f.Symbol, StringComparison.Ordinal);
+    }
+
+    // The type index keeps one instance of a multi-targeted type; a member that only another target
+    // framework declares must still be found, on the arity-corrected path and for explicit
+    // implementations alike.
+    private const string MultiTargetSource = """
+        namespace Mt;
+        public interface IKeyed { void Save(); }
+        public class Outer<T>
+        {
+            public class Inner
+            {
+        #if LATER
+                public void Go() { }
+        #endif
+            }
+        }
+        public class Outer<T1, T2> { public class Inner { } }
+        #if LATER
+        public class Box : IKeyed { void IKeyed.Save() { } }
+        #else
+        public class Box { }
+        #endif
+        """;
+
+    [Theory]
+    [InlineData("at Mt.Outer`1.Inner.Go()", 8)]
+    [InlineData("at Mt.Box.Mt.IKeyed.Save()", 14)]
+    public void Frame_OfMemberDeclaredInOneTargetFrameworkOnly_Resolves(string trace, int expectedLine)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Mt", [("net8.0", []), ("net9.0", ["LATER"])], ("Mt/Mt.cs", MultiTargetSource));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, trace).Frames);
+
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
     }
 }

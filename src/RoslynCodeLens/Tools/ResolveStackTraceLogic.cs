@@ -65,9 +65,13 @@ public static class ResolveStackTraceLogic
         // A runtime frame states a generic type's arity ("Box`1"); a demystified one does not.
         var arityTypeName = line.IsDemystified ? null : target.RuntimeTypeName;
         // A frame writes a generic method's type parameters ("Run[T]", "Run<T>"), so a plain
-        // method frame without them names a non-generic method. A generated frame names the
-        // method only through its generated type or member, which says nothing about it.
-        var methodArity = line.MethodArity ?? (target.Kind == DemangledKind.Plain ? 0 : null);
+        // method frame without them names a non-generic method. A runtime frame of generated code
+        // names the method only through its generated type or member: type parameters it writes
+        // ("<Work>g__Local|0_0[T]") belong to that generated member, so they say nothing about the
+        // method. A demystified frame writes the method itself ("Work<T>(T x)+Local()").
+        var methodArity = target.Kind == DemangledKind.Plain
+            ? line.MethodArity ?? 0
+            : line.IsDemystified ? line.MethodArity : null;
         var method = ResolveMethod(
             resolver, metadata, target, spelledTypeName, arityTypeName, methodArity, line.Parameters);
         var kind = KindOf(target, method);
@@ -131,7 +135,7 @@ public static class ResolveStackTraceLogic
         {
             var (types, arityCorrected) = FindTypes(resolver, target.TypeName, arityTypeName);
             candidates = arityCorrected
-                ? types.SelectMany(type => type.GetMembers(target.MethodName)).ToList()
+                ? types.SelectMany(type => resolver.GetMembersOfAllInstances(type, target.MethodName)).ToList()
                 : resolver.FindSymbols($"{target.TypeName}.{target.MethodName}");
             if (candidates.Count == 0)
                 candidates = FindExplicitImplementations(resolver, target, spelledTypeName, arityTypeName);
@@ -142,7 +146,7 @@ public static class ResolveStackTraceLogic
             candidates = candidates.Where(c => c is not IMethodSymbol m || m.Arity == arity).ToList();
 
         if (candidates.Count == 0)
-            return ResolveViaMetadata(metadata, target, isConstructor);
+            return ResolveViaMetadata(metadata, target, isConstructor, methodArity);
 
         if (candidates.Count == 1)
             return candidates[0];
@@ -206,7 +210,7 @@ public static class ResolveStackTraceLogic
         SymbolResolver resolver, string typeName, string interfaceMember, string frameName, string? arityTypeName)
     {
         var matches = FindTypes(resolver, typeName, arityTypeName).Types
-            .SelectMany(type => type.GetMembers())
+            .SelectMany(type => resolver.GetMembersOfAllInstances(type))
             .OfType<IMethodSymbol>()
             .Select(method => (Method: method, Implemented: method.ExplicitInterfaceImplementations
                 .FirstOrDefault(implemented => string.Equals(
@@ -353,15 +357,20 @@ public static class ResolveStackTraceLogic
     /// lost the backtick arity, so it is not tried when the runtime name states one: "Box`1" or
     /// an arity no type has would otherwise settle for the non-generic Box.
     /// </summary>
+    /// <summary>
+    /// The member, else the type, from the metadata resolver. A member of another arity than the frame's
+    /// <paramref name="methodArity"/> is no match: the resolver looks up the source index again by name alone, and
+    /// would hand back the generic method the arity filter rejected.
+    /// </summary>
     private static ISymbol? ResolveViaMetadata(
-        MetadataSymbolResolver metadata, DemangledTarget target, bool isConstructor)
+        MetadataSymbolResolver metadata, DemangledTarget target, bool isConstructor, int? methodArity)
     {
         var skipDisplayName = string.Equals(target.RuntimeTypeName, target.TypeName, StringComparison.Ordinal)
             || target.RuntimeTypeName.Contains('`', StringComparison.Ordinal);
         if (!isConstructor)
         {
-            var member = metadata.Resolve($"{target.RuntimeTypeName}.{target.MethodName}")
-                ?? (skipDisplayName ? null : metadata.Resolve($"{target.TypeName}.{target.MethodName}"));
+            var member = FitsArity(metadata.Resolve($"{target.RuntimeTypeName}.{target.MethodName}"), methodArity)
+                ?? (skipDisplayName ? null : FitsArity(metadata.Resolve($"{target.TypeName}.{target.MethodName}"), methodArity));
             if (member != null)
                 return member.Symbol;
         }
@@ -369,6 +378,9 @@ public static class ResolveStackTraceLogic
             ?? (skipDisplayName ? null : metadata.Resolve(target.TypeName));
         return type?.Symbol;
     }
+
+    private static ResolvedSymbol? FitsArity(ResolvedSymbol? resolved, int? methodArity)
+        => resolved?.Symbol is IMethodSymbol method && methodArity is { } arity && method.Arity != arity ? null : resolved;
 
     /// <summary>
     /// Parameter count from the parsed parameter text: commas count only at bracket
