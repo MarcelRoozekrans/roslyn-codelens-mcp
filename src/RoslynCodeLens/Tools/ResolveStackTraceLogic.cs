@@ -138,38 +138,79 @@ public static class ResolveStackTraceLogic
         typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
         genericsOptions: SymbolDisplayGenericsOptions.None);
 
+    // The runtime spells an explicit implementation's interface with qualified type
+    // arguments and no keywords: "Ns.IRepo<System.String>".
+    private static readonly SymbolDisplayFormat ConstructedInterfaceFormat = new(
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters);
+
     /// <summary>
     /// Explicit interface implementations (#755). The runtime names such a member after the
     /// interface member, so "Ns.Store.Ns.IStore.Insert" holds no type/method split the index
     /// knows: the containing type is "Ns.Store" and the member is "Ns.IStore.Insert". Each
     /// split point is tried, longest containing type first, and a member matches when it
-    /// explicitly implements exactly the remaining interface member. Interface type arguments
-    /// ("IRepo&lt;System.String&gt;") are stripped on both sides. The type index includes
+    /// explicitly implements the remaining interface member. The type index includes
     /// referenced metadata, so this covers framework frames too.
+    /// <para>
+    /// Members are found with interface type arguments stripped, then narrowed by the
+    /// frame's own spelling: one type can implement IRepo&lt;int&gt; and IRepo&lt;string&gt;, or
+    /// IKeyed and IKeyed&lt;T&gt;. When the frame's spelling picks none of them and the
+    /// stripped name fits more than one interface, nothing is returned rather than a guess.
+    /// </para>
     /// </summary>
     private static IReadOnlyList<ISymbol> FindExplicitImplementations(SymbolResolver resolver, DemangledTarget target)
     {
-        var segments = TypeNameNormalizer
-            .StripAngleGenerics($"{target.TypeName}.{target.MethodName}")
-            .Split('.');
+        var frameName = RemoveWhitespace($"{target.TypeName}.{target.MethodName}");
+        var segments = TypeNameNormalizer.StripAngleGenerics(frameName).Split('.');
 
         // The containing type needs at least one segment, the interface member at least two.
         for (var split = segments.Length - 2; split >= 1; split--)
         {
-            var interfaceMember = string.Join('.', segments[split..]);
-            var matches = resolver.FindNamedTypes(string.Join('.', segments[..split]))
-                .SelectMany(type => type.GetMembers())
-                .Where(member => member is IMethodSymbol method
-                    && method.ExplicitInterfaceImplementations.Any(implemented => string.Equals(
-                        $"{implemented.ContainingType.ToDisplayString(InterfaceNameFormat)}.{implemented.Name}",
-                        interfaceMember, StringComparison.Ordinal)))
-                .ToList();
-            if (matches.Count > 0)
+            var matches = MatchExplicitImplementations(
+                resolver, string.Join('.', segments[..split]), string.Join('.', segments[split..]), frameName);
+            if (matches != null)
                 return matches;
         }
 
         return [];
     }
+
+    /// <summary>The members of <paramref name="typeName"/> that explicitly implement
+    /// <paramref name="interfaceMember"/> (interface type arguments stripped), narrowed by
+    /// <paramref name="frameName"/>; null when no member fits, empty when the fit is ambiguous.</summary>
+    private static IReadOnlyList<ISymbol>? MatchExplicitImplementations(
+        SymbolResolver resolver, string typeName, string interfaceMember, string frameName)
+    {
+        var matches = resolver.FindNamedTypes(typeName)
+            .SelectMany(type => type.GetMembers())
+            .OfType<IMethodSymbol>()
+            .Select(method => (Method: method, Implemented: method.ExplicitInterfaceImplementations
+                .FirstOrDefault(implemented => string.Equals(
+                    $"{implemented.ContainingType.ToDisplayString(InterfaceNameFormat)}.{implemented.Name}",
+                    interfaceMember, StringComparison.Ordinal))))
+            .Where(match => match.Implemented != null)
+            .ToList();
+        if (matches.Count == 0)
+            return null;
+
+        var exact = matches
+            .Where(match => frameName.EndsWith(
+                $".{RemoveWhitespace(match.Implemented!.ContainingType.ToDisplayString(ConstructedInterfaceFormat))}.{match.Implemented.Name}",
+                StringComparison.Ordinal))
+            .Select(match => (ISymbol)match.Method)
+            .ToList();
+        if (exact.Count > 0)
+            return exact;
+
+        var interfaces = matches
+            .Select(match => match.Implemented!.ContainingType)
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .Count();
+        return interfaces == 1 ? matches.Select(match => (ISymbol)match.Method).ToList() : [];
+    }
+
+    private static string RemoveWhitespace(string text)
+        => string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
 
     /// <summary>
     /// Metadata fallback. GetTypeByMetadataName speaks the runtime name form ('+' nesting,

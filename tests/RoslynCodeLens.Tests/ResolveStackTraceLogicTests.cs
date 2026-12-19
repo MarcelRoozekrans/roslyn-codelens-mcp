@@ -105,6 +105,17 @@ public class ResolveStackTraceLogicTests
                 int IStore.Count => 0;
             }
         }
+        public interface IKeyed { void Save(); }
+        public interface IKeyed<T> { void Save(); }
+        public class Multi : IRepo<int>, IRepo<string>, IKeyed, IKeyed<int>
+        {
+            int IRepo<int>.Get(int id) => 0;
+            string IRepo<string>.Get(int id) => "";
+            System.Threading.Tasks.Task<int> IRepo<int>.GetAsync(int id) => System.Threading.Tasks.Task.FromResult(0);
+            System.Threading.Tasks.Task<string> IRepo<string>.GetAsync(int id) => System.Threading.Tasks.Task.FromResult("");
+            void IKeyed.Save() { }
+            void IKeyed<int>.Save() { }
+        }
         """;
 
     private const int ExplicitInsertLine = 6;
@@ -116,6 +127,11 @@ public class ResolveStackTraceLogicTests
     private const int ExplicitGetLine = 12;
     private const int ExplicitGetAsyncLine = 13;
     private const int NestedExplicitInsertLine = 17;
+    private const int MultiGetIntLine = 29;
+    private const int MultiGetStringLine = 30;
+    private const int MultiGetAsyncStringLine = 32;
+    private const int MultiKeyedLine = 33;
+    private const int MultiKeyedIntLine = 34;
 
     private const int HandleDictionaryLine = 4;
     private const int SaveDictionaryLine = 6;
@@ -436,6 +452,32 @@ public class ResolveStackTraceLogicTests
         Assert.Contains("IList.Add", f.Symbol, StringComparison.Ordinal);
     }
 
+    // One type can implement several constructions or arities of an interface; the frame's
+    // interface type arguments pick the implementation.
+    [Theory]
+    [InlineData("at Demo.Data.Multi.Demo.Data.IRepo<System.Int32>.Get(Int32 id)", MultiGetIntLine)]
+    [InlineData("at Demo.Data.Multi.Demo.Data.IRepo<System.String>.Get(Int32 id)", MultiGetStringLine)]
+    [InlineData("at Demo.Data.Multi.Demo.Data.IKeyed.Save()", MultiKeyedLine)]
+    [InlineData("at Demo.Data.Multi.Demo.Data.IKeyed<System.Int32>.Save()", MultiKeyedIntLine)]
+    [InlineData("at Demo.Data.Multi+<Demo-Data-IRepo<System-String>-GetAsync>d__3.MoveNext()", MultiGetAsyncStringLine)]
+    public void ExplicitImplementationFrame_OfOneOfSeveralConstructions_ResolvesToThatConstruction(
+        string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    [Fact]
+    public void ExplicitImplementationFrame_ThatCannotPickAConstruction_StaysUnresolved()
+    {
+        // A demystified frame writes type arguments as C# keywords, so neither construction
+        // matches exactly. Two implementations fit the stripped name: no guess.
+        var f = Assert.Single(Resolve("at string Demo.Data.Multi.Demo.Data.IRepo<string>.Get(int id)"));
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
+    }
+
     [Fact]
     public void IssueTrace_AllSourceFramesResolve()
     {
@@ -445,6 +487,6 @@ public class ResolveStackTraceLogicTests
                at Demo.Data.Store.Demo.Data.IStore.Save()
                at Demo.Data.Store.Run()
             """);
-        Assert.Equal(["metadata", "source", "source", "source"], frames.Select(f => f.Origin));
+        Assert.Equal(["metadata", "source", "source", "source"], frames.Select(f => f.Origin), StringComparer.Ordinal);
     }
 }
