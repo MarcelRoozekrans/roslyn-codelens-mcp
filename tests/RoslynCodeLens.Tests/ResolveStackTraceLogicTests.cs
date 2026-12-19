@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
@@ -677,5 +680,46 @@ public class ResolveStackTraceLogicTests
 
         Assert.Equal("source", f.Origin);
         Assert.Equal(expectedLine, f.Line);
+    }
+
+    // A metadata type inherits overloads that differ in type parameters alone. The lookup through the base chain must
+    // pick the overload of the frame's arity, not the first of that name.
+    [Theory]
+    [InlineData("at Lib.Derived.Convert[T](T x)", "Convert<T>")]
+    [InlineData("at Lib.Derived.Convert(Int32 x)", "Convert(int)")]
+    public void FrameOfInheritedMetadataOverload_ResolvesToTheOverloadOfItsArity(string trace, string expected)
+    {
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
+        var lib = CSharpCompilation.Create("Lib",
+            [CSharpSyntaxTree.ParseText("""
+                namespace Lib;
+                public class Base
+                {
+                    public int Convert(int x) => x;
+                    public T Convert<T>(T x) => x;
+                }
+                public class Derived : Base { }
+                """)],
+            [TestReferences.CoreLib], options);
+        using var stream = new MemoryStream();
+        Assert.True(lib.Emit(stream).Success);
+
+        var id = ProjectId.CreateNewId();
+        var solution = new AdhocWorkspace().CurrentSolution
+            .AddProject(ProjectInfo.Create(id, VersionStamp.Create(), "App", "App", LanguageNames.CSharp, compilationOptions: options)
+                .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(stream.ToArray())]))
+            .AddDocument(DocumentId.CreateNewId(id), "App.cs", "public class App { public Lib.Derived D = new(); }", filePath: "App/App.cs");
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(
+                [KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!)]),
+        };
+        var resolver = new SymbolResolver(loaded);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), trace).Frames);
+
+        Assert.Equal("metadata", f.Origin);
+        Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
     }
 }

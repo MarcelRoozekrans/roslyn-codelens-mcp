@@ -358,9 +358,10 @@ public static class ResolveStackTraceLogic
     /// an arity no type has would otherwise settle for the non-generic Box.
     /// </summary>
     /// <summary>
-    /// The member, else the type, from the metadata resolver. A member of another arity than the frame's
-    /// <paramref name="methodArity"/> is no match: the resolver looks up the source index again by name alone, and
-    /// would hand back the generic method the arity filter rejected.
+    /// The member, else the type, from the metadata resolver. A method of another arity than the frame's
+    /// <paramref name="methodArity"/> is no match, so the resolver skips it and goes on to the next member of that
+    /// name: the generic method the arity filter rejected is not handed back, and an inherited overload of the right
+    /// arity is not hidden by an earlier one of another arity.
     /// </summary>
     private static ISymbol? ResolveViaMetadata(
         MetadataSymbolResolver metadata, DemangledTarget target, bool isConstructor, int? methodArity)
@@ -369,8 +370,10 @@ public static class ResolveStackTraceLogic
             || target.RuntimeTypeName.Contains('`', StringComparison.Ordinal);
         if (!isConstructor)
         {
-            var member = FitsArity(metadata.Resolve($"{target.RuntimeTypeName}.{target.MethodName}"), methodArity)
-                ?? (skipDisplayName ? null : FitsArity(metadata.Resolve($"{target.TypeName}.{target.MethodName}"), methodArity));
+            bool FitsArity(ISymbol symbol) => symbol is not IMethodSymbol method || methodArity is not { } arity
+                || method.Arity == arity;
+            var member = metadata.Resolve($"{target.RuntimeTypeName}.{target.MethodName}", FitsArity)
+                ?? (skipDisplayName ? null : metadata.Resolve($"{target.TypeName}.{target.MethodName}", FitsArity));
             if (member != null)
                 return member.Symbol;
         }
@@ -378,9 +381,6 @@ public static class ResolveStackTraceLogic
             ?? (skipDisplayName ? null : metadata.Resolve(target.TypeName));
         return type?.Symbol;
     }
-
-    private static ResolvedSymbol? FitsArity(ResolvedSymbol? resolved, int? methodArity)
-        => resolved?.Symbol is IMethodSymbol method && methodArity is { } arity && method.Arity != arity ? null : resolved;
 
     /// <summary>
     /// Parameter count from the parsed parameter text: commas count only at bracket
