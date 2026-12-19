@@ -328,10 +328,14 @@ public sealed class SolutionManager : IDisposable
     /// the changed projects plus their transitive dependents (mirroring the watcher's
     /// transitive staleness), swap the snapshot, and re-map the tracker. Document ids that no
     /// longer exist (a full reload swapped in fresh ids mid-flight) are skipped — that reload
-    /// already read the committed text from disk.
+    /// already read the committed text from disk. So is a document whose snapshot text is no
+    /// longer the pre-write <see cref="WrittenDocument.Original"/>: the watcher's incremental
+    /// rebuild re-read the file after the write, possibly after a newer save, and committing the
+    /// older written text would put the snapshot behind the disk (#764). A document the write
+    /// added has no original to compare; it surfaces through the watcher.
     /// </summary>
     public async Task CommitDocumentTextsAsync(
-        IReadOnlyList<(DocumentId Id, Microsoft.CodeAnalysis.Text.SourceText Text)> documents,
+        IReadOnlyList<WrittenDocument> documents,
         CancellationToken ct = default)
     {
         if (documents.Count == 0)
@@ -342,12 +346,20 @@ public sealed class SolutionManager : IDisposable
         {
             var solution = _loaded.Solution;
             var changedProjects = new HashSet<ProjectId>();
-            foreach (var (docId, text) in documents)
+            foreach (var written in documents)
             {
-                if (solution.GetDocument(docId) == null)
+                var current = solution.GetDocument(written.Id);
+                if (current == null || written.Original == null)
                     continue;
-                solution = solution.WithDocumentText(docId, text);
-                changedProjects.Add(docId.ProjectId);
+
+                // The snapshot no longer holds the text the write started from: the watcher has
+                // read the file again since, and that text is newer than ours (#764).
+                var snapshotText = await current.GetTextAsync(ct).ConfigureAwait(false);
+                if (!snapshotText.ContentEquals(written.Original))
+                    continue;
+
+                solution = solution.WithDocumentText(written.Id, written.Text);
+                changedProjects.Add(written.Id.ProjectId);
             }
 
             if (changedProjects.Count == 0)

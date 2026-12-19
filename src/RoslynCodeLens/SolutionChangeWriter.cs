@@ -8,7 +8,7 @@ namespace RoslynCodeLens;
 /// <summary>
 /// Outcome of <see cref="SolutionChangeWriter.WriteChangesToDiskAsync"/>. Either the batch was
 /// refused and nothing was touched, or every file was written and <see cref="Documents"/> lists the
-/// written (id, text) pairs so callers can commit them to the in-memory solution. A refusal names
+/// written documents so callers can commit them to the in-memory solution. A refusal names
 /// its cause: <see cref="StaleFiles"/> changed on disk after the solution snapshot was taken, and
 /// <see cref="ConflictingFiles"/> are multi-targeted files whose target frameworks rewrite the
 /// same span differently, so no single text holds both.
@@ -16,7 +16,7 @@ namespace RoslynCodeLens;
 public sealed record SolutionWriteResult(
     bool Written,
     IReadOnlyList<string> StaleFiles,
-    IReadOnlyList<(DocumentId Id, SourceText Text)> Documents,
+    IReadOnlyList<WrittenDocument> Documents,
     IReadOnlyList<string> ConflictingFiles)
 {
     /// <summary>
@@ -44,14 +44,14 @@ public sealed record SolutionWriteResult(
 }
 
 /// <summary>
-/// Optional post-write hook: receives exactly the (documentId, newText) pairs that were written
+/// Optional post-write hook: receives exactly the documents that were written
 /// to disk so the caller can commit them to the in-memory snapshot immediately
 /// (see <see cref="SolutionManager.CommitDocumentTextsAsync"/>) instead of waiting out the file
 /// watcher's debounce. Null when no manager is available (unit tests). Lives beside the writer
 /// because every tool that writes shares this contract.
 /// </summary>
 public delegate Task CommitWrittenDocuments(
-    IReadOnlyList<(DocumentId Id, SourceText Text)> documents, CancellationToken ct);
+    IReadOnlyList<WrittenDocument> documents, CancellationToken ct);
 
 /// <summary>
 /// Shared write path for tools that produce a changed Solution (apply_code_action,
@@ -380,17 +380,19 @@ public static class SolutionChangeWriter
 
         WriteAllWithRollback(plans, ct);
         return new SolutionWriteResult(true, [],
-            plans.SelectMany(p => p.DocumentIds.Select(id => (id, p.NewText))).ToList(), []);
+            plans.SelectMany(p => p.DocumentIds.Select(id => new WrittenDocument(id, p.OriginalText, p.NewText)))
+                .ToList(), []);
     }
 
     /// <summary>One pending file write: target path, the documents that share it (one per target
-    /// framework of a multi-targeted project), new content, encoding to write with, and the
+    /// framework of a multi-targeted project), the snapshot text the change was computed from
+    /// (null for added documents), new content, encoding to write with, and the
     /// pre-write on-disk bytes for rollback (null for added documents that had no file).
     /// Internal (with <see cref="WriteAllWithRollback"/>) so tests can exercise the rollback
     /// path deterministically — after the freshness precheck, a mid-batch failure is only
     /// reachable through platform-dependent races at the public API level.</summary>
     internal sealed record WritePlan(
-        string FilePath, IReadOnlyList<DocumentId> DocumentIds, SourceText NewText,
+        string FilePath, IReadOnlyList<DocumentId> DocumentIds, SourceText? OriginalText, SourceText NewText,
         Encoding Encoding, byte[]? OriginalBytes);
 
     private static async Task<(List<WritePlan> Plans, List<string> StaleFiles, List<string> ConflictingFiles)> BuildWritePlansAsync(
@@ -431,7 +433,8 @@ public static class SolutionChangeWriter
                 }
 
                 plans.Add(new WritePlan(
-                    file.FilePath, file.DocumentIds, file.NewText!, file.Encoding ?? utf8, OriginalBytes: null));
+                    file.FilePath, file.DocumentIds, OriginalText: null, file.NewText!, file.Encoding ?? utf8,
+                    OriginalBytes: null));
                 continue;
             }
 
@@ -445,7 +448,7 @@ public static class SolutionChangeWriter
             }
 
             plans.Add(new WritePlan(
-                file.FilePath, file.DocumentIds, file.NewText!,
+                file.FilePath, file.DocumentIds, file.OriginalText, file.NewText!,
                 file.Encoding ?? file.NewText!.Encoding ?? utf8,
                 currentBytes));
         }
