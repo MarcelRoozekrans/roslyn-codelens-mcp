@@ -1017,7 +1017,7 @@ public class RenameSymbolLogicTests
             var (loaded, resolver) = RenameTestWorkspace.Create(
                 (widgetPath, BasicSource), (otherPath, otherSource));
 
-            var commits = new List<IReadOnlyList<(Microsoft.CodeAnalysis.DocumentId Id, Microsoft.CodeAnalysis.Text.SourceText Text)>>();
+            var commits = new List<IReadOnlyList<WrittenDocument>>();
             var result = await RunAsync(loaded, resolver, "Widget", "Sprocket", preview: false,
                 commit: (docs, _) => { commits.Add(docs); return Task.CompletedTask; });
 

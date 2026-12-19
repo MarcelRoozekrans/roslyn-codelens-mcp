@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
 
 namespace RoslynCodeLens.Tests;
@@ -130,7 +131,8 @@ public class SolutionManagerTests : IAsyncLifetime
             var newText = SourceText.From(
                 text + "\n\npublic class CommittedProbe { }\n", text.Encoding);
 
-            await manager.CommitDocumentTextsAsync([(doc.Id, newText)]);
+            await manager.CommitDocumentTextsAsync(
+                [new WrittenDocument(doc.Id, await doc.GetTextVersionAsync(), newText)]);
 
             var after = manager.GetAnalysisContext();
             // Resolver rebuilt from the committed snapshot sees the new type immediately.
@@ -162,7 +164,7 @@ public class SolutionManagerTests : IAsyncLifetime
             var foreignId = Microsoft.CodeAnalysis.DocumentId.CreateNewId(
                 Microsoft.CodeAnalysis.ProjectId.CreateNewId());
             await manager.CommitDocumentTextsAsync(
-                [(foreignId, SourceText.From("public class Ghost { }"))]);
+                [new WrittenDocument(foreignId, VersionStamp.Create(), SourceText.From("public class Ghost { }"))]);
 
             var after = manager.GetAnalysisContext();
             Assert.Same(before.Loaded, after.Loaded);   // nothing applied — no snapshot swap
