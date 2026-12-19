@@ -152,4 +152,62 @@ public class StackFrameDemanglerTests
         Assert.Equal("Demo.Repository.Enumerator", d.TypeName);
         Assert.Equal("Demo.Repository`1+Enumerator", d.RuntimeTypeName);
     }
+
+    // ---- #755: generated names of explicit interface implementations ----
+
+    [Fact]
+    public void StateMachine_OfExplicitImplementation_MapsDashesBackToDots()
+    {
+        var d = D("Demo.Data.Store+<Demo-Data-IStore-SaveAsync>d__2", "MoveNext");
+        Assert.Equal("Demo.Data.Store", d.TypeName);
+        Assert.Equal("Demo.Data.IStore.SaveAsync", d.MethodName);
+        Assert.Equal(DemangledKind.StateMachine, d.Kind);
+    }
+
+    [Fact]
+    public void StateMachine_OfGenericInterfaceImplementation_KeepsNestedAngleBrackets()
+    {
+        var d = D("Demo.Data.Store+<Demo-Data-IRepo<System-String>-GetAsync>d__0", "MoveNext");
+        Assert.Equal("Demo.Data.Store", d.TypeName);
+        Assert.Equal("Demo.Data.IRepo<System.String>.GetAsync", d.MethodName);
+        Assert.Equal(DemangledKind.StateMachine, d.Kind);
+    }
+
+    [Fact]
+    public void AsyncLambdaStateMachine_OfGenericInterfaceImplementation_MapsToLambda()
+    {
+        var d = D("Demo.Data.Store+<>c+<<Demo-Data-IRepo<System-String>-AL>b__1_0>d", "MoveNext");
+        Assert.Equal("Demo.Data.Store", d.TypeName);
+        Assert.Equal(DemangledKind.Lambda, d.Kind);
+        Assert.Equal("Demo.Data.IRepo<System.String>.AL", d.EnclosingMethod);
+    }
+
+    [Fact]
+    public void AsyncLocalFunctionStateMachine_OfGenericInterfaceImplementation_Maps()
+    {
+        var d = D("Demo.Data.Store+<<Demo-Data-IRepo<System-String>-ALF>g__Boom|2_0>d", "MoveNext");
+        Assert.Equal("Demo.Data.Store", d.TypeName);
+        Assert.Equal(DemangledKind.LocalFunction, d.Kind);
+        Assert.Equal("Demo.Data.IRepo<System.String>.ALF", d.EnclosingMethod);
+        Assert.Equal("Boom", d.LocalFunctionName);
+    }
+
+    [Fact]
+    public void AsyncLambdaStateMachine_WithTrailingIndex_IsNotReadAsAStateMachine()
+    {
+        // The greedy state-machine capture must not swallow "<<M>b__1_0>d__5".
+        var d = D("Demo.Svc+<>c+<<Run>b__1_0>d__5", "MoveNext");
+        Assert.Equal("Demo.Svc", d.TypeName);
+        Assert.Equal(DemangledKind.Lambda, d.Kind);
+        Assert.Equal("Run", d.EnclosingMethod);
+    }
+
+    [Fact]
+    public void Lambda_InExplicitImplementation_KeepsInterfaceQualifiedEnclosingMethod()
+    {
+        var d = D("Demo.Data.Store+<>c", "<Demo.Data.IRepo<System.String>.AL>b__1_0");
+        Assert.Equal("Demo.Data.Store", d.TypeName);
+        Assert.Equal(DemangledKind.Lambda, d.Kind);
+        Assert.Equal("Demo.Data.IRepo<System.String>.AL", d.EnclosingMethod);
+    }
 }

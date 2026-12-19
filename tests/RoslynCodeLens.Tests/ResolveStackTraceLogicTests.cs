@@ -79,6 +79,44 @@ public class ResolveStackTraceLogicTests
         }
         """;
 
+    // Explicit interface implementations (#755). Line numbers are asserted below.
+    private const string ExplicitSource = """
+        namespace Demo.Data;
+        public interface IStore { void Insert<T>(T item); void Save(); System.Threading.Tasks.Task SaveAsync(); void Lam(); void Loc(); int Count { get; } }
+        public interface IRepo<T> { T Get(int id); System.Threading.Tasks.Task<T> GetAsync(int id); }
+        public class Store : IStore, IRepo<string>
+        {
+            void IStore.Insert<T>(T item) => throw new System.ObjectDisposedException("x");
+            void IStore.Save() => throw new System.InvalidOperationException();
+            async System.Threading.Tasks.Task IStore.SaveAsync() { await System.Threading.Tasks.Task.Yield(); }
+            void IStore.Lam() { System.Action a = () => throw new System.InvalidOperationException(); a(); }
+            void IStore.Loc() { int n = 0; void Boom() { n++; } Boom(); }
+            int IStore.Count => throw new System.InvalidOperationException();
+            string IRepo<string>.Get(int id) => throw new System.InvalidOperationException();
+            async System.Threading.Tasks.Task<string> IRepo<string>.GetAsync(int id) { await System.Threading.Tasks.Task.Yield(); return ""; }
+            public void Run() => ((IStore)this).Insert(1);
+            public class Nested : IStore
+            {
+                void IStore.Insert<T>(T item) => throw new System.ObjectDisposedException("x");
+                void IStore.Save() { }
+                System.Threading.Tasks.Task IStore.SaveAsync() => System.Threading.Tasks.Task.CompletedTask;
+                void IStore.Lam() { }
+                void IStore.Loc() { }
+                int IStore.Count => 0;
+            }
+        }
+        """;
+
+    private const int ExplicitInsertLine = 6;
+    private const int ExplicitSaveLine = 7;
+    private const int ExplicitSaveAsyncLine = 8;
+    private const int ExplicitLamLine = 9;
+    private const int ExplicitLocLine = 10;
+    private const int ExplicitCountLine = 11;
+    private const int ExplicitGetLine = 12;
+    private const int ExplicitGetAsyncLine = 13;
+    private const int NestedExplicitInsertLine = 17;
+
     private const int HandleDictionaryLine = 4;
     private const int SaveDictionaryLine = 6;
     private const int InstanceCtorLine = 11;
@@ -90,7 +128,8 @@ public class ResolveStackTraceLogicTests
     private static StackTraceResolution ResolveFull(string trace)
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(
-            ("Demo.cs", SourceText), ("Program.cs", ProgramSource), ("Overloads.cs", OverloadSource));
+            ("Demo.cs", SourceText), ("Program.cs", ProgramSource), ("Overloads.cs", OverloadSource),
+            ("Explicit.cs", ExplicitSource));
         var metadata = new MetadataSymbolResolver(loaded, resolver);
         return ResolveStackTraceLogic.Execute(resolver, metadata, trace);
     }
@@ -328,5 +367,84 @@ public class ResolveStackTraceLogicTests
         Assert.Equal("metadata", f.Origin);
         Assert.Contains("Add", f.Symbol, StringComparison.Ordinal);
         Assert.Null(f.File);
+    }
+
+    // ---- #755: explicit interface implementations ----
+    // Frame texts are verbatim runtime output (.NET 10) or compiler-generated names of the same members.
+
+    [Theory]
+    [InlineData("at Demo.Data.Store.Demo.Data.IStore.Insert[T](T item)", ExplicitInsertLine)]
+    [InlineData("at Demo.Data.Store.Demo.Data.IStore.Save()", ExplicitSaveLine)]
+    [InlineData("at Demo.Data.Store.Demo.Data.IStore.SaveAsync()", ExplicitSaveAsyncLine)]
+    [InlineData("at Demo.Data.Store.Demo.Data.IRepo<System.String>.Get(Int32 id)", ExplicitGetLine)]
+    [InlineData("at Demo.Data.Store.Demo.Data.IStore.get_Count()", ExplicitCountLine)]
+    [InlineData("at Demo.Data.Store.Nested.Demo.Data.IStore.Insert[T](T item)", NestedExplicitInsertLine)]
+    [InlineData("at Demo.Data.Store+Nested.Demo.Data.IStore.Insert[T](T item)", NestedExplicitInsertLine)]
+    public void ExplicitImplementationFrame_ResolvesToSource(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal("method", f.Kind);
+        Assert.Equal("Explicit.cs", f.File);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    [Fact]
+    public void ExplicitImplementationFrame_SymbolNamesTheImplementation()
+    {
+        var f = Assert.Single(Resolve("at Demo.Data.Store.Demo.Data.IStore.Insert[T](T item)"));
+        Assert.Contains("Store", f.Symbol, StringComparison.Ordinal);
+        Assert.Contains("IStore.Insert", f.Symbol, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("at Demo.Data.Store.<Demo-Data-IStore-SaveAsync>d__2.MoveNext()", ExplicitSaveAsyncLine)]
+    [InlineData("at Demo.Data.Store+<Demo-Data-IRepo<System-String>-GetAsync>d__0.MoveNext()", ExplicitGetAsyncLine)]
+    public void ExplicitImplementationStateMachineFrame_ResolvesToSource(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("asyncMethod", f.Kind);
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    [Fact]
+    public void LambdaInExplicitImplementation_ResolvesToEnclosingImplementation()
+    {
+        var f = Assert.Single(Resolve("at Demo.Data.Store.<>c.<Demo.Data.IStore.Lam>b__3_0()"));
+        Assert.Equal("lambda", f.Kind);
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(ExplicitLamLine, f.Line);
+    }
+
+    [Fact]
+    public void LocalFunctionInExplicitImplementation_ResolvesToEnclosingImplementation()
+    {
+        var f = Assert.Single(Resolve(
+            "at Demo.Data.Store.<Demo.Data.IStore.Loc>g__Boom|4_0(<>c__DisplayClass4_0&)"));
+        Assert.Equal("localFunction", f.Kind);
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(ExplicitLocLine, f.Line);
+    }
+
+    [Fact]
+    public void ExplicitImplementationFrame_InMetadata_ResolvesToMetadata()
+    {
+        var f = Assert.Single(Resolve("at System.Collections.Generic.List`1.System.Collections.IList.Add(Object item)"));
+        Assert.Equal("metadata", f.Origin);
+        Assert.Equal("method", f.Kind);
+        Assert.Contains("IList.Add", f.Symbol, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void IssueTrace_AllSourceFramesResolve()
+    {
+        var frames = Resolve("""
+            System.ObjectDisposedException: Cannot access a disposed object.
+               at Demo.Data.Store.Demo.Data.IStore.Insert[T](T item)
+               at Demo.Data.Store.Demo.Data.IStore.Save()
+               at Demo.Data.Store.Run()
+            """);
+        Assert.Equal(["metadata", "source", "source", "source"], frames.Select(f => f.Origin));
     }
 }

@@ -118,6 +118,8 @@ public static class ResolveStackTraceLogic
         else
         {
             candidates = resolver.FindSymbols($"{target.TypeName}.{target.MethodName}");
+            if (candidates.Count == 0)
+                candidates = FindExplicitImplementations(resolver, target);
         }
 
         if (candidates.Count == 0)
@@ -130,6 +132,43 @@ public static class ResolveStackTraceLogic
         var paramCount = CountParameters(parameters);
         return candidates.OfType<IMethodSymbol>().FirstOrDefault(m => m.Parameters.Length == paramCount)
             ?? candidates[0];
+    }
+
+    private static readonly SymbolDisplayFormat InterfaceNameFormat = new(
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.None);
+
+    /// <summary>
+    /// Explicit interface implementations (#755). The runtime names such a member after the
+    /// interface member, so "Ns.Store.Ns.IStore.Insert" holds no type/method split the index
+    /// knows: the containing type is "Ns.Store" and the member is "Ns.IStore.Insert". Each
+    /// split point is tried, longest containing type first, and a member matches when it
+    /// explicitly implements exactly the remaining interface member. Interface type arguments
+    /// ("IRepo&lt;System.String&gt;") are stripped on both sides. The type index includes
+    /// referenced metadata, so this covers framework frames too.
+    /// </summary>
+    private static IReadOnlyList<ISymbol> FindExplicitImplementations(SymbolResolver resolver, DemangledTarget target)
+    {
+        var segments = TypeNameNormalizer
+            .StripAngleGenerics($"{target.TypeName}.{target.MethodName}")
+            .Split('.');
+
+        // The containing type needs at least one segment, the interface member at least two.
+        for (var split = segments.Length - 2; split >= 1; split--)
+        {
+            var interfaceMember = string.Join('.', segments[split..]);
+            var matches = resolver.FindNamedTypes(string.Join('.', segments[..split]))
+                .SelectMany(type => type.GetMembers())
+                .Where(member => member is IMethodSymbol method
+                    && method.ExplicitInterfaceImplementations.Any(implemented => string.Equals(
+                        $"{implemented.ContainingType.ToDisplayString(InterfaceNameFormat)}.{implemented.Name}",
+                        interfaceMember, StringComparison.Ordinal)))
+                .ToList();
+            if (matches.Count > 0)
+                return matches;
+        }
+
+        return [];
     }
 
     /// <summary>
