@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
+using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
@@ -26,6 +27,8 @@ public class SignatureQuerySelectionTests
                 public static void Put(int value) { }
                 public static void Put(ref int value) { }
                 public static void Only(ref int value) { }
+                public static void Pair(ref int a, int b) { }
+                public static void Pair(int a, ref int b) { }
             }
 
             public class Widget
@@ -127,6 +130,26 @@ public class SignatureQuerySelectionTests
     public void ParameterWithoutModifier_StillMatchesAByReferenceOnlyMethod()
     {
         Assert.Single(Create().Resolver.FindMethods("Demo.Picker.Only(int)"));
+    }
+
+    [Fact]
+    public void ParametersWithoutModifiers_MatchingOverloadsThatDifferOnlyInRefKinds_AreAmbiguous()
+    {
+        var error = Assert.Throws<McpToolException>(() => Create().Resolver.FindMethods("Demo.Picker.Pair(int, int)"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        Assert.Contains("Pair(ref int, int)", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Pair(int, ref int)", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Demo.Picker.Pair(ref int, int)", 0)]
+    [InlineData("Demo.Picker.Pair(int, ref int)", 1)]
+    public void ParametersWithModifiers_SelectOneOfTheOverloadsThatDifferOnlyInRefKinds(string symbol, int refParameter)
+    {
+        var method = Assert.Single(Create().Resolver.FindMethods(symbol));
+
+        Assert.Equal(RefKind.Ref, method.Parameters[refParameter].RefKind);
     }
 
     [Fact]

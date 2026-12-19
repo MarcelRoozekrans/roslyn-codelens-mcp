@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
+using RoslynCodeLens.Models;
 
 namespace RoslynCodeLens.Symbols;
 
@@ -21,7 +22,8 @@ namespace RoslynCodeLens.Symbols;
 /// <para>
 /// A parameter type written with a namespace or containing type must end in it: <c>A.Item</c> selects
 /// <c>Demo.A.Item</c>, not <c>Demo.B.Item</c>; a simple name or keyword matches whatever qualifies it. A parameter written
-/// without <c>ref</c>, <c>out</c> or <c>in</c> matches any ref kind, unless an overload takes it by value
+/// without <c>ref</c>, <c>out</c> or <c>in</c> matches any ref kind, unless an overload takes it by value; when the
+/// overloads it matches differ only in ref kinds and none takes it by value, the request is ambiguous
 /// (<see cref="Select{T}"/>).
 /// </para>
 /// </remarks>
@@ -57,6 +59,7 @@ public sealed partial class SignatureQuery
     {
         Name = name;
         MetadataName = metadataName ?? name;
+        Text = name;
         _parameters = parameters;
         _typeParameterCount = typeParameterCount;
         _documentationId = documentationId;
@@ -77,6 +80,9 @@ public sealed partial class SignatureQuery
     /// arity: a documentation id keeps <c>List`1</c>. Other requests use <see cref="Name"/>.
     /// </summary>
     public string MetadataName { get; }
+
+    /// <summary>The request as written, for messages.</summary>
+    private string Text { get; init; }
 
     /// <summary>Whether the request carries a signature, so that <see cref="Matches"/> can reject a symbol.</summary>
     public bool HasSignature => _parameters != null || _documentationId != null;
@@ -99,7 +105,7 @@ public sealed partial class SignatureQuery
         }
 
         var parameters = SplitTopLevel(parameterList).Select(RequestedParameter.Parse).ToList();
-        return new SignatureQuery(name.TrimEnd(), parameters, typeParameterCount, null);
+        return new SignatureQuery(name.TrimEnd(), parameters, typeParameterCount, null) { Text = text };
     }
 
     /// <summary>
@@ -107,6 +113,10 @@ public sealed partial class SignatureQuery
     /// differ only in how they take it, <c>M(int)</c> against <c>M(int)</c> and <c>M(ref int)</c>, the by-value
     /// overload is the one meant; the modifier may be left out only where no by-value overload exists.
     /// </summary>
+    /// <exception cref="McpToolException">
+    /// <see cref="ToolErrorCode.AmbiguousMatch"/>: the matches take the unmarked parameters in different ref kinds and
+    /// none takes them all by value, as <c>M(int, int)</c> against <c>M(ref int, int)</c> and <c>M(int, ref int)</c>.
+    /// </exception>
     public IReadOnlyList<T> Select<T>(IEnumerable<T> candidates) where T : ISymbol
     {
         var matches = candidates.Where(c => Matches(c)).ToList();
@@ -114,8 +124,25 @@ public sealed partial class SignatureQuery
             return matches;
 
         var byValue = matches.Where(c => c is IMethodSymbol method && TakesUnmarkedParametersByValue(method)).ToList();
-        return byValue.Count > 0 ? byValue : matches;
+        if (byValue.Count > 0)
+            return byValue;
+
+        var methods = matches.OfType<IMethodSymbol>().ToList();
+        if (methods.Select(UnmarkedRefKinds).Distinct(StringComparer.Ordinal).Skip(1).Any())
+        {
+            var overloads = methods.Select(m => m.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat))
+                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            throw new McpToolException(ToolErrorCode.AmbiguousMatch,
+                $"'{Text}' matches overloads that differ only in ref kinds: {string.Join(", ", overloads)}. "
+                    + "Write ref, out or in on the parameters to select one.",
+                new { overloads });
+        }
+
+        return matches;
     }
+
+    private string UnmarkedRefKinds(IMethodSymbol method)
+        => string.Join(",", _parameters!.Select((p, i) => p.RefKind == null ? method.Parameters[i].RefKind.ToString() : ""));
 
     private bool TakesUnmarkedParametersByValue(IMethodSymbol method)
     {
