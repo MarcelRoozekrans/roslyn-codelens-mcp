@@ -130,7 +130,7 @@ public class SolutionLoader
         var maxAttempts = GetLoadRetryCount() + 1;
         MSBuildWorkspace? bestWorkspace = null;
         Solution? bestSolution = null;
-        IReadOnlyList<string> bestDropped = Array.Empty<string>();
+        IReadOnlyList<DroppedReferenceProject> bestDropped = Array.Empty<DroppedReferenceProject>();
         // Workspace failures are kept per attempt, so a project MSBuild could not load can report why and a message
         // from a discarded attempt cannot decide the fate of a project in the attempt that is returned.
         ConcurrentQueue<string> bestFailures = new();
@@ -213,21 +213,36 @@ public class SolutionLoader
                 workspace.Dispose();
             }
 
+            // A project without restore output resolves no references on any attempt: retrying cannot help.
+            if (dropped.All(d => d.NotRestored))
+            {
+                await Console.Error.WriteLineAsync(
+                    $"[roslyn-codelens] {dropped.Count} project(s) are not restored (no project.assets.json); run 'dotnet restore'. Not retrying.")
+                    .ConfigureAwait(false);
+                break;
+            }
+
             if (attempt < maxAttempts)
+            {
                 await Console.Error.WriteLineAsync(
                     $"[roslyn-codelens] {dropped.Count} project(s) loaded with dropped references; retrying ({attempt}/{maxAttempts - 1})...")
                     .ConfigureAwait(false);
+            }
+            else
+            {
+                await Console.Error.WriteLineAsync(
+                    $"[roslyn-codelens] Solution remained degraded after {maxAttempts} attempt(s); {bestDropped.Count} project(s) have unresolved references and will be reported.")
+                    .ConfigureAwait(false);
+            }
         }
-
-        await Console.Error.WriteLineAsync(
-            $"[roslyn-codelens] Solution remained degraded after {maxAttempts} attempt(s); {bestDropped.Count} project(s) have unresolved references and will be reported.")
-            .ConfigureAwait(false);
 
         var finalSolution = analyzerLoader is not null
             ? RemapSolutionAnalyzers(bestSolution!, analyzerLoader)
             : bestSolution!;
         return await WithAnalyzerSkewAsync(
-            RemoveUnloadedProjects(new SolutionOpen(finalSolution, bestWorkspace!, [], bestDropped), classified, bestFailures))
+            RemoveUnloadedProjects(
+                new SolutionOpen(finalSolution, bestWorkspace!, [], bestDropped.Select(d => d.Message).ToArray()),
+                classified, bestFailures))
             .ConfigureAwait(false);
     }
 
@@ -349,23 +364,68 @@ public class SolutionLoader
         return open with { Solution = solution, Skipped = skipped.ToArray(), LoadDiagnostics = diagnostics };
     }
 
-    /// <summary>
-    /// Detects projects whose references the design-time build dropped: a source-bearing
-    /// project with zero resolved metadata references. Every real SDK project resolves
-    /// the framework reference set, so zero is an unambiguous, false-positive-free signal
-    /// of a contention drop. (Partial drops — some references resolved, some not — are not
-    /// detectable this way; the concurrency gate is what keeps those rare.)
-    /// </summary>
-    private static IReadOnlyList<string> FindProjectsWithDroppedReferences(Solution solution)
+    private const string DroppedReferencesCause = "design-time build dropped references";
+
+    /// <summary>A project that loaded with no metadata references, and whether it lacks restore output.</summary>
+    internal sealed record DroppedReferenceProject(string Name, bool NotRestored)
     {
-        List<string>? dropped = null;
+        /// <summary>The load diagnostic: the cause, and what clears it.</summary>
+        public string Message => NotRestored
+            ? $"{Name}: no metadata references resolved: the project is not restored (no project.assets.json). " +
+              "Run 'dotnet restore', then load_solution again."
+            : $"{Name}: no metadata references resolved ({DroppedReferencesCause})";
+    }
+
+    /// <summary>
+    /// Whether a load diagnostic describes a reference drop that loading again may clear: one the design-time build
+    /// dropped under contention, not a project without restore output or an analyzer version skew.
+    /// </summary>
+    internal static bool IsRetryable(string loadDiagnostic)
+        => loadDiagnostic.EndsWith($"({DroppedReferencesCause})", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Detects projects that loaded with no metadata references: a source-bearing project with zero resolved metadata
+    /// references. Every real SDK project resolves the framework reference set, so zero means one of two things. A
+    /// project without restore output (no <c>project.assets.json</c>) resolves nothing on every attempt; otherwise the
+    /// design-time build dropped the references under contention, which a retry may clear. (Partial drops — some
+    /// references resolved, some not — are not detectable this way; the concurrency gate is what keeps those rare.)
+    /// </summary>
+    internal static IReadOnlyList<DroppedReferenceProject> FindProjectsWithDroppedReferences(Solution solution)
+    {
+        List<DroppedReferenceProject>? dropped = null;
         foreach (var project in solution.Projects)
         {
             if (project.DocumentIds.Count > 0 && project.MetadataReferences.Count == 0)
-                (dropped ??= new List<string>()).Add(
-                    $"{project.Name}: no metadata references resolved (design-time build dropped references)");
+                (dropped ??= new List<DroppedReferenceProject>()).Add(new(project.Name, !HasRestoreOutput(project)));
         }
-        return (IReadOnlyList<string>?)dropped ?? Array.Empty<string>();
+        return (IReadOnlyList<DroppedReferenceProject>?)dropped ?? Array.Empty<DroppedReferenceProject>();
+    }
+
+    /// <summary>
+    /// Whether the project's <c>project.assets.json</c> exists. It is looked for in <c>obj</c> next to the project file
+    /// and in the directories above the intermediate assembly, which also covers a custom
+    /// <c>BaseIntermediateOutputPath</c> such as the artifacts layout. A project without a file path counts as
+    /// restored: nothing proves otherwise.
+    /// </summary>
+    private static bool HasRestoreOutput(Project project)
+    {
+        if (string.IsNullOrEmpty(project.FilePath))
+            return true;
+
+        const string AssetsFile = "project.assets.json";
+        var projectDirectory = Path.GetDirectoryName(project.FilePath)!;
+        if (File.Exists(Path.Combine(projectDirectory, "obj", AssetsFile)))
+            return true;
+
+        var directory = Path.GetDirectoryName(project.CompilationOutputInfo.AssemblyPath ?? project.OutputFilePath);
+        for (var depth = 0; depth < 5 && !string.IsNullOrEmpty(directory); depth++)
+        {
+            if (File.Exists(Path.Combine(directory, AssetsFile)))
+                return true;
+            directory = Path.GetDirectoryName(directory);
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -604,7 +664,7 @@ public class SolutionLoader
             SolutionId.CreateNewId(), VersionStamp.Create(), solutionPath, finalInfos);
         workspace.AddSolution(solutionInfo);
 
-        var dropped = FindProjectsWithDroppedReferences(workspace.CurrentSolution);
+        var dropped = FindProjectsWithDroppedReferences(workspace.CurrentSolution).Select(d => d.Message).ToArray();
         return await WithAnalyzerSkewAsync(
             new SolutionOpen(workspace.CurrentSolution, workspace, skipped, dropped)).ConfigureAwait(false);
     }

@@ -12,7 +12,8 @@ public static class FindImplementationsTool
     [McpServerTool(Name = "find_implementations"),
      Description("Find all classes/structs implementing an interface or extending a class. " +
                  "Returns an envelope with items, totalCount, truncated, limit, and a summary with status: `ok`, " +
-                 "or `notFound` when the name resolves to no type (unlike `ok` with no items).")]
+                 "or `notFound` when the name resolves to no type (unlike `ok` with no items), plus `unreliable` when " +
+                 "the solution loaded degraded and results may be incomplete.")]
     public static ToolListResult<SymbolLocation> Execute(
         MultiSolutionManager manager,
         [Description("Type name (simple or fully qualified)")] string symbol,
@@ -24,11 +25,22 @@ public static class FindImplementationsTool
         sm.EnsureLoaded();
         var context = sm.GetAnalysisContext();
         var result = FindImplementationsLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
-        return BuildResult(result, limit ?? DefaultLimit);
+        return BuildResult(result, limit ?? DefaultLimit, context.Loaded.LoadDiagnostics);
     }
 
-    internal static ToolListResult<SymbolLocation> BuildResult(FindImplementationsResult result, int limit)
-        => ToolListResult.Create(Sort(result.Implementations), limit, new { status = result.Found ? "ok" : "notFound" });
+    /// <summary>
+    /// The sorted envelope, with the status and an <c>unreliable</c> block when the solution loaded degraded
+    /// (<see cref="DegradedLoadNotice"/>) in its summary.
+    /// </summary>
+    internal static ToolListResult<SymbolLocation> BuildResult(
+        FindImplementationsResult result, int limit, IReadOnlyList<string>? loadDiagnostics = null)
+    {
+        var status = result.Found ? "ok" : "notFound";
+        object summary = DegradedLoadNotice.ForLookup(loadDiagnostics ?? []) is { } unreliable
+            ? new { status, unreliable }
+            : new { status };
+        return ToolListResult.Create(Sort(result.Implementations), limit, summary);
+    }
 
     internal static IReadOnlyList<SymbolLocation> Sort(IReadOnlyList<SymbolLocation> items)
         => items

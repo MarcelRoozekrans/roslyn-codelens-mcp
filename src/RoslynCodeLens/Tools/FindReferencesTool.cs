@@ -24,7 +24,7 @@ public static class FindReferencesTool
                  "(rare fallback). Pass `kinds` to return " +
                  "only some (e.g. `[\"write\",\"readwrite\"]` for mutation sites). Envelope adds a `byKind` " +
                  "summary and a `status`: `ok`, or `notFound` when the name resolves to no symbol (unlike `ok` with no " +
-                 "items). Multiple references on one line are reported separately with a `column`.")]
+                 "items), plus `unreliable` when the solution loaded degraded and results may be incomplete. Multiple references on one line are reported separately with a `column`.")]
     public static ToolListResult<SymbolReference> Execute(
         MultiSolutionManager manager,
         [Description("Symbol name: simple type (`MyClass`), fully qualified (`Namespace.MyClass`), or member (`MyClass.MyProperty`)")]
@@ -43,7 +43,7 @@ public static class FindReferencesTool
         var context = sm.GetAnalysisContext();
         var raw = FindReferencesLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
 
-        return BuildResult(raw, kinds, limit ?? DefaultLimit);
+        return BuildResult(raw, kinds, limit ?? DefaultLimit, context.Loaded.LoadDiagnostics);
     }
 
     internal static void ValidateKinds(string[]? kinds)
@@ -66,7 +66,7 @@ public static class FindReferencesTool
     /// of the requested kinds exist rather than how many the symbol has overall.
     /// </summary>
     internal static ToolListResult<SymbolReference> BuildResult(
-        FindReferencesResult result, string[]? kinds, int limit)
+        FindReferencesResult result, string[]? kinds, int limit, IReadOnlyList<string>? loadDiagnostics = null)
     {
         var raw = result.References;
         if (kinds is { Length: > 0 })
@@ -75,7 +75,7 @@ public static class FindReferencesTool
             raw = raw.Where(r => wanted.Contains(r.ReferenceKind)).ToList();
         }
 
-        return ToolListResult.Create(Sort(raw), limit, BuildSummary(result.Found, raw));
+        return ToolListResult.Create(Sort(raw), limit, BuildSummary(result.Found, raw, loadDiagnostics ?? []));
     }
 
     internal static IReadOnlyList<SymbolReference> Sort(IReadOnlyList<SymbolReference> items)
@@ -85,7 +85,12 @@ public static class FindReferencesTool
             .ThenBy(r => r.Column)
             .ToList();
 
-    internal static object BuildSummary(bool found, IReadOnlyList<SymbolReference> items)
+    /// <summary>
+    /// Counts by project and kind, the status, and an <c>unreliable</c> block when the solution loaded degraded
+    /// (<see cref="DegradedLoadNotice"/>).
+    /// </summary>
+    internal static object BuildSummary(
+        bool found, IReadOnlyList<SymbolReference> items, IReadOnlyList<string>? loadDiagnostics = null)
     {
         var status = found ? "ok" : "notFound";
         var byProject = items
@@ -94,6 +99,8 @@ public static class FindReferencesTool
         var byKind = items
             .GroupBy(r => r.ReferenceKind, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
-        return new { status, byProject, byKind };
+        return DegradedLoadNotice.ForLookup(loadDiagnostics ?? []) is { } unreliable
+            ? new { status, byProject, byKind, unreliable }
+            : new { status, byProject, byKind };
     }
 }

@@ -77,12 +77,14 @@ public static class LoadSolutionTool
         var degraded = manager.GetLoadDiagnostics(normalised);
         var loadedCount = manager.Resolve(normalised).GetLoadedSolution().Solution.Projects.Count();
 
-        // A degraded load means MSBuildWorkspace dropped a project's references under
-        // contention; results from those projects may be incomplete. Warn rather than
-        // let tools silently return empty/partial results.
+        // A degraded load means a project opened with unresolved references: it is not restored, or
+        // MSBuildWorkspace dropped them under contention. Results from those projects may be incomplete.
+        // Warn rather than let tools silently return empty/partial results, and suggest a retry only
+        // for the cause a retry can clear; each diagnostic names its own fix.
+        var retryHint = degraded.Any(SolutionLoader.IsRetryable) ? " Retry load_solution to re-attempt." : "";
         var degradedNote = degraded.Count > 0
             ? $" ⚠ {degraded.Count} project(s) loaded with unresolved references (results for them may be incomplete): " +
-              $"{string.Join("; ", degraded.Take(5))}{(degraded.Count > 5 ? " …" : "")}. Retry load_solution to re-attempt."
+              $"{string.Join("; ", degraded.Take(5))}{(degraded.Count > 5 ? " …" : "")}.{retryHint}"
             : "";
         degradedNote += manager.GetFileWatchWarning(normalised) is { } watchWarning ? $" ⚠ {watchWarning}" : "";
 
