@@ -1,5 +1,30 @@
 # Changelog
 
+## [2.25.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.24.0...v2.25.0) (2026-12-18)
+
+
+### Features
+
+* **find_unused_symbols:** recognise TUnit data-source and hook attributes ([#737](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/737)) ([37cdc34](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/37cdc34af964325083b7e4398d3d73eb7b809a56)), refs [#656](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/656)
+
+
+### Bug Fixes
+
+* **find_callers:** drop calls through another construction of a generic interface ([32b75d2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/32b75d205c8aa1f9a19379535d46e2714c675419)), refs [#747](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/747)
+* **find_callers:** find constructor callers and report an unknown name ([a8b791b](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/a8b791bcf381b58fc097c82ede60acb710698f72)), refs [#746](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/746)
+* **find_disposable_misuse:** clear a container on nested writes and through aliases ([bd4a436](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/bd4a43621d543240ffddd0851f4873e49202271f)), refs [#741](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/741)
+* **find_large_classes:** count a property or event once and report only sizes above the thresholds ([#726](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/726)) ([5cffe85](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/5cffe856cbc8520f1009cc4a94391dc916ea875a)), refs [#722](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/722)
+* **find_unused_symbols:** count a member as used when a call binds to its override ([#727](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/727)) ([2f11c7f](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/2f11c7f844ffd3e3f3be0d445e1677909cb09591)), refs [#723](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/723)
+* **find_unused_symbols:** judge a declaration in a file compiled by several projects by all of them ([#728](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/728)) ([c3534df](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/c3534dfe0ec4ff269038780a860f377af32b3c07)), refs [#724](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/724)
+* give find_large_classes and find_god_objects one size per type ([f9d1659](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/f9d16594cce15f2bd242554ef059cd54539e0c0e)), refs [#730](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/730) [#731](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/731)
+* locate and deduplicate preview edits of unmergeable files and commit by exact path ([0dafa2c](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/0dafa2ceabb4467f4d6f79e30cdc09bc5f7fc897))
+* refuse a file loaded with different text per project as stale ([0dafa2c](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/0dafa2ceabb4467f4d6f79e30cdc09bc5f7fc897))
+* return only the changed spans from rewriting tools and keep every target framework's edits ([0dafa2c](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/0dafa2ceabb4467f4d6f79e30cdc09bc5f7fc897))
+* return only the changed spans from rewriting tools and keep every target framework's edits ([0dafa2c](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/0dafa2ceabb4467f4d6f79e30cdc09bc5f7fc897)), refs [#751](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/751) [#752](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/752)
+* run the compiler-error gate on the text that is written ([0dafa2c](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/0dafa2ceabb4467f4d6f79e30cdc09bc5f7fc897))
+* stop copying assemblies into native memory per call ([5a090c3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/5a090c3801d20a245edf2f2b6bb3560838b4ceb9))
+* track disposable holders per path in find_disposable_misuse ([#742](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/742)) ([fa59929](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/fa59929e5ab468825109383205b52da3efa738b8))
+
 ## [2.24.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.23.0...v2.24.0) (2026-12-11)
 
 
