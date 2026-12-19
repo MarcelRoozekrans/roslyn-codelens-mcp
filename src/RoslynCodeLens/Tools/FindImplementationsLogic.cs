@@ -6,7 +6,7 @@ namespace RoslynCodeLens.Tools;
 
 public static class FindImplementationsLogic
 {
-    public static IReadOnlyList<SymbolLocation> Execute(
+    public static FindImplementationsResult Execute(
         LoadedSolution loaded, SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
     {
         var targetTypes = source.FindNamedTypes(symbol);
@@ -16,7 +16,7 @@ public static class FindImplementationsLogic
             if (resolved?.Symbol is INamedTypeSymbol nt)
                 targetTypes = [nt];
             else
-                return [];
+                return FindImplementationsResult.NotFound;
         }
 
         var results = new List<SymbolLocation>();
@@ -50,6 +50,6 @@ public static class FindImplementationsLogic
             }
         }
 
-        return results;
+        return new FindImplementationsResult(true, results);
     }
 }

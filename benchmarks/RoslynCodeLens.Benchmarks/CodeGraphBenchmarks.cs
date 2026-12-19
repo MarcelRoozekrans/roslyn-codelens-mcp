@@ -86,7 +86,7 @@ public class CodeGraphBenchmarks
     [Benchmark(Description = "find_implementations: IGreeter")]
     public object FindImplementations()
     {
-        return FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "IGreeter");
+        return FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "IGreeter").Implementations;
     }
 
     [Benchmark(Description = "find_callers: IGreeter.Greet")]
@@ -155,7 +155,7 @@ public class CodeGraphBenchmarks
     [Benchmark(Description = "find_references: IGreeter")]
     public object FindReferences()
     {
-        return FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "IGreeter");
+        return FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "IGreeter").References;
     }
 
     [Benchmark(Description = "go_to_definition: Greeter")]

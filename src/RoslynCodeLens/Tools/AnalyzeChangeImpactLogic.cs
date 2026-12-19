@@ -7,7 +7,7 @@ public static class AnalyzeChangeImpactLogic
 {
     public static ChangeImpact? Execute(LoadedSolution loaded, SymbolResolver resolver, MetadataSymbolResolver metadata, string symbol)
     {
-        var references = FindReferencesLogic.Execute(loaded, resolver, metadata, symbol);
+        var references = FindReferencesLogic.Execute(loaded, resolver, metadata, symbol).References;
         var callers = FindCallersLogic.Execute(loaded, resolver, metadata, symbol).Callers;
 
         // If neither found anything, symbol doesn't exist

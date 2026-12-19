@@ -23,7 +23,8 @@ public static class FindReferencesTool
                  "`type_argument`, `declaration`, `attribute`, `nameof`, `xml_doc`, and `usage` " +
                  "(rare fallback). Pass `kinds` to return " +
                  "only some (e.g. `[\"write\",\"readwrite\"]` for mutation sites). Envelope adds a `byKind` " +
-                 "summary. Multiple references on one line are reported separately with a `column`.")]
+                 "summary and a `status`: `ok`, or `notFound` when the name resolves to no symbol (unlike `ok` with no " +
+                 "items). Multiple references on one line are reported separately with a `column`.")]
     public static ToolListResult<SymbolReference> Execute(
         MultiSolutionManager manager,
         [Description("Symbol name: simple type (`MyClass`), fully qualified (`Namespace.MyClass`), or member (`MyClass.MyProperty`)")]
@@ -65,15 +66,16 @@ public static class FindReferencesTool
     /// of the requested kinds exist rather than how many the symbol has overall.
     /// </summary>
     internal static ToolListResult<SymbolReference> BuildResult(
-        IReadOnlyList<SymbolReference> raw, string[]? kinds, int limit)
+        FindReferencesResult result, string[]? kinds, int limit)
     {
+        var raw = result.References;
         if (kinds is { Length: > 0 })
         {
             var wanted = new HashSet<string>(kinds, StringComparer.OrdinalIgnoreCase);
             raw = raw.Where(r => wanted.Contains(r.ReferenceKind)).ToList();
         }
 
-        return ToolListResult.Create(Sort(raw), limit, BuildSummary(raw));
+        return ToolListResult.Create(Sort(raw), limit, BuildSummary(result.Found, raw));
     }
 
     internal static IReadOnlyList<SymbolReference> Sort(IReadOnlyList<SymbolReference> items)
@@ -83,14 +85,15 @@ public static class FindReferencesTool
             .ThenBy(r => r.Column)
             .ToList();
 
-    internal static object BuildSummary(IReadOnlyList<SymbolReference> items)
+    internal static object BuildSummary(bool found, IReadOnlyList<SymbolReference> items)
     {
+        var status = found ? "ok" : "notFound";
         var byProject = items
             .GroupBy(r => r.Project, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var byKind = items
             .GroupBy(r => r.ReferenceKind, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
-        return new { byProject, byKind };
+        return new { status, byProject, byKind };
     }
 }

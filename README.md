@@ -115,12 +115,16 @@ When `truncated` is `true`, the items are the **top N by the tool's natural sort
 Tools that include a `summary` aggregate today:
 
 - `get_diagnostics` — `{ error, warning, info, hidden }` counts
-- `find_references` — `{ byProject: { name: count }, byKind: { kind: count } }`
-- `find_callers`, `find_attribute_usages` — `{ byProject: { name: count } }`
+- `find_references` — `{ status, byProject: { name: count }, byKind: { kind: count } }`
+- `find_callers` — `{ status, byProject: { name: count } }`
+- `find_implementations` — `{ status }`
+- `find_attribute_usages` — `{ byProject: { name: count } }`
 - `search_symbols`, `find_reflection_usage` — `{ byKind: {...} }`
 - `find_unused_symbols` — `{ byKind, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop, benchmark } }`
 - `find_naming_violations` — `{ byRule: {...}, bySource: { editorconfig, built-in } }`
 - `get_complexity_metrics` — `{ max, avg, overThreshold, maxCognitive }` (the first three describe the selected `metric`)
+
+For `find_references`, `find_callers` and `find_implementations`, `status` is `notFound` when the name resolves to no symbol (for `find_callers` no method, for `find_implementations` no type), and `ok` otherwise, so an empty `ok` result means the symbol exists and nothing uses it. These three tools also accept a parameter list to select one overload: `Printer.Print(int)`, `Demo.Printer.Print(System.Int32)`, or a documentation id such as `M:Demo.Printer.Print(System.Int32)`.
 
 Single-object tools (`get_type_overview`, `get_symbol_context`, `apply_code_action`, etc.) return their bespoke shape directly — the envelope only wraps list-returning tools.
 

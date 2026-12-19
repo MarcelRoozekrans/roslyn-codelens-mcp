@@ -9,7 +9,7 @@ namespace RoslynCodeLens.Tools;
 
 public static class FindReferencesLogic
 {
-    public static IReadOnlyList<SymbolReference> Execute(
+    public static FindReferencesResult Execute(
         LoadedSolution loaded, SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
     {
         var targets = source.FindSymbols(symbol);
@@ -17,11 +17,11 @@ public static class FindReferencesLogic
         {
             var resolved = metadata.Resolve(symbol);
             if (resolved == null)
-                return [];
+                return FindReferencesResult.NotFound;
             targets = [resolved.Symbol];
         }
 
-        return ScanForReferences(loaded, source, targets);
+        return new FindReferencesResult(true, ScanForReferences(loaded, source, targets));
     }
 
     private static List<SymbolReference> ScanForReferences(

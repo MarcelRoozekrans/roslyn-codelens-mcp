@@ -76,11 +76,14 @@ public static class FindCallersLogic
     private static IReadOnlyList<IMethodSymbol> ResolveTargets(
         SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
     {
-        var constructorType = GetConstructorTypeName(symbol);
+        // A parameter list or documentation id selects one overload (SignatureQuery); the name alone selects them all.
+        var query = SignatureQuery.Parse(symbol);
+        var constructorType = GetConstructorTypeName(query.Name);
         if (constructorType != null)
         {
             var constructors = FindConstructorTypes(source, constructorType)
                 .SelectMany(source.FindInstanceConstructors)
+                .Where(query.Matches)
                 .ToList();
             if (constructors.Count > 0)
                 return constructors;
@@ -90,11 +93,13 @@ public static class FindCallersLogic
         if (methods.Count > 0)
             return methods;
 
-        var resolved = metadata.Resolve(constructorType ?? symbol);
+        var resolved = constructorType != null ? metadata.Resolve(constructorType) : metadata.Resolve(symbol);
         switch (resolved?.Symbol)
         {
-            case INamedTypeSymbol type when constructorType != null && type.InstanceConstructors.Length > 0:
-                return type.InstanceConstructors;
+            case INamedTypeSymbol type when constructorType != null:
+                return type.InstanceConstructors.Where(query.Matches).ToList();
+            case IMethodSymbol m when query.HasSignature:
+                return [m];
             case IMethodSymbol m:
                 // Include all overloads with the same name from the same containing type
                 // so that generic overloads (e.g. AddScoped<T1,T2>) are all matched.
@@ -114,39 +119,12 @@ public static class FindCallersLogic
     private static IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(SymbolResolver source, string typeName)
     {
         var types = source.FindNamedTypes(typeName);
-        var stripped = StripTypeArguments(typeName);
+        var stripped = TypeArgumentLists.Strip(typeName);
         if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal) || stripped.Contains('.'))
             return types;
 
-        var arity = CountTypeArguments(typeName[stripped.Length..]);
+        var arity = TypeArgumentLists.Count(typeName[stripped.Length..]);
         return source.FindNamedTypes(stripped).Where(t => t.Arity == arity).ToList();
-    }
-
-    /// <summary>
-    /// The number of type arguments in a type argument list such as "&lt;K, List&lt;V&gt;&gt;". Only the commas of the
-    /// outer list separate arguments: those of a nested generic, a tuple "(int, int)" or an array rank "[,]" do not.
-    /// </summary>
-    private static int CountTypeArguments(string typeArgumentList)
-    {
-        var count = 1;
-        var depth = 0;
-        foreach (var c in typeArgumentList)
-        {
-            switch (c)
-            {
-                case '<' or '(' or '[':
-                    depth++;
-                    break;
-                case '>' or ')' or ']':
-                    depth--;
-                    break;
-                case ',' when depth == 1:
-                    count++;
-                    break;
-            }
-        }
-
-        return count;
     }
 
     /// <summary>
@@ -167,28 +145,8 @@ public static class FindCallersLogic
 
         var typePart = symbol[..lastDot];
         var memberPart = symbol[(lastDot + 1)..];
-        var typeSimpleName = StripTypeArguments(typePart).Split('.')[^1];
+        var typeSimpleName = TypeArgumentLists.Strip(typePart).Split('.')[^1];
         return string.Equals(typeSimpleName, memberPart, StringComparison.Ordinal) ? typePart : null;
-    }
-
-    /// <summary>
-    /// The name without the type argument list that ends it: "Ns.Box&lt;Ns.Item&gt;" becomes "Ns.Box".
-    /// </summary>
-    private static string StripTypeArguments(string typeName)
-    {
-        if (!typeName.EndsWith('>'))
-            return typeName;
-
-        var depth = 0;
-        for (var i = typeName.Length - 1; i >= 0; i--)
-        {
-            if (typeName[i] == '>')
-                depth++;
-            else if (typeName[i] == '<' && --depth == 0)
-                return typeName[..i];
-        }
-
-        return typeName;
     }
 
     /// <summary>

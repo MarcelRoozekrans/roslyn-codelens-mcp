@@ -1,0 +1,287 @@
+using System.Text.RegularExpressions;
+using Microsoft.CodeAnalysis;
+
+namespace RoslynCodeLens.Symbols;
+
+/// <summary>
+/// A symbol request split into the name to look up and the signature that selects among the symbols of that name.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The server prints overloads with a parameter list (get_overloads: <c>Printer.Print(int)</c>, go_to_definition:
+/// <c>Demo.Printer.Print(int)</c>), so a request may carry one back. Accepted forms, each selecting one overload:
+/// </para>
+/// <list type="bullet">
+/// <item>a C# parameter list with keyword or metadata type names, qualified or not: <c>Print(int)</c>,
+/// <c>Print(System.Int32)</c>, <c>Print(List&lt;int&gt;, ref int)</c>; a method's type parameters may precede it:
+/// <c>Echo&lt;T&gt;(T)</c>;</item>
+/// <item>a documentation comment id: <c>M:Demo.Printer.Print(System.Int32)</c>,
+/// <c>M:Demo.Widget.#ctor(System.Int32)</c>.</item>
+/// </list>
+/// <para>
+/// Type names are compared without their namespaces and containing types, which only ever have to tell apart the
+/// overloads of one method group. A parameter written without <c>ref</c>, <c>out</c> or <c>in</c> matches any ref kind.
+/// </para>
+/// </remarks>
+public sealed partial class SignatureQuery
+{
+    private const string ConstructorDocumentationName = "#ctor";
+
+    private static readonly SymbolDisplayFormat ParameterTypeFormat = new(
+        globalNamespaceStyle: SymbolDisplayGlobalNamespaceStyle.Omitted,
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
+        miscellaneousOptions: SymbolDisplayMiscellaneousOptions.None);
+
+    private static readonly SymbolDisplayFormat AnnotatedParameterTypeFormat = ParameterTypeFormat
+        .AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
+
+    private static readonly Dictionary<string, string> KeywordTypes = new(StringComparer.Ordinal)
+    {
+        ["bool"] = "Boolean", ["byte"] = "Byte", ["sbyte"] = "SByte", ["char"] = "Char",
+        ["short"] = "Int16", ["ushort"] = "UInt16", ["int"] = "Int32", ["uint"] = "UInt32",
+        ["long"] = "Int64", ["ulong"] = "UInt64", ["nint"] = "IntPtr", ["nuint"] = "UIntPtr",
+        ["float"] = "Single", ["double"] = "Double", ["decimal"] = "Decimal",
+        ["string"] = "String", ["object"] = "Object", ["void"] = "Void",
+    };
+
+    private readonly IReadOnlyList<RequestedParameter>? _parameters;
+    private readonly int? _typeParameterCount;
+    private readonly string? _documentationId;
+
+    private SignatureQuery(
+        string name, IReadOnlyList<RequestedParameter>? parameters, int? typeParameterCount, string? documentationId)
+    {
+        Name = name;
+        _parameters = parameters;
+        _typeParameterCount = typeParameterCount;
+        _documentationId = documentationId;
+    }
+
+    /// <summary>
+    /// The name to look up, without a documentation id prefix, parameter list or method type parameters. A
+    /// documentation id's constructor name <c>#ctor</c> becomes <c>.ctor</c>, as in <c>Demo.Widget..ctor</c>.
+    /// </summary>
+    public string Name { get; }
+
+    /// <summary>Whether the request carries a signature, so that <see cref="Matches"/> can reject a symbol.</summary>
+    public bool HasSignature => _parameters != null || _documentationId != null;
+
+    public static SignatureQuery Parse(string symbol)
+    {
+        var text = symbol.Trim();
+        if (DocumentationIdPrefix().IsMatch(text))
+            return ParseDocumentationId(text);
+
+        if (!TrySplitParameterList(text, out var name, out var parameterList))
+            return new SignatureQuery(symbol, null, null, null);
+
+        int? typeParameterCount = null;
+        var withoutTypeParameters = TypeArgumentLists.Strip(name);
+        if (!string.Equals(withoutTypeParameters, name, StringComparison.Ordinal))
+        {
+            typeParameterCount = TypeArgumentLists.Count(name[withoutTypeParameters.Length..]);
+            name = withoutTypeParameters;
+        }
+
+        var parameters = SplitTopLevel(parameterList).Select(RequestedParameter.Parse).ToList();
+        return new SignatureQuery(name.TrimEnd(), parameters, typeParameterCount, null);
+    }
+
+    /// <summary>Whether <paramref name="symbol"/> has the requested signature; always true without one.</summary>
+    public bool Matches(ISymbol symbol)
+    {
+        if (_documentationId != null)
+            return DocumentationIdMatches(symbol) || DocumentationIdMatches(symbol.OriginalDefinition);
+
+        if (_parameters == null)
+            return true;
+
+        if (symbol is not IMethodSymbol method
+            || method.Parameters.Length != _parameters.Count
+            || (_typeParameterCount is { } arity && method.TypeParameters.Length != arity))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < _parameters.Count; i++)
+        {
+            if (!_parameters[i].Matches(method.Parameters[i]))
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the declaration id of <paramref name="symbol"/> is the requested one. Roslyn may append the return type
+    /// ("~System.Int32"), which only a conversion operator needs to be told apart; a request without one ignores it.
+    /// </summary>
+    private bool DocumentationIdMatches(ISymbol symbol)
+    {
+        var id = DocumentationCommentId.CreateDeclarationId(symbol);
+        if (id == null)
+            return false;
+
+        var returnType = id.IndexOf('~', StringComparison.Ordinal);
+        if (returnType >= 0 && !_documentationId!.Contains('~', StringComparison.Ordinal))
+            id = id[..returnType];
+
+        return string.Equals(id, _documentationId, StringComparison.Ordinal);
+    }
+
+    private static SignatureQuery ParseDocumentationId(string text)
+    {
+        var documentationId = WhitespacePattern().Replace(text, "");
+        var name = documentationId[2..];
+        if (name.EndsWith(')') && name.IndexOf('(', StringComparison.Ordinal) is var open and > 0)
+            name = name[..open];
+
+        name = GenericArityPattern().Replace(name, "");
+        if (name.EndsWith("." + ConstructorDocumentationName, StringComparison.Ordinal))
+            name = name[..^ConstructorDocumentationName.Length] + ".ctor";
+
+        return new SignatureQuery(name, null, null, documentationId);
+    }
+
+    /// <summary>
+    /// Splits "Type.Method(params)" into the name and the text between the parentheses. False when the request does not
+    /// end in a parameter list, or the list is part of a type argument (a tuple type in <c>Box&lt;(int, int)&gt;</c>).
+    /// </summary>
+    private static bool TrySplitParameterList(string text, out string name, out string parameterList)
+    {
+        name = text;
+        parameterList = "";
+        if (!text.EndsWith(')'))
+            return false;
+
+        var depth = 0;
+        for (var i = text.Length - 1; i >= 0; i--)
+        {
+            if (text[i] == ')')
+            {
+                depth++;
+            }
+            else if (text[i] == '(' && --depth == 0)
+            {
+                var prefix = text[..i].TrimEnd();
+                if (prefix.Length == 0 || !(char.IsLetterOrDigit(prefix[^1]) || prefix[^1] is '_' or '>'))
+                    return false;
+
+                if (prefix.Count(c => c == '<') != prefix.Count(c => c == '>'))
+                    return false;
+
+                name = prefix;
+                parameterList = text[(i + 1)..^1];
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The comma-separated items of a list; commas inside brackets or parentheses do not separate.</summary>
+    private static List<string> SplitTopLevel(string list)
+    {
+        var items = new List<string>();
+        if (string.IsNullOrWhiteSpace(list))
+            return items;
+
+        var depth = 0;
+        var start = 0;
+        for (var i = 0; i < list.Length; i++)
+        {
+            switch (list[i])
+            {
+                case '<' or '(' or '[' or '{':
+                    depth++;
+                    break;
+                case '>' or ')' or ']' or '}':
+                    depth--;
+                    break;
+                case ',' when depth == 0:
+                    items.Add(list[start..i]);
+                    start = i + 1;
+                    break;
+            }
+        }
+
+        items.Add(list[start..]);
+        return items;
+    }
+
+    /// <summary>
+    /// A type name with every qualified name reduced to its last part and every keyword replaced by its type name:
+    /// <c>System.Collections.Generic.List&lt;int&gt;</c> and <c>List&lt;System.Int32&gt;</c> both become
+    /// <c>List&lt;Int32&gt;</c>.
+    /// </summary>
+    private static string Canonical(string type)
+    {
+        var unqualified = QualifiedNamePattern().Replace(type.Replace("global::", "", StringComparison.Ordinal), m =>
+        {
+            var last = m.Value[(m.Value.LastIndexOf('.') + 1)..].Trim();
+            return KeywordTypes.TryGetValue(last, out var typeName) ? typeName : last;
+        });
+
+        return WhitespacePattern().Replace(unqualified, "");
+    }
+
+    [GeneratedRegex(@"^[TMPFE]:", RegexOptions.CultureInvariant)]
+    private static partial Regex DocumentationIdPrefix();
+
+    [GeneratedRegex(@"``?\d+$", RegexOptions.CultureInvariant)]
+    private static partial Regex GenericArityPattern();
+
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex WhitespacePattern();
+
+    [GeneratedRegex(@"@?[\p{L}_][\p{L}\p{N}_]*(\s*\.\s*@?[\p{L}_][\p{L}\p{N}_]*)*", RegexOptions.CultureInvariant)]
+    private static partial Regex QualifiedNamePattern();
+
+    private sealed record RequestedParameter(RefKind? RefKind, string Type)
+    {
+        public static RequestedParameter Parse(string text)
+        {
+            var rest = text.Trim();
+            RefKind? refKind = null;
+            while (true)
+            {
+                if (TryStripModifier(ref rest, "ref readonly")) refKind = Microsoft.CodeAnalysis.RefKind.RefReadOnlyParameter;
+                else if (TryStripModifier(ref rest, "ref")) refKind = Microsoft.CodeAnalysis.RefKind.Ref;
+                else if (TryStripModifier(ref rest, "out")) refKind = Microsoft.CodeAnalysis.RefKind.Out;
+                else if (TryStripModifier(ref rest, "in")) refKind = Microsoft.CodeAnalysis.RefKind.In;
+                else if (!TryStripModifier(ref rest, "params") && !TryStripModifier(ref rest, "this")
+                         && !TryStripModifier(ref rest, "scoped"))
+                    break;
+            }
+
+            return new RequestedParameter(refKind, Canonical(rest));
+        }
+
+        public bool Matches(IParameterSymbol parameter)
+        {
+            if (RefKind is { } refKind && !RefKindMatches(refKind, parameter.RefKind))
+                return false;
+
+            return string.Equals(Type, Canonical(parameter.Type.ToDisplayString(ParameterTypeFormat)), StringComparison.Ordinal)
+                || string.Equals(Type, Canonical(parameter.Type.ToDisplayString(AnnotatedParameterTypeFormat)), StringComparison.Ordinal);
+        }
+
+        private static bool RefKindMatches(RefKind requested, RefKind actual) =>
+            requested == actual
+            || (requested == Microsoft.CodeAnalysis.RefKind.In && actual == Microsoft.CodeAnalysis.RefKind.RefReadOnlyParameter);
+
+        private static bool TryStripModifier(ref string text, string modifier)
+        {
+            if (text.Length <= modifier.Length
+                || !text.StartsWith(modifier, StringComparison.Ordinal)
+                || !char.IsWhiteSpace(text[modifier.Length]))
+            {
+                return false;
+            }
+
+            text = text[modifier.Length..].TrimStart();
+            return true;
+        }
+    }
+}

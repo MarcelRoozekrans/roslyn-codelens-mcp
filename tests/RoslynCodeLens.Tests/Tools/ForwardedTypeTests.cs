@@ -56,7 +56,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindImplementations_FrameworkInterface_ReportsEveryProject()
     {
-        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "System.IDisposable");
+        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "System.IDisposable").Implementations;
 
         Assert.Equal(ResourceTypes, SourceTypes(results), StringComparer.Ordinal);
     }
@@ -72,7 +72,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindReferences_FrameworkType_ReportsEveryProject()
     {
-        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "System.IDisposable");
+        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "System.IDisposable").References;
 
         Assert.Equal(Projects, results.Select(r => r.Project).Order(StringComparer.Ordinal), StringComparer.Ordinal);
     }
@@ -80,7 +80,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindReferences_FrameworkMethod_ReportsEveryProject()
     {
-        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "System.Console.WriteLine");
+        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "System.Console.WriteLine").References;
 
         Assert.Equal(Projects, results.Select(r => r.Project).Order(StringComparer.Ordinal), StringComparer.Ordinal);
     }
@@ -138,7 +138,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindReferences_OverloadMissingOnFirstScannedFramework_ReportsReference()
     {
-        var results = FindReferencesLogic.Execute(_loaded, ResolverScanningNet48First(), _metadata, "System.String.Contains");
+        var results = FindReferencesLogic.Execute(_loaded, ResolverScanningNet48First(), _metadata, "System.String.Contains").References;
 
         var reference = Assert.Single(results);
         Assert.Equal("Net10App", reference.Project);

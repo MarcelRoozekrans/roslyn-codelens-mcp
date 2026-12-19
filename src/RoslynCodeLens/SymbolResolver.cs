@@ -463,21 +463,14 @@ public class SymbolResolver
             : [];
     }
 
+    /// <summary>
+    /// The methods "Type.Method" names. A parameter list or documentation id keeps the overloads it describes
+    /// (<see cref="SignatureQuery"/>).
+    /// </summary>
     public IReadOnlyList<IMethodSymbol> FindMethods(string symbol)
     {
-        var results = new List<IMethodSymbol>();
-        var parts = symbol.Split('.');
-        if (parts.Length < 2) return results;
-
-        var typeName = string.Join('.', parts[..^1]);
-        var methodName = parts[^1];
-
-        foreach (var type in FindNamedTypes(typeName))
-        {
-            results.AddRange(GetMembersOfAllInstances(type, methodName).OfType<IMethodSymbol>());
-        }
-
-        return results;
+        var query = SignatureQuery.Parse(symbol);
+        return FindMembersByName(query.Name).OfType<IMethodSymbol>().Where(query.Matches).ToList();
     }
 
     /// <summary>
@@ -593,7 +586,17 @@ public class SymbolResolver
             : "";
     }
 
+    /// <summary>
+    /// The members "Type.Member" names. A parameter list or documentation id keeps the overloads it describes
+    /// (<see cref="SignatureQuery"/>).
+    /// </summary>
     public IReadOnlyList<ISymbol> FindMembers(string symbol)
+    {
+        var query = SignatureQuery.Parse(symbol);
+        return FindMembersByName(query.Name).Where(query.Matches).ToList();
+    }
+
+    private List<ISymbol> FindMembersByName(string symbol)
     {
         var results = new List<ISymbol>();
         var parts = symbol.Split('.');
@@ -608,19 +611,19 @@ public class SymbolResolver
         return results;
     }
 
+    /// <summary>
+    /// The types a name refers to, else the members "Type.Member" names. A request with a parameter list selects
+    /// members only; a documentation id selects the kind its prefix names (<see cref="SignatureQuery"/>).
+    /// </summary>
     public IReadOnlyList<ISymbol> FindSymbols(string symbol)
     {
-        // Try as type first
-        var types = FindNamedTypes(symbol);
+        var query = SignatureQuery.Parse(symbol);
+
+        var types = FindNamedTypes(query.Name).Where(query.Matches).ToList();
         if (types.Count > 0)
             return types.Cast<ISymbol>().ToList();
 
-        // Try as Type.Member (methods, properties, fields, events)
-        var members = FindMembers(symbol);
-        if (members.Count > 0)
-            return members;
-
-        return [];
+        return FindMembersByName(query.Name).Where(query.Matches).ToList();
     }
 
     public IReadOnlyDictionary<string, List<INamedTypeSymbol>> TypesBySimpleName => _typesBySimpleName;

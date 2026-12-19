@@ -24,8 +24,9 @@ When `truncated` is `true`, `items` are the **top N by the tool's natural sort o
 Tools that include a `summary` aggregate:
 
 - `get_diagnostics` — `{ error, warning, info, hidden }` counts
-- `find_references` — `{ byProject: { name: count }, byKind: { kind: count } }`
+- `find_references` — `{ status, byProject: { name: count }, byKind: { kind: count } }`; `status` is `notFound` when the name resolves to no symbol, `ok` otherwise
 - `find_callers` — `{ status, byProject: { name: count } }`; `status` is `notFound` when the name resolves to no method, `ok` otherwise
+- `find_implementations` — `{ status }`; `status` is `notFound` when the name resolves to no type, `ok` otherwise
 - `find_attribute_usages` — `{ byProject: { name: count } }`
 - `search_symbols`, `find_reflection_usage` — `{ byKind: {...} }`
 - `find_unused_symbols` — `{ byKind: {...}, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop, benchmark } }`
@@ -192,6 +193,7 @@ Inspect an arbitrary DLL           → add a <ProjectReference> to a throwaway
 
 ### Finding Dependencies and Usage
 - `find_callers` — every call site for a method, or for a constructor via `Type.Type` (creation sites of every overload, target-typed `new(...)` included).
+- To ask about one overload, pass `find_references` / `find_callers` a parameter list, as `get_overloads` and `go_to_definition` print it: `Printer.Print(int)`, `Demo.Printer.Print(System.Int32)`, `Widget.Widget(int)`, or a documentation id (`M:Demo.Printer.Print(System.Int32)`). Without one, all overloads are merged.
 - `find_event_subscribers` — every += / -= site for an event symbol, with resolved handler name and subscribe/unsubscribe tag. Use for UI-event audits or memory-leak hunts (compare subscribe/unsubscribe pairs).
 - `find_implementations` — all implementors of an interface / extenders of a class.
 - `find_tests_for_symbol` — xUnit/NUnit/MSTest methods that exercise a production symbol; opt-in transitive walk through helpers. A test that reaches the symbol only through an interface member the symbol implements or a base member the symbol overrides has `viaDispatch: true`: it runs the symbol only when the runtime type matches. The flag covers every route the walk finds: `viaDispatch: false` means at least one route binds directly at every call. In transitive mode that route can go through a helper, even for a test listed as direct, and a transitive test's `callChain` shows that route.

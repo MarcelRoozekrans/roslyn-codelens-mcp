@@ -11,7 +11,8 @@ public static class FindImplementationsTool
 
     [McpServerTool(Name = "find_implementations"),
      Description("Find all classes/structs implementing an interface or extending a class. " +
-                 "Returns an envelope with items, totalCount, truncated, and limit.")]
+                 "Returns an envelope with items, totalCount, truncated, limit, and a summary with status: `ok`, " +
+                 "or `notFound` when the name resolves to no type (unlike `ok` with no items).")]
     public static ToolListResult<SymbolLocation> Execute(
         MultiSolutionManager manager,
         [Description("Type name (simple or fully qualified)")] string symbol,
@@ -22,11 +23,12 @@ public static class FindImplementationsTool
         var sm = manager.Resolve(solution);
         sm.EnsureLoaded();
         var context = sm.GetAnalysisContext();
-        var raw = FindImplementationsLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
-
-        var sorted = Sort(raw);
-        return ToolListResult.Create(sorted, limit ?? DefaultLimit);
+        var result = FindImplementationsLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
+        return BuildResult(result, limit ?? DefaultLimit);
     }
+
+    internal static ToolListResult<SymbolLocation> BuildResult(FindImplementationsResult result, int limit)
+        => ToolListResult.Create(Sort(result.Implementations), limit, new { status = result.Found ? "ok" : "notFound" });
 
     internal static IReadOnlyList<SymbolLocation> Sort(IReadOnlyList<SymbolLocation> items)
         => items
