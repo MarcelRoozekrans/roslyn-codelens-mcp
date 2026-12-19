@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
@@ -79,6 +82,98 @@ public class ResolveStackTraceLogicTests
         }
         """;
 
+    // Explicit interface implementations (#755). Line numbers are asserted below.
+    private const string ExplicitSource = """
+        namespace Demo.Data;
+        public interface IStore { void Insert<T>(T item); void Save(); System.Threading.Tasks.Task SaveAsync(); void Lam(); void Loc(); int Count { get; } }
+        public interface IRepo<T> { T Get(int id); System.Threading.Tasks.Task<T> GetAsync(int id); }
+        public class Store : IStore, IRepo<string>
+        {
+            void IStore.Insert<T>(T item) => throw new System.ObjectDisposedException("x");
+            void IStore.Save() => throw new System.InvalidOperationException();
+            async System.Threading.Tasks.Task IStore.SaveAsync() { await System.Threading.Tasks.Task.Yield(); }
+            void IStore.Lam() { System.Action a = () => throw new System.InvalidOperationException(); a(); }
+            void IStore.Loc() { int n = 0; void Boom() { n++; } Boom(); }
+            int IStore.Count => throw new System.InvalidOperationException();
+            string IRepo<string>.Get(int id) => throw new System.InvalidOperationException();
+            async System.Threading.Tasks.Task<string> IRepo<string>.GetAsync(int id) { await System.Threading.Tasks.Task.Yield(); return ""; }
+            public void Run() => ((IStore)this).Insert(1);
+            public class Nested : IStore
+            {
+                void IStore.Insert<T>(T item) => throw new System.ObjectDisposedException("x");
+                void IStore.Save() { }
+                System.Threading.Tasks.Task IStore.SaveAsync() => System.Threading.Tasks.Task.CompletedTask;
+                void IStore.Lam() { }
+                void IStore.Loc() { }
+                int IStore.Count => 0;
+            }
+        }
+        public interface IKeyed { void Save(); }
+        public interface IKeyed<T> { void Save(); }
+        public class Multi : IRepo<int>, IRepo<string>, IKeyed, IKeyed<int>
+        {
+            int IRepo<int>.Get(int id) => 0;
+            string IRepo<string>.Get(int id) => "";
+            System.Threading.Tasks.Task<int> IRepo<int>.GetAsync(int id) => System.Threading.Tasks.Task.FromResult(0);
+            System.Threading.Tasks.Task<string> IRepo<string>.GetAsync(int id) => System.Threading.Tasks.Task.FromResult("");
+            void IKeyed.Save() { }
+            void IKeyed<int>.Save() { }
+        }
+        public class Box : IKeyed { void IKeyed.Save() { } public void Plain() { } }
+        public class Box<T> : IKeyed { void IKeyed.Save() { } public void Plain() { } }
+        public interface IFinder<T> { void Find<U>(U x); }
+        public class Finder : IFinder<int>, IFinder<string>
+        {
+            void IFinder<int>.Find<U>(U x) { }
+            void IFinder<string>.Find<U>(U x) { }
+        }
+        public class Runner
+        {
+            public void Run<T>(T x) { }
+            public void Pick<T>(int x) { }
+            public void Pick<T, U>(int x) { }
+        }
+        public class Outer<T> { public class Inner { public void Go() { } } }
+        public class Outer<T1, T2> { public class Inner { public void Go() { } } }
+        public class Host
+        {
+            public void Work() { void Local<T>(T x) { } Local(1); }
+        }
+        """;
+
+    // A namespace that shares its name with the types it holds.
+    private const string CrateSource = """
+        namespace Crate;
+        public class Crate { public void Plain() { } }
+        public class Crate<T> { public void Plain() { } }
+        """;
+
+    private const int ExplicitInsertLine = 6;
+    private const int ExplicitSaveLine = 7;
+    private const int ExplicitSaveAsyncLine = 8;
+    private const int ExplicitLamLine = 9;
+    private const int ExplicitLocLine = 10;
+    private const int ExplicitCountLine = 11;
+    private const int ExplicitGetLine = 12;
+    private const int ExplicitGetAsyncLine = 13;
+    private const int NestedExplicitInsertLine = 17;
+    private const int MultiGetIntLine = 29;
+    private const int MultiGetStringLine = 30;
+    private const int MultiGetAsyncStringLine = 32;
+    private const int MultiKeyedLine = 33;
+    private const int MultiKeyedIntLine = 34;
+    private const int BoxLine = 36;
+    private const int GenericBoxLine = 37;
+    private const int FinderStringLine = 42;
+    private const int RunnerRunLine = 46;
+    private const int RunnerPickOneLine = 47;
+    private const int RunnerPickTwoLine = 48;
+    private const int OuterOneGoLine = 50;
+    private const int OuterTwoGoLine = 51;
+    private const int HostWorkLine = 54;
+    private const int CrateLine = 2;
+    private const int GenericCrateLine = 3;
+
     private const int HandleDictionaryLine = 4;
     private const int SaveDictionaryLine = 6;
     private const int InstanceCtorLine = 11;
@@ -90,7 +185,8 @@ public class ResolveStackTraceLogicTests
     private static StackTraceResolution ResolveFull(string trace)
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(
-            ("Demo.cs", SourceText), ("Program.cs", ProgramSource), ("Overloads.cs", OverloadSource));
+            ("Demo.cs", SourceText), ("Program.cs", ProgramSource), ("Overloads.cs", OverloadSource),
+            ("Explicit.cs", ExplicitSource), ("Crate.cs", CrateSource));
         var metadata = new MetadataSymbolResolver(loaded, resolver);
         return ResolveStackTraceLogic.Execute(resolver, metadata, trace);
     }
@@ -328,5 +424,304 @@ public class ResolveStackTraceLogicTests
         Assert.Equal("metadata", f.Origin);
         Assert.Contains("Add", f.Symbol, StringComparison.Ordinal);
         Assert.Null(f.File);
+    }
+
+    // ---- #755: explicit interface implementations ----
+    // Frame texts are verbatim runtime output (.NET 10) or compiler-generated names of the same members.
+
+    [Theory]
+    [InlineData("at Demo.Data.Store.Demo.Data.IStore.Insert[T](T item)", ExplicitInsertLine)]
+    [InlineData("at Demo.Data.Store.Demo.Data.IStore.Save()", ExplicitSaveLine)]
+    [InlineData("at Demo.Data.Store.Demo.Data.IStore.SaveAsync()", ExplicitSaveAsyncLine)]
+    [InlineData("at Demo.Data.Store.Demo.Data.IRepo<System.String>.Get(Int32 id)", ExplicitGetLine)]
+    [InlineData("at Demo.Data.Store.Demo.Data.IStore.get_Count()", ExplicitCountLine)]
+    [InlineData("at Demo.Data.Store.Nested.Demo.Data.IStore.Insert[T](T item)", NestedExplicitInsertLine)]
+    [InlineData("at Demo.Data.Store+Nested.Demo.Data.IStore.Insert[T](T item)", NestedExplicitInsertLine)]
+    public void ExplicitImplementationFrame_ResolvesToSource(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal("method", f.Kind);
+        Assert.Equal("Explicit.cs", f.File);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    [Fact]
+    public void ExplicitImplementationFrame_SymbolNamesTheImplementation()
+    {
+        var f = Assert.Single(Resolve("at Demo.Data.Store.Demo.Data.IStore.Insert[T](T item)"));
+        Assert.Contains("Store", f.Symbol, StringComparison.Ordinal);
+        Assert.Contains("IStore.Insert", f.Symbol, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("at Demo.Data.Store.<Demo-Data-IStore-SaveAsync>d__2.MoveNext()", ExplicitSaveAsyncLine)]
+    [InlineData("at Demo.Data.Store+<Demo-Data-IRepo<System-String>-GetAsync>d__0.MoveNext()", ExplicitGetAsyncLine)]
+    public void ExplicitImplementationStateMachineFrame_ResolvesToSource(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("asyncMethod", f.Kind);
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    [Fact]
+    public void LambdaInExplicitImplementation_ResolvesToEnclosingImplementation()
+    {
+        var f = Assert.Single(Resolve("at Demo.Data.Store.<>c.<Demo.Data.IStore.Lam>b__3_0()"));
+        Assert.Equal("lambda", f.Kind);
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(ExplicitLamLine, f.Line);
+    }
+
+    [Fact]
+    public void LocalFunctionInExplicitImplementation_ResolvesToEnclosingImplementation()
+    {
+        var f = Assert.Single(Resolve(
+            "at Demo.Data.Store.<Demo.Data.IStore.Loc>g__Boom|4_0(<>c__DisplayClass4_0&)"));
+        Assert.Equal("localFunction", f.Kind);
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(ExplicitLocLine, f.Line);
+    }
+
+    [Fact]
+    public void ExplicitImplementationFrame_InMetadata_ResolvesToMetadata()
+    {
+        var f = Assert.Single(Resolve("at System.Collections.Generic.List`1.System.Collections.IList.Add(Object item)"));
+        Assert.Equal("metadata", f.Origin);
+        Assert.Equal("method", f.Kind);
+        Assert.Contains("IList.Add", f.Symbol, StringComparison.Ordinal);
+    }
+
+    // One type can implement several constructions or arities of an interface; the frame's
+    // interface type arguments pick the implementation.
+    [Theory]
+    [InlineData("at Demo.Data.Multi.Demo.Data.IRepo<System.Int32>.Get(Int32 id)", MultiGetIntLine)]
+    [InlineData("at Demo.Data.Multi.Demo.Data.IRepo<System.String>.Get(Int32 id)", MultiGetStringLine)]
+    [InlineData("at Demo.Data.Multi.Demo.Data.IKeyed.Save()", MultiKeyedLine)]
+    [InlineData("at Demo.Data.Multi.Demo.Data.IKeyed<System.Int32>.Save()", MultiKeyedIntLine)]
+    [InlineData("at Demo.Data.Multi+<Demo-Data-IRepo<System-String>-GetAsync>d__3.MoveNext()", MultiGetAsyncStringLine)]
+    public void ExplicitImplementationFrame_OfOneOfSeveralConstructions_ResolvesToThatConstruction(
+        string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // Demystified frames keep the interface's type arguments, written as C# keywords.
+    [Theory]
+    [InlineData("at int Demo.Data.Multi.Demo.Data.IRepo<int>.Get(int id)", MultiGetIntLine)]
+    [InlineData("at string Demo.Data.Multi.Demo.Data.IRepo<string>.Get(int id)", MultiGetStringLine)]
+    [InlineData("at void Demo.Data.Multi.Demo.Data.IKeyed.Save()", MultiKeyedLine)]
+    [InlineData("at void Demo.Data.Multi.Demo.Data.IKeyed<int>.Save()", MultiKeyedIntLine)]
+    public void DemystifiedExplicitImplementationFrame_OfOneOfSeveralConstructions_ResolvesToThatConstruction(
+        string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    [Fact]
+    public void ExplicitImplementationFrame_ThatCannotPickAConstruction_StaysUnresolved()
+    {
+        // Two implementations fit the stripped name and neither matches the frame's
+        // type arguments: no guess.
+        var f = Assert.Single(Resolve("at Demo.Data.Multi.Demo.Data.IRepo<Demo.Data.Unknown>.Get(Int32 id)"));
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
+    }
+
+    // A runtime frame spells a generic type's arity ("Box`1"); the lookup must not settle for
+    // the non-generic type of the same name.
+    [Theory]
+    [InlineData("at Demo.Data.Box`1.Demo.Data.IKeyed.Save()", GenericBoxLine)]
+    [InlineData("at Demo.Data.Box.Demo.Data.IKeyed.Save()", BoxLine)]
+    [InlineData("at Demo.Data.Box`1.Plain()", GenericBoxLine)]
+    [InlineData("at Demo.Data.Box.Plain()", BoxLine)]
+    public void Frame_OfGenericAndNonGenericTypeOfOneName_ResolvesToTheArityItNames(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // Demystified frames write method type parameters as "<U>", runtime frames as "[U]".
+    [Theory]
+    [InlineData("at void Demo.Data.Finder.Demo.Data.IFinder<string>.Find<U>(U x)", FinderStringLine)]
+    [InlineData("at Demo.Data.Finder.Demo.Data.IFinder<System.String>.Find[U](U x)", FinderStringLine)]
+    [InlineData("at void Demo.Data.Runner.Run<T>(T x)", RunnerRunLine)]
+    public void GenericMethodFrame_ResolvesToTheMethod(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+        Assert.Contains("(", f.Symbol, StringComparison.Ordinal); // a method, not its containing type
+    }
+
+    // Method overloads that differ only in their number of type parameters.
+    [Theory]
+    [InlineData("at Demo.Data.Runner.Pick[T](Int32 x)", RunnerPickOneLine)]
+    [InlineData("at Demo.Data.Runner.Pick[T,U](Int32 x)", RunnerPickTwoLine)]
+    [InlineData("at void Demo.Data.Runner.Pick<T>(int x)", RunnerPickOneLine)]
+    [InlineData("at void Demo.Data.Runner.Pick<T, U>(int x)", RunnerPickTwoLine)]
+    public void GenericMethodFrame_ResolvesToTheOverloadOfItsArity(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // Every segment's arity counts, not only the last one's: Inner is non-generic in both outers.
+    [Theory]
+    [InlineData("at Demo.Data.Outer`1.Inner.Go()", OuterOneGoLine)]
+    [InlineData("at Demo.Data.Outer`2.Inner.Go()", OuterTwoGoLine)]
+    [InlineData("at Demo.Data.Outer`1+Inner.Go()", OuterOneGoLine)]
+    [InlineData("at Demo.Data.Outer`2+Inner.Go()", OuterTwoGoLine)]
+    public void NestedTypeFrame_ResolvesToTheOuterTypeOfTheArityItNames(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // The arity is read from the type segment, not from a namespace segment of the same name.
+    [Theory]
+    [InlineData("at Crate.Crate`1.Plain()", GenericCrateLine)]
+    [InlineData("at Crate.Crate.Plain()", CrateLine)]
+    public void Frame_InNamespaceOfTheTypesName_ResolvesToTheArityItNames(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    [Fact]
+    public void Frame_WithAnArityTooLargeForInt_StaysUnresolvedAndTheOthersResolve()
+    {
+        var frames = Resolve("""
+               at Demo.Data.Box`2147483648.Plain()
+               at Demo.Data.Box`1.Plain()
+            """);
+        Assert.Equal(["unresolved", "source"], frames.Select(f => f.Origin), StringComparer.Ordinal);
+        Assert.Equal(GenericBoxLine, frames[1].Line);
+    }
+
+    [Fact]
+    public void IssueTrace_AllSourceFramesResolve()
+    {
+        var frames = Resolve("""
+            System.ObjectDisposedException: Cannot access a disposed object.
+               at Demo.Data.Store.Demo.Data.IStore.Insert[T](T item)
+               at Demo.Data.Store.Demo.Data.IStore.Save()
+               at Demo.Data.Store.Run()
+            """);
+        Assert.Equal(["metadata", "source", "source", "source"], frames.Select(f => f.Origin), StringComparer.Ordinal);
+    }
+
+    // A frame that names no type parameters on a method names a non-generic one; the metadata
+    // fallback must not hand back the generic method the arity filter rejected.
+    [Theory]
+    [InlineData("at Demo.Data.Runner.Run(T x)")]
+    [InlineData("at void Demo.Data.Runner.Run(T x)")]
+    public void NonGenericMethodFrame_DoesNotResolveToTheGenericMethod(string trace)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.NotEqual(RunnerRunLine, f.Line);
+        Assert.DoesNotContain("Run<T>", f.Symbol, StringComparison.Ordinal);
+    }
+
+    // A runtime local-function frame writes the generated method's type parameters, not the
+    // enclosing method's: "[T]" belongs to Local<T>, and Work is not generic.
+    [Fact]
+    public void GenericLocalFunctionFrame_ResolvesToTheNonGenericEnclosingMethod()
+    {
+        var f = Assert.Single(Resolve("at Demo.Data.Host.<Work>g__Local|0_0[T](T x)"));
+        Assert.Equal("localFunction", f.Kind);
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(HostWorkLine, f.Line);
+        Assert.Contains("Work(", f.Symbol, StringComparison.Ordinal);
+    }
+
+    // The type index keeps one instance of a multi-targeted type; a member that only another target
+    // framework declares must still be found, on the arity-corrected path and for explicit
+    // implementations alike.
+    private const string MultiTargetSource = """
+        namespace Mt;
+        public interface IKeyed { void Save(); }
+        public class Outer<T>
+        {
+            public class Inner
+            {
+        #if LATER
+                public void Go() { }
+        #endif
+            }
+        }
+        public class Outer<T1, T2> { public class Inner { } }
+        #if LATER
+        public class Box : IKeyed { void IKeyed.Save() { } }
+        #else
+        public class Box { }
+        #endif
+        """;
+
+    [Theory]
+    [InlineData("at Mt.Outer`1.Inner.Go()", 8)]
+    [InlineData("at Mt.Box.Mt.IKeyed.Save()", 14)]
+    public void Frame_OfMemberDeclaredInOneTargetFrameworkOnly_Resolves(string trace, int expectedLine)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Mt", [("net8.0", []), ("net9.0", ["LATER"])], ("Mt/Mt.cs", MultiTargetSource));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, trace).Frames);
+
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // A metadata type inherits overloads that differ in type parameters or in parameters alone. The lookup through the
+    // base chain must pick the overload of the frame's arity and parameter count, not the first of that name.
+    [Theory]
+    [InlineData("at Lib.Derived.Convert[T](T x)", "Convert<T>(T)")]
+    [InlineData("at Lib.Derived.Convert[T](T x, T y)", "Convert<T>(T, T)")]
+    [InlineData("at Lib.Derived.Convert(Int32 x)", "Convert(int)")]
+    public void FrameOfInheritedMetadataOverload_ResolvesToTheOverloadOfItsArity(string trace, string expected)
+    {
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
+        var lib = CSharpCompilation.Create("Lib",
+            [CSharpSyntaxTree.ParseText("""
+                namespace Lib;
+                public class Base
+                {
+                    public int Convert(int x) => x;
+                    public T Convert<T>(T x) => x;
+                    public T Convert<T>(T x, T y) => y;
+                }
+                public class Derived : Base { }
+                """)],
+            [TestReferences.CoreLib], options);
+        using var stream = new MemoryStream();
+        Assert.True(lib.Emit(stream).Success);
+
+        var id = ProjectId.CreateNewId();
+        var solution = new AdhocWorkspace().CurrentSolution
+            .AddProject(ProjectInfo.Create(id, VersionStamp.Create(), "App", "App", LanguageNames.CSharp, compilationOptions: options)
+                .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(stream.ToArray())]))
+            .AddDocument(DocumentId.CreateNewId(id), "App.cs", "public class App { public Lib.Derived D = new(); }", filePath: "App/App.cs");
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(
+                [KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!)]),
+        };
+        var resolver = new SymbolResolver(loaded);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), trace).Frames);
+
+        Assert.Equal("metadata", f.Origin);
+        Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
     }
 }

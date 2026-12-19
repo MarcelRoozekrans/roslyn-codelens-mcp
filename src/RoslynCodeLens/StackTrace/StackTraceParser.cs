@@ -16,7 +16,8 @@ public sealed record ParsedTraceLine(
     bool DemystifiedAsync,
     bool IsFrameLikeUnparsed = false,          // 'at '-anchored line no grammar recognized; only Raw is meaningful
     bool DemystifiedLambda = false,            // Demystifier '+(...) => { }' suffix
-    string? DemystifiedLocalFunction = null);  // Demystifier '+Name(...)' suffix
+    string? DemystifiedLocalFunction = null,   // Demystifier '+Name(...)' suffix
+    int? MethodArity = null);                  // type parameters the frame writes on the method: [T,U] or <T, U>; null when it writes none
 
 /// <summary>
 /// Result of parsing a pasted stack trace. <see cref="Lines"/> is ONE ordered list covering
@@ -203,16 +204,42 @@ public static partial class StackTraceParser
         var type = methodPart[..splitAt];
         var method = methodPart[(splitAt + 1)..];
 
-        // Strip method generic args: GetById[TKey] -> GetById
-        var bracket = method.IndexOf('[');
-        if (bracket > 0 && method.EndsWith("]", StringComparison.Ordinal))
-            method = method[..bracket];
+        (method, var methodArity) = StripMethodTypeParameters(method);
 
         frame = new ParsedTraceLine(
             raw, IsExceptionHeader: false, type, method, parameters,
             file, lineNo, isDemystified, demystifiedAsync,
-            DemystifiedLambda: lambdaSuffix, DemystifiedLocalFunction: localFunction);
+            DemystifiedLambda: lambdaSuffix, DemystifiedLocalFunction: localFunction,
+            MethodArity: methodArity);
         return true;
+    }
+
+    /// <summary>Strips method type parameters: runtime GetById[TKey] and demystified
+    /// GetById&lt;TKey&gt; both become GetById, with an arity of 1. A generated name that starts
+    /// with '&lt;' ("&lt;Main&gt;") keeps it, and its arity is null, as for a name without any.</summary>
+    private static (string Method, int? Arity) StripMethodTypeParameters(string method)
+    {
+        var bracket = method.IndexOf('[');
+        if (bracket > 0 && method.EndsWith("]", StringComparison.Ordinal))
+            return (method[..bracket], CountTypeParameters(method[(bracket + 1)..^1]));
+        if (!method.EndsWith(">", StringComparison.Ordinal))
+            return (method, null);
+        var angle = FindMatchingOpen(method, method.Length - 1, '<');
+        return angle > 0 ? (method[..angle], CountTypeParameters(method[(angle + 1)..^1])) : (method, null);
+    }
+
+    /// <summary>The number of top-level, comma-separated entries in a type parameter list.</summary>
+    private static int CountTypeParameters(string list)
+    {
+        var count = 1;
+        var depth = 0;
+        foreach (var c in list)
+        {
+            if (c is '<' or '[' or '(') depth++;
+            else if (c is '>' or ']' or ')') depth--;
+            else if (c == ',' && depth == 0) count++;
+        }
+        return count;
     }
 
     /// <summary>Finds the trailing balanced (...) group of <paramref name="s"/>.</summary>
