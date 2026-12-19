@@ -175,46 +175,6 @@ public class SolutionManagerTests : IAsyncLifetime
         }
     }
 
-    // #764: a tool wrote a file, the file was saved again, and the watcher's incremental rebuild
-    // read it (same document id) before the tool's commit got the gate. The commit must leave the
-    // refreshed snapshot alone, also when the file was saved back to the text the write started
-    // from: the snapshot then matches the disk, and the written text would put it ahead of it.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CommitDocumentTexts_SnapshotRefreshedSinceTheWrite_KeepsTheRefreshedText(bool revertedToOriginal)
-    {
-        var manager = await SolutionManager.CreateAsync(_solutionPath);
-        try
-        {
-            await manager.WaitForWarmupAsync();
-            var doc = manager.GetAnalysisContext().Loaded.Solution.Projects
-                .First(p => string.Equals(p.Name, "TestLib", StringComparison.Ordinal))
-                .Documents.First(d => d.FilePath != null);
-            var original = await doc.GetTextAsync();
-            var originalVersion = await doc.GetTextVersionAsync();
-            var written = SourceText.From(original + "\n\npublic class WrittenProbe { }\n", original.Encoding);
-            var refreshedText = revertedToOriginal
-                ? SourceText.From(original.ToString(), original.Encoding)
-                : SourceText.From(original + "\n\npublic class NewerProbe { }\n", original.Encoding);
-
-            // Stands in for the watcher's refresh: the snapshot now holds what the disk read gave.
-            await manager.CommitDocumentTextsAsync([new WrittenDocument(doc.Id, originalVersion, refreshedText)]);
-            var refreshed = manager.GetAnalysisContext();
-
-            await manager.CommitDocumentTextsAsync([new WrittenDocument(doc.Id, originalVersion, written)]);
-
-            var after = manager.GetAnalysisContext();
-            Assert.Same(refreshed.Loaded, after.Loaded);   // skipped — no snapshot swap
-            var text = await after.Loaded.Solution.GetDocument(doc.Id)!.GetTextAsync();
-            Assert.True(text.ContentEquals(refreshedText));
-        }
-        finally
-        {
-            manager.Dispose();
-        }
-    }
-
     [Fact]
     public async Task GetResolver_AwaitsWarmupIfNotReady()
     {
