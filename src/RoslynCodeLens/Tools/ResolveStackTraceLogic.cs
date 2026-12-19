@@ -146,7 +146,7 @@ public static class ResolveStackTraceLogic
             candidates = candidates.Where(c => c is not IMethodSymbol m || m.Arity == arity).ToList();
 
         if (candidates.Count == 0)
-            return ResolveViaMetadata(metadata, target, isConstructor, methodArity);
+            return ResolveViaMetadata(metadata, target, isConstructor, methodArity, CountParameters(parameters));
 
         if (candidates.Count == 1)
             return candidates[0];
@@ -361,10 +361,12 @@ public static class ResolveStackTraceLogic
     /// The member, else the type, from the metadata resolver. A method of another arity than the frame's
     /// <paramref name="methodArity"/> is no match, so the resolver skips it and goes on to the next member of that
     /// name: the generic method the arity filter rejected is not handed back, and an inherited overload of the right
-    /// arity is not hidden by an earlier one of another arity.
+    /// arity is not hidden by an earlier one of another arity. Among those, an overload with the frame's
+    /// <paramref name="parameterCount"/> wins, as it does for source candidates; without one, the first that fits the
+    /// arity is taken, so the frame still names a method rather than its type.
     /// </summary>
     private static ISymbol? ResolveViaMetadata(
-        MetadataSymbolResolver metadata, DemangledTarget target, bool isConstructor, int? methodArity)
+        MetadataSymbolResolver metadata, DemangledTarget target, bool isConstructor, int? methodArity, int parameterCount)
     {
         var skipDisplayName = string.Equals(target.RuntimeTypeName, target.TypeName, StringComparison.Ordinal)
             || target.RuntimeTypeName.Contains('`', StringComparison.Ordinal);
@@ -372,14 +374,20 @@ public static class ResolveStackTraceLogic
         {
             bool FitsArity(ISymbol symbol) => symbol is not IMethodSymbol method || methodArity is not { } arity
                 || method.Arity == arity;
-            var member = metadata.Resolve($"{target.RuntimeTypeName}.{target.MethodName}", FitsArity)
-                ?? (skipDisplayName ? null : metadata.Resolve($"{target.TypeName}.{target.MethodName}", FitsArity));
+            bool FitsSignature(ISymbol symbol) => FitsArity(symbol)
+                && (symbol is not IMethodSymbol method || method.Parameters.Length == parameterCount);
+            var member = ResolveMember(FitsSignature) ?? ResolveMember(FitsArity);
             if (member != null)
                 return member.Symbol;
         }
+
         var type = metadata.Resolve(target.RuntimeTypeName)
             ?? (skipDisplayName ? null : metadata.Resolve(target.TypeName));
         return type?.Symbol;
+
+        ResolvedSymbol? ResolveMember(Func<ISymbol, bool> accept)
+            => metadata.Resolve($"{target.RuntimeTypeName}.{target.MethodName}", accept)
+               ?? (skipDisplayName ? null : metadata.Resolve($"{target.TypeName}.{target.MethodName}", accept));
     }
 
     /// <summary>

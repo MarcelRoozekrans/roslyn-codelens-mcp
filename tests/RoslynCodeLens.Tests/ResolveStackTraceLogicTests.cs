@@ -682,10 +682,11 @@ public class ResolveStackTraceLogicTests
         Assert.Equal(expectedLine, f.Line);
     }
 
-    // A metadata type inherits overloads that differ in type parameters alone. The lookup through the base chain must
-    // pick the overload of the frame's arity, not the first of that name.
+    // A metadata type inherits overloads that differ in type parameters or in parameters alone. The lookup through the
+    // base chain must pick the overload of the frame's arity and parameter count, not the first of that name.
     [Theory]
-    [InlineData("at Lib.Derived.Convert[T](T x)", "Convert<T>")]
+    [InlineData("at Lib.Derived.Convert[T](T x)", "Convert<T>(T)")]
+    [InlineData("at Lib.Derived.Convert[T](T x, T y)", "Convert<T>(T, T)")]
     [InlineData("at Lib.Derived.Convert(Int32 x)", "Convert(int)")]
     public void FrameOfInheritedMetadataOverload_ResolvesToTheOverloadOfItsArity(string trace, string expected)
     {
@@ -697,6 +698,7 @@ public class ResolveStackTraceLogicTests
                 {
                     public int Convert(int x) => x;
                     public T Convert<T>(T x) => x;
+                    public T Convert<T>(T x, T y) => y;
                 }
                 public class Derived : Base { }
                 """)],
