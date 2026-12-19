@@ -126,6 +126,8 @@ Tools that include a `summary` aggregate today:
 
 For `find_references`, `find_callers` and `find_implementations`, `status` is `notFound` when the name resolves to no symbol (for `find_callers` no method, for `find_implementations` no type), and `ok` otherwise, so an empty `ok` result means the symbol exists and nothing uses it. These three tools also accept a parameter list to select one overload: `Printer.Print(int)`, `Demo.Printer.Print(System.Int32)`, or a documentation id such as `M:Demo.Printer.Print(System.Int32)`.
 
+A call with an argument name the tool does not define fails with `InvalidArgument` naming that argument (and suggesting the defined name when only the case differs), and every input schema sets `"additionalProperties": false`.
+
 Single-object tools (`get_type_overview`, `get_symbol_context`, `apply_code_action`, etc.) return their bespoke shape directly — the envelope only wraps list-returning tools.
 
 ## Error responses
