@@ -9,7 +9,6 @@ namespace RoslynCodeLens.Tools;
 
 public static class FindCallersLogic
 {
-    private const string ConstructorSuffix = "..ctor";
 
     public static FindCallersResult Execute(
         LoadedSolution loaded, SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
@@ -78,26 +77,20 @@ public static class FindCallersLogic
     {
         // A parameter list or documentation id selects one overload (SignatureQuery); the name alone selects them all.
         var query = SignatureQuery.Parse(symbol);
-        var constructorType = GetConstructorTypeName(query.Name);
-        if (constructorType != null)
-        {
-            var constructors = FindConstructorTypes(source, constructorType)
-                .SelectMany(source.FindInstanceConstructors)
-                .Where(query.Matches)
-                .ToList();
-            if (constructors.Count > 0)
-                return constructors;
-        }
+        var constructors = source.FindConstructors(query);
+        if (constructors.Count > 0)
+            return constructors;
 
         var methods = source.FindMethods(symbol);
         if (methods.Count > 0)
             return methods;
 
+        var constructorType = SymbolResolver.GetConstructorTypeName(query.MetadataName);
         var resolved = constructorType != null ? metadata.Resolve(constructorType) : metadata.Resolve(symbol);
         switch (resolved?.Symbol)
         {
             case INamedTypeSymbol type when constructorType != null:
-                return type.InstanceConstructors.Where(query.Matches).ToList();
+                return query.Select(type.InstanceConstructors);
             case IMethodSymbol m when query.HasSignature:
                 return [m];
             case IMethodSymbol m:
@@ -110,43 +103,6 @@ public static class FindCallersLogic
             default:
                 return [];
         }
-    }
-
-    /// <summary>
-    /// The types a constructor request names. The simple-name index holds generic types without their type parameters,
-    /// so a simple generic name ("Box&lt;T&gt;") is looked up as "Box" and kept to the types of the same arity.
-    /// </summary>
-    private static IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(SymbolResolver source, string typeName)
-    {
-        var types = source.FindNamedTypes(typeName);
-        var stripped = TypeArgumentLists.Strip(typeName);
-        if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal) || stripped.Contains('.'))
-            return types;
-
-        var arity = TypeArgumentLists.Count(typeName[stripped.Length..]);
-        return source.FindNamedTypes(stripped).Where(t => t.Arity == arity).ToList();
-    }
-
-    /// <summary>
-    /// The type part of a constructor request ("Ns.Type.Type" or "Ns.Type..ctor"), or null for any other name. A
-    /// generic type may be named with its type parameters: "Ns.Box&lt;T&gt;.Box".
-    /// </summary>
-    private static string? GetConstructorTypeName(string symbol)
-    {
-        if (symbol.EndsWith(ConstructorSuffix, StringComparison.Ordinal))
-        {
-            var typeName = symbol[..^ConstructorSuffix.Length];
-            return typeName.Length > 0 ? typeName : null;
-        }
-
-        var lastDot = symbol.LastIndexOf('.');
-        if (lastDot <= 0)
-            return null;
-
-        var typePart = symbol[..lastDot];
-        var memberPart = symbol[(lastDot + 1)..];
-        var typeSimpleName = TypeArgumentLists.Strip(typePart).Split('.')[^1];
-        return string.Equals(typeSimpleName, memberPart, StringComparison.Ordinal) ? typePart : null;
     }
 
     /// <summary>

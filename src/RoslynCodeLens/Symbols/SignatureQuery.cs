@@ -19,8 +19,10 @@ namespace RoslynCodeLens.Symbols;
 /// <c>M:Demo.Widget.#ctor(System.Int32)</c>.</item>
 /// </list>
 /// <para>
-/// Type names are compared without their namespaces and containing types, which only ever have to tell apart the
-/// overloads of one method group. A parameter written without <c>ref</c>, <c>out</c> or <c>in</c> matches any ref kind.
+/// A parameter type written with a namespace or containing type must end in it: <c>A.Item</c> selects
+/// <c>Demo.A.Item</c>, not <c>Demo.B.Item</c>; a simple name or keyword matches whatever qualifies it. A parameter written
+/// without <c>ref</c>, <c>out</c> or <c>in</c> matches any ref kind, unless an overload takes it by value
+/// (<see cref="Select{T}"/>).
 /// </para>
 /// </remarks>
 public sealed partial class SignatureQuery
@@ -50,9 +52,11 @@ public sealed partial class SignatureQuery
     private readonly string? _documentationId;
 
     private SignatureQuery(
-        string name, IReadOnlyList<RequestedParameter>? parameters, int? typeParameterCount, string? documentationId)
+        string name, IReadOnlyList<RequestedParameter>? parameters, int? typeParameterCount, string? documentationId,
+        string? metadataName = null)
     {
         Name = name;
+        MetadataName = metadataName ?? name;
         _parameters = parameters;
         _typeParameterCount = typeParameterCount;
         _documentationId = documentationId;
@@ -62,7 +66,17 @@ public sealed partial class SignatureQuery
     /// The name to look up, without a documentation id prefix, parameter list or method type parameters. A
     /// documentation id's constructor name <c>#ctor</c> becomes <c>.ctor</c>, as in <c>Demo.Widget..ctor</c>.
     /// </summary>
+    /// <remarks>
+    /// A documentation id's generic arity markers are removed, since the source indexes hold <c>Demo.Box</c> and
+    /// <c>Demo.Box&lt;T&gt;</c>: <c>M:Demo.Box`1.Run(System.Int32)</c> looks up <c>Demo.Box.Run</c>.
+    /// </remarks>
     public string Name { get; }
+
+    /// <summary>
+    /// The name to look up among metadata types, which <see cref="Compilation.GetTypeByMetadataName"/> knows by their
+    /// arity: a documentation id keeps <c>List`1</c>. Other requests use <see cref="Name"/>.
+    /// </summary>
+    public string MetadataName { get; }
 
     /// <summary>Whether the request carries a signature, so that <see cref="Matches"/> can reject a symbol.</summary>
     public bool HasSignature => _parameters != null || _documentationId != null;
@@ -86,6 +100,32 @@ public sealed partial class SignatureQuery
 
         var parameters = SplitTopLevel(parameterList).Select(RequestedParameter.Parse).ToList();
         return new SignatureQuery(name.TrimEnd(), parameters, typeParameterCount, null);
+    }
+
+    /// <summary>
+    /// The candidates with the requested signature. When a parameter written without a modifier matches overloads that
+    /// differ only in how they take it, <c>M(int)</c> against <c>M(int)</c> and <c>M(ref int)</c>, the by-value
+    /// overload is the one meant; the modifier may be left out only where no by-value overload exists.
+    /// </summary>
+    public IReadOnlyList<T> Select<T>(IEnumerable<T> candidates) where T : ISymbol
+    {
+        var matches = candidates.Where(c => Matches(c)).ToList();
+        if (_parameters == null || matches.Count < 2)
+            return matches;
+
+        var byValue = matches.Where(c => c is IMethodSymbol method && TakesUnmarkedParametersByValue(method)).ToList();
+        return byValue.Count > 0 ? byValue : matches;
+    }
+
+    private bool TakesUnmarkedParametersByValue(IMethodSymbol method)
+    {
+        for (var i = 0; i < _parameters!.Count; i++)
+        {
+            if (_parameters[i].RefKind == null && method.Parameters[i].RefKind != RefKind.None)
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>Whether <paramref name="symbol"/> has the requested signature; always true without one.</summary>
@@ -132,15 +172,18 @@ public sealed partial class SignatureQuery
     private static SignatureQuery ParseDocumentationId(string text)
     {
         var documentationId = WhitespacePattern().Replace(text, "");
-        var name = documentationId[2..];
-        if (name.EndsWith(')') && name.IndexOf('(', StringComparison.Ordinal) is var open and > 0)
-            name = name[..open];
 
-        name = GenericArityPattern().Replace(name, "");
+        // The name ends before the parameter list, or before a conversion operator's return type: "op_Implicit~Int32".
+        var name = documentationId[2..];
+        var end = name.IndexOfAny(['(', '~']);
+        if (end > 0)
+            name = name[..end];
+
+        name = MethodArityPattern().Replace(name, "");
         if (name.EndsWith("." + ConstructorDocumentationName, StringComparison.Ordinal))
             name = name[..^ConstructorDocumentationName.Length] + ".ctor";
 
-        return new SignatureQuery(name, null, null, documentationId);
+        return new SignatureQuery(TypeArityPattern().Replace(name, ""), null, null, documentationId, name);
     }
 
     /// <summary>
@@ -210,26 +253,74 @@ public sealed partial class SignatureQuery
     }
 
     /// <summary>
-    /// A type name with every qualified name reduced to its last part and every keyword replaced by its type name:
-    /// <c>System.Collections.Generic.List&lt;int&gt;</c> and <c>List&lt;System.Int32&gt;</c> both become
-    /// <c>List&lt;Int32&gt;</c>.
+    /// A type name split into its qualified names, each as its parts with a keyword spelled as its type
+    /// (<c>int</c> is <c>System.Int32</c>), and the punctuation between them without whitespace:
+    /// <c>List&lt;int&gt;</c> becomes <c>[List]</c>, <c>&lt;</c>, <c>[System, Int32]</c>, <c>&gt;</c>.
     /// </summary>
-    private static string Canonical(string type)
+    private static List<TypeToken> Tokenize(string type)
     {
-        var unqualified = QualifiedNamePattern().Replace(type.Replace("global::", "", StringComparison.Ordinal), m =>
+        var text = type.Replace("global::", "", StringComparison.Ordinal);
+        var tokens = new List<TypeToken>();
+        var position = 0;
+        foreach (Match name in QualifiedNamePattern().Matches(text))
         {
-            var last = m.Value[(m.Value.LastIndexOf('.') + 1)..].Trim();
-            return KeywordTypes.TryGetValue(last, out var typeName) ? typeName : last;
-        });
+            AddPunctuation(tokens, text[position..name.Index]);
+            var parts = name.Value.Split('.').Select(p => p.Trim().TrimStart('@')).ToArray();
+            tokens.Add(new TypeToken(
+                parts is [var keyword] && KeywordTypes.TryGetValue(keyword, out var typeName) ? ["System", typeName] : parts,
+                null));
+            position = name.Index + name.Length;
+        }
 
-        return WhitespacePattern().Replace(unqualified, "");
+        AddPunctuation(tokens, text[position..]);
+        return tokens;
+
+        static void AddPunctuation(List<TypeToken> tokens, string text)
+        {
+            var punctuation = WhitespacePattern().Replace(text, "");
+            if (punctuation.Length > 0)
+                tokens.Add(new TypeToken(null, punctuation));
+        }
     }
+
+    /// <summary>
+    /// Whether a requested type names <paramref name="actual"/>: the same shape, with each requested qualified name
+    /// ending the actual one.
+    /// </summary>
+    private static bool TypeMatches(List<TypeToken> requested, List<TypeToken> actual)
+    {
+        if (requested.Count != actual.Count)
+            return false;
+
+        for (var i = 0; i < requested.Count; i++)
+        {
+            var (want, have) = (requested[i], actual[i]);
+            if (want.Parts == null || have.Parts == null)
+            {
+                if (!string.Equals(want.Punctuation, have.Punctuation, StringComparison.Ordinal))
+                    return false;
+            }
+            else if (want.Parts.Length > have.Parts.Length
+                     || !want.Parts.AsSpan().SequenceEqual(have.Parts.AsSpan(have.Parts.Length - want.Parts.Length)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>A qualified name's parts, or the punctuation between names.</summary>
+    private sealed record TypeToken(string[]? Parts, string? Punctuation);
 
     [GeneratedRegex(@"^[TMPFE]:", RegexOptions.CultureInvariant)]
     private static partial Regex DocumentationIdPrefix();
 
-    [GeneratedRegex(@"``?\d+$", RegexOptions.CultureInvariant)]
-    private static partial Regex GenericArityPattern();
+    [GeneratedRegex(@"``\d+$", RegexOptions.CultureInvariant)]
+    private static partial Regex MethodArityPattern();
+
+    [GeneratedRegex(@"`\d+", RegexOptions.CultureInvariant)]
+    private static partial Regex TypeArityPattern();
 
     [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
     private static partial Regex WhitespacePattern();
@@ -237,7 +328,7 @@ public sealed partial class SignatureQuery
     [GeneratedRegex(@"@?[\p{L}_][\p{L}\p{N}_]*(\s*\.\s*@?[\p{L}_][\p{L}\p{N}_]*)*", RegexOptions.CultureInvariant)]
     private static partial Regex QualifiedNamePattern();
 
-    private sealed record RequestedParameter(RefKind? RefKind, string Type)
+    private sealed record RequestedParameter(RefKind? RefKind, List<TypeToken> Type)
     {
         public static RequestedParameter Parse(string text)
         {
@@ -254,7 +345,7 @@ public sealed partial class SignatureQuery
                     break;
             }
 
-            return new RequestedParameter(refKind, Canonical(rest));
+            return new RequestedParameter(refKind, Tokenize(rest));
         }
 
         public bool Matches(IParameterSymbol parameter)
@@ -262,8 +353,8 @@ public sealed partial class SignatureQuery
             if (RefKind is { } refKind && !RefKindMatches(refKind, parameter.RefKind))
                 return false;
 
-            return string.Equals(Type, Canonical(parameter.Type.ToDisplayString(ParameterTypeFormat)), StringComparison.Ordinal)
-                || string.Equals(Type, Canonical(parameter.Type.ToDisplayString(AnnotatedParameterTypeFormat)), StringComparison.Ordinal);
+            return TypeMatches(Type, Tokenize(parameter.Type.ToDisplayString(ParameterTypeFormat)))
+                || TypeMatches(Type, Tokenize(parameter.Type.ToDisplayString(AnnotatedParameterTypeFormat)));
         }
 
         private static bool RefKindMatches(RefKind requested, RefKind actual) =>

@@ -7,16 +7,13 @@ public static class AnalyzeChangeImpactLogic
 {
     public static ChangeImpact? Execute(LoadedSolution loaded, SymbolResolver resolver, MetadataSymbolResolver metadata, string symbol)
     {
-        var references = FindReferencesLogic.Execute(loaded, resolver, metadata, symbol).References;
-        var callers = FindCallersLogic.Execute(loaded, resolver, metadata, symbol).Callers;
+        var referenceLookup = FindReferencesLogic.Execute(loaded, resolver, metadata, symbol);
+        var callerLookup = FindCallersLogic.Execute(loaded, resolver, metadata, symbol);
+        if (!referenceLookup.Found && !callerLookup.Found)
+            return null;
 
-        // If neither found anything, symbol doesn't exist
-        if (references.Count == 0 && callers.Count == 0)
-        {
-            var targets = resolver.FindSymbols(symbol);
-            if (targets.Count == 0)
-                return null;
-        }
+        var references = referenceLookup.References;
+        var callers = callerLookup.Callers;
 
         var affectedFiles = references.Select(r => r.File)
             .Concat(callers.Select(c => c.File))

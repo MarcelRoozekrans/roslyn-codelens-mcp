@@ -12,7 +12,10 @@ public static class FindReferencesLogic
     public static FindReferencesResult Execute(
         LoadedSolution loaded, SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
     {
+        // "Type.Type" and "Type..ctor" name constructors, which a member lookup under that name never finds.
         var targets = source.FindSymbols(symbol);
+        if (targets.Count == 0)
+            targets = source.FindConstructors(SignatureQuery.Parse(symbol));
         if (targets.Count == 0)
         {
             var resolved = metadata.Resolve(symbol);

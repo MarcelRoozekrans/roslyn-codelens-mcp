@@ -1,0 +1,235 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
+using RoslynCodeLens.Symbols;
+using RoslynCodeLens.Tests.Fixtures;
+using RoslynCodeLens.Tools;
+
+namespace RoslynCodeLens.Tests.Symbols;
+
+/// <summary>
+/// Requests that must select exactly the overload, constructor or member they describe: qualified parameter types,
+/// by-value against by-reference overloads, constructors in find_references, and documentation ids of conversion
+/// operators and members of generic types.
+/// </summary>
+public class SignatureQuerySelectionTests
+{
+    private const string Source = """
+        namespace Demo.A { public class Item { } }
+        namespace Demo.B { public class Item { } }
+
+        namespace Demo
+        {
+            public static class Picker
+            {
+                public static void Take(Demo.A.Item item) { }
+                public static void Take(Demo.B.Item item) { }
+                public static void Put(int value) { }
+                public static void Put(ref int value) { }
+                public static void Only(ref int value) { }
+            }
+
+            public class Widget
+            {
+                public Widget(int size) { }
+                public Widget(string name) { }
+            }
+
+            public class Unused
+            {
+                public Unused(int size) { }
+            }
+
+            public class Money
+            {
+                public static implicit operator int(Money m) => 0;
+                public static implicit operator long(Money m) => 0;
+            }
+
+            public class Box<T>
+            {
+                public void Run(int times) { }
+                public void Run(string label) { }
+            }
+
+            public static class Use
+            {
+                public static void Go()
+                {
+                    var size = 1;
+                    Picker.Take(new Demo.A.Item());
+                    Picker.Take(new Demo.B.Item());
+                    Picker.Put(1);
+                    Picker.Put(ref size);
+                    var w = new Widget(7);
+                    var n = new Widget("x");
+                    int i = new Money();
+                    new Box<int>().Run(2);
+                    new Box<int>().Run("y");
+                }
+            }
+        }
+        """;
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver, MetadataSymbolResolver Metadata) Create()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Demo.cs", Source));
+        return (loaded, resolver, new MetadataSymbolResolver(loaded, resolver));
+    }
+
+    private static int LineOf(string text) =>
+        Source.Split('\n').Select((line, index) => (line, index)).First(l => l.line.Contains(text, StringComparison.Ordinal)).index + 1;
+
+    private static List<int> ReferenceLines(string symbol)
+    {
+        var (loaded, resolver, metadata) = Create();
+        return FindReferencesLogic.Execute(loaded, resolver, metadata, symbol).References
+            .Select(r => r.Line).Distinct().Order().ToList();
+    }
+
+    [Theory]
+    [InlineData("Demo.Picker.Take(Demo.A.Item)", "new Demo.A.Item()")]
+    [InlineData("Demo.Picker.Take(A.Item)", "new Demo.A.Item()")]
+    [InlineData("Demo.Picker.Take(Demo.B.Item)", "new Demo.B.Item()")]
+    public void QualifiedParameterType_SelectsOnlyThatOverload(string symbol, string callSite)
+    {
+        Assert.Equal([LineOf(callSite)], ReferenceLines(symbol));
+    }
+
+    [Fact]
+    public void SimpleParameterTypeName_MatchesEveryOverloadItNames()
+    {
+        Assert.Equal(2, Create().Resolver.FindMethods("Demo.Picker.Take(Item)").Count);
+    }
+
+    [Fact]
+    public void QualifiedParameterType_ThatEndsNoParameterType_MatchesNothing()
+    {
+        Assert.Empty(Create().Resolver.FindMethods("Demo.Picker.Take(C.Item)"));
+    }
+
+    [Fact]
+    public void ParameterWithoutModifier_PrefersTheByValueOverload()
+    {
+        var method = Assert.Single(Create().Resolver.FindMethods("Demo.Picker.Put(int)"));
+
+        Assert.Equal(RefKind.None, method.Parameters[0].RefKind);
+    }
+
+    [Fact]
+    public void ParameterWithModifier_SelectsTheByReferenceOverload()
+    {
+        var method = Assert.Single(Create().Resolver.FindMethods("Demo.Picker.Put(ref int)"));
+
+        Assert.Equal(RefKind.Ref, method.Parameters[0].RefKind);
+    }
+
+    [Fact]
+    public void ParameterWithoutModifier_StillMatchesAByReferenceOnlyMethod()
+    {
+        Assert.Single(Create().Resolver.FindMethods("Demo.Picker.Only(int)"));
+    }
+
+    [Fact]
+    public void FindCallers_ParameterWithoutModifier_ReportsOnlyTheByValueCall()
+    {
+        var (loaded, resolver, metadata) = Create();
+
+        var callers = FindCallersLogic.Execute(loaded, resolver, metadata, "Demo.Picker.Put(int)").Callers;
+
+        Assert.Equal([LineOf("Picker.Put(1)")], callers.Select(c => c.Line).ToList());
+    }
+
+    [Theory]
+    [InlineData("Demo.Widget.Widget(int)")]
+    [InlineData("Widget.Widget(int)")]
+    [InlineData("M:Demo.Widget.#ctor(System.Int32)")]
+    public void FindReferences_Constructor_FindsItsCreationSites(string symbol)
+    {
+        Assert.Equal([LineOf("new Widget(7)")], ReferenceLines(symbol));
+    }
+
+    [Fact]
+    public void FindReferences_ConstructorWithoutSignature_FindsEveryOverload()
+    {
+        Assert.Equal([LineOf("new Widget(7)"), LineOf("new Widget(\"x\")")], ReferenceLines("Demo.Widget.Widget"));
+    }
+
+    [Fact]
+    public void AnalyzeChangeImpact_UnusedConstructor_IsAnEmptyImpact()
+    {
+        var (loaded, resolver, metadata) = Create();
+
+        var impact = AnalyzeChangeImpactLogic.Execute(loaded, resolver, metadata, "Demo.Unused.Unused(int)");
+
+        Assert.NotNull(impact);
+        Assert.Equal(0, impact.DirectReferenceCount);
+        Assert.Equal(0, impact.CallerCount);
+    }
+
+    [Theory]
+    [InlineData("M:Demo.Money.op_Implicit(Demo.Money)~System.Int32", SpecialType.System_Int32)]
+    [InlineData("M:Demo.Money.op_Implicit(Demo.Money)~System.Int64", SpecialType.System_Int64)]
+    public void ConversionOperatorDocumentationId_SelectsTheOperatorByReturnType(string symbol, SpecialType returnType)
+    {
+        var method = Assert.IsAssignableFrom<IMethodSymbol>(Assert.Single(Create().Resolver.FindMembers(symbol)));
+
+        Assert.Equal(returnType, method.ReturnType.SpecialType);
+    }
+
+    [Fact]
+    public void DocumentationId_MemberOfAGenericSourceType_IsFound()
+    {
+        var method = Assert.IsAssignableFrom<IMethodSymbol>(
+            Assert.Single(Create().Resolver.FindMembers("M:Demo.Box`1.Run(System.Int32)")));
+
+        Assert.Equal(SpecialType.System_Int32, method.Parameters[0].Type.SpecialType);
+        Assert.Equal([LineOf("Run(2)")], ReferenceLines("M:Demo.Box`1.Run(System.Int32)"));
+    }
+
+    [Fact]
+    public void DocumentationId_GenericSourceType_IsFound()
+    {
+        var type = Assert.IsAssignableFrom<INamedTypeSymbol>(Assert.Single(Create().Resolver.FindSymbols("T:Demo.Box`1")));
+
+        Assert.Equal(1, type.Arity);
+    }
+
+    [Theory]
+    [InlineData("M:System.Collections.Generic.List`1.Add(`0)", "Add")]
+    [InlineData("T:System.Collections.Generic.List`1", "List")]
+    public void MetadataDocumentationId_KeepsTheArityForTheMetadataLookup(string symbol, string name)
+    {
+        var (_, _, metadata) = Create();
+
+        Assert.Equal(name, metadata.Resolve(symbol)?.Symbol.Name);
+    }
+
+    [Fact]
+    public void Parse_DocumentationId_SeparatesTheSourceAndMetadataNames()
+    {
+        var query = SignatureQuery.Parse("M:Demo.Box`1.Run``2(System.Int32)");
+
+        Assert.Equal("Demo.Box.Run", query.Name);
+        Assert.Equal("Demo.Box`1.Run", query.MetadataName);
+    }
+
+    [Fact]
+    public async Task DetachedProject_KeepsItsIntermediateAssemblyPath()
+    {
+        var workspace = new AdhocWorkspace();
+        var projectId = ProjectId.CreateNewId();
+        var intermediate = Path.Combine(Path.GetTempPath(), "artifacts", "obj", "Demo", "debug", "Demo.dll");
+        var project = workspace.AddProject(
+            ProjectInfo.Create(projectId, VersionStamp.Create(), "Demo", "Demo", LanguageNames.CSharp)
+                .WithCompilationOutputInfo(default(CompilationOutputInfo).WithAssemblyPath(intermediate))
+                .WithDocuments([
+                    DocumentInfo.Create(
+                        DocumentId.CreateNewId(projectId), "Use.cs",
+                        loader: TextLoader.From(TextAndVersion.Create(SourceText.From("class Use { }"), VersionStamp.Create()))),
+                ]));
+
+        var detached = await SolutionLoader.ToDetachedInfoAsync(project, loader: null);
+
+        Assert.Equal(intermediate, detached.CompilationOutputInfo.AssemblyPath);
+    }
+}

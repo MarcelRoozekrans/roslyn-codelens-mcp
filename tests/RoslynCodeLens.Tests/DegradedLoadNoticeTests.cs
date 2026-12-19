@@ -120,8 +120,8 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     public void LoadSolutionNote_SuggestsARetryOnlyWhenARetryCanHelp()
     {
         Assert.Equal("", LoadSolutionTool.DegradedNote([]));
-        Assert.DoesNotContain("Retry load_solution", LoadSolutionTool.DegradedNote([NotRestored.Message]), StringComparison.Ordinal);
-        Assert.Contains("Retry load_solution", LoadSolutionTool.DegradedNote([NotRestored.Message, Dropped.Message]), StringComparison.Ordinal);
+        Assert.DoesNotContain("re-attempt the load", LoadSolutionTool.DegradedNote([NotRestored.Message]), StringComparison.Ordinal);
+        Assert.Contains("re-attempt the load", LoadSolutionTool.DegradedNote([NotRestored.Message, Dropped.Message]), StringComparison.Ordinal);
     }
 
     [Fact]

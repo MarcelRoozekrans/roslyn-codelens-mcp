@@ -470,8 +470,59 @@ public class SymbolResolver
     public IReadOnlyList<IMethodSymbol> FindMethods(string symbol)
     {
         var query = SignatureQuery.Parse(symbol);
-        return FindMembersByName(query.Name).OfType<IMethodSymbol>().Where(query.Matches).ToList();
+        return query.Select(FindMembersByName(query.Name).OfType<IMethodSymbol>());
     }
+
+    private const string ConstructorRequestSuffix = "..ctor";
+
+    /// <summary>
+    /// The instance constructors a request names with the signature it asks for. "Ns.Type.Type" and "Ns.Type..ctor"
+    /// name them: a constructor's member name is ".ctor", so a member lookup under the type's name never finds it.
+    /// Any other request names none.
+    /// </summary>
+    public IReadOnlyList<IMethodSymbol> FindConstructors(SignatureQuery query)
+    {
+        var typeName = GetConstructorTypeName(query.Name);
+        return typeName == null ? [] : query.Select(FindConstructorTypes(typeName).SelectMany(FindInstanceConstructors));
+    }
+
+    /// <summary>
+    /// The types a constructor request names. The simple-name index holds generic types without their type parameters,
+    /// so a simple generic name ("Box&lt;T&gt;") is looked up as "Box" and kept to the types of the same arity.
+    /// </summary>
+    private IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(string typeName)
+    {
+        var types = FindNamedTypes(typeName);
+        var stripped = TypeArgumentLists.Strip(typeName);
+        if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal) || stripped.Contains('.'))
+            return types;
+
+        var arity = TypeArgumentLists.Count(typeName[stripped.Length..]);
+        return FindNamedTypes(stripped).Where(t => t.Arity == arity).ToList();
+    }
+
+    /// <summary>
+    /// The type part of a constructor request ("Ns.Type.Type" or "Ns.Type..ctor"), or null for any other name. A
+    /// generic type may be named with its type parameters: "Ns.Box&lt;T&gt;.Box".
+    /// </summary>
+    internal static string? GetConstructorTypeName(string symbol)
+    {
+        if (symbol.EndsWith(ConstructorRequestSuffix, StringComparison.Ordinal))
+        {
+            var typeName = symbol[..^ConstructorRequestSuffix.Length];
+            return typeName.Length > 0 ? typeName : null;
+        }
+
+        var lastDot = symbol.LastIndexOf('.');
+        if (lastDot <= 0)
+            return null;
+
+        var typePart = symbol[..lastDot];
+        var memberPart = symbol[(lastDot + 1)..];
+        var typeSimpleName = TypeArgumentLists.Strip(typePart).Split('.')[^1];
+        return string.Equals(typeSimpleName, memberPart, StringComparison.Ordinal) ? typePart : null;
+    }
+
 
     /// <summary>
     /// The instance constructors of a type, merged over its instances and target-framework counterparts: a
@@ -593,7 +644,7 @@ public class SymbolResolver
     public IReadOnlyList<ISymbol> FindMembers(string symbol)
     {
         var query = SignatureQuery.Parse(symbol);
-        return FindMembersByName(query.Name).Where(query.Matches).ToList();
+        return query.Select(FindMembersByName(query.Name));
     }
 
     private List<ISymbol> FindMembersByName(string symbol)
@@ -619,11 +670,11 @@ public class SymbolResolver
     {
         var query = SignatureQuery.Parse(symbol);
 
-        var types = FindNamedTypes(query.Name).Where(query.Matches).ToList();
+        var types = query.Select(FindNamedTypes(query.Name));
         if (types.Count > 0)
             return types.Cast<ISymbol>().ToList();
 
-        return FindMembersByName(query.Name).Where(query.Matches).ToList();
+        return query.Select(FindMembersByName(query.Name));
     }
 
     public IReadOnlyDictionary<string, List<INamedTypeSymbol>> TypesBySimpleName => _typesBySimpleName;

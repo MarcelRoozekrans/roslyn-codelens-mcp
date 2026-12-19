@@ -38,7 +38,7 @@ public sealed class MetadataSymbolResolver
         //    differs from the metadata name).
         // A parameter list or documentation id selects the overload (SignatureQuery); the lookup uses the bare name.
         var query = SignatureQuery.Parse(name);
-        var lookupName = query.Name;
+        var lookupName = query.MetadataName;
         foreach (var compilation in _loaded.Compilations.Values)
         {
             var type = compilation.GetTypeByMetadataName(lookupName);
@@ -75,7 +75,7 @@ public sealed class MetadataSymbolResolver
     /// </summary>
     private static ISymbol? FindMemberIncludingInherited(INamedTypeSymbol container, string memberName, SignatureQuery query)
     {
-        var direct = container.GetMembers(memberName).FirstOrDefault(query.Matches);
+        var direct = query.Select(container.GetMembers(memberName)).FirstOrDefault();
         if (direct != null)
             return direct;
 
@@ -86,7 +86,7 @@ public sealed class MetadataSymbolResolver
         {
             foreach (var iface in container.AllInterfaces)
             {
-                var member = iface.GetMembers(memberName).FirstOrDefault(query.Matches);
+                var member = query.Select(iface.GetMembers(memberName)).FirstOrDefault();
                 if (member != null)
                     return member;
             }
@@ -96,7 +96,7 @@ public sealed class MetadataSymbolResolver
             var current = container.BaseType;
             while (current != null)
             {
-                var member = current.GetMembers(memberName).FirstOrDefault(query.Matches);
+                var member = query.Select(current.GetMembers(memberName)).FirstOrDefault();
                 if (member != null)
                     return member;
                 current = current.BaseType;

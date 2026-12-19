@@ -355,7 +355,7 @@ public class SolutionLoader
         /// <summary>The load diagnostic: the cause, and what clears it.</summary>
         public string Message => NotRestored
             ? $"{Name}: no metadata references resolved: the project is not restored (no project.assets.json). " +
-              "Run 'dotnet restore', then load_solution again."
+              "Run 'dotnet restore', then rebuild_solution."
             : $"{Name}: no metadata references resolved ({DroppedReferencesCause})";
     }
 
@@ -711,7 +711,7 @@ public class SolutionLoader
     /// and can be re-stitched into a fresh workspace. The project keeps its own
     /// (globally-unique) id and document ids.
     /// </summary>
-    private static async Task<ProjectInfo> ToDetachedInfoAsync(Project project, ShadowCopyAnalyzerAssemblyLoader? loader)
+    internal static async Task<ProjectInfo> ToDetachedInfoAsync(Project project, ShadowCopyAnalyzerAssemblyLoader? loader)
     {
         var documents = new List<DocumentInfo>();
         foreach (var d in project.Documents)
@@ -743,7 +743,9 @@ public class SolutionLoader
                     : AnalyzerReferenceRemapper.Remap(project.AnalyzerReferences, loader),
                 additionalDocuments: additional)
             .WithAnalyzerConfigDocuments(analyzerConfig)
-            .WithDefaultNamespace(project.DefaultNamespace);
+            .WithDefaultNamespace(project.DefaultNamespace)
+            // The intermediate assembly path locates project.assets.json outside obj, as in the artifacts layout.
+            .WithCompilationOutputInfo(project.CompilationOutputInfo);
     }
 
     private static async Task<DocumentInfo> ToDocumentInfoAsync(TextDocument document, SourceCodeKind kind)
