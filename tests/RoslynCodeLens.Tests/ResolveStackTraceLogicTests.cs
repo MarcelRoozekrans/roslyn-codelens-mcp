@@ -127,7 +127,18 @@ public class ResolveStackTraceLogicTests
         public class Runner
         {
             public void Run<T>(T x) { }
+            public void Pick<T>(int x) { }
+            public void Pick<T, U>(int x) { }
         }
+        public class Outer<T> { public class Inner { public void Go() { } } }
+        public class Outer<T1, T2> { public class Inner { public void Go() { } } }
+        """;
+
+    // A namespace that shares its name with the types it holds.
+    private const string CrateSource = """
+        namespace Crate;
+        public class Crate { public void Plain() { } }
+        public class Crate<T> { public void Plain() { } }
         """;
 
     private const int ExplicitInsertLine = 6;
@@ -148,6 +159,12 @@ public class ResolveStackTraceLogicTests
     private const int GenericBoxLine = 37;
     private const int FinderStringLine = 42;
     private const int RunnerRunLine = 46;
+    private const int RunnerPickOneLine = 47;
+    private const int RunnerPickTwoLine = 48;
+    private const int OuterOneGoLine = 50;
+    private const int OuterTwoGoLine = 51;
+    private const int CrateLine = 2;
+    private const int GenericCrateLine = 3;
 
     private const int HandleDictionaryLine = 4;
     private const int SaveDictionaryLine = 6;
@@ -161,7 +178,7 @@ public class ResolveStackTraceLogicTests
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(
             ("Demo.cs", SourceText), ("Program.cs", ProgramSource), ("Overloads.cs", OverloadSource),
-            ("Explicit.cs", ExplicitSource));
+            ("Explicit.cs", ExplicitSource), ("Crate.cs", CrateSource));
         var metadata = new MetadataSymbolResolver(loaded, resolver);
         return ResolveStackTraceLogic.Execute(resolver, metadata, trace);
     }
@@ -533,6 +550,54 @@ public class ResolveStackTraceLogicTests
         Assert.Equal("source", f.Origin);
         Assert.Equal(expectedLine, f.Line);
         Assert.Contains("(", f.Symbol, StringComparison.Ordinal); // a method, not its containing type
+    }
+
+    // Method overloads that differ only in their number of type parameters.
+    [Theory]
+    [InlineData("at Demo.Data.Runner.Pick[T](Int32 x)", RunnerPickOneLine)]
+    [InlineData("at Demo.Data.Runner.Pick[T,U](Int32 x)", RunnerPickTwoLine)]
+    [InlineData("at void Demo.Data.Runner.Pick<T>(int x)", RunnerPickOneLine)]
+    [InlineData("at void Demo.Data.Runner.Pick<T, U>(int x)", RunnerPickTwoLine)]
+    public void GenericMethodFrame_ResolvesToTheOverloadOfItsArity(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // Every segment's arity counts, not only the last one's: Inner is non-generic in both outers.
+    [Theory]
+    [InlineData("at Demo.Data.Outer`1.Inner.Go()", OuterOneGoLine)]
+    [InlineData("at Demo.Data.Outer`2.Inner.Go()", OuterTwoGoLine)]
+    [InlineData("at Demo.Data.Outer`1+Inner.Go()", OuterOneGoLine)]
+    [InlineData("at Demo.Data.Outer`2+Inner.Go()", OuterTwoGoLine)]
+    public void NestedTypeFrame_ResolvesToTheOuterTypeOfTheArityItNames(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // The arity is read from the type segment, not from a namespace segment of the same name.
+    [Theory]
+    [InlineData("at Crate.Crate`1.Plain()", GenericCrateLine)]
+    [InlineData("at Crate.Crate.Plain()", CrateLine)]
+    public void Frame_InNamespaceOfTheTypesName_ResolvesToTheArityItNames(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    [Fact]
+    public void Frame_WithAnArityTooLargeForInt_StaysUnresolvedAndTheOthersResolve()
+    {
+        var frames = Resolve("""
+               at Demo.Data.Box`2147483648.Plain()
+               at Demo.Data.Box`1.Plain()
+            """);
+        Assert.Equal(["unresolved", "source"], frames.Select(f => f.Origin), StringComparer.Ordinal);
+        Assert.Equal(GenericBoxLine, frames[1].Line);
     }
 
     [Fact]
