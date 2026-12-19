@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.StackTrace;
@@ -61,7 +62,9 @@ public static class ResolveStackTraceLogic
         // The lookup name of a demystified frame has its <...> blocks stripped; the frame's own
         // spelling keeps them, and an explicit implementation needs them to pick its interface.
         var spelledTypeName = line.IsDemystified ? TypeNameNormalizer.Normalize(line.TypeFullName) : target.TypeName;
-        var method = ResolveMethod(resolver, metadata, target, spelledTypeName, line.Parameters);
+        // A runtime frame states a generic type's arity ("Box`1"); a demystified one does not.
+        var arityTypeName = line.IsDemystified ? null : target.RuntimeTypeName;
+        var method = ResolveMethod(resolver, metadata, target, spelledTypeName, arityTypeName, line.Parameters);
         var kind = KindOf(target, method);
         var symbol = method?.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat)
                      ?? $"{target.TypeName}.{target.MethodName}";
@@ -104,7 +107,7 @@ public static class ResolveStackTraceLogic
 
     private static ISymbol? ResolveMethod(
         SymbolResolver resolver, MetadataSymbolResolver metadata, DemangledTarget target,
-        string spelledTypeName, string? parameters)
+        string spelledTypeName, string? arityTypeName, string? parameters)
     {
         var isConstructor = target.Kind == DemangledKind.Constructor;
         IReadOnlyList<ISymbol> candidates;
@@ -112,7 +115,7 @@ public static class ResolveStackTraceLogic
         {
             // Constructor: resolve the type, pick a ctor by param count. '.cctor' is the
             // static (type) constructor — a distinct symbol set from InstanceConstructors.
-            var type = resolver.FindSymbols(target.TypeName).OfType<INamedTypeSymbol>().FirstOrDefault();
+            var type = FindTypes(resolver, target.TypeName, arityTypeName).Types.FirstOrDefault();
             candidates = type == null
                 ? []
                 : string.Equals(target.MethodName, ".cctor", StringComparison.Ordinal)
@@ -121,9 +124,12 @@ public static class ResolveStackTraceLogic
         }
         else
         {
-            candidates = resolver.FindSymbols($"{target.TypeName}.{target.MethodName}");
+            var (types, arityCorrected) = FindTypes(resolver, target.TypeName, arityTypeName);
+            candidates = arityCorrected
+                ? types.SelectMany(type => type.GetMembers(target.MethodName)).ToList()
+                : resolver.FindSymbols($"{target.TypeName}.{target.MethodName}");
             if (candidates.Count == 0)
-                candidates = FindExplicitImplementations(resolver, target, spelledTypeName);
+                candidates = FindExplicitImplementations(resolver, target, spelledTypeName, arityTypeName);
         }
 
         if (candidates.Count == 0)
@@ -166,7 +172,7 @@ public static class ResolveStackTraceLogic
     /// </para>
     /// </summary>
     private static IReadOnlyList<ISymbol> FindExplicitImplementations(
-        SymbolResolver resolver, DemangledTarget target, string spelledTypeName)
+        SymbolResolver resolver, DemangledTarget target, string spelledTypeName, string? arityTypeName)
     {
         var frameName = RemoveWhitespace($"{spelledTypeName}.{target.MethodName}");
         var segments = TypeNameNormalizer.StripAngleGenerics(frameName).Split('.');
@@ -175,7 +181,8 @@ public static class ResolveStackTraceLogic
         for (var split = segments.Length - 2; split >= 1; split--)
         {
             var matches = MatchExplicitImplementations(
-                resolver, string.Join('.', segments[..split]), string.Join('.', segments[split..]), frameName);
+                resolver, string.Join('.', segments[..split]), string.Join('.', segments[split..]), frameName,
+                arityTypeName);
             if (matches != null)
                 return matches;
         }
@@ -187,9 +194,9 @@ public static class ResolveStackTraceLogic
     /// <paramref name="interfaceMember"/> (interface type arguments stripped), narrowed by
     /// <paramref name="frameName"/>; null when no member fits, empty when the fit is ambiguous.</summary>
     private static IReadOnlyList<ISymbol>? MatchExplicitImplementations(
-        SymbolResolver resolver, string typeName, string interfaceMember, string frameName)
+        SymbolResolver resolver, string typeName, string interfaceMember, string frameName, string? arityTypeName)
     {
-        var matches = resolver.FindNamedTypes(typeName)
+        var matches = FindTypes(resolver, typeName, arityTypeName).Types
             .SelectMany(type => type.GetMembers())
             .OfType<IMethodSymbol>()
             .Select(method => (Method: method, Implemented: method.ExplicitInterfaceImplementations
@@ -214,6 +221,54 @@ public static class ResolveStackTraceLogic
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
             .Count();
         return interfaces == 1 ? matches.Select(match => (ISymbol)match.Method).ToList() : [];
+    }
+
+    /// <summary>
+    /// The types <paramref name="typeName"/> names, held to the arity the runtime name states.
+    /// The lookup name drops backtick arity, so "Box`1" also finds a non-generic Box, and the
+    /// index answers with that exact match alone. When <paramref name="arityTypeName"/> states
+    /// an arity the found types lack, the types of that arity are returned instead and
+    /// Corrected is true. Demystified frames pass null: they state no backtick arity.
+    /// </summary>
+    private static (IReadOnlyList<INamedTypeSymbol> Types, bool Corrected) FindTypes(
+        SymbolResolver resolver, string typeName, string? arityTypeName)
+    {
+        var types = resolver.FindNamedTypes(typeName);
+        var simpleName = typeName[(typeName.LastIndexOf('.') + 1)..];
+        if (arityTypeName == null || StatedArity(arityTypeName, simpleName) is not { } arity
+            || types.All(type => type.Arity == arity)
+            || !resolver.TypesBySimpleName.TryGetValue(simpleName, out var sameName))
+            return (types, false);
+
+        var fitting = sameName
+            .Where(type => type.Arity == arity
+                && string.Equals(type.ToDisplayString(InterfaceNameFormat), typeName, StringComparison.Ordinal))
+            .ToList();
+        return fitting.Count > 0 ? (fitting, true) : (types, false);
+    }
+
+    /// <summary>The arity the runtime name gives the segment <paramref name="simpleName"/>:
+    /// "Box`1" is 1, a bare "Box" is 0; null when no segment has that name.</summary>
+    private static int? StatedArity(string runtimeTypeName, string simpleName)
+    {
+        for (var at = runtimeTypeName.IndexOf(simpleName, StringComparison.Ordinal);
+             at >= 0;
+             at = runtimeTypeName.IndexOf(simpleName, at + 1, StringComparison.Ordinal))
+        {
+            if (at > 0 && runtimeTypeName[at - 1] is not ('.' or '+'))
+                continue;
+            var end = at + simpleName.Length;
+            if (end == runtimeTypeName.Length || runtimeTypeName[end] is '.' or '+' or '[')
+                return 0;
+            if (runtimeTypeName[end] != '`')
+                continue;
+            var digits = end + 1;
+            while (digits < runtimeTypeName.Length && char.IsAsciiDigit(runtimeTypeName[digits]))
+                digits++;
+            if (digits > end + 1)
+                return int.Parse(runtimeTypeName.AsSpan(end + 1, digits - end - 1), CultureInfo.InvariantCulture);
+        }
+        return null;
     }
 
     private static bool SpellsInterfaceMember(string frameName, IMethodSymbol implemented, SymbolDisplayFormat format)

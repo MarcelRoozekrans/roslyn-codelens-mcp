@@ -116,6 +116,18 @@ public class ResolveStackTraceLogicTests
             void IKeyed.Save() { }
             void IKeyed<int>.Save() { }
         }
+        public class Box : IKeyed { void IKeyed.Save() { } public void Plain() { } }
+        public class Box<T> : IKeyed { void IKeyed.Save() { } public void Plain() { } }
+        public interface IFinder<T> { void Find<U>(U x); }
+        public class Finder : IFinder<int>, IFinder<string>
+        {
+            void IFinder<int>.Find<U>(U x) { }
+            void IFinder<string>.Find<U>(U x) { }
+        }
+        public class Runner
+        {
+            public void Run<T>(T x) { }
+        }
         """;
 
     private const int ExplicitInsertLine = 6;
@@ -132,6 +144,10 @@ public class ResolveStackTraceLogicTests
     private const int MultiGetAsyncStringLine = 32;
     private const int MultiKeyedLine = 33;
     private const int MultiKeyedIntLine = 34;
+    private const int BoxLine = 36;
+    private const int GenericBoxLine = 37;
+    private const int FinderStringLine = 42;
+    private const int RunnerRunLine = 46;
 
     private const int HandleDictionaryLine = 4;
     private const int SaveDictionaryLine = 6;
@@ -490,6 +506,33 @@ public class ResolveStackTraceLogicTests
         var f = Assert.Single(Resolve("at Demo.Data.Multi.Demo.Data.IRepo<Demo.Data.Unknown>.Get(Int32 id)"));
         Assert.Equal("unresolved", f.Origin);
         Assert.Null(f.Line);
+    }
+
+    // A runtime frame spells a generic type's arity ("Box`1"); the lookup must not settle for
+    // the non-generic type of the same name.
+    [Theory]
+    [InlineData("at Demo.Data.Box`1.Demo.Data.IKeyed.Save()", GenericBoxLine)]
+    [InlineData("at Demo.Data.Box.Demo.Data.IKeyed.Save()", BoxLine)]
+    [InlineData("at Demo.Data.Box`1.Plain()", GenericBoxLine)]
+    [InlineData("at Demo.Data.Box.Plain()", BoxLine)]
+    public void Frame_OfGenericAndNonGenericTypeOfOneName_ResolvesToTheArityItNames(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // Demystified frames write method type parameters as "<U>", runtime frames as "[U]".
+    [Theory]
+    [InlineData("at void Demo.Data.Finder.Demo.Data.IFinder<string>.Find<U>(U x)", FinderStringLine)]
+    [InlineData("at Demo.Data.Finder.Demo.Data.IFinder<System.String>.Find[U](U x)", FinderStringLine)]
+    [InlineData("at void Demo.Data.Runner.Run<T>(T x)", RunnerRunLine)]
+    public void GenericMethodFrame_ResolvesToTheMethod(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+        Assert.Contains("(", f.Symbol, StringComparison.Ordinal); // a method, not its containing type
     }
 
     [Fact]

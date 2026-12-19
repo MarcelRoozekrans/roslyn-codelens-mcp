@@ -83,6 +83,14 @@ public class StackTraceParserTests
     }
 
     [Fact]
+    public void DemystifiedGenericMethod_AngleTypeParameters_AreStrippedFromTheName()
+    {
+        var f = Assert.Single(StackTraceParser.Parse("at void Demo.Runner.Run<T>(T x)").Lines);
+        Assert.Equal("Demo.Runner", f.TypeFullName);
+        Assert.Equal("Run", f.MethodName);
+    }
+
+    [Fact]
     public void DemystifiedFrame_IsRecognized_AndMarkedAsync()
     {
         var f = Assert.Single(StackTraceParser.Parse(

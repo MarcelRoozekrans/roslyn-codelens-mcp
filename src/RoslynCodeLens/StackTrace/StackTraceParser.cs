@@ -203,16 +203,27 @@ public static partial class StackTraceParser
         var type = methodPart[..splitAt];
         var method = methodPart[(splitAt + 1)..];
 
-        // Strip method generic args: GetById[TKey] -> GetById
-        var bracket = method.IndexOf('[');
-        if (bracket > 0 && method.EndsWith("]", StringComparison.Ordinal))
-            method = method[..bracket];
+        method = StripMethodTypeParameters(method);
 
         frame = new ParsedTraceLine(
             raw, IsExceptionHeader: false, type, method, parameters,
             file, lineNo, isDemystified, demystifiedAsync,
             DemystifiedLambda: lambdaSuffix, DemystifiedLocalFunction: localFunction);
         return true;
+    }
+
+    /// <summary>Strips method type parameters: runtime GetById[TKey] and demystified
+    /// GetById&lt;TKey&gt; both become GetById. A generated name that starts with '&lt;'
+    /// ("&lt;Main&gt;") keeps it.</summary>
+    private static string StripMethodTypeParameters(string method)
+    {
+        var bracket = method.IndexOf('[');
+        if (bracket > 0 && method.EndsWith("]", StringComparison.Ordinal))
+            return method[..bracket];
+        if (!method.EndsWith(">", StringComparison.Ordinal))
+            return method;
+        var angle = FindMatchingOpen(method, method.Length - 1, '<');
+        return angle > 0 ? method[..angle] : method;
     }
 
     /// <summary>Finds the trailing balanced (...) group of <paramref name="s"/>.</summary>
