@@ -58,7 +58,10 @@ public static class ResolveStackTraceLogic
             ? DemystifiedTarget(line)
             : StackFrameDemangler.Demangle(line.TypeFullName, line.MethodName);
 
-        var method = ResolveMethod(resolver, metadata, target, line.Parameters);
+        // The lookup name of a demystified frame has its <...> blocks stripped; the frame's own
+        // spelling keeps them, and an explicit implementation needs them to pick its interface.
+        var spelledTypeName = line.IsDemystified ? TypeNameNormalizer.Normalize(line.TypeFullName) : target.TypeName;
+        var method = ResolveMethod(resolver, metadata, target, spelledTypeName, line.Parameters);
         var kind = KindOf(target, method);
         var symbol = method?.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat)
                      ?? $"{target.TypeName}.{target.MethodName}";
@@ -100,7 +103,8 @@ public static class ResolveStackTraceLogic
     }
 
     private static ISymbol? ResolveMethod(
-        SymbolResolver resolver, MetadataSymbolResolver metadata, DemangledTarget target, string? parameters)
+        SymbolResolver resolver, MetadataSymbolResolver metadata, DemangledTarget target,
+        string spelledTypeName, string? parameters)
     {
         var isConstructor = target.Kind == DemangledKind.Constructor;
         IReadOnlyList<ISymbol> candidates;
@@ -119,7 +123,7 @@ public static class ResolveStackTraceLogic
         {
             candidates = resolver.FindSymbols($"{target.TypeName}.{target.MethodName}");
             if (candidates.Count == 0)
-                candidates = FindExplicitImplementations(resolver, target);
+                candidates = FindExplicitImplementations(resolver, target, spelledTypeName);
         }
 
         if (candidates.Count == 0)
@@ -139,10 +143,13 @@ public static class ResolveStackTraceLogic
         genericsOptions: SymbolDisplayGenericsOptions.None);
 
     // The runtime spells an explicit implementation's interface with qualified type
-    // arguments and no keywords: "Ns.IRepo<System.String>".
+    // arguments: "Ns.IRepo<System.String>". Demystifier writes keywords: "Ns.IRepo<string>".
     private static readonly SymbolDisplayFormat ConstructedInterfaceFormat = new(
         typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
         genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters);
+
+    private static readonly SymbolDisplayFormat ConstructedInterfaceKeywordFormat =
+        ConstructedInterfaceFormat.AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
 
     /// <summary>
     /// Explicit interface implementations (#755). The runtime names such a member after the
@@ -158,9 +165,10 @@ public static class ResolveStackTraceLogic
     /// stripped name fits more than one interface, nothing is returned rather than a guess.
     /// </para>
     /// </summary>
-    private static IReadOnlyList<ISymbol> FindExplicitImplementations(SymbolResolver resolver, DemangledTarget target)
+    private static IReadOnlyList<ISymbol> FindExplicitImplementations(
+        SymbolResolver resolver, DemangledTarget target, string spelledTypeName)
     {
-        var frameName = RemoveWhitespace($"{target.TypeName}.{target.MethodName}");
+        var frameName = RemoveWhitespace($"{spelledTypeName}.{target.MethodName}");
         var segments = TypeNameNormalizer.StripAngleGenerics(frameName).Split('.');
 
         // The containing type needs at least one segment, the interface member at least two.
@@ -194,9 +202,8 @@ public static class ResolveStackTraceLogic
             return null;
 
         var exact = matches
-            .Where(match => frameName.EndsWith(
-                $".{RemoveWhitespace(match.Implemented!.ContainingType.ToDisplayString(ConstructedInterfaceFormat))}.{match.Implemented.Name}",
-                StringComparison.Ordinal))
+            .Where(match => SpellsInterfaceMember(frameName, match.Implemented!, ConstructedInterfaceFormat)
+                || SpellsInterfaceMember(frameName, match.Implemented!, ConstructedInterfaceKeywordFormat))
             .Select(match => (ISymbol)match.Method)
             .ToList();
         if (exact.Count > 0)
@@ -208,6 +215,11 @@ public static class ResolveStackTraceLogic
             .Count();
         return interfaces == 1 ? matches.Select(match => (ISymbol)match.Method).ToList() : [];
     }
+
+    private static bool SpellsInterfaceMember(string frameName, IMethodSymbol implemented, SymbolDisplayFormat format)
+        => frameName.EndsWith(
+            $".{RemoveWhitespace(implemented.ContainingType.ToDisplayString(format))}.{implemented.Name}",
+            StringComparison.Ordinal);
 
     private static string RemoveWhitespace(string text)
         => string.Concat(text.Where(c => !char.IsWhiteSpace(c)));

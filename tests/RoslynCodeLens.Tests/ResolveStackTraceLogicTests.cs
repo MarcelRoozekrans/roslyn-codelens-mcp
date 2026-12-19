@@ -468,12 +468,26 @@ public class ResolveStackTraceLogicTests
         Assert.Equal(expectedLine, f.Line);
     }
 
+    // Demystified frames keep the interface's type arguments, written as C# keywords.
+    [Theory]
+    [InlineData("at int Demo.Data.Multi.Demo.Data.IRepo<int>.Get(int id)", MultiGetIntLine)]
+    [InlineData("at string Demo.Data.Multi.Demo.Data.IRepo<string>.Get(int id)", MultiGetStringLine)]
+    [InlineData("at void Demo.Data.Multi.Demo.Data.IKeyed.Save()", MultiKeyedLine)]
+    [InlineData("at void Demo.Data.Multi.Demo.Data.IKeyed<int>.Save()", MultiKeyedIntLine)]
+    public void DemystifiedExplicitImplementationFrame_OfOneOfSeveralConstructions_ResolvesToThatConstruction(
+        string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
     [Fact]
     public void ExplicitImplementationFrame_ThatCannotPickAConstruction_StaysUnresolved()
     {
-        // A demystified frame writes type arguments as C# keywords, so neither construction
-        // matches exactly. Two implementations fit the stripped name: no guess.
-        var f = Assert.Single(Resolve("at string Demo.Data.Multi.Demo.Data.IRepo<string>.Get(int id)"));
+        // Two implementations fit the stripped name and neither matches the frame's
+        // type arguments: no guess.
+        var f = Assert.Single(Resolve("at Demo.Data.Multi.Demo.Data.IRepo<Demo.Data.Unknown>.Get(Int32 id)"));
         Assert.Equal("unresolved", f.Origin);
         Assert.Null(f.Line);
     }
