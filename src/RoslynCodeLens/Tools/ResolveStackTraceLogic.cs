@@ -71,8 +71,10 @@ public static class ResolveStackTraceLogic
         // names the method only through its generated type or member: type parameters it writes
         // ("<Work>g__Local|0_0[T]") belong to that generated member, so they say nothing about the
         // method. A demystified frame writes the method itself ("Work<T>(T x)+Local()").
+        // A name pasted without parentheses states no type arguments unless it writes them, so its arity is unknown.
+        int? statedOrNone = line.Parameters == null ? null : 0;
         int? methodArity = target.Kind == DemangledKind.Plain
-            ? line.MethodArity ?? 0
+            ? line.MethodArity ?? statedOrNone
             : line.IsDemystified ? line.MethodArity ?? 0 : null;
         // A runtime frame of generated code lists the parameters of MoveNext or of the lambda, not of the method it
         // stands for, so they cannot pick an overload. A demystified frame lists the method's own.
@@ -410,21 +412,23 @@ public static class ResolveStackTraceLogic
     }
 
     /// <summary>
-    /// Every type that any of <paramref name="types"/> inherits. Two assemblies can each declare a type of the frame's
-    /// name on other bases, so no one of them stands for the rest.
+    /// The members named <paramref name="name"/> that each of <paramref name="types"/> inherits and does not see hidden.
+    /// Two assemblies can each declare a type of the frame's name on other bases, so no one of them stands for the rest,
+    /// and a member hides another only within the bases of one type.
     /// </summary>
-    private static List<INamedTypeSymbol> InheritedTypesOfAll(IEnumerable<INamedTypeSymbol> types)
+    private static List<ISymbol> VisibleInheritedMembers(
+        IEnumerable<INamedTypeSymbol> types, string name, Func<ISymbol, bool> fits)
     {
-        var owners = new List<INamedTypeSymbol>();
+        var visible = new List<ISymbol>();
         foreach (var type in types)
         {
-            foreach (var inherited in InheritedTypes(type))
+            foreach (var member in WithoutHidden(FittingMembers(InheritedTypes(type), name, fits)))
             {
-                if (!owners.Contains(inherited, SymbolEqualityComparer.Default))
-                    owners.Add(inherited);
+                if (!visible.Contains(member, SymbolEqualityComparer.Default))
+                    visible.Add(member);
             }
         }
-        return owners;
+        return visible;
     }
 
     /// <summary>The interfaces a type extends or the classes it derives from, nearest first: where a member access on it
@@ -669,10 +673,9 @@ public static class ResolveStackTraceLogic
             {
                 var namesakes = frameTypes.SelectMany(resolver.GetAllInstances)
                     .Append(ResolveType()?.Symbol as INamedTypeSymbol).OfType<INamedTypeSymbol>().ToList();
-                var overloads = FittingMembers(namesakes, member.Symbol.Name, FitsArity);
-                if (overloads.Count == 0)
-                    overloads = FittingMembers(InheritedTypesOfAll(namesakes), member.Symbol.Name, FitsArity);
-                var visible = WithoutHidden(overloads);
+                var visible = FittingMembers(namesakes, member.Symbol.Name, FitsArity);
+                if (visible.Count == 0)
+                    visible = VisibleInheritedMembers(namesakes, member.Symbol.Name, FitsArity);
                 return PickOverload(visible.Count > 0 ? visible : [member.Symbol], parameters, resolver);
             }
         }

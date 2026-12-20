@@ -1003,6 +1003,8 @@ public class ResolveStackTraceLogicTests
     [InlineData("Lib.Derived.Run", "Derived.Run()")]
     [InlineData("Lib.Leaf.Run", "Derived.Run()")]
     [InlineData("at Lib.Leaf.Map[T](T item)", "Derived.Map<T>(T)")]
+    [InlineData("Lib.Derived.Map", "Derived.Map<T>(T)")]
+    [InlineData("Lib.Leaf.Map", "Derived.Map<T>(T)")]
     [InlineData("Lib.Leaf.Hide", "Derived.Hide(int)")]
     [InlineData("at Lib.Leaf.Keep(Int32 x)", "Base.Keep(int)")]
     [InlineData("at Lib.Leaf.Keep(String s)", "Derived.Keep(string)")]
@@ -1229,22 +1231,48 @@ public class ResolveStackTraceLogicTests
         Assert.Contains("Child.Do(string)", f.Symbol, StringComparison.Ordinal);
     }
 
+    // ICombined hides the M of its two bases, but only for the Lib.IChild that extends it; the other Lib.IChild still sees
+    // both, so a frame naming Lib.IChild fits more than one method.
+    [Fact]
+    public void MetadataFrame_OfATypeTwoAssembliesDeclare_HidesPerType()
+    {
+        var f = ResolveAgainstLibrariesOver(
+            "namespace Lib; public interface ILeft { void M(); } public interface IRight { void M(); }",
+            "Lib.IChild.M",
+            ("LibA", "namespace Lib; public interface IChild : ILeft, IRight { }"),
+            ("LibB", "namespace Lib; public interface ICombined : ILeft, IRight { new void M(); } public interface IChild : ICombined { }"));
+        Assert.DoesNotContain("(", f.Symbol, StringComparison.Ordinal);
+    }
+
     // One project per library, so each compilation sees one Lib.Child.
     private static StackFrameInfo ResolveAgainstLibraries(string trace, params (string Name, string Source)[] libraries)
+        => ResolveAgainstLibrariesOver(null, trace, libraries);
+
+    // As ResolveAgainstLibraries, with every library and project also referencing one shared base library.
+    private static StackFrameInfo ResolveAgainstLibrariesOver(
+        string? sharedSource, string trace, params (string Name, string Source)[] libraries)
     {
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
+        MetadataReference[] common = [TestReferences.CoreLib];
+        if (sharedSource != null)
+        {
+            var shared = CSharpCompilation.Create("Shared", [CSharpSyntaxTree.ParseText(sharedSource)], common, options);
+            using var sharedStream = new MemoryStream();
+            Assert.True(shared.Emit(sharedStream).Success);
+            common = [TestReferences.CoreLib, MetadataReference.CreateFromImage(sharedStream.ToArray())];
+        }
         var solution = new AdhocWorkspace().CurrentSolution;
         var ids = new List<ProjectId>();
         foreach (var (name, source) in libraries)
         {
-            var lib = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], [TestReferences.CoreLib], options);
+            var lib = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], common, options);
             using var stream = new MemoryStream();
             Assert.True(lib.Emit(stream).Success);
             var id = ProjectId.CreateNewId();
             ids.Add(id);
             solution = solution
                 .AddProject(ProjectInfo.Create(id, VersionStamp.Create(), $"App{name}", $"App{name}", LanguageNames.CSharp, compilationOptions: options)
-                    .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(stream.ToArray())]))
+                    .WithMetadataReferences([.. common, MetadataReference.CreateFromImage(stream.ToArray())]))
                 .AddDocument(DocumentId.CreateNewId(id), "App.cs", $"public class App{name} {{ }}", filePath: $"App{name}/App.cs");
         }
         var loaded = new LoadedSolution
