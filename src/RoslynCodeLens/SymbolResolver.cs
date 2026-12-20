@@ -463,22 +463,85 @@ public class SymbolResolver
             : [];
     }
 
+    /// <summary>
+    /// The methods "Type.Method" names. A parameter list or documentation id keeps the overloads it describes
+    /// (<see cref="SignatureQuery"/>).
+    /// </summary>
     public IReadOnlyList<IMethodSymbol> FindMethods(string symbol)
     {
-        var results = new List<IMethodSymbol>();
-        var parts = symbol.Split('.');
-        if (parts.Length < 2) return results;
+        var query = SignatureQuery.Parse(symbol);
+        return query.Select(FindMembersByName(query).OfType<IMethodSymbol>());
+    }
 
-        var typeName = string.Join('.', parts[..^1]);
-        var methodName = parts[^1];
+    private const string ConstructorRequestSuffix = "..ctor";
 
-        foreach (var type in FindNamedTypes(typeName))
+    /// <summary>
+    /// The instance constructors a request names with the signature it asks for. "Ns.Type.Type" and "Ns.Type..ctor"
+    /// name them: a constructor's member name is ".ctor", so a member lookup under the type's name never finds it.
+    /// Any other request names none.
+    /// </summary>
+    public IReadOnlyList<IMethodSymbol> FindConstructors(SignatureQuery query)
+    {
+        var typeName = GetConstructorTypeName(query.Name);
+        if (typeName == null)
+            return [];
+
+        var types = query.IsDocumentationId ? FindNamedTypes(query, typeName) : FindConstructorTypes(typeName);
+        return query.Select(types.SelectMany(FindInstanceConstructors));
+    }
+
+    /// <summary>
+    /// The types a request's type name refers to. A documentation id's name has lost its arity, so it refers to the
+    /// generic and the non-generic type of that name alike, "Demo.Box" to <c>Demo.Box</c> and <c>Demo.Box&lt;T&gt;</c>;
+    /// the id itself tells them apart.
+    /// </summary>
+    private IReadOnlyList<INamedTypeSymbol> FindNamedTypes(SignatureQuery query, string typeName)
+    {
+        if (!query.IsDocumentationId || !typeName.Contains('.', StringComparison.Ordinal))
+            return FindNamedTypes(typeName);
+
+        var exact = _typesByFullName.TryGetValue(typeName, out var types) ? types : [];
+        var stripped = _typesByStrippedFullName.TryGetValue(typeName, out var generic) ? generic : [];
+        return exact.Concat(stripped).Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default).ToList();
+    }
+
+    /// <summary>
+    /// The types a constructor request names. The simple-name index holds generic types without their type parameters,
+    /// so a simple generic name ("Box&lt;T&gt;") is looked up as "Box" and kept to the types of the same arity.
+    /// </summary>
+    private IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(string typeName)
+    {
+        var types = FindNamedTypes(typeName);
+        var stripped = TypeArgumentLists.Strip(typeName);
+        if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal) || stripped.Contains('.'))
+            return types;
+
+        var arity = TypeArgumentLists.Count(typeName[stripped.Length..]);
+        return FindNamedTypes(stripped).Where(t => t.Arity == arity).ToList();
+    }
+
+    /// <summary>
+    /// The type part of a constructor request ("Ns.Type.Type" or "Ns.Type..ctor"), or null for any other name. A
+    /// generic type may be named with its type parameters: "Ns.Box&lt;T&gt;.Box".
+    /// </summary>
+    internal static string? GetConstructorTypeName(string symbol)
+    {
+        if (symbol.EndsWith(ConstructorRequestSuffix, StringComparison.Ordinal))
         {
-            results.AddRange(GetMembersOfAllInstances(type, methodName).OfType<IMethodSymbol>());
+            var typeName = symbol[..^ConstructorRequestSuffix.Length];
+            return typeName.Length > 0 ? typeName : null;
         }
 
-        return results;
+        var lastDot = symbol.LastIndexOf('.');
+        if (lastDot <= 0)
+            return null;
+
+        var typePart = symbol[..lastDot];
+        var memberPart = symbol[(lastDot + 1)..];
+        var typeSimpleName = TypeArgumentLists.Strip(typePart).Split('.')[^1];
+        return string.Equals(typeSimpleName, memberPart, StringComparison.Ordinal) ? typePart : null;
     }
+
 
     /// <summary>
     /// The instance constructors of a type, merged over its instances and target-framework counterparts: a
@@ -593,34 +656,44 @@ public class SymbolResolver
             : "";
     }
 
+    /// <summary>
+    /// The members "Type.Member" names. A parameter list or documentation id keeps the overloads it describes
+    /// (<see cref="SignatureQuery"/>).
+    /// </summary>
     public IReadOnlyList<ISymbol> FindMembers(string symbol)
     {
+        var query = SignatureQuery.Parse(symbol);
+        return query.Select(FindMembersByName(query));
+    }
+
+    private List<ISymbol> FindMembersByName(SignatureQuery query)
+    {
         var results = new List<ISymbol>();
-        var parts = symbol.Split('.');
+        var parts = query.Name.Split('.');
         if (parts.Length < 2) return results;
 
         var typeName = string.Join('.', parts[..^1]);
         var memberName = parts[^1];
 
-        foreach (var type in FindNamedTypes(typeName))
+        foreach (var type in FindNamedTypes(query, typeName))
             results.AddRange(GetMembersOfAllInstances(type, memberName));
 
         return results;
     }
 
+    /// <summary>
+    /// The types a name refers to, else the members "Type.Member" names. A request with a parameter list selects
+    /// members only; a documentation id selects the kind its prefix names (<see cref="SignatureQuery"/>).
+    /// </summary>
     public IReadOnlyList<ISymbol> FindSymbols(string symbol)
     {
-        // Try as type first
-        var types = FindNamedTypes(symbol);
+        var query = SignatureQuery.Parse(symbol);
+
+        var types = query.Select(FindNamedTypes(query, query.Name));
         if (types.Count > 0)
             return types.Cast<ISymbol>().ToList();
 
-        // Try as Type.Member (methods, properties, fields, events)
-        var members = FindMembers(symbol);
-        if (members.Count > 0)
-            return members;
-
-        return [];
+        return query.Select(FindMembersByName(query));
     }
 
     public IReadOnlyDictionary<string, List<INamedTypeSymbol>> TypesBySimpleName => _typesBySimpleName;

@@ -111,6 +111,7 @@ public sealed class MultiSolutionManager : IDisposable
                 int projectCount = 0;
                 string status;
                 IReadOnlyList<SkippedProjectInfo> skipped = Array.Empty<SkippedProjectInfo>();
+                IReadOnlyList<string>? loadDiagnostics = null;
                 if (m.HasLoadFailure)
                 {
                     status = "error";
@@ -125,6 +126,8 @@ public sealed class MultiSolutionManager : IDisposable
                         skipped = loaded.SkippedProjects
                             .Select(s => new SkippedProjectInfo(s.Name, s.Path, s.Kind, s.Reason))
                             .ToList();
+                        if (loaded.Degraded)
+                            loadDiagnostics = loaded.LoadDiagnostics;
                     }
                     catch (InvalidOperationException ex) when (ex.Message.Contains("warmup failed", StringComparison.OrdinalIgnoreCase))
                     {
@@ -137,7 +140,7 @@ public sealed class MultiSolutionManager : IDisposable
                     }
                 }
                 return new SolutionInfo(kvp.Key, string.Equals(kvp.Key, activeKey, StringComparison.Ordinal), projectCount, status, skipped,
-                    DescribeWatchFailure(m));
+                    DescribeWatchFailure(m), loadDiagnostics);
             })
             .ToList();
     }
