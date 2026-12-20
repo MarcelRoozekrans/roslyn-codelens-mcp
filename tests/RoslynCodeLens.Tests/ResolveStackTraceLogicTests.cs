@@ -755,19 +755,43 @@ public class ResolveStackTraceLogicTests
     [InlineData("at Lib.Derived.Convert(Int32 x)", "Convert(int)")]
     public void FrameOfInheritedMetadataOverload_ResolvesToTheOverloadOfItsArity(string trace, string expected)
     {
+        var f = ResolveAgainstLibrary("""
+            namespace Lib;
+            public class Base
+            {
+                public int Convert(int x) => x;
+                public T Convert<T>(T x) => x;
+                public T Convert<T>(T x, T y) => y;
+            }
+            public class Derived : Base { }
+            """, trace);
+
+        Assert.Equal("metadata", f.Origin);
+        Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
+    }
+
+    // The member of a non-generic metadata type can be declared on a generic base: the arity the frame states is the
+    // derived type's, not the base's.
+    [Theory]
+    [InlineData("at Lib.Derived.Plain()", "Base<int>.Plain()")]
+    [InlineData("at Lib.Wrapper`1.Plain()", "Base<T>.Plain()")]
+    public void FrameOfMemberInheritedFromAGenericMetadataBase_Resolves(string trace, string expected)
+    {
+        var f = ResolveAgainstLibrary("""
+            namespace Lib;
+            public class Base<T> { public void Plain() { } }
+            public class Derived : Base<int> { }
+            public class Wrapper<T> : Base<T> { }
+            """, trace);
+
+        Assert.Equal("metadata", f.Origin);
+        Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
+    }
+
+    private static StackFrameInfo ResolveAgainstLibrary(string librarySource, string trace)
+    {
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
-        var lib = CSharpCompilation.Create("Lib",
-            [CSharpSyntaxTree.ParseText("""
-                namespace Lib;
-                public class Base
-                {
-                    public int Convert(int x) => x;
-                    public T Convert<T>(T x) => x;
-                    public T Convert<T>(T x, T y) => y;
-                }
-                public class Derived : Base { }
-                """)],
-            [TestReferences.CoreLib], options);
+        var lib = CSharpCompilation.Create("Lib", [CSharpSyntaxTree.ParseText(librarySource)], [TestReferences.CoreLib], options);
         using var stream = new MemoryStream();
         Assert.True(lib.Emit(stream).Success);
 
@@ -784,9 +808,6 @@ public class ResolveStackTraceLogicTests
         };
         var resolver = new SymbolResolver(loaded);
 
-        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), trace).Frames);
-
-        Assert.Equal("metadata", f.Origin);
-        Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
+        return Assert.Single(ResolveStackTraceLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), trace).Frames);
     }
 }

@@ -382,7 +382,10 @@ public static class ResolveStackTraceLogic
         var skipDisplayName = string.Equals(target.RuntimeTypeName, target.TypeName, StringComparison.Ordinal)
             || target.RuntimeTypeName.Contains('`', StringComparison.Ordinal);
         var stated = arityTypeName == null ? null : StatedArities(arityTypeName, target.TypeName);
-        bool HasStatedArities(INamedTypeSymbol? type) => stated == null || type == null || HasArities(type, stated);
+        // Only a type of the frame's name answers for the arity the frame states. A member inherited from a base
+        // ("Derived : Base<int>") is declared on another type, reached through the frame's own type.
+        bool HasStatedArities(INamedTypeSymbol? type) => stated == null || type == null
+            || !string.Equals(type.Name, stated[^1].Name, StringComparison.Ordinal) || HasArities(type, stated);
         if (!isConstructor)
         {
             bool FitsArity(ISymbol symbol) => HasStatedArities(symbol as INamedTypeSymbol ?? symbol.ContainingType)
