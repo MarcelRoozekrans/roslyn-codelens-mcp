@@ -172,6 +172,48 @@ public class SignatureQuerySelectionTests
     }
 
     [Fact]
+    public void TypesOfOneNameInTwoProjects_EachKeepTheOverloadTheRequestMatches()
+    {
+        // Each project declares its own Demo.Helper: one takes the value by value, the other only by reference.
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("First", [("Helper.cs", "namespace Demo; public class Helper { public void Run(int value) { } }")]),
+            ("Second", [("Helper.cs", "namespace Demo; public class Helper { public void Run(ref int value) { } }")]));
+
+        var methods = resolver.FindMethods("Demo.Helper.Run(int)");
+
+        Assert.Equal(2, methods.Select(m => m.ContainingAssembly.Name).Distinct(StringComparer.Ordinal).Count());
+    }
+
+    [Fact]
+    public void TypesOfOneNameInTwoProjects_WithDifferentRefLayouts_AreNotAmbiguous()
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("First", [("Helper.cs", "namespace Demo; public class Helper { public void Run(ref int a, int b) { } }")]),
+            ("Second", [("Helper.cs", "namespace Demo; public class Helper { public void Run(int a, ref int b) { } }")]));
+
+        Assert.Equal(2, resolver.FindMethods("Demo.Helper.Run(int, int)").Count);
+    }
+
+    [Fact]
+    public void GenericAndArrayParameters_StillGroupWithTheirByReferenceOverloads()
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Lists.cs", """
+            using System.Collections.Generic;
+            namespace Demo;
+            public static class Lists
+            {
+                public static void Fill(List<int> items) { }
+                public static void Fill(ref List<int> items) { }
+                public static void Copy<T>(T[] items) { }
+                public static void Copy<T>(ref T[] items) { }
+            }
+            """));
+
+        Assert.Equal(RefKind.None, Assert.Single(resolver.FindMethods("Demo.Lists.Fill(List<int>)")).Parameters[0].RefKind);
+        Assert.Equal(RefKind.None, Assert.Single(resolver.FindMethods("Demo.Lists.Copy<T>(T[])")).Parameters[0].RefKind);
+    }
+
+    [Fact]
     public void FindCallers_ParameterWithoutModifier_ReportsOnlyTheByValueCall()
     {
         var (loaded, resolver, metadata) = Create();

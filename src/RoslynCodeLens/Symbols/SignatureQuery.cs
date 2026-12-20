@@ -158,13 +158,26 @@ public sealed partial class SignatureQuery
 
     /// <summary>
     /// A method's identity with the ref kinds of the parameters written without a modifier left out, so the overloads
-    /// that only those ref kinds tell apart share it.
+    /// that only those ref kinds tell apart share it. Types are named with their assembly: two projects may each
+    /// declare a <c>Demo.Helper</c>, and their methods are not overloads of each other.
     /// </summary>
     private string OverloadWithoutUnmarkedRefKinds(IMethodSymbol method)
-        => $"{method.ContainingType?.ToDisplayString(ParameterTypeFormat)}.{method.Name}`{method.TypeParameters.Length}("
+        => $"{TypeIdentity(method.ContainingType)}.{method.Name}`{method.TypeParameters.Length}("
             + string.Join(",", method.Parameters.Select((p, i) =>
-                (_parameters![i].RefKind == null ? "" : p.RefKind + " ") + p.Type.ToDisplayString(ParameterTypeFormat)))
+                (_parameters![i].RefKind == null ? "" : p.RefKind + " ") + TypeIdentity(p.Type)))
             + ")";
+
+    /// <summary>A type's display name with the assembly of every named type in it, type arguments included.</summary>
+    private static string TypeIdentity(ITypeSymbol? type) => type switch
+    {
+        null => "",
+        IArrayTypeSymbol array => $"{TypeIdentity(array.ElementType)}[{new string(',', array.Rank - 1)}]",
+        IPointerTypeSymbol pointer => TypeIdentity(pointer.PointedAtType) + "*",
+        INamedTypeSymbol { IsGenericType: true } generic =>
+            $"[{generic.ContainingAssembly?.Identity}]{generic.ConstructedFrom.ToDisplayString(ParameterTypeFormat)}"
+                + $"<{string.Join(",", generic.TypeArguments.Select(TypeIdentity))}>",
+        _ => $"[{type.ContainingAssembly?.Identity}]{type.ToDisplayString(ParameterTypeFormat)}",
+    };
 
     private string UnmarkedRefKinds(IMethodSymbol method)
         => string.Join(",", _parameters!.Select((p, i) => p.RefKind == null ? method.Parameters[i].RefKind.ToString() : ""));
