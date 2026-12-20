@@ -355,7 +355,7 @@ public class SolutionLoader
         /// <summary>The load diagnostic: the cause, and what clears it.</summary>
         public string Message => NotRestored
             ? $"{Name}: no metadata references resolved: the project is not restored (no project.assets.json). " +
-              "Run 'dotnet restore', then rebuild_solution."
+              "Run 'dotnet restore', then rebuild_solution, or for a filtered load load_solution again with the same filter."
             : $"{Name}: no metadata references resolved ({DroppedReferencesCause})";
     }
 

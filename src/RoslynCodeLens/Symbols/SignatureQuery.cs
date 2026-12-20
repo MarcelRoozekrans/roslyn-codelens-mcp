@@ -87,6 +87,12 @@ public sealed partial class SignatureQuery
     /// <summary>Whether the request carries a signature, so that <see cref="Matches"/> can reject a symbol.</summary>
     public bool HasSignature => _parameters != null || _documentationId != null;
 
+    /// <summary>
+    /// Whether the request is a documentation id, whose type names carry their arity: its <see cref="Name"/> may name
+    /// a generic type and a non-generic one of the same name, and only <see cref="Matches"/> tells them apart.
+    /// </summary>
+    public bool IsDocumentationId => _documentationId != null;
+
     public static SignatureQuery Parse(string symbol)
     {
         var text = symbol.Trim();
@@ -111,11 +117,13 @@ public sealed partial class SignatureQuery
     /// <summary>
     /// The candidates with the requested signature. When a parameter written without a modifier matches overloads that
     /// differ only in how they take it, <c>M(int)</c> against <c>M(int)</c> and <c>M(ref int)</c>, the by-value
-    /// overload is the one meant; the modifier may be left out only where no by-value overload exists.
+    /// overload is the one meant; the modifier may be left out only where no by-value overload exists. Overloads that
+    /// also differ in a parameter type, as a simple type name can match, are kept apart and all selected.
     /// </summary>
     /// <exception cref="McpToolException">
-    /// <see cref="ToolErrorCode.AmbiguousMatch"/>: the matches take the unmarked parameters in different ref kinds and
-    /// none takes them all by value, as <c>M(int, int)</c> against <c>M(ref int, int)</c> and <c>M(int, ref int)</c>.
+    /// <see cref="ToolErrorCode.AmbiguousMatch"/>: overloads that differ only in ref kinds take the unmarked parameters
+    /// in different ref kinds and none takes them all by value, as <c>M(int, int)</c> against <c>M(ref int, int)</c>
+    /// and <c>M(int, ref int)</c>.
     /// </exception>
     public IReadOnlyList<T> Select<T>(IEnumerable<T> candidates) where T : ISymbol
     {
@@ -123,23 +131,40 @@ public sealed partial class SignatureQuery
         if (_parameters == null || matches.Count < 2)
             return matches;
 
-        var byValue = matches.Where(c => c is IMethodSymbol method && TakesUnmarkedParametersByValue(method)).ToList();
-        if (byValue.Count > 0)
-            return byValue;
-
-        var methods = matches.OfType<IMethodSymbol>().ToList();
-        if (methods.Select(UnmarkedRefKinds).Distinct(StringComparer.Ordinal).Skip(1).Any())
+        var dropped = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        foreach (var overloads in matches.OfType<IMethodSymbol>().GroupBy(OverloadWithoutUnmarkedRefKinds, StringComparer.Ordinal))
         {
-            var overloads = methods.Select(m => m.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat))
-                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-            throw new McpToolException(ToolErrorCode.AmbiguousMatch,
-                $"'{Text}' matches overloads that differ only in ref kinds: {string.Join(", ", overloads)}. "
-                    + "Write ref, out or in on the parameters to select one.",
-                new { overloads });
+            var group = overloads.ToList();
+            var byValue = group.Where(TakesUnmarkedParametersByValue).ToList();
+            if (byValue.Count > 0)
+            {
+                dropped.UnionWith(group.Except(byValue, SymbolEqualityComparer.Default).Cast<IMethodSymbol>());
+                continue;
+            }
+
+            if (group.Select(UnmarkedRefKinds).Distinct(StringComparer.Ordinal).Skip(1).Any())
+            {
+                var signatures = group.Select(m => m.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat))
+                    .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+                throw new McpToolException(ToolErrorCode.AmbiguousMatch,
+                    $"'{Text}' matches overloads that differ only in ref kinds: {string.Join(", ", signatures)}. "
+                        + "Write ref, out or in on the parameters to select one.",
+                    new { overloads = signatures });
+            }
         }
 
-        return matches;
+        return dropped.Count == 0 ? matches : matches.Where(c => c is not IMethodSymbol m || !dropped.Contains(m)).ToList();
     }
+
+    /// <summary>
+    /// A method's identity with the ref kinds of the parameters written without a modifier left out, so the overloads
+    /// that only those ref kinds tell apart share it.
+    /// </summary>
+    private string OverloadWithoutUnmarkedRefKinds(IMethodSymbol method)
+        => $"{method.ContainingType?.ToDisplayString(ParameterTypeFormat)}.{method.Name}`{method.TypeParameters.Length}("
+            + string.Join(",", method.Parameters.Select((p, i) =>
+                (_parameters![i].RefKind == null ? "" : p.RefKind + " ") + p.Type.ToDisplayString(ParameterTypeFormat)))
+            + ")";
 
     private string UnmarkedRefKinds(IMethodSymbol method)
         => string.Join(",", _parameters!.Select((p, i) => p.RefKind == null ? method.Parameters[i].RefKind.ToString() : ""));

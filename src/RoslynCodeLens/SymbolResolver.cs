@@ -470,7 +470,7 @@ public class SymbolResolver
     public IReadOnlyList<IMethodSymbol> FindMethods(string symbol)
     {
         var query = SignatureQuery.Parse(symbol);
-        return query.Select(FindMembersByName(query.Name).OfType<IMethodSymbol>());
+        return query.Select(FindMembersByName(query).OfType<IMethodSymbol>());
     }
 
     private const string ConstructorRequestSuffix = "..ctor";
@@ -483,7 +483,26 @@ public class SymbolResolver
     public IReadOnlyList<IMethodSymbol> FindConstructors(SignatureQuery query)
     {
         var typeName = GetConstructorTypeName(query.Name);
-        return typeName == null ? [] : query.Select(FindConstructorTypes(typeName).SelectMany(FindInstanceConstructors));
+        if (typeName == null)
+            return [];
+
+        var types = query.IsDocumentationId ? FindNamedTypes(query, typeName) : FindConstructorTypes(typeName);
+        return query.Select(types.SelectMany(FindInstanceConstructors));
+    }
+
+    /// <summary>
+    /// The types a request's type name refers to. A documentation id's name has lost its arity, so it refers to the
+    /// generic and the non-generic type of that name alike, "Demo.Box" to <c>Demo.Box</c> and <c>Demo.Box&lt;T&gt;</c>;
+    /// the id itself tells them apart.
+    /// </summary>
+    private IReadOnlyList<INamedTypeSymbol> FindNamedTypes(SignatureQuery query, string typeName)
+    {
+        if (!query.IsDocumentationId || !typeName.Contains('.', StringComparison.Ordinal))
+            return FindNamedTypes(typeName);
+
+        var exact = _typesByFullName.TryGetValue(typeName, out var types) ? types : [];
+        var stripped = _typesByStrippedFullName.TryGetValue(typeName, out var generic) ? generic : [];
+        return exact.Concat(stripped).Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default).ToList();
     }
 
     /// <summary>
@@ -644,19 +663,19 @@ public class SymbolResolver
     public IReadOnlyList<ISymbol> FindMembers(string symbol)
     {
         var query = SignatureQuery.Parse(symbol);
-        return query.Select(FindMembersByName(query.Name));
+        return query.Select(FindMembersByName(query));
     }
 
-    private List<ISymbol> FindMembersByName(string symbol)
+    private List<ISymbol> FindMembersByName(SignatureQuery query)
     {
         var results = new List<ISymbol>();
-        var parts = symbol.Split('.');
+        var parts = query.Name.Split('.');
         if (parts.Length < 2) return results;
 
         var typeName = string.Join('.', parts[..^1]);
         var memberName = parts[^1];
 
-        foreach (var type in FindNamedTypes(typeName))
+        foreach (var type in FindNamedTypes(query, typeName))
             results.AddRange(GetMembersOfAllInstances(type, memberName));
 
         return results;
@@ -670,11 +689,11 @@ public class SymbolResolver
     {
         var query = SignatureQuery.Parse(symbol);
 
-        var types = query.Select(FindNamedTypes(query.Name));
+        var types = query.Select(FindNamedTypes(query, query.Name));
         if (types.Count > 0)
             return types.Cast<ISymbol>().ToList();
 
-        return query.Select(FindMembersByName(query.Name));
+        return query.Select(FindMembersByName(query));
     }
 
     public IReadOnlyDictionary<string, List<INamedTypeSymbol>> TypesBySimpleName => _typesBySimpleName;

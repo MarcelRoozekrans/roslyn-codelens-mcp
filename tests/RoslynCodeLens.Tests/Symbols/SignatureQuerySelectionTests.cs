@@ -29,6 +29,10 @@ public class SignatureQuerySelectionTests
                 public static void Only(ref int value) { }
                 public static void Pair(ref int a, int b) { }
                 public static void Pair(int a, ref int b) { }
+                public static void Mixed(ref Demo.A.Item item, int count) { }
+                public static void Mixed(Demo.B.Item item, ref int count) { }
+                public static void Either(Demo.A.Item item) { }
+                public static void Either(ref Demo.B.Item item) { }
             }
 
             public class Widget
@@ -46,6 +50,11 @@ public class SignatureQuerySelectionTests
             {
                 public static implicit operator int(Money m) => 0;
                 public static implicit operator long(Money m) => 0;
+            }
+
+            public class Box
+            {
+                public void Run(int times) { }
             }
 
             public class Box<T>
@@ -67,6 +76,7 @@ public class SignatureQuerySelectionTests
                     var n = new Widget("x");
                     int i = new Money();
                     new Box<int>().Run(2);
+                    new Box().Run(3);
                     new Box<int>().Run("y");
                 }
             }
@@ -142,6 +152,15 @@ public class SignatureQuerySelectionTests
         Assert.Contains("Pair(int, ref int)", error.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void RefKindRules_OnlyCompareOverloadsThatDifferInNothingElse()
+    {
+        var resolver = Create().Resolver;
+
+        Assert.Equal(2, resolver.FindMethods("Demo.Picker.Mixed(Item, int)").Count);
+        Assert.Equal(2, resolver.FindMethods("Demo.Picker.Either(Item)").Count);
+    }
+
     [Theory]
     [InlineData("Demo.Picker.Pair(ref int, int)", 0)]
     [InlineData("Demo.Picker.Pair(int, ref int)", 1)]
@@ -207,6 +226,27 @@ public class SignatureQuerySelectionTests
 
         Assert.Equal(SpecialType.System_Int32, method.Parameters[0].Type.SpecialType);
         Assert.Equal([LineOf("Run(2)")], ReferenceLines("M:Demo.Box`1.Run(System.Int32)"));
+    }
+
+    [Theory]
+    [InlineData("M:Demo.Box`1.Run(System.Int32)", 1, "Run(2)")]
+    [InlineData("M:Demo.Box.Run(System.Int32)", 0, "Run(3)")]
+    public void DocumentationId_GenericAndNonGenericTypeOfOneName_SelectsByArity(string symbol, int arity, string callSite)
+    {
+        var method = Assert.IsAssignableFrom<IMethodSymbol>(Assert.Single(Create().Resolver.FindMembers(symbol)));
+
+        Assert.Equal(arity, method.ContainingType.Arity);
+        Assert.Equal([LineOf(callSite)], ReferenceLines(symbol));
+    }
+
+    [Theory]
+    [InlineData("T:Demo.Box`1", 1)]
+    [InlineData("T:Demo.Box", 0)]
+    public void DocumentationId_TypeWithAGenericNamesake_SelectsByArity(string symbol, int arity)
+    {
+        var type = Assert.IsAssignableFrom<INamedTypeSymbol>(Assert.Single(Create().Resolver.FindSymbols(symbol)));
+
+        Assert.Equal(arity, type.Arity);
     }
 
     [Fact]

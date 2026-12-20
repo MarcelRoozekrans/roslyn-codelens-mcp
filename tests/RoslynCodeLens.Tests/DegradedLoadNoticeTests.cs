@@ -49,6 +49,8 @@ public sealed class DegradedLoadNoticeTests : IDisposable
         Assert.True(dropped.NotRestored);
         Assert.Contains("not restored", dropped.Message, StringComparison.Ordinal);
         Assert.Contains("dotnet restore", dropped.Message, StringComparison.Ordinal);
+        Assert.Contains("rebuild_solution", dropped.Message, StringComparison.Ordinal);
+        Assert.Contains("same filter", dropped.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("design-time build dropped", dropped.Message, StringComparison.Ordinal);
         Assert.False(SolutionLoader.IsRetryable(dropped.Message));
     }

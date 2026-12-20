@@ -99,7 +99,7 @@ public static class LoadSolutionTool
         if (degraded.Count == 0)
             return "";
 
-        var retryHint = degraded.Any(SolutionLoader.IsRetryable) ? " Run rebuild_solution to re-attempt the load." : "";
+        var retryHint = degraded.Any(SolutionLoader.IsRetryable) ? " Run rebuild_solution to re-attempt the load, or for a filtered load call load_solution again with the same filter." : "";
         return $" ⚠ {degraded.Count} project(s) loaded with unresolved references (results for them may be incomplete): " +
                $"{string.Join("; ", degraded.Take(5))}{(degraded.Count > 5 ? " …" : "")}.{retryHint}";
     }
