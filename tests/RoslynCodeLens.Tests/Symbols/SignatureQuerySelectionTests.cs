@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
@@ -211,6 +213,66 @@ public class SignatureQuerySelectionTests
 
         Assert.Equal(RefKind.None, Assert.Single(resolver.FindMethods("Demo.Lists.Fill(List<int>)")).Parameters[0].RefKind);
         Assert.Equal(RefKind.None, Assert.Single(resolver.FindMethods("Demo.Lists.Copy<T>(T[])")).Parameters[0].RefKind);
+    }
+
+    [Theory]
+    [InlineData("Demo.Shapes.Nest(Outer<Item>.Inner<int>)")]
+    [InlineData("Demo.Shapes.Flat(Outer<Item>.Plain)")]
+    [InlineData("Demo.Shapes.Point(delegate*<Item, void>)")]
+    public void OverloadsWhoseParameterTypesDifferOnlyInTheAssemblyOfANestedType_AreNotOneGroup(string symbol)
+    {
+        // Two assemblies each declare Lib.Item; each pair of overloads takes one of them inside a generic outer type or a
+        // function pointer, so the parameter types differ although their names are the same.
+        var resolver = ResolverWithTwoItemAssemblies("""
+            extern alias one;
+            extern alias two;
+            namespace Demo
+            {
+                public class Outer<T> { public class Inner<U> { } public class Plain { } }
+
+                public static unsafe class Shapes
+                {
+                    public static void Nest(Outer<one::Lib.Item>.Inner<int> value) { }
+                    public static void Nest(ref Outer<two::Lib.Item>.Inner<int> value) { }
+                    public static void Flat(Outer<one::Lib.Item>.Plain value) { }
+                    public static void Flat(ref Outer<two::Lib.Item>.Plain value) { }
+                    public static void Point(delegate*<one::Lib.Item, void> value) { }
+                    public static void Point(ref delegate*<two::Lib.Item, void> value) { }
+                }
+            }
+            """);
+
+        Assert.Equal(2, resolver.FindMethods(symbol).Count);
+    }
+
+    private static SymbolResolver ResolverWithTwoItemAssemblies(string source)
+    {
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true);
+        ProjectId AddProject(Solution current, string name, string text, out Solution updated, params ProjectReference[] references)
+        {
+            var id = ProjectId.CreateNewId();
+            updated = current.AddProject(ProjectInfo.Create(id, VersionStamp.Create(), name, name, LanguageNames.CSharp,
+                    filePath: $"{name}/{name}.csproj", compilationOptions: options)
+                .WithMetadataReferences([TestReferences.CoreLib])
+                .WithProjectReferences(references))
+                .AddDocument(DocumentId.CreateNewId(id), $"{name}.cs", text, filePath: $"{name}/{name}.cs");
+            return id;
+        }
+
+        var one = AddProject(solution, "One", "namespace Lib { public class Item { } }", out solution);
+        var two = AddProject(solution, "Two", "namespace Lib { public class Item { } }", out solution);
+        var three = AddProject(solution, "Three", source, out solution,
+            new ProjectReference(one, aliases: ["one"]), new ProjectReference(two, aliases: ["two"]));
+
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(new[] { one, two, three }.Select(
+                id => KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!))),
+        };
+        Assert.Empty(loaded.Compilations[three].GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        return new SymbolResolver(loaded);
     }
 
     [Fact]
