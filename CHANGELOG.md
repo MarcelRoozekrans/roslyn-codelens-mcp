@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.0...v2.25.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* report unknown names, arguments and degraded loads, and select overloads by parameter list ([#777](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/777)) ([15d5f12](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/15d5f124fe5d01d224089a22a3ae34c3b478f825))
+
 ## [2.25.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.24.0...v2.25.0) (2026-12-18)
 
 

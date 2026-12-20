@@ -13,7 +13,8 @@ public static class FindCallersTool
      Description("Find every call site for a method or constructor. For a constructor pass `Type.Type` (or " +
                  "`Type..ctor`): creation sites of every overload are returned, target-typed `new(...)` included. " +
                  "Returns an envelope with items, totalCount, truncated, limit, and a summary with byProject and " +
-                 "status: `ok`, or `notFound` when the name resolves to no method (unlike `ok` with no items).")]
+                 "status: `ok`, or `notFound` when the name resolves to no method (unlike `ok` with no items). The summary " +
+                 "adds `unreliable` when the solution loaded degraded and results may be incomplete.")]
     public static ToolListResult<CallerInfo> Execute(
         MultiSolutionManager manager,
         [Description("Method name as Type.Method, or Type.Type for a constructor (simple or fully qualified)")] string symbol,
@@ -25,11 +26,12 @@ public static class FindCallersTool
         sm.EnsureLoaded();
         var context = sm.GetAnalysisContext();
         var result = FindCallersLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
-        return BuildResult(result, limit ?? DefaultLimit);
+        return BuildResult(result, limit ?? DefaultLimit, context.Loaded.LoadDiagnostics);
     }
 
-    internal static ToolListResult<CallerInfo> BuildResult(FindCallersResult result, int limit)
-        => ToolListResult.Create(Sort(result.Callers), limit, BuildSummary(result));
+    internal static ToolListResult<CallerInfo> BuildResult(
+        FindCallersResult result, int limit, IReadOnlyList<string>? loadDiagnostics = null)
+        => ToolListResult.Create(Sort(result.Callers), limit, BuildSummary(result, loadDiagnostics));
 
     internal static IReadOnlyList<CallerInfo> Sort(IReadOnlyList<CallerInfo> items)
         => items
@@ -37,12 +39,18 @@ public static class FindCallersTool
             .ThenBy(c => c.Line)
             .ToList();
 
-    internal static object BuildSummary(FindCallersResult result)
+    /// <summary>
+    /// Counts by project, the status, and an <c>unreliable</c> block when the solution loaded degraded
+    /// (<see cref="DegradedLoadNotice"/>).
+    /// </summary>
+    internal static object BuildSummary(FindCallersResult result, IReadOnlyList<string>? loadDiagnostics = null)
     {
         var status = result.Found ? "ok" : "notFound";
         var byProject = result.Callers
             .GroupBy(c => c.Project, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
-        return new { status, byProject };
+        return DegradedLoadNotice.ForLookup(loadDiagnostics ?? []) is { } unreliable
+            ? new { status, byProject, unreliable }
+            : new { status, byProject };
     }
 }
