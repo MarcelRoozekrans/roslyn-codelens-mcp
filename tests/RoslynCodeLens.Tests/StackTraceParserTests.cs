@@ -277,7 +277,13 @@ public class StackTraceParserTests
         var f = Assert.Single(StackTraceParser.Parse("Demo.Svc.<Run>d__3.MoveNext").Lines);
         Assert.Equal("Demo.Svc.<Run>d__3", f.TypeFullName);
         Assert.Equal("MoveNext", f.MethodName);
+        // The line lists no parameters at all, which is not a list of zero parameters.
+        Assert.Null(f.Parameters);
     }
+
+    [Fact]
+    public void BareSingleLine_WithEmptyParens_KeepsTheEmptyList()
+        => Assert.Equal("", Assert.Single(StackTraceParser.Parse("Demo.Svc.Run()").Lines).Parameters);
 
     [Fact]
     public void MultiLineNoiseOnly_ReturnsNoLines()

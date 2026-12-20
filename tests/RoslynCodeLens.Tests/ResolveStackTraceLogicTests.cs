@@ -1062,6 +1062,24 @@ public class ResolveStackTraceLogicTests
         Assert.Equal(expectedLine, f.Line);
     }
 
+    // A bare method name pasted without parentheses states no parameters, so it is not held to zero of them.
+    [Fact]
+    public void BareMethodNameWithoutParentheses_ResolvesToTheMethod()
+    {
+        var f = Assert.Single(Resolve("Demo.OrderService.Process"));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(5, f.Line);
+    }
+
+    // A frame name with more segments than any real one is not split point by point.
+    [Fact]
+    public void FrameWithAnUnreasonableNumberOfSegments_StaysUnresolved()
+    {
+        var name = string.Join('.', Enumerable.Range(0, 200).Select(i => $"N{i}"));
+        var f = Assert.Single(Resolve($"at {name}.Run()"));
+        Assert.Equal("unresolved", f.Origin);
+    }
+
     // The outer type's construction is compared too: NBox implements Outer<string>.IInner only.
     [Theory]
     [InlineData("at Nn.NBox.Nn.Outer<System.Int32>.IInner.Get()")]

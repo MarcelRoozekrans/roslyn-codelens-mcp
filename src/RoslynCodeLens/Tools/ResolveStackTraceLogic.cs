@@ -76,7 +76,9 @@ public static class ResolveStackTraceLogic
             : line.IsDemystified ? line.MethodArity ?? 0 : null;
         // A runtime frame of generated code lists the parameters of MoveNext or of the lambda, not of the method it
         // stands for, so they cannot pick an overload. A demystified frame lists the method's own.
-        var parameters = target.Kind is DemangledKind.Plain or DemangledKind.Constructor || line.IsDemystified
+        // A bare method name pasted without parentheses lists none, so it names no overload either.
+        var parameters = line.Parameters != null
+            && (target.Kind is DemangledKind.Plain or DemangledKind.Constructor || line.IsDemystified)
             ? FrameParameters.Parse(line.Parameters)
             : null;
         var method = ResolveMethod(
@@ -188,6 +190,8 @@ public static class ResolveStackTraceLogic
         return oneMethod ? candidates[0] : null;
     }
 
+    private const int MaxExplicitFrameSegments = 64;
+
     private static readonly SymbolDisplayFormat InterfaceNameFormat = new(
         typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
         genericsOptions: SymbolDisplayGenericsOptions.None);
@@ -220,6 +224,9 @@ public static class ResolveStackTraceLogic
     {
         var frameName = RemoveWhitespace($"{spelledTypeName}.{target.MethodName}");
         var segments = TypeNameNormalizer.StripAngleGenerics(frameName).Split('.');
+        // Each split point looks the type up and reads its members; a frame name longer than any real one is not tried.
+        if (segments.Length > MaxExplicitFrameSegments)
+            return [];
 
         // The containing type needs at least one segment, the interface member at least two.
         for (var split = segments.Length - 2; split >= 1; split--)

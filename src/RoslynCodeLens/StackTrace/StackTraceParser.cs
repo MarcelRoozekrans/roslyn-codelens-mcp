@@ -9,7 +9,7 @@ public sealed record ParsedTraceLine(
     bool IsExceptionHeader,
     string TypeFullName,      // exception type (normalized) for headers; declaring type (runtime-mangled form) for frames
     string MethodName,        // empty for headers; mangled method segment for frames; [T] args stripped
-    string? Parameters,       // raw parameter list text, null for headers
+    string? Parameters,       // raw parameter list text; null for headers and for a bare frame that lists none
     string? File,
     int? Line,
     bool IsDemystified,
@@ -103,9 +103,11 @@ public static partial class StackTraceParser
             var body = lastNonEmpty.StartsWith("at ", StringComparison.Ordinal)
                 ? lastNonEmpty[3..].TrimStart()
                 : lastNonEmpty;
-            if (!body.Contains('(')) body += "()";
+            var listsParameters = body.Contains('(');
+            if (!listsParameters) body += "()";
+            // Parentheses added for parsing list no parameters: the frame states none, which is not zero of them.
             if (TryParseFrame(lastNonEmpty, body, out var bare))
-                return new StackTraceParseResult([bare]);
+                return new StackTraceParseResult([listsParameters ? bare : bare with { Parameters = null }]);
         }
 
         return new StackTraceParseResult(results);
