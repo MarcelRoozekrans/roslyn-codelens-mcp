@@ -394,16 +394,37 @@ public static class ResolveStackTraceLogic
         return type.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, definition));
     }
 
-    /// <summary>
-    /// The types whose overloads stand beside <paramref name="member"/>: its own type when that carries the frame's type
-    /// name, else every type the frame's type inherits. The name decides, not the type a separate lookup returns, since
-    /// two assemblies can each declare a type of that name.
-    /// </summary>
-    private static List<INamedTypeSymbol> OverloadOwners(ISymbol member, string typeName, INamedTypeSymbol? frameType)
+    /// <summary>The members named <paramref name="name"/> of <paramref name="owners"/> that <paramref name="fits"/>.</summary>
+    private static List<ISymbol> FittingMembers(IEnumerable<INamedTypeSymbol> owners, string name, Func<ISymbol, bool> fits)
     {
-        if (member.ContainingType is not { } declaring)
-            return [];
-        return frameType != null && !IsNamed(declaring, typeName) ? InheritedTypes(frameType) : [declaring];
+        var members = new List<ISymbol>();
+        foreach (var owner in owners)
+        {
+            foreach (var member in owner.GetMembers(name))
+            {
+                if (fits(member) && !members.Contains(member, SymbolEqualityComparer.Default))
+                    members.Add(member);
+            }
+        }
+        return members;
+    }
+
+    /// <summary>
+    /// Every type that any of <paramref name="types"/> inherits. Two assemblies can each declare a type of the frame's
+    /// name on other bases, so no one of them stands for the rest.
+    /// </summary>
+    private static List<INamedTypeSymbol> InheritedTypesOfAll(IEnumerable<INamedTypeSymbol> types)
+    {
+        var owners = new List<INamedTypeSymbol>();
+        foreach (var type in types)
+        {
+            foreach (var inherited in InheritedTypes(type))
+            {
+                if (!owners.Contains(inherited, SymbolEqualityComparer.Default))
+                    owners.Add(inherited);
+            }
+        }
+        return owners;
     }
 
     /// <summary>The interfaces a type extends or the classes it derives from, nearest first: where a member access on it
@@ -636,24 +657,21 @@ public static class ResolveStackTraceLogic
             bool FitsArity(ISymbol symbol) => OnFrameType(symbol)
                 && HasStatedArities(symbol as INamedTypeSymbol ?? symbol.ContainingType)
                 && (symbol is not IMethodSymbol method || methodArity is not { } arity || method.Arity == arity);
-            // The resolver hands back the first member that fits, from the frame's type or else from one base. A member
-            // of the frame's own type is read with that type's overloads: a frame names the type that declares its
-            // method. One found further up is read with the overloads of every base, since two base interfaces can
-            // each declare one; a member a more derived base overrides or hides is not one of them.
+            // The resolver hands back the first member that fits, from a type of the frame's name or else from one base.
+            // It proves the name; which type it reads first does not decide the overloads. A frame names the type that
+            // declares its method, so the overloads every type of the frame's name declares are the candidates. Only
+            // when none declares one are the bases of all of them read: two base interfaces can each declare one, and a
+            // member a more derived base overrides or hides is not one of them.
             var member = parameters == null
                 ? ResolveMember(FitsArity)
                 : ResolveMember(symbol => FitsArity(symbol) && (symbol is not IMethodSymbol m || parameters.Matches(m)));
             if (member != null)
             {
-                var overloads = new List<ISymbol>();
-                foreach (var owner in OverloadOwners(member.Symbol, target.TypeName, ResolveType()?.Symbol as INamedTypeSymbol))
-                {
-                    foreach (var overload in owner.GetMembers(member.Symbol.Name))
-                    {
-                        if (FitsArity(overload))
-                            overloads.Add(overload);
-                    }
-                }
+                var namesakes = frameTypes.SelectMany(resolver.GetAllInstances)
+                    .Append(ResolveType()?.Symbol as INamedTypeSymbol).OfType<INamedTypeSymbol>().ToList();
+                var overloads = FittingMembers(namesakes, member.Symbol.Name, FitsArity);
+                if (overloads.Count == 0)
+                    overloads = FittingMembers(InheritedTypesOfAll(namesakes), member.Symbol.Name, FitsArity);
                 var visible = WithoutHidden(overloads);
                 return PickOverload(visible.Count > 0 ? visible : [member.Symbol], parameters, resolver);
             }

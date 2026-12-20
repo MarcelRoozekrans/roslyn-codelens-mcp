@@ -1199,6 +1199,65 @@ public class ResolveStackTraceLogicTests
         Assert.Contains("Box<int>.Plain()", f.Symbol, StringComparison.Ordinal);
     }
 
+    // Two assemblies each declare Lib.Child, on other bases. A member found on either base is read with the overloads of
+    // the bases of both, whichever Child a lookup of the frame's type returns.
+    [Theory]
+    [InlineData("at Lib.Child.Do(Int32 x)", "BBase.Do(int)")]
+    [InlineData("at Lib.Child.Do(String s)", "ABase.Do(string)")]
+    public void MetadataFrame_OfATypeTwoAssembliesDeclare_SeesTheBasesOfBoth(string trace, string expected)
+    {
+        var f = ResolveAgainstLibraries(
+            trace,
+            ("LibA", "namespace Lib; public class ABase { public void Do(string s) { } } public class Child : ABase { }"),
+            ("LibB", "namespace Lib; public class BBase { public void Do(int x) { } } public class Child : BBase { }"));
+        Assert.Equal("metadata", f.Origin);
+        Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
+    }
+
+    // One Lib.Child declares Do itself, the other inherits it. A frame names the type that declares its method, so the
+    // declaration of a type of that name is the method, whichever Child the resolver reads first.
+    [Theory]
+    [InlineData("Lib.Child.Do", false)]
+    [InlineData("Lib.Child.Do", true)]
+    [InlineData("at Lib.Child.Do(String s)", false)]
+    [InlineData("at Lib.Child.Do(String s)", true)]
+    public void MetadataFrame_OfATypeTwoAssembliesDeclare_PrefersTheOwnDeclaration(string trace, bool inheritingFirst)
+    {
+        var declaring = ("LibA", "namespace Lib; public class Child { public void Do(string s) { } }");
+        var inheriting = ("LibB", "namespace Lib; public class BBase { public void Do(int x) { } } public class Child : BBase { }");
+        var f = ResolveAgainstLibraries(trace, inheritingFirst ? [inheriting, declaring] : [declaring, inheriting]);
+        Assert.Contains("Child.Do(string)", f.Symbol, StringComparison.Ordinal);
+    }
+
+    // One project per library, so each compilation sees one Lib.Child.
+    private static StackFrameInfo ResolveAgainstLibraries(string trace, params (string Name, string Source)[] libraries)
+    {
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var ids = new List<ProjectId>();
+        foreach (var (name, source) in libraries)
+        {
+            var lib = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], [TestReferences.CoreLib], options);
+            using var stream = new MemoryStream();
+            Assert.True(lib.Emit(stream).Success);
+            var id = ProjectId.CreateNewId();
+            ids.Add(id);
+            solution = solution
+                .AddProject(ProjectInfo.Create(id, VersionStamp.Create(), $"App{name}", $"App{name}", LanguageNames.CSharp, compilationOptions: options)
+                    .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(stream.ToArray())]))
+                .AddDocument(DocumentId.CreateNewId(id), "App.cs", $"public class App{name} {{ }}", filePath: $"App{name}/App.cs");
+        }
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(ids.Select(id =>
+                KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!))),
+        };
+        var resolver = new SymbolResolver(loaded);
+
+        return Assert.Single(ResolveStackTraceLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), trace).Frames);
+    }
+
     private static StackFrameInfo ResolveAgainstLibrary(string librarySource, string trace)
     {
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
