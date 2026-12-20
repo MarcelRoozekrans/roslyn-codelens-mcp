@@ -15,6 +15,8 @@ public static class ListSolutionsTool
                  "with the kind and reason for each skip. " +
                  "fileWatchWarning is set when the server cannot watch that solution's files, so edits on disk are " +
                  "not picked up until rebuild_solution is called. " +
+                 "loadDiagnostics is set when the solution loaded degraded, such as a project that is not restored, so " +
+                 "lookups in it may be incomplete; each entry names the cause and the fix. " +
                  "Returns an envelope with items sorted by solution path, totalCount, truncated, and limit (default 50).")]
     public static ToolListResult<SolutionInfo> Execute(
         MultiSolutionManager manager,

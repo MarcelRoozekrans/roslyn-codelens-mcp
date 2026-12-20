@@ -187,7 +187,7 @@ public class MultiInstanceSymbolTests
     [Fact]
     public void FindImplementations_SameNamedImplementationsInTwoProjects_ReportsBoth()
     {
-        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "Shared.IRunner");
+        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "Shared.IRunner").Implementations;
 
         Assert.Equal(
             [("AppNet10", "Duplicate.Helper"), ("AppNet9", "Duplicate.Helper")],

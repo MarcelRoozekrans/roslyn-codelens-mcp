@@ -81,7 +81,7 @@ public class RazorGeneratedCodeTests
     public void FindReferences_FindsAComponentUsedOnlyFromMarkup()
     {
         var references = FindReferencesLogic.Execute(
-            _fixture.Loaded, _fixture.Resolver, _fixture.Metadata, "RazorLib.Components.NavMenu");
+            _fixture.Loaded, _fixture.Resolver, _fixture.Metadata, "RazorLib.Components.NavMenu").References;
 
         Assert.NotEmpty(references);
         Assert.Contains(references, r => r.File.Contains("MainLayout", StringComparison.OrdinalIgnoreCase));
@@ -134,7 +134,7 @@ public class RazorGeneratedCodeTests
     public void FindReferences_AttributesGeneratedHitsToTheMarkupTheyCameFrom()
     {
         var references = FindReferencesLogic.Execute(
-            _fixture.Loaded, _fixture.Resolver, _fixture.Metadata, "RazorLib.Components.NavMenu");
+            _fixture.Loaded, _fixture.Resolver, _fixture.Metadata, "RazorLib.Components.NavMenu").References;
 
         var hit = Assert.Single(references);
         Assert.True(hit.IsGenerated);

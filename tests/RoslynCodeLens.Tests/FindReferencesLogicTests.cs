@@ -15,7 +15,7 @@ public class FindReferencesLogicTests
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(("Sample.cs", source));
         var metadata = new MetadataSymbolResolver(loaded, resolver);
-        return FindReferencesLogic.Execute(loaded, resolver, metadata, symbol);
+        return FindReferencesLogic.Execute(loaded, resolver, metadata, symbol).References;
     }
 
     [Fact]
