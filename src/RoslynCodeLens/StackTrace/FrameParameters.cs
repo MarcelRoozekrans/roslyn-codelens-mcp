@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text;
 using Microsoft.CodeAnalysis;
 
@@ -33,19 +34,19 @@ internal sealed class FrameParameters
         => new(string.IsNullOrWhiteSpace(parameters) ? [] : SplitTopLevel(parameters).Select(TypeKey).ToList());
 
     /// <summary>Whether <paramref name="method"/> takes as many parameters as the frame lists, of the types it names.</summary>
-    public bool Matches(IMethodSymbol method) => MatchesTypes(method.Parameters.Select(p => p.Type).ToList());
+    public bool Matches(IMethodSymbol method) => MatchesTypes(method.Parameters.Select(p => p.Type).ToImmutableArray());
 
     /// <summary>Whether <paramref name="types"/> are as many as the listed types, and of the types they name: the
     /// parameters of a method, or the type arguments of an interface a frame spells.</summary>
-    public bool MatchesTypes(IReadOnlyList<ITypeSymbol> types)
+    public bool MatchesTypes(ImmutableArray<ITypeSymbol> types)
     {
-        if (types.Count != _types.Count)
+        if (types.Length != _types.Count)
             return false;
         for (var i = 0; i < _types.Count; i++)
         {
             var type = types[i];
             if (_types[i] is { } key && type is not IFunctionPointerTypeSymbol
-                && !SymbolKeys(type).Contains(key, StringComparer.Ordinal))
+                && !Fits(key, type))
                 return false;
         }
         return true;
@@ -115,8 +116,8 @@ internal sealed class FrameParameters
 
         if (type.StartsWith('('))
             return "ValueTuple" + suffix;
-        // A compiler-generated name ("<>f__AnonymousType0`2", "Outer+<>c") is not one a frame can be held to.
-        if (type[(type.LastIndexOfAny(['.', '+']) + 1)..].StartsWith('<'))
+        // A compiler-generated name ("<>f__AnonymousType0`1[System.Int32]", "Outer+<>c") is not one a frame can be held to.
+        if (type[LastSegmentStart(type)..].StartsWith('<'))
             return null;
 
         type = WithoutGenericSyntax(type);
@@ -126,6 +127,42 @@ internal sealed class FrameParameters
 
         return (Keywords.TryGetValue(type, out var clrName) ? clrName : type) + suffix;
     }
+
+    /// <summary>Where the last '.' or '+' separated name of <paramref name="type"/> starts, outside its brackets.</summary>
+    private static int LastSegmentStart(string type)
+    {
+        var depth = 0;
+        for (var i = type.Length - 1; i >= 0; i--)
+        {
+            switch (type[i])
+            {
+                case '>' or ']': depth++; break;
+                case '<' or '[': depth--; break;
+                case '.' or '+' when depth == 0: return i + 1;
+            }
+        }
+        return 0;
+    }
+
+    private static bool Fits(string key, ITypeSymbol type)
+    {
+        foreach (var pattern in SymbolKeys(type))
+        {
+            if (KeyMatches(key, pattern))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Whether a frame's <paramref name="key"/> fits a symbol's <paramref name="pattern"/>. A type parameter's pattern
+    /// starts with '*': a frame of an instantiated generic method writes the concrete type ("Int32" for T, "Int32[]" for
+    /// T[]), which the declaration does not contradict.
+    /// </summary>
+    private static bool KeyMatches(string key, string pattern)
+        => pattern.StartsWith('*')
+            ? key.Length > pattern.Length - 1 && key.EndsWith(pattern[1..], StringComparison.Ordinal)
+            : string.Equals(key, pattern, StringComparison.Ordinal);
 
     /// <summary>
     /// <paramref name="type"/> without type argument groups and arity markers, keeping the names after them:
@@ -202,6 +239,8 @@ internal sealed class FrameParameters
                 return SymbolKeys(nullable.TypeArguments[0]).Select(key => key + "?").Prepend("Nullable");
             case IDynamicTypeSymbol:
                 return ["Object"];
+            case ITypeParameterSymbol:
+                return ["*"];
             case { IsValueType: true }:
                 return [type.Name];
             default:

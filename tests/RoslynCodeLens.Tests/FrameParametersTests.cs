@@ -67,6 +67,8 @@ public class FrameParametersTests
     [InlineData("Dyn", "Object d")]
     [InlineData("Dyn", "dynamic d")]
     [InlineData("Param", "T item, T[] items")]
+    [InlineData("Param", "Int32 item, Int32[] items")]
+    [InlineData("Param", "List`1 item, String[] items")]
     [InlineData("FnPtr", "IntPtr f")]
     [InlineData("Keywords", "Int32, String, Boolean, Int64, Double, Object")]
     [InlineData("Text", "string? s")]
@@ -90,6 +92,7 @@ public class FrameParametersTests
     [InlineData("Plain", "Nullable`1 a")]
     [InlineData("NestedGeneric", "Outer<int> a")]
     [InlineData("NestedGeneric", "Outer`1 a")]
+    [InlineData("Param", "Int32 item, Int32 items")]
     [InlineData("Clr", "Int32 a")]
     [InlineData("Clr", "Int32 a, String b, Int32 c")]
     public void DoesNotMatch_OtherTypesOrCounts(string method, string parameters)
@@ -108,6 +111,7 @@ public class FrameParametersTests
     [InlineData("Int32 a, ")]
     [InlineData("<>f__AnonymousType0`2 a, String b")]
     [InlineData("C+<>c__DisplayClass0_0 a, String b")]
+    [InlineData("<>f__AnonymousType0`1[System.Int32] a, String b")]
     public void AnEntryWhoseTypeCannotBeRead_MatchesAnyParameter(string parameters)
         => Assert.True(FrameParameters.Parse(parameters).Matches(Method("Clr")));
 }

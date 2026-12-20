@@ -1028,6 +1028,62 @@ public class ResolveStackTraceLogicTests
         Assert.Equal(5, f.Line);
     }
 
+    // A frame of an instantiated generic method writes the concrete types; a type parameter takes any of them.
+    [Theory]
+    [InlineData("at Demo.Data.Runner.Run[Int32](Int32 x)")]
+    [InlineData("at void Demo.Data.Runner.Run<int>(int x)")]
+    public void Frame_OfAnInstantiatedGenericMethod_ResolvesToItsDeclaration(string trace)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(RunnerRunLine, f.Line);
+    }
+
+    // Demystifier writes a generic method's type arguments, so a demystified frame without them names the
+    // non-generic overload, whatever kind of frame it is.
+    [Theory]
+    [InlineData("at async Task Ns.C.Put(string x)", 4)]
+    [InlineData("at async Task Ns.C.Put<string>(string x)", 5)]
+    public void DemystifiedAsyncFrame_NamesTheOverloadOfItsMethodArity(string trace, int expectedLine)
+    {
+        const string Source = """
+            namespace Ns;
+            public class C
+            {
+                public async System.Threading.Tasks.Task Put(string x) { await System.Threading.Tasks.Task.Yield(); }
+                public async System.Threading.Tasks.Task Put<T>(T x) { await System.Threading.Tasks.Task.Yield(); }
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.Create(("C.cs", Source));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, trace).Frames);
+
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // The outer type's construction is compared too: NBox implements Outer<string>.IInner only.
+    [Theory]
+    [InlineData("at Nn.NBox.Nn.Outer<System.Int32>.IInner.Get()")]
+    [InlineData("at int Nn.NBox.Nn.Outer<int>.IInner.Get()")]
+    public void ExplicitImplementationFrame_OfAnotherOuterConstruction_DoesNotResolveToIt(string trace)
+    {
+        const string Source = """
+            namespace Nn;
+            public class Outer<T> { public interface IInner { int Get(); } }
+            public class NBox : Outer<string>.IInner
+            {
+                int Outer<string>.IInner.Get() => 0;
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Nn.cs", Source));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, trace).Frames);
+
+        Assert.NotEqual(5, f.Line);
+    }
+
     // The type a runtime frame names by its arity ("Wrapper`1") is the one whose bases are searched.
     [Fact]
     public void MetadataFrame_OfAMemberInheritedByTheGenericNamesake_Resolves()

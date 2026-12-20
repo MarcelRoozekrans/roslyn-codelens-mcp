@@ -71,9 +71,9 @@ public static class ResolveStackTraceLogic
         // names the method only through its generated type or member: type parameters it writes
         // ("<Work>g__Local|0_0[T]") belong to that generated member, so they say nothing about the
         // method. A demystified frame writes the method itself ("Work<T>(T x)+Local()").
-        var methodArity = target.Kind == DemangledKind.Plain
+        int? methodArity = target.Kind == DemangledKind.Plain
             ? line.MethodArity ?? 0
-            : line.IsDemystified ? line.MethodArity : null;
+            : line.IsDemystified ? line.MethodArity ?? 0 : null;
         // A runtime frame of generated code lists the parameters of MoveNext or of the lambda, not of the method it
         // stands for, so they cannot pick an overload. A demystified frame lists the method's own.
         var parameters = target.Kind is DemangledKind.Plain or DemangledKind.Constructor || line.IsDemystified
@@ -427,35 +427,45 @@ public static class ResolveStackTraceLogic
 
     /// <summary>
     /// Whether the interface <paramref name="frameName"/> spells before the member's name has type arguments other than
-    /// <paramref name="implemented"/>'s: "Ns.IRepo&lt;System.Int32&gt;.Get" against IRepo&lt;string&gt;. Type arguments it
-    /// writes unreadably contradict nothing.
+    /// <paramref name="implemented"/>'s: "Ns.IRepo&lt;System.Int32&gt;.Get" against IRepo&lt;string&gt;. An interface nested in
+    /// a generic type is compared level by level, so "Ns.Outer&lt;int&gt;.IInner" is not Outer&lt;string&gt;.IInner. Type
+    /// arguments it writes unreadably contradict nothing.
     /// </summary>
     private static bool ContradictsInterface(string frameName, IMethodSymbol implemented)
     {
-        var spelled = frameName[..^(implemented.Name.Length + 1)];
-        var depth = 0;
-        var start = 0;
-        for (var i = spelled.Length - 1; i >= 0; i--)
+        var end = frameName.Length - implemented.Name.Length - 1;
+        for (var level = implemented.ContainingType; level != null && end > 0; level = level.ContainingType)
         {
-            var c = spelled[i];
+            var start = SegmentStart(frameName, end);
+            var segment = frameName[start..end];
+            var open = segment.IndexOf('<', StringComparison.Ordinal);
+            var arguments = open > 0 && segment.EndsWith('>') ? segment[(open + 1)..^1] : null;
+            var contradicts = arguments == null
+                ? level.TypeArguments.Length > 0
+                : !FrameParameters.Parse(arguments).MatchesTypes(level.TypeArguments);
+            if (contradicts)
+                return true;
+            end = start - 1;
+        }
+        return false;
+    }
+
+    /// <summary>Where the '.' separated segment of <paramref name="name"/> that ends at <paramref name="end"/> starts,
+    /// outside angle brackets.</summary>
+    private static int SegmentStart(string name, int end)
+    {
+        var depth = 0;
+        for (var i = end - 1; i >= 0; i--)
+        {
+            var c = name[i];
             if (c == '>')
                 depth++;
             else if (c == '<')
                 depth--;
             else if (c == '.' && depth == 0)
-            {
-                start = i + 1;
-                break;
-            }
+                return i + 1;
         }
-
-        var segment = spelled[start..];
-        var open = segment.IndexOf('<', StringComparison.Ordinal);
-        var arguments = open > 0 && segment.EndsWith('>') ? segment[(open + 1)..^1] : null;
-        var typeArguments = implemented.ContainingType.TypeArguments;
-        return arguments == null
-            ? typeArguments.Length > 0
-            : !FrameParameters.Parse(arguments).MatchesTypes(typeArguments);
+        return 0;
     }
 
     private static bool SpellsInterfaceMember(string frameName, IMethodSymbol implemented, SymbolDisplayFormat format)
