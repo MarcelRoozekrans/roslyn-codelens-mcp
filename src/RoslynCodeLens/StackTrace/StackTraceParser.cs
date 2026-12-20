@@ -103,11 +103,13 @@ public static partial class StackTraceParser
             var body = lastNonEmpty.StartsWith("at ", StringComparison.Ordinal)
                 ? lastNonEmpty[3..].TrimStart()
                 : lastNonEmpty;
-            var listsParameters = body.Contains('(');
-            if (!listsParameters) body += "()";
-            // Parentheses added for parsing list no parameters: the frame states none, which is not zero of them.
+            // The line as written first: a "(" can belong to a tuple type argument ("Demo.C.M<(int,int)>") rather than
+            // to a parameter list. A line with a "(" of its own that does not parse is no frame. Parentheses added
+            // for parsing list no parameters: the frame states none, which is not zero of them.
             if (TryParseFrame(lastNonEmpty, body, out var bare))
-                return new StackTraceParseResult([listsParameters ? bare : bare with { Parameters = null }]);
+                return new StackTraceParseResult([bare]);
+            if (!HasParenthesisOutsideTypeArguments(body) && TryParseFrame(lastNonEmpty, body + "()", out var withoutList))
+                return new StackTraceParseResult([withoutList with { Parameters = null }]);
         }
 
         return new StackTraceParseResult(results);
@@ -130,6 +132,22 @@ public static partial class StackTraceParser
             added = true;
         }
         return added;
+    }
+
+    /// <summary>Whether <paramref name="body"/> has a "(" outside angle brackets: one a parameter list would open.</summary>
+    private static bool HasParenthesisOutsideTypeArguments(string body)
+    {
+        var depth = 0;
+        foreach (var c in body)
+        {
+            if (c == '<')
+                depth++;
+            else if (c == '>')
+                depth--;
+            else if (c == '(' && depth <= 0)
+                return true;
+        }
+        return false;
     }
 
     private static bool TryParseFrame(string raw, string body, out ParsedTraceLine frame)

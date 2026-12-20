@@ -394,6 +394,114 @@ public static class ResolveStackTraceLogic
         return type.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, definition));
     }
 
+    /// <summary>
+    /// The types whose overloads stand beside <paramref name="member"/>: its own type when that carries the frame's type
+    /// name, else every type the frame's type inherits. The name decides, not the type a separate lookup returns, since
+    /// two assemblies can each declare a type of that name.
+    /// </summary>
+    private static List<INamedTypeSymbol> OverloadOwners(ISymbol member, string typeName, INamedTypeSymbol? frameType)
+    {
+        if (member.ContainingType is not { } declaring)
+            return [];
+        return frameType != null && !IsNamed(declaring, typeName) ? InheritedTypes(frameType) : [declaring];
+    }
+
+    /// <summary>The interfaces a type extends or the classes it derives from, nearest first: where a member access on it
+    /// looks after the type itself.</summary>
+    private static List<INamedTypeSymbol> InheritedTypes(INamedTypeSymbol type)
+    {
+        var owners = new List<INamedTypeSymbol>();
+        if (type.TypeKind == TypeKind.Interface)
+        {
+            owners.AddRange(type.AllInterfaces);
+        }
+        else
+        {
+            for (var current = type.BaseType; current != null; current = current.BaseType)
+                owners.Add(current);
+        }
+        return owners;
+    }
+
+    /// <summary>
+    /// The members no other of them hides: a member with the same signature on a type that inherits this one's
+    /// overrides or hides it. Two unrelated base interfaces with the same signature both stay, as the compiler sees them.
+    /// </summary>
+    private static List<ISymbol> WithoutHidden(List<ISymbol> members)
+    {
+        var visible = new List<ISymbol>(members.Count);
+        foreach (var member in members)
+        {
+            if (!IsHiddenByAny(member, members))
+                visible.Add(member);
+        }
+        return visible;
+    }
+
+    private static bool IsHiddenByAny(ISymbol member, List<ISymbol> members)
+    {
+        foreach (var other in members)
+        {
+            if (!ReferenceEquals(other, member) && member.ContainingType is { } owner && other.ContainingType is { } derived
+                && Inherits(derived, owner) && (Overrides(other, member) || SameSignature(member, other)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool Overrides(ISymbol member, ISymbol overridden)
+    {
+        for (var current = (member as IMethodSymbol)?.OverriddenMethod; current != null; current = current.OverriddenMethod)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, overridden.OriginalDefinition))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool SameSignature(ISymbol first, ISymbol second)
+    {
+        if (first is not IMethodSymbol a || second is not IMethodSymbol b)
+            return first.Kind == second.Kind;
+        if (a.Arity != b.Arity || a.Parameters.Length != b.Parameters.Length)
+            return false;
+        for (var i = 0; i < a.Parameters.Length; i++)
+        {
+            if (a.Parameters[i].RefKind != b.Parameters[i].RefKind || !SameType(a.Parameters[i].Type, b.Parameters[i].Type))
+                return false;
+        }
+        return true;
+    }
+
+    // A method's own type parameters are distinct symbols per declaration: a redeclared M<T>(List<T>) takes the T of its
+    // own position, also inside a constructed type or an array.
+    private static bool SameType(ITypeSymbol first, ITypeSymbol second)
+    {
+        switch (first, second)
+        {
+            case (ITypeParameterSymbol { TypeParameterKind: TypeParameterKind.Method } a,
+                  ITypeParameterSymbol { TypeParameterKind: TypeParameterKind.Method } b):
+                return a.Ordinal == b.Ordinal;
+            case (IArrayTypeSymbol a, IArrayTypeSymbol b):
+                return a.Rank == b.Rank && SameType(a.ElementType, b.ElementType);
+            case (IPointerTypeSymbol a, IPointerTypeSymbol b):
+                return SameType(a.PointedAtType, b.PointedAtType);
+            case (INamedTypeSymbol { IsGenericType: true } a, INamedTypeSymbol { IsGenericType: true } b):
+                if (!SymbolEqualityComparer.Default.Equals(a.OriginalDefinition, b.OriginalDefinition))
+                    return false;
+                for (var i = 0; i < a.TypeArguments.Length; i++)
+                {
+                    if (!SameType(a.TypeArguments[i], b.TypeArguments[i]))
+                        return false;
+                }
+                return true;
+            default:
+                return SymbolEqualityComparer.Default.Equals(first, second);
+        }
+    }
+
     /// <summary>Whether <paramref name="type"/>'s full name, without type parameters, is <paramref name="typeName"/>.</summary>
     private static bool IsNamed(INamedTypeSymbol type, string typeName)
         => string.Equals(type.ToDisplayString(InterfaceNameFormat), typeName, StringComparison.Ordinal);
@@ -528,27 +636,36 @@ public static class ResolveStackTraceLogic
             bool FitsArity(ISymbol symbol) => OnFrameType(symbol)
                 && HasStatedArities(symbol as INamedTypeSymbol ?? symbol.ContainingType)
                 && (symbol is not IMethodSymbol method || methodArity is not { } arity || method.Arity == arity);
-            // The resolver hands back the first member that fits, from the frame's type or its bases; its overloads on
-            // that type then go through the same pick as source candidates.
+            // The resolver hands back the first member that fits, from the frame's type or else from one base. A member
+            // of the frame's own type is read with that type's overloads: a frame names the type that declares its
+            // method. One found further up is read with the overloads of every base, since two base interfaces can
+            // each declare one; a member a more derived base overrides or hides is not one of them.
             var member = parameters == null
                 ? ResolveMember(FitsArity)
                 : ResolveMember(symbol => FitsArity(symbol) && (symbol is not IMethodSymbol m || parameters.Matches(m)));
             if (member != null)
             {
                 var overloads = new List<ISymbol>();
-                foreach (var overload in member.Symbol.ContainingType?.GetMembers(member.Symbol.Name) ?? [])
+                foreach (var owner in OverloadOwners(member.Symbol, target.TypeName, ResolveType()?.Symbol as INamedTypeSymbol))
                 {
-                    if (FitsArity(overload))
-                        overloads.Add(overload);
+                    foreach (var overload in owner.GetMembers(member.Symbol.Name))
+                    {
+                        if (FitsArity(overload))
+                            overloads.Add(overload);
+                    }
                 }
-                return PickOverload(overloads.Count > 0 ? overloads : [member.Symbol], parameters, resolver);
+                var visible = WithoutHidden(overloads);
+                return PickOverload(visible.Count > 0 ? visible : [member.Symbol], parameters, resolver);
             }
         }
 
+        return ResolveType()?.Symbol;
+
         bool FitsType(ISymbol symbol) => symbol is not INamedTypeSymbol type || (OnFrameType(type) && HasStatedArities(type));
-        var type = metadata.Resolve(target.RuntimeTypeName, FitsType)
-            ?? (skipDisplayName ? null : metadata.Resolve(target.TypeName, FitsType));
-        return type?.Symbol;
+
+        ResolvedSymbol? ResolveType()
+            => metadata.Resolve(target.RuntimeTypeName, FitsType)
+               ?? (skipDisplayName ? null : metadata.Resolve(target.TypeName, FitsType));
 
         ResolvedSymbol? ResolveMember(Func<ISymbol, bool> accept)
             => metadata.Resolve($"{target.RuntimeTypeName}.{target.MethodName}", accept)

@@ -993,6 +993,53 @@ public class ResolveStackTraceLogicTests
         Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
     }
 
+    // A member access on IChild sees the overloads of both base interfaces. A line without parameters names neither;
+    // one with them names its overload. An override or a hiding member is one method with the member it replaces,
+    // and a member of the frame's own type keeps to that type's overloads.
+    [Theory]
+    [InlineData("Lib.IChild.Do", null)]
+    [InlineData("at Lib.IChild.Do(Int32 x)", "ILeft.Do(int)")]
+    [InlineData("at Lib.IChild.Do(String s)", "IRight.Do(string)")]
+    [InlineData("Lib.Derived.Run", "Derived.Run()")]
+    [InlineData("Lib.Leaf.Run", "Derived.Run()")]
+    [InlineData("at Lib.Leaf.Map[T](T item)", "Derived.Map<T>(T)")]
+    [InlineData("Lib.Leaf.Hide", "Derived.Hide(int)")]
+    [InlineData("at Lib.Leaf.Keep(Int32 x)", "Base.Keep(int)")]
+    [InlineData("at Lib.Leaf.Keep(String s)", "Derived.Keep(string)")]
+    [InlineData("Lib.Leaf.Keep", null)]
+    [InlineData("at Lib.IGrandChild.Gen[T](System.Collections.Generic.List`1[T] items)", "IChild.Gen<T>(List<T>)")]
+    public void MetadataFrame_SeesTheOverloadsOfEveryBase(string trace, string? expected)
+    {
+        var f = ResolveAgainstLibrary(
+            """
+            namespace Lib;
+            public interface ILeft { void Do(int x); void Gen<T>(System.Collections.Generic.List<T> items); }
+            public interface IRight { void Do(string s); }
+            public interface IChild : ILeft, IRight { new void Gen<T>(System.Collections.Generic.List<T> items); }
+            public interface IGrandChild : IChild { }
+            public class Base
+            {
+                public virtual void Run() { }
+                public virtual void Map<T>(T item) { }
+                public void Hide(int x) { }
+                public void Keep(int x) { }
+            }
+            public class Derived : Base
+            {
+                public override void Run() { }
+                public override void Map<T>(T item) { }
+                public new void Hide(int x) { }
+                public void Keep(string s) { }
+            }
+            public class Leaf : Derived { }
+            """,
+            trace);
+        if (expected == null)
+            Assert.DoesNotContain("(", f.Symbol, StringComparison.Ordinal);
+        else
+            Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
+    }
+
     // A frame that readably names another construction or other parameter types than any declaration has is no
     // frame of that declaration: Store implements IRepo<string> with Get(int) only.
     [Theory]

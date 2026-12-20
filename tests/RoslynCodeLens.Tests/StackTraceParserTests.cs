@@ -285,6 +285,23 @@ public class StackTraceParserTests
     public void BareSingleLine_WithEmptyParens_KeepsTheEmptyList()
         => Assert.Equal("", Assert.Single(StackTraceParser.Parse("Demo.Svc.Run()").Lines).Parameters);
 
+    // The "(" of a tuple type argument is no parameter list: the line still names method M and lists no parameters.
+    [Fact]
+    public void BareSingleLine_WithATupleTypeArgument_ParsesTheMethod()
+    {
+        var f = Assert.Single(StackTraceParser.Parse("Demo.C.M<(int,int)>").Lines);
+        Assert.Equal("Demo.C", f.TypeFullName);
+        Assert.Equal("M", f.MethodName);
+        Assert.Null(f.Parameters);
+    }
+
+    // A line whose own "(" does not open a parameter list it can be read with is no frame; adding "()" makes none.
+    [Theory]
+    [InlineData("Foo.Bar(x) baz.qux")]
+    [InlineData("Demo.C.M(int")]
+    public void BareSingleLine_WithAnUnreadableParenthesis_ReturnsNoLines(string line)
+        => Assert.Empty(StackTraceParser.Parse(line).Lines);
+
     [Fact]
     public void MultiLineNoiseOnly_ReturnsNoLines()
         => Assert.Empty(StackTraceParser.Parse("noise line one\nnoise line two").Lines);

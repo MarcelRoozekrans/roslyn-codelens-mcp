@@ -81,6 +81,15 @@ public class FrameParametersTests
     public void Matches_TheTypesAFrameWrites(string method, string parameters)
         => Assert.True(FrameParameters.Parse(parameters).Matches(Method(method)));
 
+    // A long run of suffixes is read in one pass; the key keeps every one, so it is no match for "char**".
+    [Fact]
+    public void LongSuffixRun_IsReadWhole()
+    {
+        var deep = "Char" + new string('*', 200_000) + new string('&', 200_000);
+        Assert.False(FrameParameters.Parse("Int32* p, " + deep + " pp").Matches(Method("Pointer")));
+        Assert.True(FrameParameters.Parse("Int32*& p, Char**& pp").Matches(Method("Pointer")));
+    }
+
     [Theory]
     [InlineData("Clr", "String a, Int32 b")]
     [InlineData("Arrays", "Int32 one, Int32[,] two, String[][] jagged")]
