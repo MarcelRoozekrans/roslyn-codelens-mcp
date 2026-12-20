@@ -146,7 +146,7 @@ public static class ResolveStackTraceLogic
             candidates = candidates.Where(c => c is not IMethodSymbol m || m.Arity == arity).ToList();
 
         if (candidates.Count == 0)
-            return ResolveViaMetadata(metadata, target, isConstructor, methodArity, CountParameters(parameters));
+            return ResolveViaMetadata(metadata, target, arityTypeName, isConstructor, methodArity, CountParameters(parameters));
 
         if (candidates.Count == 1)
             return candidates[0];
@@ -227,14 +227,22 @@ public static class ResolveStackTraceLogic
             .Select(match => (ISymbol)match.Method)
             .ToList();
         if (exact.Count > 0)
-            return exact;
+            return OneDeclarationOrNone(exact, resolver);
 
         var interfaces = matches
             .Select(match => match.Implemented!.ContainingType)
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
             .Count();
-        return interfaces == 1 ? matches.Select(match => (ISymbol)match.Method).ToList() : [];
+        return interfaces == 1 ? OneDeclarationOrNone(matches.Select(match => (ISymbol)match.Method).ToList(), resolver) : [];
     }
+
+    /// <summary>
+    /// <paramref name="implementations"/> when they are one declaration, else none: two assemblies can each declare
+    /// "Ns.Store : Ns.IStore", and the frame does not say which ran. The copies a multi-targeted project compiles of one
+    /// declaration are one declaration.
+    /// </summary>
+    private static IReadOnlyList<ISymbol> OneDeclarationOrNone(IReadOnlyList<ISymbol> implementations, SymbolResolver resolver)
+        => LogicalMemberGroups.DistinctDeclarations(implementations, resolver).Count == 1 ? implementations : [];
 
     /// <summary>
     /// The types <paramref name="typeName"/> names, held to the arities the runtime name states.
@@ -363,17 +371,22 @@ public static class ResolveStackTraceLogic
     /// name: the generic method the arity filter rejected is not handed back, and an inherited overload of the right
     /// arity is not hidden by an earlier one of another arity. Among those, an overload with the frame's
     /// <paramref name="parameterCount"/> wins, as it does for source candidates; without one, the first that fits the
-    /// arity is taken, so the frame still names a method rather than its type.
+    /// arity is taken, so the frame still names a method rather than its type. A runtime frame also states the arity of
+    /// the containing type, <paramref name="arityTypeName"/>: "Box" is not <c>Box&lt;T&gt;</c>, which the resolver's
+    /// source lookup reaches by its arity-free name, so a member or type of other arities is no match either.
     /// </summary>
     private static ISymbol? ResolveViaMetadata(
-        MetadataSymbolResolver metadata, DemangledTarget target, bool isConstructor, int? methodArity, int parameterCount)
+        MetadataSymbolResolver metadata, DemangledTarget target, string? arityTypeName, bool isConstructor,
+        int? methodArity, int parameterCount)
     {
         var skipDisplayName = string.Equals(target.RuntimeTypeName, target.TypeName, StringComparison.Ordinal)
             || target.RuntimeTypeName.Contains('`', StringComparison.Ordinal);
+        var stated = arityTypeName == null ? null : StatedArities(arityTypeName, target.TypeName);
+        bool HasStatedArities(INamedTypeSymbol? type) => stated == null || type == null || HasArities(type, stated);
         if (!isConstructor)
         {
-            bool FitsArity(ISymbol symbol) => symbol is not IMethodSymbol method || methodArity is not { } arity
-                || method.Arity == arity;
+            bool FitsArity(ISymbol symbol) => HasStatedArities(symbol as INamedTypeSymbol ?? symbol.ContainingType)
+                && (symbol is not IMethodSymbol method || methodArity is not { } arity || method.Arity == arity);
             bool FitsSignature(ISymbol symbol) => FitsArity(symbol)
                 && (symbol is not IMethodSymbol method || method.Parameters.Length == parameterCount);
             var member = ResolveMember(FitsSignature) ?? ResolveMember(FitsArity);
@@ -381,8 +394,9 @@ public static class ResolveStackTraceLogic
                 return member.Symbol;
         }
 
-        var type = metadata.Resolve(target.RuntimeTypeName)
-            ?? (skipDisplayName ? null : metadata.Resolve(target.TypeName));
+        bool FitsType(ISymbol symbol) => symbol is not INamedTypeSymbol type || HasStatedArities(type);
+        var type = metadata.Resolve(target.RuntimeTypeName, FitsType)
+            ?? (skipDisplayName ? null : metadata.Resolve(target.TypeName, FitsType));
         return type?.Symbol;
 
         ResolvedSymbol? ResolveMember(Func<ISymbol, bool> accept)

@@ -171,6 +171,21 @@ public class ResolveStackTraceLogicTests
     private const int OuterOneGoLine = 50;
     private const int OuterTwoGoLine = 51;
     private const int HostWorkLine = 54;
+    // Interfaces constructed over an element type and over its array, and a type that exists only as a generic.
+    private const string ArraySource = """
+        namespace Demo.Data;
+        public class Solo<T> { public void Plain() { } }
+        public class Arrays : IRepo<int>, IRepo<int[]>
+        {
+            int IRepo<int>.Get(int id) => 0;
+            int[] IRepo<int[]>.Get(int id) => [];
+            System.Threading.Tasks.Task<int> IRepo<int>.GetAsync(int id) => System.Threading.Tasks.Task.FromResult(0);
+            System.Threading.Tasks.Task<int[]> IRepo<int[]>.GetAsync(int id) => System.Threading.Tasks.Task.FromResult(new int[0]);
+        }
+        """;
+
+    private const int ArraysGetIntLine = 5;
+    private const int ArraysGetIntArrayLine = 6;
     private const int CrateLine = 2;
     private const int GenericCrateLine = 3;
 
@@ -186,7 +201,8 @@ public class ResolveStackTraceLogicTests
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(
             ("Demo.cs", SourceText), ("Program.cs", ProgramSource), ("Overloads.cs", OverloadSource),
-            ("Explicit.cs", ExplicitSource), ("Crate.cs", CrateSource));
+            ("Explicit.cs", ExplicitSource), ("Crate.cs", CrateSource),
+            ("Arrays.cs", ArraySource));
         var metadata = new MetadataSymbolResolver(loaded, resolver);
         return ResolveStackTraceLogic.Execute(resolver, metadata, trace);
     }
@@ -521,6 +537,55 @@ public class ResolveStackTraceLogicTests
         var f = Assert.Single(Resolve(trace));
         Assert.Equal("source", f.Origin);
         Assert.Equal(expectedLine, f.Line);
+    }
+
+    // An interface constructed over an array is told apart from the one over its element type.
+    [Theory]
+    [InlineData("at int Demo.Data.Arrays.Demo.Data.IRepo<int>.Get(int id)", ArraysGetIntLine)]
+    [InlineData("at int[] Demo.Data.Arrays.Demo.Data.IRepo<int[]>.Get(int id)", ArraysGetIntArrayLine)]
+    [InlineData("at Demo.Data.Arrays.Demo.Data.IRepo<System.Int32>.Get(Int32 id)", ArraysGetIntLine)]
+    [InlineData("at Demo.Data.Arrays.Demo.Data.IRepo<System.Int32[]>.Get(Int32 id)", ArraysGetIntArrayLine)]
+    public void ExplicitImplementationFrame_OfAnArrayConstruction_ResolvesToThatConstruction(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    [Fact]
+    public void ExplicitImplementationFrame_DeclaredInTwoAssemblies_StaysUnresolved()
+    {
+        // Each project declares its own Ns.Store : Ns.IStore, so the frame fits two declarations: no guess.
+        const string StoreSource = """
+            namespace Ns;
+            public interface IStore { void Insert(); }
+            public class Store : IStore { void IStore.Insert() { } }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("First", [("First/Store.cs", StoreSource)]), ("Second", [("Second/Store.cs", StoreSource)]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, "at Ns.Store.Ns.IStore.Insert()").Frames);
+
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
+    }
+
+    [Fact]
+    public void RuntimeFrame_OfANonGenericTypeThatOnlyExistsAsGeneric_DoesNotResolveToTheGenericType()
+    {
+        // "Solo" states arity 0; only Solo<T> exists, so neither its method nor the type itself is the frame's.
+        var f = Assert.Single(Resolve("at Demo.Data.Solo.Plain()"));
+        Assert.NotEqual("source", f.Origin);
+        Assert.Null(f.Line);
+    }
+
+    [Fact]
+    public void RuntimeFrame_OfAGenericTypeThatOnlyExistsAsGeneric_StillResolves()
+    {
+        var f = Assert.Single(Resolve("at Demo.Data.Solo`1.Plain()"));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(2, f.Line);
     }
 
     [Fact]
