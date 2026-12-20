@@ -941,6 +941,58 @@ public class ResolveStackTraceLogicTests
         Assert.Null(f.Line);
     }
 
+    // A lambda frame's runtime type is the closure ("Q.S.<>c"), so it does not spell a split point such as "Q.S.Q":
+    // that split states no arities, and the nested type it names holds no implementation, so the next split is tried.
+    [Fact]
+    public void LambdaInExplicitImplementation_BesideANestedTypeNamedLikeTheNamespace_ResolvesToTheImplementation()
+    {
+        const string Source = """
+            namespace Q;
+            public interface I { void Lam(); }
+            public class S : I
+            {
+                void I.Lam() { System.Action a = () => { }; a(); }
+                public class Q { }
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Q.cs", Source));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, "at Q.S.<>c.<Q.I.Lam>b__0_0()").Frames);
+
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(5, f.Line);
+    }
+
+    // A backtick without a number states no arity, so the frame is not taken for the non-generic Box.
+    [Fact]
+    public void RuntimeFrame_WithANonNumericBacktick_DoesNotResolveToTheTypeWithoutIt()
+    {
+        var f = Assert.Single(Resolve("at Demo.Data.Box`x.Plain()"));
+        Assert.NotEqual(BoxLine, f.Line);
+        Assert.NotEqual(GenericBoxLine, f.Line);
+    }
+
+    // A member reached through a base interface, or through more than one base class, is the frame's member.
+    [Theory]
+    [InlineData("at Lib.IChild.Do()", "IParent.Do()")]
+    [InlineData("at Lib.Derived.Plain()", "Root.Plain()")]
+    public void MetadataFrame_OfAMemberDeclaredFurtherUp_Resolves(string trace, string expected)
+    {
+        var f = ResolveAgainstLibrary(
+            """
+            namespace Lib;
+            public interface IParent { void Do() { } }
+            public interface IChild : IParent { }
+            public class Root { public void Plain() { } }
+            public class Mid : Root { }
+            public class Derived : Mid { }
+            """,
+            trace);
+        Assert.Equal("metadata", f.Origin);
+        Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
+    }
+
     // The frame's arity applies to the type it names, not to a base of the same simple name.
     [Fact]
     public void FrameOfMemberInheritedFromAGenericBaseOfTheSameName_Resolves()

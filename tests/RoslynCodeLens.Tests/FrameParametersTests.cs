@@ -94,7 +94,9 @@ public class FrameParametersTests
     public void Count_IsTheNumberOfTopLevelEntries(string? parameters, int expected)
         => Assert.Equal(expected, FrameParameters.Parse(parameters).Count);
 
-    [Fact]
-    public void AnEntryWithoutAType_MatchesAnyParameter()
-        => Assert.True(FrameParameters.Parse("Int32 a, ").Matches(Method("Clr")));
+    [Theory]
+    [InlineData("Int32 a, ")]
+    [InlineData("<>f__AnonymousType0`2 a, String b")]
+    public void AnEntryWhoseTypeCannotBeRead_MatchesAnyParameter(string parameters)
+        => Assert.True(FrameParameters.Parse(parameters).Matches(Method("Clr")));
 }
