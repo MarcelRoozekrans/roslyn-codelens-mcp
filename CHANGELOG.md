@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.1...v2.25.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* skip a snapshot commit when the watcher has refreshed the document since the write ([23991d4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/23991d499c66c252fa1d37df3aeef4636887c1ab)), refs [#764](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/764)
+
 ## [2.25.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.0...v2.25.1) (2026-12-20)
 
 
