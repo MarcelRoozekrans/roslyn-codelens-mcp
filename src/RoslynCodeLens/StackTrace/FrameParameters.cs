@@ -33,13 +33,17 @@ internal sealed class FrameParameters
         => new(string.IsNullOrWhiteSpace(parameters) ? [] : SplitTopLevel(parameters).Select(TypeKey).ToList());
 
     /// <summary>Whether <paramref name="method"/> takes as many parameters as the frame lists, of the types it names.</summary>
-    public bool Matches(IMethodSymbol method)
+    public bool Matches(IMethodSymbol method) => MatchesTypes(method.Parameters.Select(p => p.Type).ToList());
+
+    /// <summary>Whether <paramref name="types"/> are as many as the listed types, and of the types they name: the
+    /// parameters of a method, or the type arguments of an interface a frame spells.</summary>
+    public bool MatchesTypes(IReadOnlyList<ITypeSymbol> types)
     {
-        if (method.Parameters.Length != _types.Count)
+        if (types.Count != _types.Count)
             return false;
         for (var i = 0; i < _types.Count; i++)
         {
-            var type = method.Parameters[i].Type;
+            var type = types[i];
             if (_types[i] is { } key && type is not IFunctionPointerTypeSymbol
                 && !SymbolKeys(type).Contains(key, StringComparer.Ordinal))
                 return false;
@@ -111,18 +115,48 @@ internal sealed class FrameParameters
 
         if (type.StartsWith('('))
             return "ValueTuple" + suffix;
+        // A compiler-generated name ("<>f__AnonymousType0`2", "Outer+<>c") is not one a frame can be held to.
+        if (type[(type.LastIndexOfAny(['.', '+']) + 1)..].StartsWith('<'))
+            return null;
 
-        var cut = type.IndexOfAny(['<', '[']);
-        if (cut >= 0)
-            type = type[..cut];
-        var backtick = type.IndexOf('`', StringComparison.Ordinal);
-        if (backtick >= 0)
-            type = type[..backtick];
+        type = WithoutGenericSyntax(type);
         type = type[(type.LastIndexOfAny(['.', '+']) + 1)..];
         if (type.Length == 0)
             return null;
 
         return (Keywords.TryGetValue(type, out var clrName) ? clrName : type) + suffix;
+    }
+
+    /// <summary>
+    /// <paramref name="type"/> without type argument groups and arity markers, keeping the names after them:
+    /// "Outer&lt;int&gt;.Inner" and "Outer`1[System.Int32]+Inner" both become a name ending in "Inner".
+    /// </summary>
+    private static string WithoutGenericSyntax(string type)
+    {
+        var sb = new StringBuilder(type.Length);
+        var depth = 0;
+        for (var i = 0; i < type.Length; i++)
+        {
+            var c = type[i];
+            if (c is '<' or '[')
+            {
+                depth++;
+            }
+            else if (c is '>' or ']')
+            {
+                depth--;
+            }
+            else if (depth == 0 && c == '`')
+            {
+                while (i + 1 < type.Length && char.IsAsciiDigit(type[i + 1]))
+                    i++;
+            }
+            else if (depth == 0)
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString();
     }
 
     /// <summary>Whether the brackets from <paramref name="open"/> to the end hold an array rank: "[]", "[,]".</summary>

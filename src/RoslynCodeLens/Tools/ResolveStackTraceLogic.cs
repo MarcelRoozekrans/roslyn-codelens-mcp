@@ -126,20 +126,21 @@ public static class ResolveStackTraceLogic
         string spelledTypeName, string? arityTypeName, int? methodArity, FrameParameters? parameters)
     {
         var isConstructor = target.Kind == DemangledKind.Constructor;
+        // The types the frame names, once, for every path below.
+        var (types, arityCorrected) = FindTypes(resolver, target.TypeName, arityTypeName);
         IReadOnlyList<ISymbol> candidates;
         if (isConstructor)
         {
             // Constructor: the constructors of every type the frame names, so a type declared in two assemblies is
             // seen as such. '.cctor' is the static (type) constructor, a distinct symbol set from InstanceConstructors.
             var isStatic = string.Equals(target.MethodName, ".cctor", StringComparison.Ordinal);
-            candidates = FindTypes(resolver, target.TypeName, arityTypeName).Types
+            candidates = types
                 .SelectMany(type => isStatic ? type.StaticConstructors : type.InstanceConstructors)
                 .Cast<ISymbol>()
                 .ToList();
         }
         else
         {
-            var (types, arityCorrected) = FindTypes(resolver, target.TypeName, arityTypeName);
             candidates = arityCorrected
                 ? types.SelectMany(type => resolver.GetMembersOfAllInstances(type, target.MethodName)).ToList()
                 : resolver.FindSymbols($"{target.TypeName}.{target.MethodName}")
@@ -156,14 +157,14 @@ public static class ResolveStackTraceLogic
             candidates = candidates.Where(c => c is not IMethodSymbol m || m.Arity == arity).ToList();
 
         return candidates.Count == 0
-            ? ResolveViaMetadata(resolver, metadata, target, arityTypeName, isConstructor, methodArity, parameters)
+            ? ResolveViaMetadata(resolver, metadata, target, types, arityTypeName, isConstructor, methodArity, parameters)
             : PickOverload(candidates, parameters, resolver);
     }
 
     /// <summary>
     /// The one method of <paramref name="candidates"/> the frame names, else null. A frame that lists the method's own
-    /// <paramref name="parameters"/> names an overload of that count, and among those the one of the parameter types it
-    /// writes; with no overload of that count, none of them ran. A frame that lists none, such as a runtime frame of a
+    /// <paramref name="parameters"/> names an overload of that count and of the parameter types it writes; with no such
+    /// overload, none of them ran. A frame that lists none, such as a runtime frame of a
     /// state machine, names no overload. Two assemblies can each declare "Ns.Store", and the frame does not say which
     /// ran; the copies a multi-targeted project compiles of one declaration are one method.
     /// </summary>
@@ -177,8 +178,8 @@ public static class ResolveStackTraceLogic
                 .ToList();
             if (sameCount.Count == 0)
                 return null;
-            var sameTypes = sameCount.Where(c => parameters.Matches((IMethodSymbol)c)).ToList();
-            candidates = sameTypes.Count > 0 ? sameTypes : sameCount;
+            // A type the frame writes but no overload takes rules that overload out; one it writes unreadably does not.
+            candidates = sameCount.Where(c => parameters.Matches((IMethodSymbol)c)).ToList();
         }
 
         var oneMethod = LogicalMemberGroups.GroupLogicalTargets(candidates, resolver).Count == 1
@@ -259,11 +260,14 @@ public static class ResolveStackTraceLogic
         if (exact.Count > 0)
             return exact;
 
-        var interfaces = matches
+        // The frame's spelling matched none exactly, e.g. "IRepo<int>" for IRepo<Int32>: a construction whose type
+        // arguments the frame readably contradicts is ruled out, and of the rest only one interface may remain.
+        var compatible = matches.Where(match => !ContradictsInterface(frameName, match.Implemented!)).ToList();
+        var interfaces = compatible
             .Select(match => match.Implemented!.ContainingType)
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
             .Count();
-        return interfaces == 1 ? matches.Select(match => (ISymbol)match.Method).ToList() : [];
+        return interfaces == 1 ? compatible.Select(match => (ISymbol)match.Method).ToList() : [];
     }
 
     /// <summary>
@@ -421,6 +425,39 @@ public static class ResolveStackTraceLogic
         return sb.ToString();
     }
 
+    /// <summary>
+    /// Whether the interface <paramref name="frameName"/> spells before the member's name has type arguments other than
+    /// <paramref name="implemented"/>'s: "Ns.IRepo&lt;System.Int32&gt;.Get" against IRepo&lt;string&gt;. Type arguments it
+    /// writes unreadably contradict nothing.
+    /// </summary>
+    private static bool ContradictsInterface(string frameName, IMethodSymbol implemented)
+    {
+        var spelled = frameName[..^(implemented.Name.Length + 1)];
+        var depth = 0;
+        var start = 0;
+        for (var i = spelled.Length - 1; i >= 0; i--)
+        {
+            var c = spelled[i];
+            if (c == '>')
+                depth++;
+            else if (c == '<')
+                depth--;
+            else if (c == '.' && depth == 0)
+            {
+                start = i + 1;
+                break;
+            }
+        }
+
+        var segment = spelled[start..];
+        var open = segment.IndexOf('<', StringComparison.Ordinal);
+        var arguments = open > 0 && segment.EndsWith('>') ? segment[(open + 1)..^1] : null;
+        var typeArguments = implemented.ContainingType.TypeArguments;
+        return arguments == null
+            ? typeArguments.Length > 0
+            : !FrameParameters.Parse(arguments).MatchesTypes(typeArguments);
+    }
+
     private static bool SpellsInterfaceMember(string frameName, IMethodSymbol implemented, SymbolDisplayFormat format)
         => frameName.EndsWith(
             $".{RemoveWhitespace(implemented.ContainingType.ToDisplayString(format))}.{implemented.Name}",
@@ -441,14 +478,14 @@ public static class ResolveStackTraceLogic
     /// <paramref name="methodArity"/> is no match, so the resolver skips it and goes on to the next member of that
     /// name: the generic method the arity filter rejected is not handed back, and an inherited overload of the right
     /// arity is not hidden by an earlier one of another arity. Among those, one that takes the frame's
-    /// <paramref name="parameters"/> is looked for first, then one of their count, and its overloads are picked from as
-    /// source candidates are. A runtime frame also states the arity of
+    /// <paramref name="parameters"/> is looked for, and its overloads are picked from as source candidates are. A runtime frame also states the arity of
     /// the containing type, <paramref name="arityTypeName"/>: "Box" is not <c>Box&lt;T&gt;</c>, which the resolver's
     /// source lookup reaches by its arity-free name, so a member or type of other arities is no match either.
     /// </para>
     /// </summary>
     private static ISymbol? ResolveViaMetadata(
-        SymbolResolver resolver, MetadataSymbolResolver metadata, DemangledTarget target, string? arityTypeName, bool isConstructor,
+        SymbolResolver resolver, MetadataSymbolResolver metadata, DemangledTarget target,
+        IReadOnlyList<INamedTypeSymbol> frameTypes, string? arityTypeName, bool isConstructor,
         int? methodArity, FrameParameters? parameters)
     {
         var skipDisplayName = string.Equals(target.RuntimeTypeName, target.TypeName, StringComparison.Ordinal)
@@ -459,15 +496,15 @@ public static class ResolveStackTraceLogic
         bool HasStatedArities(INamedTypeSymbol? type) => stated == null || type == null
             || !IsNamed(type, target.TypeName) || HasArities(type, stated);
         // The resolver looks in source first, by a name that can be partial: "Store" finds "Ns.Store". A frame names its
-        // type in full, so a type answers only under that name, and a member only when declared on such a type or on
-        // one of its bases or interfaces.
-        var frameTypes = resolver.FindNamedTypes(target.TypeName).Where(type => IsNamed(type, target.TypeName)).ToList();
+        // type in full, so a type answers only under that name, and a member only when declared on one of the
+        // frameTypes or on a base or interface of any of their instances: a base can differ per target framework.
         bool OnFrameType(ISymbol symbol)
         {
             var owner = symbol as INamedTypeSymbol ?? symbol.ContainingType;
             if (owner == null || IsNamed(owner, target.TypeName))
                 return true;
-            return symbol is not INamedTypeSymbol && frameTypes.Exists(type => Inherits(type, owner));
+            return symbol is not INamedTypeSymbol && frameTypes.Any(type =>
+                resolver.GetAllInstances(type).Any(instance => Inherits(instance, owner)));
         }
         if (!isConstructor)
         {
@@ -478,9 +515,7 @@ public static class ResolveStackTraceLogic
             // that type then go through the same pick as source candidates.
             var member = parameters == null
                 ? ResolveMember(FitsArity)
-                : ResolveMember(symbol => FitsArity(symbol) && (symbol is not IMethodSymbol m || parameters.Matches(m)))
-                  ?? ResolveMember(symbol => FitsArity(symbol)
-                      && (symbol is not IMethodSymbol m || m.Parameters.Length == parameters.Count));
+                : ResolveMember(symbol => FitsArity(symbol) && (symbol is not IMethodSymbol m || parameters.Matches(m)));
             if (member != null)
             {
                 var overloads = new List<ISymbol>();

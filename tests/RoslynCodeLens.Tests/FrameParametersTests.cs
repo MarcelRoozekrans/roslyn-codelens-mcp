@@ -28,6 +28,11 @@ public class FrameParametersTests
             public void ReadOnlyRef(ref readonly int a, scoped ref int b) { }
             public class Inner { }
             public void Nested(Inner inner) { }
+            public void NestedGeneric(Outer<int>.Inner a) { }
+        }
+        public class Outer<T>
+        {
+            public class Inner { }
         }
         """;
 
@@ -68,6 +73,9 @@ public class FrameParametersTests
     [InlineData("ReadOnlyRef", "ref readonly int a, scoped ref int b")]
     [InlineData("Nested", "C+Inner inner")]
     [InlineData("Nested", "C.Inner inner")]
+    [InlineData("NestedGeneric", "Outer<int>.Inner a")]
+    [InlineData("NestedGeneric", "Outer`1+Inner a")]
+    [InlineData("NestedGeneric", "Outer`1[System.Int32]+Inner a")]
     public void Matches_TheTypesAFrameWrites(string method, string parameters)
         => Assert.True(FrameParameters.Parse(parameters).Matches(Method(method)));
 
@@ -80,6 +88,8 @@ public class FrameParametersTests
     [InlineData("Nullable", "Int32 a")]
     [InlineData("Plain", "int? a")]
     [InlineData("Plain", "Nullable`1 a")]
+    [InlineData("NestedGeneric", "Outer<int> a")]
+    [InlineData("NestedGeneric", "Outer`1 a")]
     [InlineData("Clr", "Int32 a")]
     [InlineData("Clr", "Int32 a, String b, Int32 c")]
     public void DoesNotMatch_OtherTypesOrCounts(string method, string parameters)
@@ -97,6 +107,7 @@ public class FrameParametersTests
     [Theory]
     [InlineData("Int32 a, ")]
     [InlineData("<>f__AnonymousType0`2 a, String b")]
+    [InlineData("C+<>c__DisplayClass0_0 a, String b")]
     public void AnEntryWhoseTypeCannotBeRead_MatchesAnyParameter(string parameters)
         => Assert.True(FrameParameters.Parse(parameters).Matches(Method("Clr")));
 }

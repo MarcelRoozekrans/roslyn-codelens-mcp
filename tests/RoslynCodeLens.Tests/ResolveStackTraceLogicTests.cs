@@ -993,6 +993,80 @@ public class ResolveStackTraceLogicTests
         Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
     }
 
+    // A frame that readably names another construction or other parameter types than any declaration has is no
+    // frame of that declaration: Store implements IRepo<string> with Get(int) only.
+    [Theory]
+    [InlineData("at Demo.Data.Store.Demo.Data.IRepo<System.Int32>.Get(Int32 id)")]
+    [InlineData("at Demo.Data.Store.Demo.Data.IRepo<System.String>.Get(String id)")]
+    [InlineData("at string Demo.Data.Store.Demo.Data.IRepo<int>.Get(int id)")]
+    public void ExplicitImplementationFrame_ThatContradictsTheDeclaration_DoesNotResolveToIt(string trace)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.NotEqual(ExplicitGetLine, f.Line);
+    }
+
+    // An interface nested in a generic type takes no type arguments of its own: the outer type's are not held to it.
+    [Theory]
+    [InlineData("at Nn.NBox.Nn.Outer<System.Nullable<System.Int32>>.IInner.Get()")]
+    [InlineData("at int Nn.NBox.Nn.Outer<int?>.IInner.Get()")]
+    public void ExplicitImplementationFrame_OfAnInterfaceNestedInAGenericType_Resolves(string trace)
+    {
+        const string Source = """
+            namespace Nn;
+            public class Outer<T> { public interface IInner { int Get(); } }
+            public class NBox : Outer<int?>.IInner
+            {
+                int Outer<int?>.IInner.Get() => 0;
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Nn.cs", Source));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, trace).Frames);
+
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(5, f.Line);
+    }
+
+    // The type a runtime frame names by its arity ("Wrapper`1") is the one whose bases are searched.
+    [Fact]
+    public void MetadataFrame_OfAMemberInheritedByTheGenericNamesake_Resolves()
+    {
+        var f = ResolveAgainstLibrary(
+            """
+            namespace Lib;
+            public class OtherBase { }
+            public class Base { public void Plain() { } }
+            public class Wrapper : OtherBase { }
+            public class Wrapper<T> : Base { }
+            """,
+            "at Lib.Wrapper`1.Plain()");
+        Assert.Equal("metadata", f.Origin);
+        Assert.Contains("Base.Plain()", f.Symbol, StringComparison.Ordinal);
+    }
+
+    // Each target framework's instance of a type is searched for an inherited member: a base can differ per target.
+    [Fact]
+    public void GetAllInstances_OfAMultiTargetedType_HoldsEachTargetFrameworksInstance()
+    {
+        const string Source = """
+            namespace Ns;
+            public class BaseA { }
+            public class BaseB { }
+            #if FIRST
+            public class Derived : BaseB { }
+            #else
+            public class Derived : BaseA { }
+            #endif
+            """;
+        var (_, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Multi", [("net10.0", ["FIRST"]), ("net11.0", [])], ("Multi/Derived.cs", Source));
+
+        var instances = resolver.GetAllInstances(resolver.FindNamedTypes("Ns.Derived").Single());
+
+        Assert.Equal(["Ns.BaseA", "Ns.BaseB"], instances.Select(i => i.BaseType!.ToDisplayString()).Order(StringComparer.Ordinal));
+    }
+
     // The frame's arity applies to the type it names, not to a base of the same simple name.
     [Fact]
     public void FrameOfMemberInheritedFromAGenericBaseOfTheSameName_Resolves()
