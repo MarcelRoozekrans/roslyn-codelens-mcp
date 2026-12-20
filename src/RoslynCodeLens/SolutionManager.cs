@@ -328,10 +328,17 @@ public sealed class SolutionManager : IDisposable
     /// the changed projects plus their transitive dependents (mirroring the watcher's
     /// transitive staleness), swap the snapshot, and re-map the tracker. Document ids that no
     /// longer exist (a full reload swapped in fresh ids mid-flight) are skipped — that reload
-    /// already read the committed text from disk.
+    /// already read the committed text from disk. A document whose text version is no longer
+    /// the pre-write <see cref="WrittenDocument.OriginalVersion"/> was refreshed by the watcher
+    /// in the meantime (#764). It is committed only when its file still holds the written text,
+    /// so the refresh read the file before the write, such as an editor's line-ending
+    /// conversion; otherwise a save came after the write, and committing would put the snapshot
+    /// out of step with the disk, behind a newer save or ahead of a save back to the original
+    /// text. A skipped document is not lost: that save raises its own watcher event. A document
+    /// the write added has no original version; it surfaces through the watcher.
     /// </summary>
     public async Task CommitDocumentTextsAsync(
-        IReadOnlyList<(DocumentId Id, Microsoft.CodeAnalysis.Text.SourceText Text)> documents,
+        IReadOnlyList<WrittenDocument> documents,
         CancellationToken ct = default)
     {
         if (documents.Count == 0)
@@ -342,12 +349,22 @@ public sealed class SolutionManager : IDisposable
         {
             var solution = _loaded.Solution;
             var changedProjects = new HashSet<ProjectId>();
-            foreach (var (docId, text) in documents)
+            foreach (var written in documents)
             {
-                if (solution.GetDocument(docId) == null)
+                var current = solution.GetDocument(written.Id);
+                if (current == null || written.OriginalVersion is not { } originalVersion)
                     continue;
-                solution = solution.WithDocumentText(docId, text);
-                changedProjects.Add(docId.ProjectId);
+
+                // A new version means the watcher refreshed the document after the tool read it
+                // (#764). The disk says whether that refresh came before the write or after it:
+                // only a file that still holds the written text has seen nothing newer.
+                var snapshotVersion = await current.GetTextVersionAsync(ct).ConfigureAwait(false);
+                if (!snapshotVersion.Equals(originalVersion)
+                    && !await DiskHoldsAsync(current.FilePath, written.Text).ConfigureAwait(false))
+                    continue;
+
+                solution = solution.WithDocumentText(written.Id, written.Text);
+                changedProjects.Add(written.Id.ProjectId);
             }
 
             if (changedProjects.Count == 0)
@@ -463,6 +480,16 @@ public sealed class SolutionManager : IDisposable
         oldWorkspace?.Dispose();
 
         await Console.Error.WriteLineAsync("[roslyn-codelens] Rebuild complete.").ConfigureAwait(false);
+    }
+
+    /// <summary>Whether the file at <paramref name="path"/> holds exactly <paramref name="text"/>.
+    /// False for a document without a file and for a file that cannot be read.</summary>
+    private static async Task<bool> DiskHoldsAsync(string? path, Microsoft.CodeAnalysis.Text.SourceText text)
+    {
+        if (path == null)
+            return false;
+        var disk = await TryReadSourceTextAsync(path).ConfigureAwait(false);
+        return disk != null && disk.ContentEquals(text);
     }
 
     private static async Task<Microsoft.CodeAnalysis.Text.SourceText?> TryReadSourceTextAsync(string path)

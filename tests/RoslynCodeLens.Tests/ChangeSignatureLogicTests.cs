@@ -1335,7 +1335,7 @@ public class ChangeSignatureLogicTests
             await File.WriteAllTextAsync(path, TwoParamSource);
             var (loaded, resolver) = RenameTestWorkspace.Create((path, TwoParamSource));
 
-            var commits = new List<IReadOnlyList<(DocumentId Id, SourceText Text)>>();
+            var commits = new List<IReadOnlyList<WrittenDocument>>();
             var result = await RunAsync(loaded, resolver, "Svc.Add",
                 [new SignatureOperation("remove", Parameter: "b")], preview: false,
                 commit: (docs, _) => { commits.Add(docs); return Task.CompletedTask; });

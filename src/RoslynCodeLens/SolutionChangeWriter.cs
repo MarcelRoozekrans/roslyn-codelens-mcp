@@ -8,7 +8,7 @@ namespace RoslynCodeLens;
 /// <summary>
 /// Outcome of <see cref="SolutionChangeWriter.WriteChangesToDiskAsync"/>. Either the batch was
 /// refused and nothing was touched, or every file was written and <see cref="Documents"/> lists the
-/// written (id, text) pairs so callers can commit them to the in-memory solution. A refusal names
+/// written documents so callers can commit them to the in-memory solution. A refusal names
 /// its cause: <see cref="StaleFiles"/> changed on disk after the solution snapshot was taken, and
 /// <see cref="ConflictingFiles"/> are multi-targeted files whose target frameworks rewrite the
 /// same span differently, so no single text holds both.
@@ -16,7 +16,7 @@ namespace RoslynCodeLens;
 public sealed record SolutionWriteResult(
     bool Written,
     IReadOnlyList<string> StaleFiles,
-    IReadOnlyList<(DocumentId Id, SourceText Text)> Documents,
+    IReadOnlyList<WrittenDocument> Documents,
     IReadOnlyList<string> ConflictingFiles)
 {
     /// <summary>
@@ -44,14 +44,14 @@ public sealed record SolutionWriteResult(
 }
 
 /// <summary>
-/// Optional post-write hook: receives exactly the (documentId, newText) pairs that were written
+/// Optional post-write hook: receives exactly the documents that were written
 /// to disk so the caller can commit them to the in-memory snapshot immediately
 /// (see <see cref="SolutionManager.CommitDocumentTextsAsync"/>) instead of waiting out the file
 /// watcher's debounce. Null when no manager is available (unit tests). Lives beside the writer
 /// because every tool that writes shares this contract.
 /// </summary>
 public delegate Task CommitWrittenDocuments(
-    IReadOnlyList<(DocumentId Id, SourceText Text)> documents, CancellationToken ct);
+    IReadOnlyList<WrittenDocument> documents, CancellationToken ct);
 
 /// <summary>
 /// Shared write path for tools that produce a changed Solution (apply_code_action,
@@ -379,8 +379,22 @@ public static class SolutionChangeWriter
             return new SolutionWriteResult(false, staleFiles, [], conflictingFiles);
 
         WriteAllWithRollback(plans, ct);
-        return new SolutionWriteResult(true, [],
-            plans.SelectMany(p => p.DocumentIds.Select(id => (id, p.NewText))).ToList(), []);
+
+        var written = new List<WrittenDocument>();
+        foreach (var plan in plans)
+        {
+            foreach (var id in plan.DocumentIds)
+            {
+                // Read from the snapshot, not the disk, so this cannot fail after the write.
+                var original = originalSolution.GetDocument(id);
+                var version = original == null
+                    ? (VersionStamp?)null
+                    : await original.GetTextVersionAsync(CancellationToken.None).ConfigureAwait(false);
+                written.Add(new WrittenDocument(id, version, plan.NewText));
+            }
+        }
+
+        return new SolutionWriteResult(true, [], written, []);
     }
 
     /// <summary>One pending file write: target path, the documents that share it (one per target
