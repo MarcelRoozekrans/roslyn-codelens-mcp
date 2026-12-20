@@ -219,8 +219,10 @@ public static partial class StackTraceParser
     /// with '&lt;' ("&lt;Main&gt;") keeps it, and its arity is null, as for a name without any.</summary>
     private static (string Method, int? Arity) StripMethodTypeParameters(string method)
     {
-        var bracket = method.IndexOf('[');
-        if (bracket > 0 && method.EndsWith("]", StringComparison.Ordinal))
+        var bracket = method.EndsWith("]", StringComparison.Ordinal)
+            ? FindMatchingOpen(method, method.Length - 1, '[')
+            : -1;
+        if (bracket > 0)
             return (method[..bracket], CountTypeParameters(method[(bracket + 1)..^1]));
         if (!method.EndsWith(">", StringComparison.Ordinal))
             return (method, null);

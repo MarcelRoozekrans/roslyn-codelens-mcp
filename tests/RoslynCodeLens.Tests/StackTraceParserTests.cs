@@ -308,4 +308,15 @@ public class StackTraceParserTests
         Assert.Equal("Demo.Plain",
             TypeNameNormalizer.StripAngleGenerics("Demo.Plain"));
     }
+
+    // The trailing [T] is the method's type parameter list; the [] of an array type argument
+    // earlier in a generated name is not.
+    [Fact]
+    public void GeneratedMethodName_WithArrayTypeArgument_StripsOnlyTheTrailingTypeParameters()
+    {
+        var f = Assert.Single(StackTraceParser.Parse(
+            "at Demo.Data.Arrays.<Demo.Data.IRepo<System.Int32[]>.Get>g__Local|0_0[T](T x)").Lines);
+        Assert.Equal("<Demo.Data.IRepo<System.Int32[]>.Get>g__Local|0_0", f.MethodName);
+        Assert.Equal(1, f.MethodArity);
+    }
 }

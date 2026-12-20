@@ -184,6 +184,28 @@ public class ResolveStackTraceLogicTests
         }
         """;
 
+    // An interface with overloads, implemented explicitly by one type.
+    private const string OverloadedExplicitSource = """
+        namespace Demo.Over;
+        public interface IStore { void Insert(); void Insert(int x); void Save(); System.Threading.Tasks.Task Load(); System.Threading.Tasks.Task Load(int x); void Get(int id); void Get(string id); }
+        public class Store : IStore
+        {
+            void IStore.Insert() { }
+            void IStore.Insert(int x) { }
+            void IStore.Save() { }
+            async System.Threading.Tasks.Task IStore.Load() { await System.Threading.Tasks.Task.Yield(); }
+            async System.Threading.Tasks.Task IStore.Load(int x) { await System.Threading.Tasks.Task.Yield(); }
+            void IStore.Get(int id) { }
+            void IStore.Get(string id) { }
+        }
+        """;
+
+    private const int OverInsertLine = 5;
+    private const int OverInsertIntLine = 6;
+    private const int OverLoadLine = 8;
+    private const int OverLoadIntLine = 9;
+    private const int OverGetIntLine = 10;
+    private const int OverGetStringLine = 11;
     private const int ArraysGetIntLine = 5;
     private const int ArraysGetIntArrayLine = 6;
     private const int CrateLine = 2;
@@ -202,7 +224,7 @@ public class ResolveStackTraceLogicTests
         var (loaded, resolver) = RenameTestWorkspace.Create(
             ("Demo.cs", SourceText), ("Program.cs", ProgramSource), ("Overloads.cs", OverloadSource),
             ("Explicit.cs", ExplicitSource), ("Crate.cs", CrateSource),
-            ("Arrays.cs", ArraySource));
+            ("Arrays.cs", ArraySource), ("Overloaded.cs", OverloadedExplicitSource));
         var metadata = new MetadataSymbolResolver(loaded, resolver);
         return ResolveStackTraceLogic.Execute(resolver, metadata, trace);
     }
@@ -605,6 +627,8 @@ public class ResolveStackTraceLogicTests
     [InlineData("at Demo.Data.Box.Demo.Data.IKeyed.Save()", BoxLine)]
     [InlineData("at Demo.Data.Box`1.Plain()", GenericBoxLine)]
     [InlineData("at Demo.Data.Box.Plain()", BoxLine)]
+    [InlineData("at void Demo.Data.Box<T>.Demo.Data.IKeyed.Save()", GenericBoxLine)]
+    [InlineData("at void Demo.Data.Box.Demo.Data.IKeyed.Save()", BoxLine)]
     public void Frame_OfGenericAndNonGenericTypeOfOneName_ResolvesToTheArityItNames(string trace, int expectedLine)
     {
         var f = Assert.Single(Resolve(trace));
@@ -788,6 +812,146 @@ public class ResolveStackTraceLogicTests
         Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
     }
 
+    // The frame's parameters pick among overloads of one interface member before the
+    // one-declaration check, which guards against copies of the type in two assemblies.
+    [Theory]
+    [InlineData("at Demo.Over.Store.Demo.Over.IStore.Insert()", OverInsertLine)]
+    [InlineData("at Demo.Over.Store.Demo.Over.IStore.Insert(Int32 x)", OverInsertIntLine)]
+    [InlineData("at void Demo.Over.Store.Demo.Over.IStore.Insert()", OverInsertLine)]
+    [InlineData("at void Demo.Over.Store.Demo.Over.IStore.Insert(int x)", OverInsertIntLine)]
+    public void ExplicitImplementationFrame_OfAnOverload_ResolvesToThatOverload(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // A frame names its type in full: a global-namespace Store is not Demo.Over.Store.
+    [Fact]
+    public void ExplicitImplementationFrame_OfAGlobalTypeOutsideTheSolution_StaysUnresolved()
+    {
+        var f = Assert.Single(Resolve("at Store.Demo.Over.IStore.Save()"));
+        Assert.Equal("unresolved", f.Origin);
+    }
+
+    // A runtime state machine frame's parameters are MoveNext's, so they cannot pick between overloads.
+    [Fact]
+    public void StateMachineFrame_OfAnExplicitOverload_DoesNotGuessTheOverload()
+    {
+        var f = Assert.Single(Resolve("at Demo.Over.Store.<Demo-Over-IStore-Load>d__4.MoveNext()"));
+        Assert.NotEqual(OverLoadLine, f.Line);
+        Assert.NotEqual(OverLoadIntLine, f.Line);
+    }
+
+    // The ordinary path holds a frame to its full type name too.
+    [Theory]
+    [InlineData("at Store.Run()")]
+    [InlineData("at Store..ctor()")]
+    public void Frame_OfAGlobalTypeOutsideTheSolution_DoesNotResolveToANamespacedNamesake(string trace)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("unresolved", f.Origin);
+    }
+
+    // Each project declares its own Ns.Util.Run, so the frame fits two declarations: no guess.
+    [Fact]
+    public void Frame_DeclaredInTwoAssemblies_StaysUnresolved()
+    {
+        const string UtilSource = "namespace Ns; public class Util { public void Run() { } }";
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("First", [("First/Util.cs", UtilSource)]), ("Second", [("Second/Util.cs", UtilSource)]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, "at Ns.Util.Run()").Frames);
+
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
+    }
+
+    // Overloads of one parameter count are told apart by the parameter types the frame lists.
+    [Theory]
+    [InlineData("at Demo.Over.Store.Demo.Over.IStore.Get(Int32 id)", OverGetIntLine)]
+    [InlineData("at Demo.Over.Store.Demo.Over.IStore.Get(String id)", OverGetStringLine)]
+    [InlineData("at void Demo.Over.Store.Demo.Over.IStore.Get(int id)", OverGetIntLine)]
+    [InlineData("at void Demo.Over.Store.Demo.Over.IStore.Get(string id)", OverGetStringLine)]
+    public void ExplicitImplementationFrame_OfOverloadsOfOneCount_ResolvesByParameterTypes(string trace, int expectedLine)
+    {
+        var f = Assert.Single(Resolve(trace));
+        Assert.Equal("source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // No overload takes the frame's parameter count, so none is the method that ran.
+    [Fact]
+    public void Frame_WithAParameterCountNoOverloadHas_StaysUnresolved()
+    {
+        var f = Assert.Single(Resolve("at Demo.Over.Store.Demo.Over.IStore.Insert(Int32 a, Int32 b)"));
+        Assert.Null(f.Line);
+        Assert.DoesNotContain("Insert(", f.Symbol, StringComparison.Ordinal);
+    }
+
+    private const string OverloadLibrary = """
+        namespace Lib;
+        public class Svc
+        {
+            public System.Threading.Tasks.Task Load() => null;
+            public System.Threading.Tasks.Task Load(int x) => null;
+            public void Put(int x) { }
+            public void Put(string x) { }
+            public void Opt(int x) { }
+            public void Opt(int? x) { }
+        }
+        """;
+
+    // In metadata too, a state machine frame cannot pick an overload, and parameter types pick among one count.
+    [Theory]
+    [InlineData("at Lib.Svc.<Load>d__0.MoveNext()", null)]
+    [InlineData("at Lib.Svc.Put(String x)", "Put(string)")]
+    [InlineData("at Lib.Svc.Put(Int32 x)", "Put(int)")]
+    [InlineData("at Lib.Svc.Opt(Int32 x)", "Opt(int)")]
+    [InlineData("at Lib.Svc.Opt(Nullable`1 x)", "Opt(int?)")]
+    [InlineData("at void Lib.Svc.Opt(int? x)", "Opt(int?)")]
+    public void MetadataFrame_OfOverloads_ResolvesOnlyTheOverloadTheFrameNames(string trace, string? expected)
+    {
+        var f = ResolveAgainstLibrary(OverloadLibrary, trace);
+        if (expected == null)
+        {
+            Assert.DoesNotContain("Load(", f.Symbol, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Equal("metadata", f.Origin);
+            Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
+        }
+    }
+
+    // A constructor of a type declared in two assemblies fits two declarations too: no guess.
+    [Theory]
+    [InlineData("at Ns.Util..ctor(Int32 x)")]
+    [InlineData("at Ns.Util..cctor()")]
+    public void ConstructorFrame_OfATypeDeclaredInTwoAssemblies_StaysUnresolved(string trace)
+    {
+        const string UtilSource = "namespace Ns; public class Util { static Util() { } public Util(int x) { } }";
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("First", [("First/Util.cs", UtilSource)]), ("Second", [("Second/Util.cs", UtilSource)]));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, trace).Frames);
+
+        Assert.Null(f.Line);
+    }
+
+    // The frame's arity applies to the type it names, not to a base of the same simple name.
+    [Fact]
+    public void FrameOfMemberInheritedFromAGenericBaseOfTheSameName_Resolves()
+    {
+        var f = ResolveAgainstLibrary(
+            "namespace A { public class Box<T> { public void Plain() { } } } namespace B { public class Box : A.Box<int> { } }",
+            "at B.Box.Plain()");
+        Assert.Equal("metadata", f.Origin);
+        Assert.Contains("Box<int>.Plain()", f.Symbol, StringComparison.Ordinal);
+    }
+
     private static StackFrameInfo ResolveAgainstLibrary(string librarySource, string trace)
     {
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
@@ -799,7 +963,7 @@ public class ResolveStackTraceLogicTests
         var solution = new AdhocWorkspace().CurrentSolution
             .AddProject(ProjectInfo.Create(id, VersionStamp.Create(), "App", "App", LanguageNames.CSharp, compilationOptions: options)
                 .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(stream.ToArray())]))
-            .AddDocument(DocumentId.CreateNewId(id), "App.cs", "public class App { public Lib.Derived D = new(); }", filePath: "App/App.cs");
+            .AddDocument(DocumentId.CreateNewId(id), "App.cs", "public class App { }", filePath: "App/App.cs");
         var loaded = new LoadedSolution
         {
             Solution = solution,

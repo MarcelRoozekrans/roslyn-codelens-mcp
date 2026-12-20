@@ -1,0 +1,178 @@
+using System.Text;
+using Microsoft.CodeAnalysis;
+
+namespace RoslynCodeLens.StackTrace;
+
+/// <summary>
+/// The parameter list a frame writes, as type names to hold overloads to. The runtime writes CLR names
+/// ("Int32 id", "Dictionary`2 map", "Int32&amp; x"), Demystifier C# ones ("int id", "Dictionary&lt;string, int&gt; map",
+/// "ref int x"). Each type is compared by its own simple name, with array and pointer suffixes: type arguments and
+/// namespaces are not, as the runtime does not write them. A type this cannot read matches any parameter.
+/// </summary>
+internal sealed class FrameParameters
+{
+    private static readonly Dictionary<string, string> Keywords = new(StringComparer.Ordinal)
+    {
+        ["bool"] = "Boolean", ["byte"] = "Byte", ["sbyte"] = "SByte", ["char"] = "Char", ["decimal"] = "Decimal",
+        ["double"] = "Double", ["float"] = "Single", ["int"] = "Int32", ["uint"] = "UInt32", ["nint"] = "IntPtr",
+        ["nuint"] = "UIntPtr", ["long"] = "Int64", ["ulong"] = "UInt64", ["short"] = "Int16", ["ushort"] = "UInt16",
+        ["object"] = "Object", ["dynamic"] = "Object", ["string"] = "String", ["void"] = "Void",
+    };
+
+    private static readonly string[] Modifiers = ["ref readonly ", "ref ", "out ", "in ", "params ", "this ", "scoped ", "readonly "];
+
+    private readonly IReadOnlyList<string?> _types;
+
+    private FrameParameters(IReadOnlyList<string?> types) => _types = types;
+
+    /// <summary>The number of parameters the frame lists.</summary>
+    public int Count => _types.Count;
+
+    /// <summary>Reads <paramref name="parameters"/>, the text between a frame's parentheses.</summary>
+    public static FrameParameters Parse(string? parameters)
+        => new(string.IsNullOrWhiteSpace(parameters) ? [] : SplitTopLevel(parameters).Select(TypeKey).ToList());
+
+    /// <summary>Whether <paramref name="method"/> takes as many parameters as the frame lists, of the types it names.</summary>
+    public bool Matches(IMethodSymbol method)
+    {
+        if (method.Parameters.Length != _types.Count)
+            return false;
+        for (var i = 0; i < _types.Count; i++)
+        {
+            var type = method.Parameters[i].Type;
+            if (_types[i] is { } key && type is not IFunctionPointerTypeSymbol
+                && !SymbolKeys(type).Contains(key, StringComparer.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
+    private static List<string> SplitTopLevel(string parameters)
+    {
+        var parts = new List<string>();
+        var depth = 0;
+        var start = 0;
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            switch (parameters[i])
+            {
+                case '<' or '[' or '(': depth++; break;
+                case '>' or ']' or ')': if (depth > 0) depth--; break;
+                case ',' when depth == 0:
+                    parts.Add(parameters[start..i]);
+                    start = i + 1;
+                    break;
+            }
+        }
+        parts.Add(parameters[start..]);
+        return parts;
+    }
+
+    /// <summary>The key of one "Type name" entry, or null when its type cannot be read.</summary>
+    private static string? TypeKey(string parameter)
+    {
+        var text = parameter.Trim();
+        // Modifiers combine: "scoped ref int x", "this ref readonly int x".
+        while (Array.Find(Modifiers, m => text.StartsWith(m, StringComparison.Ordinal)) is { } modifier)
+            text = text[modifier.Length..].TrimStart();
+
+        var type = TypePart(text);
+        if (type.Length == 0)
+            return null;
+
+        var suffix = new StringBuilder();
+        while (true)
+        {
+            if (type.EndsWith('&'))
+            {
+                type = type[..^1];
+            }
+            else if (type.EndsWith('?'))
+            {
+                // Demystifier writes "int?" for Nullable<int> and "string?" for an annotated string.
+                suffix.Insert(0, '?');
+                type = type[..^1];
+            }
+            else if (type.EndsWith('*'))
+            {
+                suffix.Insert(0, '*');
+                type = type[..^1];
+            }
+            else if (type.EndsWith(']') && type.LastIndexOf('[') is var open and > 0 && IsRank(type, open))
+            {
+                suffix.Insert(0, type[open..]);
+                type = type[..open];
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (type.StartsWith('('))
+            return "ValueTuple" + suffix;
+
+        var cut = type.IndexOfAny(['<', '[']);
+        if (cut >= 0)
+            type = type[..cut];
+        var backtick = type.IndexOf('`', StringComparison.Ordinal);
+        if (backtick >= 0)
+            type = type[..backtick];
+        type = type[(type.LastIndexOfAny(['.', '+']) + 1)..];
+        if (type.Length == 0)
+            return null;
+
+        return (Keywords.TryGetValue(type, out var clrName) ? clrName : type) + suffix;
+    }
+
+    /// <summary>Whether the brackets from <paramref name="open"/> to the end hold an array rank: "[]", "[,]".</summary>
+    private static bool IsRank(string type, int open)
+    {
+        for (var i = open + 1; i < type.Length - 1; i++)
+        {
+            if (type[i] != ',')
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>The type of a "Type name" entry: all but the trailing name, when there is one outside brackets.</summary>
+    private static string TypePart(string text)
+    {
+        var depth = 0;
+        var space = -1;
+        for (var i = 0; i < text.Length; i++)
+        {
+            switch (text[i])
+            {
+                case '<' or '[' or '(': depth++; break;
+                case '>' or ']' or ')': if (depth > 0) depth--; break;
+                case ' ' when depth == 0: space = i; break;
+            }
+        }
+        var type = space < 0 ? text : text[..space];
+        return string.Concat(type.Where(c => !char.IsWhiteSpace(c)));
+    }
+
+    private static IEnumerable<string> SymbolKeys(ITypeSymbol type)
+    {
+        switch (type)
+        {
+            case IArrayTypeSymbol array:
+                var rank = array.Rank == 1 ? "[]" : $"[{new string(',', array.Rank - 1)}]";
+                return SymbolKeys(array.ElementType).Select(key => key + rank);
+            case IPointerTypeSymbol pointer:
+                return SymbolKeys(pointer.PointedAtType).Select(key => key + "*");
+            case INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable:
+                // The runtime writes "Nullable`1", Demystifier "int?"; a plain "Int32" is the non-nullable overload.
+                return SymbolKeys(nullable.TypeArguments[0]).Select(key => key + "?").Prepend("Nullable");
+            case IDynamicTypeSymbol:
+                return ["Object"];
+            case { IsValueType: true }:
+                return [type.Name];
+            default:
+                // A reference type can carry a nullable annotation in a demystified frame.
+                return [type.Name, type.Name + "?"];
+        }
+    }
+}
