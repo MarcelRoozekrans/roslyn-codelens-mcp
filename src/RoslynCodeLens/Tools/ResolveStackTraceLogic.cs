@@ -81,7 +81,7 @@ public static class ResolveStackTraceLogic
         // A bare method name pasted without parentheses lists none, so it names no overload either.
         var parameters = line.Parameters != null
             && (target.Kind is DemangledKind.Plain or DemangledKind.Constructor || line.IsDemystified)
-            ? FrameParameters.Parse(line.Parameters)
+            ? FrameParameters.Parse(line.Parameters, line.MethodTypeArguments)
             : null;
         var method = ResolveMethod(
             resolver, metadata, target, spelledTypeName, arityTypeName, methodArity, parameters);

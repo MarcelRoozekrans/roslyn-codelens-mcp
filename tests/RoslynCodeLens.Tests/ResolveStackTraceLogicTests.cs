@@ -1117,6 +1117,66 @@ public class ResolveStackTraceLogicTests
         Assert.Equal(expectedLine, f.Line);
     }
 
+    private const string GenericOverloadSource = """
+        namespace Gm;
+        public class R
+        {
+            public void Run<T>(int x) { }
+            public void Run<T>(T x) { }
+            public void Take(System.Collections.Generic.List<string> x) { }
+        }
+        public interface ITake { void Take(System.Collections.Generic.List<string> x); }
+        public class Impl : ITake { void ITake.Take(System.Collections.Generic.List<string> x) { } }
+        """;
+
+    // A frame keeps every type it writes: its method's type arguments stand in for the method's type parameters, and
+    // a constructed parameter type is held to its type arguments when the frame writes them (#782).
+    [Theory]
+    [InlineData("at Gm.R.Run[Boolean](Int32 x)", 4)]
+    [InlineData("at void Gm.R.Run<bool>(int x)", 4)]
+    [InlineData("at Gm.R.Run[Boolean](Boolean x)", 5)]
+    [InlineData("at void Gm.R.Run<int>(int x)", null)]
+    [InlineData("at void Gm.R.Take(List<string> x)", 6)]
+    [InlineData("at Gm.R.Take(List`1 x)", 6)]
+    [InlineData("at Gm.R.Take(List`1[System.String] x)", 6)]
+    [InlineData("at void Gm.R.Take(List<int> x)", null)]
+    [InlineData("at Gm.R.Take(List`1[System.Int32] x)", null)]
+    [InlineData("at void Gm.Impl.Gm.ITake.Take(List<string> x)", 9)]
+    [InlineData("at Gm.Impl.Gm.ITake.Take(List`1 x)", 9)]
+    [InlineData("at void Gm.Impl.Gm.ITake.Take(List<int> x)", null)]
+    public void Frame_IsHeldToTheTypeArgumentsItWrites(string trace, int? expectedLine)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Gm.cs", GenericOverloadSource));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, trace).Frames);
+
+        Assert.Equal(expectedLine == null ? "unresolved" : "source", f.Origin);
+        Assert.Equal(expectedLine, f.Line);
+    }
+
+    // The same holds for a method only metadata declares.
+    [Theory]
+    [InlineData("at Gm.R.Run[Boolean](Int32 x)", "Run<T>(int)")]
+    [InlineData("at Gm.R.Run[Boolean](Boolean x)", "Run<T>(T)")]
+    [InlineData("at Gm.R.Run[Int32](Int32 x)", null)]
+    [InlineData("at Gm.R.Take(List`1[System.Int32] x)", null)]
+    [InlineData("at Gm.R.Take(List`1[System.String] x)", "Take(List<string>)")]
+    public void MetadataFrame_IsHeldToTheTypeArgumentsItWrites(string trace, string? expected)
+    {
+        var f = ResolveAgainstLibrary(GenericOverloadSource, trace);
+
+        if (expected == null)
+        {
+            Assert.Equal("unresolved", f.Origin);
+        }
+        else
+        {
+            Assert.Equal("metadata", f.Origin);
+            Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
+        }
+    }
+
     // A bare method name pasted without parentheses states no parameters, so it is not held to zero of them.
     [Fact]
     public void BareMethodNameWithoutParentheses_ResolvesToTheMethod()

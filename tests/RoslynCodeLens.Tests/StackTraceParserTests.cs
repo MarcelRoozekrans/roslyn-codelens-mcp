@@ -342,4 +342,13 @@ public class StackTraceParserTests
         Assert.Equal("<Demo.Data.IRepo<System.Int32[]>.Get>g__Local|0_0", f.MethodName);
         Assert.Equal(1, f.MethodArity);
     }
+
+    // The type arguments a frame writes on its method are kept as written, so they can stand in for its type parameters.
+    [Theory]
+    [InlineData("at Demo.Data.Runner.Run[Boolean](Int32 x)", "Boolean")]
+    [InlineData("at void Demo.Data.Runner.Run<bool, List<int>>(int x)", "bool, List<int>")]
+    [InlineData("at Demo.Data.Runner.Run(Int32 x)", null)]
+    [InlineData("at Demo.Svc.<Main>(String[] args)", null)]
+    public void MethodTypeArguments_AreKeptAsWritten(string trace, string? expected)
+        => Assert.Equal(expected, Assert.Single(StackTraceParser.Parse(trace).Lines).MethodTypeArguments);
 }

@@ -17,7 +17,8 @@ public sealed record ParsedTraceLine(
     bool IsFrameLikeUnparsed = false,          // 'at '-anchored line no grammar recognized; only Raw is meaningful
     bool DemystifiedLambda = false,            // Demystifier '+(...) => { }' suffix
     string? DemystifiedLocalFunction = null,   // Demystifier '+Name(...)' suffix
-    int? MethodArity = null);                  // type parameters the frame writes on the method: [T,U] or <T, U>; null when it writes none
+    int? MethodArity = null,                   // type parameters the frame writes on the method: [T,U] or <T, U>; null when it writes none
+    string? MethodTypeArguments = null);       // the text between those brackets, as written; null when it writes none
 
 /// <summary>
 /// Result of parsing a pasted stack trace. <see cref="Lines"/> is ONE ordered list covering
@@ -224,30 +225,31 @@ public static partial class StackTraceParser
         var type = methodPart[..splitAt];
         var method = methodPart[(splitAt + 1)..];
 
-        (method, var methodArity) = StripMethodTypeParameters(method);
+        (method, var methodTypeArguments) = StripMethodTypeParameters(method);
 
         frame = new ParsedTraceLine(
             raw, IsExceptionHeader: false, type, method, parameters,
             file, lineNo, isDemystified, demystifiedAsync,
             DemystifiedLambda: lambdaSuffix, DemystifiedLocalFunction: localFunction,
-            MethodArity: methodArity);
+            MethodArity: methodTypeArguments == null ? null : CountTypeParameters(methodTypeArguments),
+            MethodTypeArguments: methodTypeArguments);
         return true;
     }
 
     /// <summary>Strips method type parameters: runtime GetById[TKey] and demystified
-    /// GetById&lt;TKey&gt; both become GetById, with an arity of 1. A generated name that starts
-    /// with '&lt;' ("&lt;Main&gt;") keeps it, and its arity is null, as for a name without any.</summary>
-    private static (string Method, int? Arity) StripMethodTypeParameters(string method)
+    /// GetById&lt;TKey&gt; both become GetById, with "TKey" as the type arguments written. A generated name that starts
+    /// with '&lt;' ("&lt;Main&gt;") keeps it, and its type arguments are null, as for a name without any.</summary>
+    private static (string Method, string? TypeArguments) StripMethodTypeParameters(string method)
     {
         var bracket = method.EndsWith("]", StringComparison.Ordinal)
             ? FindMatchingOpen(method, method.Length - 1, '[')
             : -1;
         if (bracket > 0)
-            return (method[..bracket], CountTypeParameters(method[(bracket + 1)..^1]));
+            return (method[..bracket], method[(bracket + 1)..^1]);
         if (!method.EndsWith(">", StringComparison.Ordinal))
             return (method, null);
         var angle = FindMatchingOpen(method, method.Length - 1, '<');
-        return angle > 0 ? (method[..angle], CountTypeParameters(method[(angle + 1)..^1])) : (method, null);
+        return angle > 0 ? (method[..angle], method[(angle + 1)..^1]) : (method, null);
     }
 
     /// <summary>The number of top-level, comma-separated entries in a type parameter list.</summary>

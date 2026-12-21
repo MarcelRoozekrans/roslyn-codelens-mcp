@@ -29,6 +29,12 @@ public class FrameParametersTests
             public class Inner { }
             public void Nested(Inner inner) { }
             public void NestedGeneric(Outer<int>.Inner a) { }
+            public void Texts(List<string> list) { }
+            public void Nest(Dictionary<string, List<int>> map) { }
+            public void RunInt<T>(int x) { }
+            public void RunT<T>(T x) { }
+            public void RunList<T>(List<T> x) { }
+            public void Wide((int, int, int, int, int, int, int, string) t) { }
         }
         public class Outer<T>
         {
@@ -78,6 +84,21 @@ public class FrameParametersTests
     [InlineData("NestedGeneric", "Outer<int>.Inner a")]
     [InlineData("NestedGeneric", "Outer`1+Inner a")]
     [InlineData("NestedGeneric", "Outer`1[System.Int32]+Inner a")]
+    [InlineData("NestedGeneric", "Outer`1+Inner[System.Int32] a")]
+    [InlineData("Texts", "List`1 list")]
+    [InlineData("Texts", "List<string> list")]
+    [InlineData("Texts", "List<string?> list")]
+    [InlineData("Texts", "List`1[System.String] list")]
+    [InlineData("Texts", "List`1[[System.String, System.Private.CoreLib, Version=10.0.0.0]] list")]
+    [InlineData("Texts", "List`1[System.__Canon] list")]
+    [InlineData("Texts", "List<__Canon> list")]
+    [InlineData("Nest", "Dictionary<string, List<int>> map")]
+    [InlineData("Nest", "Dictionary`2[System.String,System.Collections.Generic.List`1[System.Int32]] map")]
+    [InlineData("Nest", "Dictionary<string, List`1> map")]
+    [InlineData("Tuple", "(int a, string b) pair")]
+    [InlineData("Tuple", "ValueTuple`2[System.Int32,System.String] pair")]
+    [InlineData("Wide", "(int, int, int, int, int, int, int, string) t")]
+    [InlineData("Wide", "ValueTuple`8 t")]
     public void Matches_TheTypesAFrameWrites(string method, string parameters)
         => Assert.True(FrameParameters.Parse(parameters).Matches(Method(method)));
 
@@ -104,6 +125,21 @@ public class FrameParametersTests
     [InlineData("Param", "Int32 item, Int32 items")]
     [InlineData("Clr", "Int32 a")]
     [InlineData("Clr", "Int32 a, String b, Int32 c")]
+    [InlineData("Texts", "List<int> list")]
+    [InlineData("Texts", "List`1[System.Int32] list")]
+    [InlineData("Texts", "List`1[[System.Int32, System.Private.CoreLib, Version=10.0.0.0]] list")]
+    [InlineData("Texts", "List`2 list")]
+    [InlineData("Texts", "List<string, int> list")]
+    [InlineData("Nest", "Dictionary<string, List<string>> map")]
+    [InlineData("Nest", "Dictionary`2[System.String,System.Collections.Generic.List`1[System.String]] map")]
+    [InlineData("Generic", "Dictionary<int, int> map, List<int> list")]
+    [InlineData("Tuple", "(int, int) pair")]
+    [InlineData("Tuple", "(int, string, int) pair")]
+    [InlineData("Tuple", "ValueTuple`2[System.Int32,System.Int32] pair")]
+    [InlineData("NestedGeneric", "Outer<string>.Inner a")]
+    [InlineData("NestedGeneric", "Outer`1[System.String]+Inner a")]
+    [InlineData("NestedGeneric", "Outer`1+Inner[System.String] a")]
+    [InlineData("Wide", "(int, int, int, int, int, int, int, int) t")]
     public void DoesNotMatch_OtherTypesOrCounts(string method, string parameters)
         => Assert.False(FrameParameters.Parse(parameters).Matches(Method(method)));
 
@@ -123,4 +159,33 @@ public class FrameParametersTests
     [InlineData("<>f__AnonymousType0`1[System.Int32] a, String b")]
     public void AnEntryWhoseTypeCannotBeRead_MatchesAnyParameter(string parameters)
         => Assert.True(FrameParameters.Parse(parameters).Matches(Method("Clr")));
+
+    // A frame of an instantiated generic method writes its type arguments; a type parameter of the method stands for
+    // the one written in its place, so "Run<bool>(int x)" is no frame of Run<T>(T x). Where none is written, or it
+    // cannot be read, the type parameter takes any type.
+    [Theory]
+    [InlineData("RunInt", "Boolean", "Int32 x", true)]
+    [InlineData("RunT", "Boolean", "Int32 x", false)]
+    [InlineData("RunInt", "bool", "int x", true)]
+    [InlineData("RunT", "bool", "int x", false)]
+    [InlineData("RunT", "int", "int x", true)]
+    [InlineData("RunInt", "int", "int x", true)]
+    [InlineData("RunT", "T", "T x", true)]
+    [InlineData("RunT", null, "Int32 x", true)]
+    [InlineData("RunT", "__Canon", "Int32 x", true)]
+    [InlineData("RunT", "<>f__AnonymousType0`1", "Int32 x", true)]
+    [InlineData("RunT", "Int32, String", "Int32 x", true)]
+    [InlineData("RunT", "List<int>", "List<int> x", true)]
+    [InlineData("RunT", "List<int>", "List<string> x", false)]
+    [InlineData("RunList", "Boolean", "List`1 x", true)]
+    [InlineData("RunList", "bool", "List<int> x", false)]
+    [InlineData("RunList", "int", "List<int> x", true)]
+    [InlineData("RunList", "Int32", "List`1[System.String] x", false)]
+    [InlineData("Param", "Int32", "Int32 item, Int32[] items", true)]
+    [InlineData("Param", "Int32", "Int32 item, String[] items", false)]
+    [InlineData("Param", "Int32[]", "Int32[] item, Int32[][] items", true)]
+    [InlineData("Param", "Int32[]", "Int32[] item, Int32[] items", false)]
+    public void MethodTypeArguments_StandInForTheMethodsTypeParameters(
+        string method, string? typeArguments, string parameters, bool expected)
+        => Assert.Equal(expected, FrameParameters.Parse(parameters, typeArguments).Matches(Method(method)));
 }
