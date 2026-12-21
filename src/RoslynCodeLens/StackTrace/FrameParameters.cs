@@ -387,6 +387,16 @@ internal sealed class FrameParameters
     /// <summary>Whether two types a frame writes can be one type: what either leaves out contradicts nothing.</summary>
     private static bool Equivalent(FrameType a, FrameType b)
     {
+        // The runtime writes Nullable`1 where Demystifier writes "int?": both are one type. A "?" is not dropped
+        // otherwise: without a symbol it cannot tell an annotated reference type from Nullable<T>.
+        a = WithNullableAsSuffix(a);
+        b = WithNullableAsSuffix(b);
+        var aOpen = IsNullableOfUnwrittenType(a);
+        if (aOpen != IsNullableOfUnwrittenType(b))
+        {
+            var (open, other) = aOpen ? (a, b) : (b, a);
+            return string.Equals(other.Suffix, "?" + open.Suffix, StringComparison.Ordinal);
+        }
         if (!string.Equals(a.Suffix, b.Suffix, StringComparison.Ordinal))
             return false;
         // Names are compared innermost only: a namespace one of them writes is no enclosing type the other leaves out.
@@ -397,6 +407,19 @@ internal sealed class FrameParameters
         }
         return true;
     }
+
+    /// <summary><paramref name="type"/> with a Nullable&lt;X&gt; it writes read as "X?".</summary>
+    private static FrameType WithNullableAsSuffix(FrameType type)
+        => IsNullable(type.Type) && type.Type.Arguments is [{ } underlying]
+            ? underlying with { Suffix = underlying.Suffix + "?" + type.Suffix }
+            : type;
+
+    /// <summary>Whether <paramref name="type"/> is a Nullable`1 that does not write its type argument.</summary>
+    private static bool IsNullableOfUnwrittenType(FrameType type)
+        => IsNullable(type.Type) && type.Type.Arguments is not [{ }];
+
+    private static bool IsNullable(TypeLevel level)
+        => level.Arity == 1 && string.Equals(level.Name, "Nullable", StringComparison.Ordinal);
 
     private static bool EquivalentLevels(TypeLevel a, TypeLevel b, bool compareNames)
     {

@@ -185,6 +185,15 @@ public class FrameParametersTests
     [InlineData("Param", "Int32", "Int32 item, String[] items", false)]
     [InlineData("Param", "Int32[]", "Int32[] item, Int32[][] items", true)]
     [InlineData("Param", "Int32[]", "Int32[] item, Int32[] items", false)]
+    [InlineData("RunT", "int?", "Nullable<int> x", true)]
+    [InlineData("RunT", "Nullable`1[System.Int32]", "int? x", true)]
+    [InlineData("RunT", "Nullable`1", "int? x", true)]
+    [InlineData("RunT", "int?", "Nullable`1 x", true)]
+    [InlineData("RunT", "Nullable<int>[]", "int?[] x", true)]
+    [InlineData("RunT", "int?", "int x", false)]
+    [InlineData("RunT", "Nullable<int>", "int x", false)]
+    [InlineData("RunT", "Nullable`1", "int x", false)]
+    [InlineData("RunT", "Nullable<int>", "long? x", false)]
     public void MethodTypeArguments_StandInForTheMethodsTypeParameters(
         string method, string? typeArguments, string parameters, bool expected)
         => Assert.Equal(expected, FrameParameters.Parse(parameters, typeArguments).Matches(Method(method)));
