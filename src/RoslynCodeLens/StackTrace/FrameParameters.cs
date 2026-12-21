@@ -77,9 +77,7 @@ internal sealed class FrameParameters
     private static string? TypeKey(string parameter)
     {
         var text = parameter.Trim();
-        // Modifiers combine: "scoped ref int x", "this ref readonly int x".
-        while (Array.Find(Modifiers, m => text.StartsWith(m, StringComparison.Ordinal)) is { } modifier)
-            text = text[modifier.Length..].TrimStart();
+        text = text[AfterModifiers(text)..];
 
         var type = TypePart(text);
         if (type.Length == 0)
@@ -200,7 +198,34 @@ internal sealed class FrameParameters
         return sb.ToString();
     }
 
-    /// <summary>Whether the brackets from <paramref name="open"/> to the end hold an array rank: "[]", "[,]".</summary>
+    /// <summary>
+    /// Where the type of a parameter starts, after its modifiers. Modifiers combine: "scoped ref int x", "this ref
+    /// readonly int x". An index moves past them, so a long run of them is read once.
+    /// </summary>
+    private static int AfterModifiers(string text)
+    {
+        var start = 0;
+        while (LeadingModifier(text, start) is { } modifier)
+        {
+            start += modifier.Length;
+            while (start < text.Length && char.IsWhiteSpace(text[start]))
+                start++;
+        }
+        return start;
+    }
+
+    /// <summary>The modifier <paramref name="text"/> has at <paramref name="start"/>, else null.</summary>
+    private static string? LeadingModifier(string text, int start)
+    {
+        foreach (var modifier in Modifiers)
+        {
+            if (string.CompareOrdinal(text, start, modifier, 0, modifier.Length) == 0)
+                return modifier;
+        }
+        return null;
+    }
+
+    /// <summary>Whether the brackets from <paramref name="open"/> to <paramref name="close"/> hold an array rank: "[]", "[,]".</summary>
     private static bool IsRank(string type, int open, int close)
     {
         for (var i = open + 1; i < close; i++)

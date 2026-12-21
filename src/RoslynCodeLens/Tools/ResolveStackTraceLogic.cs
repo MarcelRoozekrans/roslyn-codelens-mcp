@@ -624,7 +624,7 @@ public static class ResolveStackTraceLogic
     /// lost the backtick arity, so it is not tried when the runtime name states one: "Box`1" or
     /// an arity no type has would otherwise settle for the non-generic Box.
     /// <para>
-    /// The member, else the type, from the metadata resolver. A method of another arity than the frame's
+    /// The member from the metadata resolver; for a constructor frame, the type. A method of another arity than the frame's
     /// <paramref name="methodArity"/> is no match, so the resolver skips it and goes on to the next member of that
     /// name: the generic method the arity filter rejected is not handed back, and an inherited overload of the right
     /// arity is not hidden by an earlier one of another arity. Among those, one that takes the frame's
@@ -680,7 +680,9 @@ public static class ResolveStackTraceLogic
             }
         }
 
-        return ResolveType()?.Symbol;
+        // A constructor frame is answered by its type: a metadata constructor has no member form to look up. A method
+        // frame whose method no member fits is unresolved, not its type (#781): the type is no method that ran.
+        return isConstructor ? ResolveType()?.Symbol : null;
 
         bool FitsType(ISymbol symbol) => symbol is not INamedTypeSymbol type || (OnFrameType(type) && HasStatedArities(type));
 

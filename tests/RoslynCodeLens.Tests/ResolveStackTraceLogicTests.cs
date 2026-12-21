@@ -717,8 +717,8 @@ public class ResolveStackTraceLogicTests
     public void NonGenericMethodFrame_DoesNotResolveToTheGenericMethod(string trace)
     {
         var f = Assert.Single(Resolve(trace));
-        Assert.NotEqual(RunnerRunLine, f.Line);
-        Assert.DoesNotContain("Run<T>", f.Symbol, StringComparison.Ordinal);
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
     }
 
     // A runtime local-function frame writes the generated method's type parameters, not the
@@ -839,8 +839,8 @@ public class ResolveStackTraceLogicTests
     public void StateMachineFrame_OfAnExplicitOverload_DoesNotGuessTheOverload()
     {
         var f = Assert.Single(Resolve("at Demo.Over.Store.<Demo-Over-IStore-Load>d__4.MoveNext()"));
-        Assert.NotEqual(OverLoadLine, f.Line);
-        Assert.NotEqual(OverLoadIntLine, f.Line);
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
     }
 
     // The ordinary path holds a frame to its full type name too.
@@ -969,8 +969,8 @@ public class ResolveStackTraceLogicTests
     public void RuntimeFrame_WithANonNumericBacktick_DoesNotResolveToTheTypeWithoutIt()
     {
         var f = Assert.Single(Resolve("at Demo.Data.Box`x.Plain()"));
-        Assert.NotEqual(BoxLine, f.Line);
-        Assert.NotEqual(GenericBoxLine, f.Line);
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
     }
 
     // A member reached through a base interface, or through more than one base class, is the frame's member.
@@ -1037,9 +1037,14 @@ public class ResolveStackTraceLogicTests
             """,
             trace);
         if (expected == null)
-            Assert.DoesNotContain("(", f.Symbol, StringComparison.Ordinal);
+        {
+            Assert.Equal("unresolved", f.Origin);
+            Assert.Null(f.Line);
+        }
         else
+        {
             Assert.Contains(expected, f.Symbol, StringComparison.Ordinal);
+        }
     }
 
     // A frame that readably names another construction or other parameter types than any declaration has is no
@@ -1051,7 +1056,8 @@ public class ResolveStackTraceLogicTests
     public void ExplicitImplementationFrame_ThatContradictsTheDeclaration_DoesNotResolveToIt(string trace)
     {
         var f = Assert.Single(Resolve(trace));
-        Assert.NotEqual(ExplicitGetLine, f.Line);
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
     }
 
     // An interface nested in a generic type takes no type arguments of its own: the outer type's are not held to it.
@@ -1148,7 +1154,8 @@ public class ResolveStackTraceLogicTests
 
         var f = Assert.Single(ResolveStackTraceLogic.Execute(resolver, metadata, trace).Frames);
 
-        Assert.NotEqual(5, f.Line);
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
     }
 
     // The type a runtime frame names by its arity ("Wrapper`1") is the one whose bases are searched.
@@ -1241,7 +1248,8 @@ public class ResolveStackTraceLogicTests
             "Lib.IChild.M",
             ("LibA", "namespace Lib; public interface IChild : ILeft, IRight { }"),
             ("LibB", "namespace Lib; public interface ICombined : ILeft, IRight { new void M(); } public interface IChild : ICombined { }"));
-        Assert.DoesNotContain("(", f.Symbol, StringComparison.Ordinal);
+        Assert.Equal("unresolved", f.Origin);
+        Assert.Null(f.Line);
     }
 
     // One project per library, so each compilation sees one Lib.Child.
