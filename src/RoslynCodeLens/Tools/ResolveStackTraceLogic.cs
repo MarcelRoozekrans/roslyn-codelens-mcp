@@ -15,6 +15,10 @@ public static class ResolveStackTraceLogic
 {
     public static StackTraceResolution Execute(
         SymbolResolver resolver, MetadataSymbolResolver metadata, string stackTrace)
+        => Execute(resolver, metadata, stackTrace, new ResolutionCache());
+
+    internal static StackTraceResolution Execute(
+        SymbolResolver resolver, MetadataSymbolResolver metadata, string stackTrace, ResolutionCache cache)
     {
         var parsed = StackTraceParser.Parse(stackTrace);
         if (parsed.Lines.Count == 0)
@@ -38,9 +42,22 @@ public static class ResolveStackTraceLogic
             }
             frames.Add(line.IsExceptionHeader
                 ? ResolveException(resolver, metadata, line, frames.Count)
-                : ResolveFrame(resolver, metadata, line, frames.Count));
+                : ResolveFrame(resolver, metadata, line, frames.Count, cache));
         }
         return new StackTraceResolution(frames, skippedFrameLike);
+    }
+
+    /// <summary>
+    /// What one Execute call has already worked out. A trace repeats frames, as a recursion does, and the explicit
+    /// implementation lookup tries several splits of one name against the same types: each is worked out once.
+    /// </summary>
+    internal sealed class ResolutionCache
+    {
+        /// <summary>The method a frame names, keyed by the frame without its text and location, which do not decide it.</summary>
+        public Dictionary<ParsedTraceLine, ISymbol?> Methods { get; } = [];
+
+        /// <summary>The members that explicitly implement an interface member, by type name and stated arities.</summary>
+        public Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> ExplicitImplementations { get; } = [];
     }
 
     private static StackFrameInfo ResolveException(
@@ -54,7 +71,7 @@ public static class ResolveStackTraceLogic
     }
 
     private static StackFrameInfo ResolveFrame(
-        SymbolResolver resolver, MetadataSymbolResolver metadata, ParsedTraceLine line, int index)
+        SymbolResolver resolver, MetadataSymbolResolver metadata, ParsedTraceLine line, int index, ResolutionCache cache)
     {
         var target = line.IsDemystified
             ? DemystifiedTarget(line)
@@ -83,8 +100,13 @@ public static class ResolveStackTraceLogic
             && (target.Kind is DemangledKind.Plain or DemangledKind.Constructor || line.IsDemystified)
             ? FrameParameters.Parse(line.Parameters, line.MethodTypeArguments)
             : null;
-        var method = ResolveMethod(
-            resolver, metadata, target, spelledTypeName, arityTypeName, methodArity, parameters);
+        var key = line with { Raw = "", File = null, Line = null };
+        if (!cache.Methods.TryGetValue(key, out var method))
+        {
+            method = ResolveMethod(
+                resolver, metadata, target, spelledTypeName, arityTypeName, methodArity, parameters, cache);
+            cache.Methods[key] = method;
+        }
         var kind = KindOf(target, method);
         var symbol = method?.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat)
                      ?? $"{target.TypeName}.{target.MethodName}";
@@ -127,7 +149,8 @@ public static class ResolveStackTraceLogic
 
     private static ISymbol? ResolveMethod(
         SymbolResolver resolver, MetadataSymbolResolver metadata, DemangledTarget target,
-        string spelledTypeName, string? arityTypeName, int? methodArity, FrameParameters? parameters)
+        string spelledTypeName, string? arityTypeName, int? methodArity, FrameParameters? parameters,
+        ResolutionCache cache)
     {
         var isConstructor = target.Kind == DemangledKind.Constructor;
         // The types the frame names, once, for every path below.
@@ -152,7 +175,7 @@ public static class ResolveStackTraceLogic
                     .ToList();
             if (candidates.Count == 0)
             {
-                candidates = FindExplicitImplementations(resolver, target, spelledTypeName, arityTypeName);
+                candidates = FindExplicitImplementations(resolver, target, spelledTypeName, arityTypeName, cache);
             }
         }
 
@@ -222,7 +245,8 @@ public static class ResolveStackTraceLogic
     /// </para>
     /// </summary>
     private static IReadOnlyList<ISymbol> FindExplicitImplementations(
-        SymbolResolver resolver, DemangledTarget target, string spelledTypeName, string? arityTypeName)
+        SymbolResolver resolver, DemangledTarget target, string spelledTypeName, string? arityTypeName,
+        ResolutionCache cache)
     {
         var frameName = RemoveWhitespace($"{spelledTypeName}.{target.MethodName}");
         var segments = TypeNameNormalizer.StripAngleGenerics(frameName).Split('.');
@@ -235,7 +259,7 @@ public static class ResolveStackTraceLogic
         {
             var matches = MatchExplicitImplementations(
                 resolver, string.Join('.', segments[..split]), string.Join('.', segments[split..]), frameName,
-                arityTypeName);
+                arityTypeName, cache);
             if (matches != null)
                 return matches;
         }
@@ -247,11 +271,19 @@ public static class ResolveStackTraceLogic
     /// <paramref name="interfaceMember"/> (interface type arguments stripped), narrowed by
     /// <paramref name="frameName"/>; null when no member fits, empty when the fit is ambiguous.</summary>
     private static IReadOnlyList<ISymbol>? MatchExplicitImplementations(
-        SymbolResolver resolver, string typeName, string interfaceMember, string frameName, string? arityTypeName)
+        SymbolResolver resolver, string typeName, string interfaceMember, string frameName, string? arityTypeName,
+        ResolutionCache cache)
     {
-        var matches = FindTypes(resolver, typeName, arityTypeName).Types
-            .SelectMany(type => resolver.GetMembersOfAllInstances(type))
-            .OfType<IMethodSymbol>()
+        if (!cache.ExplicitImplementations.TryGetValue((typeName, arityTypeName), out var implementing))
+        {
+            implementing = FindTypes(resolver, typeName, arityTypeName).Types
+                .SelectMany(type => resolver.GetMembersOfAllInstances(type))
+                .OfType<IMethodSymbol>()
+                .Where(method => method.ExplicitInterfaceImplementations.Length > 0)
+                .ToList();
+            cache.ExplicitImplementations[(typeName, arityTypeName)] = implementing;
+        }
+        var matches = implementing
             .Select(method => (Method: method, Implemented: method.ExplicitInterfaceImplementations
                 .FirstOrDefault(implemented => string.Equals(
                     $"{implemented.ContainingType.ToDisplayString(InterfaceNameFormat)}.{implemented.Name}",

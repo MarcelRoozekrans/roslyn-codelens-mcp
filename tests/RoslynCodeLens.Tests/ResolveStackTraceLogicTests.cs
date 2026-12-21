@@ -1160,6 +1160,28 @@ public class ResolveStackTraceLogicTests
         Assert.Equal(expectedLine, f.Line);
     }
 
+    // A trace repeats frames, as a recursion does: one Execute call works each out once, and each keeps its own location.
+    [Fact]
+    public void RepeatedFrame_IsResolvedOnce()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Gm.cs", GenericOverloadSource));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+        var cache = new ResolveStackTraceLogic.ResolutionCache();
+        const string Trace = """
+            at Gm.RefImpl.Gm.IRef.Set(Int32& x) in /src/a.cs:line 3
+            at Gm.RefImpl.Gm.IRef.Set(Int32& x) in /src/b.cs:line 4
+            at Gm.RefImpl.Gm.IRef.Set(Int32& x)
+            """;
+
+        var frames = ResolveStackTraceLogic.Execute(resolver, metadata, Trace, cache).Frames;
+
+        Assert.Single(cache.Methods);
+        Assert.Contains(cache.ExplicitImplementations, e => e.Key.TypeName == "Gm.RefImpl" && e.Value.Count == 1);
+        Assert.All(frames, f => Assert.Contains("IRef.Set", f.Symbol, StringComparison.Ordinal));
+        Assert.Equal([3, 4, 11], frames.Select(f => f.Line ?? 0));
+        Assert.Equal(["/src/a.cs", "/src/b.cs"], frames.Take(2).Select(f => f.File));
+    }
+
     // The same holds for a method only metadata declares.
     [Theory]
     [InlineData("at Gm.R.Run[Boolean](Int32 x)", "Run<T>(int)")]
