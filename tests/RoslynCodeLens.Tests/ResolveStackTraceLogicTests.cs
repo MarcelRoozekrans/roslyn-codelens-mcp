@@ -1127,6 +1127,8 @@ public class ResolveStackTraceLogicTests
         }
         public interface ITake { void Take(System.Collections.Generic.List<string> x); }
         public class Impl : ITake { void ITake.Take(System.Collections.Generic.List<string> x) { } }
+        public interface IRef { void Set(ref int x); }
+        public class RefImpl : IRef { void IRef.Set(ref int x) { } }
         """;
 
     // A frame keeps every type it writes: its method's type arguments stand in for the method's type parameters, and
@@ -1144,6 +1146,9 @@ public class ResolveStackTraceLogicTests
     [InlineData("at void Gm.Impl.Gm.ITake.Take(List<string> x)", 9)]
     [InlineData("at Gm.Impl.Gm.ITake.Take(List`1 x)", 9)]
     [InlineData("at void Gm.Impl.Gm.ITake.Take(List<int> x)", null)]
+    [InlineData("at Gm.RefImpl.Gm.IRef.Set(Int32& x)", 11)]
+    [InlineData("at void Gm.RefImpl.Gm.IRef.Set(ref int x)", 11)]
+    [InlineData("at Gm.RefImpl.Gm.IRef.Set(Int32 x)", null)]
     public void Frame_IsHeldToTheTypeArgumentsItWrites(string trace, int? expectedLine)
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(("Gm.cs", GenericOverloadSource));

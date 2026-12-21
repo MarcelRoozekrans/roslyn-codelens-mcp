@@ -35,6 +35,13 @@ public class FrameParametersTests
             public void RunT<T>(T x) { }
             public void RunList<T>(List<T> x) { }
             public void Wide((int, int, int, int, int, int, int, string) t) { }
+            public void ByValue(int x) { }
+            public void ByRef(ref int x) { }
+            public void ByOut(out int x) { x = 0; }
+            public void ByIn(in int x) { }
+        #nullable enable
+            public void RunAnnotated<T>(T? x) { }
+        #nullable restore
         }
         public class Outer<T>
         {
@@ -108,7 +115,7 @@ public class FrameParametersTests
     {
         var deep = "Char" + new string('*', 200_000) + new string('&', 200_000);
         Assert.False(FrameParameters.Parse("Int32* p, " + deep + " pp").Matches(Method("Pointer")));
-        Assert.True(FrameParameters.Parse("Int32*& p, Char**& pp").Matches(Method("Pointer")));
+        Assert.True(FrameParameters.Parse("Int32* p, Char** pp").Matches(Method("Pointer")));
     }
 
     [Theory]
@@ -199,6 +206,12 @@ public class FrameParametersTests
     [InlineData("RunT", "Nullable`1", "Nullable x", true)]
     [InlineData("RunT", "Nullable`1[]", "int?[] x", true)]
     [InlineData("RunT", "Nullable`1[]", "int[]? x", false)]
+    [InlineData("RunT", "string", "string? x", false)]
+    [InlineData("RunT", "string?", "string x", false)]
+    [InlineData("RunT", "string?", "string? x", true)]
+    [InlineData("RunT", null, "string? x", true)]
+    [InlineData("RunAnnotated", "string", "string? x", true)]
+    [InlineData("RunAnnotated", "string", "string x", true)]
     public void MethodTypeArguments_StandInForTheMethodsTypeParameters(
         string method, string? typeArguments, string parameters, bool expected)
         => Assert.Equal(expected, FrameParameters.Parse(parameters, typeArguments).Matches(Method(method)));
@@ -220,5 +233,36 @@ public class FrameParametersTests
     [InlineData("A`2147483647+B`2147483647+List`3[System.String] list")]
     [InlineData("A`2147483647+B`2147483647+List`2[System.String] list")]
     public void OverflowingArities_HandOutNoTypeArguments(string parameters)
+        => Assert.False(FrameParameters.Parse(parameters).Matches(Method("Texts")));
+
+    // A frame states whether a parameter is passed by reference: the runtime writes "Int32&", Demystifier "ref int".
+    [Theory]
+    [InlineData("ByValue", "Int32 x", true)]
+    [InlineData("ByValue", "int x", true)]
+    [InlineData("ByValue", "Int32& x", false)]
+    [InlineData("ByValue", "ref int x", false)]
+    [InlineData("ByRef", "Int32& x", true)]
+    [InlineData("ByRef", "ref int x", true)]
+    [InlineData("ByRef", "scoped ref int x", true)]
+    [InlineData("ByRef", "Int32 x", false)]
+    [InlineData("ByRef", "int x", false)]
+    [InlineData("ByOut", "out int x", true)]
+    [InlineData("ByOut", "Int32& x", true)]
+    [InlineData("ByOut", "int x", false)]
+    [InlineData("ByIn", "in int x", true)]
+    [InlineData("ByIn", "Int32& x", true)]
+    [InlineData("ByIn", "int x", false)]
+    [InlineData("ByRef", "<>f__AnonymousType0& x", true)]
+    [InlineData("ByValue", "<>f__AnonymousType0& x", false)]
+    [InlineData("ByValue", "params int x", true)]
+    [InlineData("ByValue", "this int x", true)]
+    public void ByReference_IsAStatedDistinction(string method, string parameters, bool expected)
+        => Assert.Equal(expected, FrameParameters.Parse(parameters).Matches(Method(method)));
+
+    // An arity too large to read is one no type has.
+    [Theory]
+    [InlineData("List`2147483648[System.String] list")]
+    [InlineData("List`99999999999999999999 list")]
+    public void UnreadablyLargeArity_MatchesNoType(string parameters)
         => Assert.False(FrameParameters.Parse(parameters).Matches(Method("Texts")));
 }
