@@ -188,4 +188,23 @@ public class FrameParametersTests
     public void MethodTypeArguments_StandInForTheMethodsTypeParameters(
         string method, string? typeArguments, string parameters, bool expected)
         => Assert.Equal(expected, FrameParameters.Parse(parameters, typeArguments).Matches(Method(method)));
+
+    // Type arguments nested past a fixed depth are not read: they stay unknown, without one stack frame per level.
+    [Fact]
+    public void DeeplyNestedTypeArguments_AreReadToABoundedDepth()
+    {
+        const int Depth = 100_000;
+        var angle = string.Concat(Enumerable.Repeat("List<", Depth)) + "int" + new string('>', Depth) + " list";
+        var tuple = new string('(', Depth) + "int" + string.Concat(Enumerable.Repeat(", int)", Depth)) + " pair";
+
+        Assert.False(FrameParameters.Parse(angle).Matches(Method("Texts")));
+        Assert.False(FrameParameters.Parse(tuple).Matches(Method("Tuple")));
+    }
+
+    // Arities that overflow when added up hand out no type arguments.
+    [Theory]
+    [InlineData("A`2147483647+B`2147483647+List`3[System.String] list")]
+    [InlineData("A`2147483647+B`2147483647+List`2[System.String] list")]
+    public void OverflowingArities_HandOutNoTypeArguments(string parameters)
+        => Assert.False(FrameParameters.Parse(parameters).Matches(Method("Texts")));
 }

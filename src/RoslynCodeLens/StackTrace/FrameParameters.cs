@@ -23,6 +23,8 @@ internal sealed class FrameParameters
         ["object"] = "Object", ["dynamic"] = "Object", ["string"] = "String", ["void"] = "Void",
     };
 
+    private const int MaxDepth = 32;
+
     private static readonly string[] Modifiers = ["ref readonly ", "ref ", "out ", "in ", "params ", "this ", "scoped ", "readonly "];
 
     private readonly IReadOnlyList<FrameType?> _types;
@@ -45,10 +47,10 @@ internal sealed class FrameParameters
         => new(
             string.IsNullOrWhiteSpace(parameters)
                 ? []
-                : SplitTopLevel(parameters).Select(p => ParseType(TypePart(SkipModifiers(p.Trim())))).ToList(),
+                : SplitTopLevel(parameters).Select(p => ParseType(TypePart(SkipModifiers(p.Trim())), depth: 0)).ToList(),
             string.IsNullOrWhiteSpace(methodTypeArguments)
                 ? null
-                : SplitTopLevel(methodTypeArguments).Select(ParseArgumentEntry).ToList());
+                : SplitTopLevel(methodTypeArguments).Select(e => ParseArgumentEntry(e, depth: 0)).ToList());
 
     /// <summary>Whether <paramref name="method"/> takes as many parameters as the frame lists, of the types it names.</summary>
     public bool Matches(IMethodSymbol method)
@@ -113,17 +115,22 @@ internal sealed class FrameParameters
     /// One entry of a type argument list. The runtime can write an argument assembly-qualified and bracketed,
     /// "[System.Int32, System.Private.CoreLib, Version=...]": the assembly is no part of the type.
     /// </summary>
-    private static FrameType? ParseArgumentEntry(string entry)
+    private static FrameType? ParseArgumentEntry(string entry, int depth)
     {
         var text = entry.Trim();
         if (text.Length > 1 && text[0] == '[' && MatchingClose(text, 0) == text.Length - 1)
             text = SplitTopLevel(text[1..^1])[0].Trim();
-        return ParseType(text);
+        return ParseType(text, depth);
     }
 
-    /// <summary>The type <paramref name="text"/> writes, or null when it cannot be read.</summary>
-    private static FrameType? ParseType(string text)
+    /// <summary>
+    /// The type <paramref name="text"/> writes, or null when it cannot be read. A type nested in more than
+    /// <see cref="MaxDepth"/> type arguments or tuples is not read, so a pasted line cannot nest the parser out of stack.
+    /// </summary>
+    private static FrameType? ParseType(string text, int depth)
     {
+        if (depth > MaxDepth)
+            return null;
         var (end, suffix) = PeelSuffix(text);
         var core = text[..end].Trim();
         if (core.Length == 0)
@@ -133,7 +140,7 @@ internal sealed class FrameParameters
         {
             if (MatchingClose(core, 0) != core.Length - 1)
                 return null;
-            var elements = SplitTopLevel(core[1..^1]).Select(e => ParseType(TypePart(e.Trim()))).ToList();
+            var elements = SplitTopLevel(core[1..^1]).Select(e => ParseType(TypePart(e.Trim()), depth + 1)).ToList();
             return new FrameType([new TypeLevel("ValueTuple", elements.Count, elements, IsTuple: true)], suffix);
         }
 
@@ -144,7 +151,7 @@ internal sealed class FrameParameters
         if (last.Length == 0 || last.StartsWith('<') || last is "__Canon")
             return null;
 
-        var levels = segments.Select(ParseLevel).ToList();
+        var levels = segments.Select(segment => ParseLevel(segment, depth)).ToList();
         if (levels[^1].Name.Length == 0)
             return null;
         DistributeRuntimeArguments(levels);
@@ -210,7 +217,7 @@ internal sealed class FrameParameters
     }
 
     /// <summary>Reads one name: "List", "List`1", "List`1[System.Int32]", "List&lt;int&gt;".</summary>
-    private static TypeLevel ParseLevel(string segment)
+    private static TypeLevel ParseLevel(string segment, int depth)
     {
         var text = segment.Trim();
         var marker = text.IndexOfAny(['`', '<', '[']);
@@ -237,10 +244,10 @@ internal sealed class FrameParameters
         var inner = text[(i + 1)..^1];
         if (text[i] == '<')
         {
-            var arguments = SplitTopLevel(inner).Select(e => ParseType(e.Trim())).ToList();
+            var arguments = SplitTopLevel(inner).Select(e => ParseType(e.Trim(), depth + 1)).ToList();
             return new TypeLevel(name, arguments.Count, arguments);
         }
-        return new TypeLevel(name, arity, SplitTopLevel(inner).Select(ParseArgumentEntry).ToList());
+        return new TypeLevel(name, arity, SplitTopLevel(inner).Select(e => ParseArgumentEntry(e, depth + 1)).ToList());
     }
 
     /// <summary>
@@ -251,7 +258,8 @@ internal sealed class FrameParameters
     private static void DistributeRuntimeArguments(List<TypeLevel> levels)
     {
         var innermost = levels.Count - 1;
-        var statedArity = 0;
+        // Summed wide: arities a line states can add up past int.MaxValue.
+        long statedArity = 0;
         var outerArguments = false;
         for (var k = 0; k < levels.Count; k++)
         {
