@@ -19,19 +19,21 @@ public static partial class StackFrameDemangler
     // generated members after the interface member, and a generic interface brings nested
     // angle brackets ("<Ns-IRepo<System-String>-Get>d__0", #755). A single-"<" capture must not
     // start with "<", so an async lambda segment ("<<M>b__1_0>d__5") never reads as a state machine.
+    // A greedy capture retried by a backtracking engine costs time quadratic in a name that does not match, so these
+    // patterns run without backtracking, in time linear in the name.
 
     // Classic async/iterator state machine: <M>d__N (method MoveNext)
-    [GeneratedRegex(@"^<(?<m>[^<].*)>d__\d+$")] private static partial Regex StateMachineSegment();
+    [GeneratedRegex(@"^<(?<m>[^<].*)>d__\d+$", RegexOptions.NonBacktracking)] private static partial Regex StateMachineSegment();
     // Awaited async lambda: <<M>b__N_M>d, optionally with a further __N suffix (method MoveNext)
-    [GeneratedRegex(@"^<<(?<m>.+)>b__[\d_]+>d(?:__\d+)?$")] private static partial Regex AsyncLambdaSegment();
+    [GeneratedRegex(@"^<<(?<m>.+)>b__[\d_]+>d(?:__\d+)?$", RegexOptions.NonBacktracking)] private static partial Regex AsyncLambdaSegment();
     // Async local function: <<M>g__Name|N(_M)?>d(__N)? (method MoveNext)
-    [GeneratedRegex(@"^<<(?<m>.+)>g__(?<name>[^|>]+)\|[\d_]+>d(?:__\d+)?$")] private static partial Regex AsyncLocalFunctionSegment();
+    [GeneratedRegex(@"^<<(?<m>.+)>g__(?<name>[^|>]+)\|[\d_]+>d(?:__\d+)?$", RegexOptions.NonBacktracking)] private static partial Regex AsyncLocalFunctionSegment();
     // Lambda/local-function host containers: <>c and <>c__DisplayClassN(_M)?
-    [GeneratedRegex(@"^<>c(__DisplayClass[\d_]+)?$")] private static partial Regex LambdaContainer();
+    [GeneratedRegex(@"^<>c(?:__DisplayClass[\d_]+)?$", RegexOptions.NonBacktracking)] private static partial Regex LambdaContainer();
     // Non-async lambda method: <M>b__N(_M)?
-    [GeneratedRegex(@"^<(?<m>[^<].*)>b__[\d_]+$")] private static partial Regex LambdaMethod();
+    [GeneratedRegex(@"^<(?<m>[^<].*)>b__[\d_]+$", RegexOptions.NonBacktracking)] private static partial Regex LambdaMethod();
     // Local function method: <M>g__Name|N(_M)? (single- or double-index suffix)
-    [GeneratedRegex(@"^<(?<m>[^<].*)>g__(?<name>[^|]+)\|[\d_]+$")] private static partial Regex LocalFunctionMethod();
+    [GeneratedRegex(@"^<(?<m>[^<].*)>g__(?<name>[^|]+)\|[\d_]+$", RegexOptions.NonBacktracking)] private static partial Regex LocalFunctionMethod();
 
     public static DemangledTarget Demangle(string typeFullName, string methodName)
     {

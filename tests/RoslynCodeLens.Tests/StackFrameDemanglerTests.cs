@@ -210,4 +210,20 @@ public class StackFrameDemanglerTests
         Assert.Equal(DemangledKind.Lambda, d.Kind);
         Assert.Equal("Demo.Data.IRepo<System.String>.AL", d.EnclosingMethod);
     }
+
+    // A long generated-looking name that matches no pattern is read in time linear in its length.
+    [Fact]
+    public void LongNameThatMatchesNoPattern_IsReadInLinearTime()
+    {
+        var name = "<" + string.Concat(Enumerable.Repeat("a>g__", 600_000)) + "|x";
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var method = D("Demo.C", name);
+        var type = D("Demo.C+<<" + name.Substring(1), "MoveNext");
+
+        watch.Stop();
+        Assert.Equal(DemangledKind.Plain, method.Kind);
+        Assert.Equal(DemangledKind.Plain, type.Kind);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"took {watch.Elapsed}");
+    }
 }
