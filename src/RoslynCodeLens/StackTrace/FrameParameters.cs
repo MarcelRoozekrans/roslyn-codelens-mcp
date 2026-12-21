@@ -414,12 +414,13 @@ internal sealed class FrameParameters
             ? underlying with { Suffix = underlying.Suffix + "?" + type.Suffix }
             : type;
 
-    /// <summary>Whether <paramref name="type"/> is a Nullable`1 that does not write its type argument.</summary>
+    /// <summary>Whether <paramref name="type"/> is a Nullable that does not write its type argument.</summary>
     private static bool IsNullableOfUnwrittenType(FrameType type)
         => IsNullable(type.Type) && type.Type.Arguments is not [{ }];
 
+    /// <summary>Whether <paramref name="level"/> names Nullable&lt;T&gt;: a bare "Nullable" states no arity, which is no contradiction.</summary>
     private static bool IsNullable(TypeLevel level)
-        => level.Arity == 1 && string.Equals(level.Name, "Nullable", StringComparison.Ordinal);
+        => level.Arity is null or 1 && string.Equals(level.Name, "Nullable", StringComparison.Ordinal);
 
     private static bool EquivalentLevels(TypeLevel a, TypeLevel b, bool compareNames)
     {
