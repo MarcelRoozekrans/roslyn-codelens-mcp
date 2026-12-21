@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.2...v2.25.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* **resolve_stack_trace:** resolve frames of explicit interface implementations ([f4d39fa](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/f4d39fa926890756b3651c5bd758c535bebd7bea)), refs [#755](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/755)
+
 ## [2.25.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.1...v2.25.2) (2026-12-20)
 
 
