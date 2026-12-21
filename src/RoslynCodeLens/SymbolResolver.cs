@@ -569,12 +569,30 @@ public class SymbolResolver
         return results;
     }
 
+    /// <summary>
+    /// <paramref name="type"/> and its instances in other assemblies and target frameworks, which can differ, e.g. in
+    /// their base type under <c>#if</c>.
+    /// </summary>
+    internal IReadOnlyList<INamedTypeSymbol> GetAllInstances(INamedTypeSymbol type)
+    {
+        var result = new List<INamedTypeSymbol> { type };
+        var instances = _typeInstances.TryGetValue(type, out var found) ? found : [];
+        var counterparts = _targetFrameworkCounterparts.TryGetValue(type, out var others) ? others : [];
+        foreach (var instance in instances.Concat(counterparts))
+        {
+            if (!result.Contains(instance, SymbolEqualityComparer.Default))
+                result.Add(instance);
+        }
+        return result;
+    }
+
     // The members of a type merged over its instances: an instance can declare members the representative lacks, e.g.
     // String.Contains(string, StringComparison) exists in System.Runtime of net10.0 but not in mscorlib of net48. The
-    // target-framework counterparts of a multi-targeted project's type are merged the same way.
-    private IReadOnlyList<ISymbol> GetMembersOfAllInstances(INamedTypeSymbol type, string name)
+    // target-framework counterparts of a multi-targeted project's type are merged the same way. A null name takes
+    // every member.
+    internal IReadOnlyList<ISymbol> GetMembersOfAllInstances(INamedTypeSymbol type, string? name = null)
     {
-        var members = type.GetMembers(name);
+        var members = name is null ? type.GetMembers() : type.GetMembers(name);
         var hasInstances = _typeInstances.TryGetValue(type, out var instances);
         var hasCounterparts = _targetFrameworkCounterparts.TryGetValue(type, out var counterparts);
         if (!hasInstances && !hasCounterparts)
@@ -586,7 +604,7 @@ public class SymbolResolver
             if (SymbolEqualityComparer.Default.Equals(instance, type))
                 continue;
 
-            foreach (var member in instance.GetMembers(name))
+            foreach (var member in name is null ? instance.GetMembers() : instance.GetMembers(name))
             {
                 if (!result.Contains(member, _symbolComparer))
                     result.Add(member);

@@ -20,17 +20,23 @@ public static partial class TypeNameNormalizer
 
     /// <summary>
     /// Removes generic-instantiation blocks ("[...]"/"[[...]]" suffixes) but keeps
-    /// '+' nesting and backtick arity — the form GetTypeByMetadataName speaks.
+    /// '+' nesting and backtick arity — the form GetTypeByMetadataName speaks. Brackets inside
+    /// angle brackets are kept: there they are array ranks of a type written in C# form, as in an
+    /// explicit implementation's interface "IRepo&lt;System.Int32[]&gt;".
     /// </summary>
     public static string StripInstantiations(string typeName)
     {
         if (!typeName.Contains('[')) return typeName;
         var sb = new StringBuilder(typeName.Length);
         var depth = 0;
+        var angles = 0;
         foreach (var c in typeName)
         {
-            if (c == '[') depth++;
-            else if (c == ']') { if (depth > 0) depth--; }
+            if (depth == 0 && c == '<') angles++;
+            else if (depth == 0 && c == '>' && angles > 0) angles--;
+
+            if (angles == 0 && c == '[') depth++;
+            else if (angles == 0 && c == ']') { if (depth > 0) depth--; }
             else if (depth == 0) sb.Append(c);
         }
         return sb.ToString();
