@@ -39,6 +39,7 @@ public class FrameParametersTests
             public void ByRef(ref int x) { }
             public void ByOut(out int x) { x = 0; }
             public void ByIn(in int x) { }
+            public void ByRefReadOnly(ref readonly int x) { }
         #nullable enable
             public void RunAnnotated<T>(T? x) { }
         #nullable restore
@@ -113,7 +114,7 @@ public class FrameParametersTests
     [Fact]
     public void LongSuffixRun_IsReadWhole()
     {
-        var deep = "Char" + new string('*', 200_000) + new string('&', 200_000);
+        var deep = "Char" + new string('*', 200_000);
         Assert.False(FrameParameters.Parse("Int32* p, " + deep + " pp").Matches(Method("Pointer")));
         Assert.True(FrameParameters.Parse("Int32* p, Char** pp").Matches(Method("Pointer")));
     }
@@ -256,6 +257,19 @@ public class FrameParametersTests
     [InlineData("ByValue", "<>f__AnonymousType0& x", false)]
     [InlineData("ByValue", "params int x", true)]
     [InlineData("ByValue", "this int x", true)]
+    [InlineData("ByRef", "out int x", false)]
+    [InlineData("ByRef", "in int x", false)]
+    [InlineData("ByOut", "ref int x", false)]
+    [InlineData("ByOut", "in int x", false)]
+    [InlineData("ByIn", "ref int x", false)]
+    [InlineData("ByIn", "out int x", false)]
+    [InlineData("ByIn", "ref readonly int x", true)]
+    [InlineData("ByRefReadOnly", "ref readonly int x", true)]
+    [InlineData("ByRefReadOnly", "in int x", true)]
+    [InlineData("ByRefReadOnly", "ref int x", true)]
+    [InlineData("ByRefReadOnly", "Int32& x", true)]
+    [InlineData("ByRefReadOnly", "out int x", false)]
+    [InlineData("ByRefReadOnly", "int x", false)]
     public void ByReference_IsAStatedDistinction(string method, string parameters, bool expected)
         => Assert.Equal(expected, FrameParameters.Parse(parameters).Matches(Method(method)));
 

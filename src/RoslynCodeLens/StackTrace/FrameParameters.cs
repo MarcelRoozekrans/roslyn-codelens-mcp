@@ -28,14 +28,14 @@ internal sealed class FrameParameters
     private static readonly string[] Modifiers = ["ref readonly ", "ref ", "out ", "in ", "params ", "this ", "scoped ", "readonly "];
 
     private readonly IReadOnlyList<FrameType?> _types;
-    private readonly IReadOnlyList<bool> _byReference;
+    private readonly IReadOnlyList<Passing> _passing;
     private readonly IReadOnlyList<FrameType?>? _methodTypeArguments;
 
     private FrameParameters(
-        IReadOnlyList<(FrameType? Type, bool ByReference)> parameters, IReadOnlyList<FrameType?>? methodTypeArguments)
+        IReadOnlyList<(FrameType? Type, Passing Passing)> parameters, IReadOnlyList<FrameType?>? methodTypeArguments)
     {
         _types = parameters.Select(p => p.Type).ToList();
-        _byReference = parameters.Select(p => p.ByReference).ToList();
+        _passing = parameters.Select(p => p.Passing).ToList();
         _methodTypeArguments = methodTypeArguments;
     }
 
@@ -56,30 +56,64 @@ internal sealed class FrameParameters
                 : SplitTopLevel(methodTypeArguments).Select(e => ParseArgumentEntry(e, depth: 0)).ToList());
 
     /// <summary>Whether <paramref name="method"/> takes as many parameters as the frame lists, of the types it names and
-    /// passed by reference where the frame says so.</summary>
+    /// passed the way the frame says.</summary>
     public bool Matches(IMethodSymbol method)
     {
         // Type arguments of another count than the method's type parameters bind none of them.
         var bindings = _methodTypeArguments is { } written && written.Count == method.Arity ? written : null;
         if (!MatchesTypes(method.Parameters.Select(p => p.Type).ToImmutableArray(), bindings))
             return false;
-        for (var i = 0; i < _byReference.Count; i++)
+        for (var i = 0; i < _passing.Count; i++)
         {
-            if (_byReference[i] != (method.Parameters[i].RefKind != RefKind.None))
+            if (!Fits(_passing[i], method.Parameters[i].RefKind))
                 return false;
         }
         return true;
     }
 
+    /// <summary>How a frame writes a parameter is passed.</summary>
+    private enum Passing
+    {
+        /// <summary>By value: no marker.</summary>
+        Value,
+
+        /// <summary>By reference of an unstated kind: the runtime's "Int32&amp;".</summary>
+        Reference,
+
+        /// <summary>Demystifier's "ref".</summary>
+        Ref,
+
+        /// <summary>Demystifier's "out".</summary>
+        Out,
+
+        /// <summary>Demystifier's "in" or "ref readonly".</summary>
+        In,
+    }
+
+    /// <summary>
+    /// Whether a parameter passed as <paramref name="refKind"/> can be written as <paramref name="passing"/>. A
+    /// "ref readonly" parameter is new in C# 12, and a Demystifier that predates it writes it as "ref" or "in".
+    /// </summary>
+    private static bool Fits(Passing passing, RefKind refKind) => passing switch
+    {
+        Passing.Value => refKind == RefKind.None,
+        Passing.Reference => refKind != RefKind.None,
+        Passing.Ref => refKind is RefKind.Ref or RefKind.RefReadOnlyParameter,
+        Passing.Out => refKind == RefKind.Out,
+        _ => refKind is RefKind.In or RefKind.RefReadOnlyParameter,
+    };
+
     /// <summary>
     /// One "Type name" entry: its type, and whether it is passed by reference. The runtime marks that with "&amp;"
     /// ("Int32&amp; x"), Demystifier with a modifier ("ref int x", "out int x", "in int x").
     /// </summary>
-    private static (FrameType? Type, bool ByReference) ParseParameter(string parameter)
+    private static (FrameType? Type, Passing Passing) ParseParameter(string parameter)
     {
-        var (text, modifierByReference) = SkipModifiers(parameter.Trim());
+        var (text, passing) = SkipModifiers(parameter.Trim());
         var type = TypePart(text);
-        return (ParseType(type, depth: 0), modifierByReference || type.TrimEnd().EndsWith('&'));
+        if (passing == Passing.Value && type.TrimEnd().EndsWith('&'))
+            passing = Passing.Reference;
+        return (ParseType(type, depth: 0), passing);
     }
 
     /// <summary>Whether <paramref name="types"/> are as many as the listed types, and of the types they name: the
@@ -487,21 +521,27 @@ internal sealed class FrameParameters
     }
 
     /// <summary>
-    /// <paramref name="text"/> after its modifiers, and whether one of them passes it by reference. Modifiers combine:
-    /// "scoped ref int x", "this ref readonly int x". An index moves past them, so a long run of them is read once.
+    /// <paramref name="text"/> after its modifiers, and how they pass it. Modifiers combine: "scoped ref int x",
+    /// "this ref readonly int x". An index moves past them, so a long run of them is read once.
     /// </summary>
-    private static (string Text, bool ByReference) SkipModifiers(string text)
+    private static (string Text, Passing Passing) SkipModifiers(string text)
     {
         var start = 0;
-        var byReference = false;
+        var passing = Passing.Value;
         while (LeadingModifier(text, start) is { } modifier)
         {
-            byReference |= modifier is "ref readonly " or "ref " or "out " or "in ";
+            passing = modifier switch
+            {
+                "ref " => Passing.Ref,
+                "out " => Passing.Out,
+                "in " or "ref readonly " => Passing.In,
+                _ => passing,
+            };
             start += modifier.Length;
             while (start < text.Length && char.IsWhiteSpace(text[start]))
                 start++;
         }
-        return (text[start..], byReference);
+        return (text[start..], passing);
     }
 
     /// <summary>The modifier <paramref name="text"/> has at <paramref name="start"/>, else null.</summary>
