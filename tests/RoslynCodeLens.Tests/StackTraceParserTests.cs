@@ -83,6 +83,14 @@ public class StackTraceParserTests
     }
 
     [Fact]
+    public void DemystifiedGenericMethod_AngleTypeParameters_AreStrippedFromTheName()
+    {
+        var f = Assert.Single(StackTraceParser.Parse("at void Demo.Runner.Run<T>(T x)").Lines);
+        Assert.Equal("Demo.Runner", f.TypeFullName);
+        Assert.Equal("Run", f.MethodName);
+    }
+
+    [Fact]
     public void DemystifiedFrame_IsRecognized_AndMarkedAsync()
     {
         var f = Assert.Single(StackTraceParser.Parse(
@@ -269,7 +277,30 @@ public class StackTraceParserTests
         var f = Assert.Single(StackTraceParser.Parse("Demo.Svc.<Run>d__3.MoveNext").Lines);
         Assert.Equal("Demo.Svc.<Run>d__3", f.TypeFullName);
         Assert.Equal("MoveNext", f.MethodName);
+        // The line lists no parameters at all, which is not a list of zero parameters.
+        Assert.Null(f.Parameters);
     }
+
+    [Fact]
+    public void BareSingleLine_WithEmptyParens_KeepsTheEmptyList()
+        => Assert.Equal("", Assert.Single(StackTraceParser.Parse("Demo.Svc.Run()").Lines).Parameters);
+
+    // The "(" of a tuple type argument is no parameter list: the line still names method M and lists no parameters.
+    [Fact]
+    public void BareSingleLine_WithATupleTypeArgument_ParsesTheMethod()
+    {
+        var f = Assert.Single(StackTraceParser.Parse("Demo.C.M<(int,int)>").Lines);
+        Assert.Equal("Demo.C", f.TypeFullName);
+        Assert.Equal("M", f.MethodName);
+        Assert.Null(f.Parameters);
+    }
+
+    // A line whose own "(" does not open a parameter list it can be read with is no frame; adding "()" makes none.
+    [Theory]
+    [InlineData("Foo.Bar(x) baz.qux")]
+    [InlineData("Demo.C.M(int")]
+    public void BareSingleLine_WithAnUnreadableParenthesis_ReturnsNoLines(string line)
+        => Assert.Empty(StackTraceParser.Parse(line).Lines);
 
     [Fact]
     public void MultiLineNoiseOnly_ReturnsNoLines()
@@ -300,4 +331,24 @@ public class StackTraceParserTests
         Assert.Equal("Demo.Plain",
             TypeNameNormalizer.StripAngleGenerics("Demo.Plain"));
     }
+
+    // The trailing [T] is the method's type parameter list; the [] of an array type argument
+    // earlier in a generated name is not.
+    [Fact]
+    public void GeneratedMethodName_WithArrayTypeArgument_StripsOnlyTheTrailingTypeParameters()
+    {
+        var f = Assert.Single(StackTraceParser.Parse(
+            "at Demo.Data.Arrays.<Demo.Data.IRepo<System.Int32[]>.Get>g__Local|0_0[T](T x)").Lines);
+        Assert.Equal("<Demo.Data.IRepo<System.Int32[]>.Get>g__Local|0_0", f.MethodName);
+        Assert.Equal(1, f.MethodArity);
+    }
+
+    // The type arguments a frame writes on its method are kept as written, so they can stand in for its type parameters.
+    [Theory]
+    [InlineData("at Demo.Data.Runner.Run[Boolean](Int32 x)", "Boolean")]
+    [InlineData("at void Demo.Data.Runner.Run<bool, List<int>>(int x)", "bool, List<int>")]
+    [InlineData("at Demo.Data.Runner.Run(Int32 x)", null)]
+    [InlineData("at Demo.Svc.<Main>(String[] args)", null)]
+    public void MethodTypeArguments_AreKeptAsWritten(string trace, string? expected)
+        => Assert.Equal(expected, Assert.Single(StackTraceParser.Parse(trace).Lines).MethodTypeArguments);
 }

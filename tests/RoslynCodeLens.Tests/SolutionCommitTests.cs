@@ -15,16 +15,16 @@ public class SolutionCommitTests
     {
         var projectId = ProjectId.CreateNewId();
         var documents = contents
-            .Select(c => (Id: DocumentId.CreateNewId(projectId), Text: SourceText.From(c)))
+            .Select(c => new WrittenDocument(DocumentId.CreateNewId(projectId), VersionStamp.Create(), SourceText.From(c)))
             .ToList();
-        return new SolutionWriteResult(Written: true, StaleFiles: [], Documents: documents);
+        return new SolutionWriteResult(Written: true, StaleFiles: [], Documents: documents, ConflictingFiles: []);
     }
 
     [Fact]
     public async Task Commit_ReceivesExactlyTheWrittenDocuments()
     {
         var write = Written("class A { }", "class B { }");
-        IReadOnlyList<(DocumentId Id, SourceText Text)>? received = null;
+        IReadOnlyList<WrittenDocument>? received = null;
 
         var warning = await SolutionChangeWriter.CommitAsync(
             (docs, _) => { received = docs; return Task.CompletedTask; },
@@ -42,7 +42,7 @@ public class SolutionCommitTests
     public async Task NothingWritten_SkipsTheHook()
     {
         var called = false;
-        var empty = new SolutionWriteResult(Written: true, StaleFiles: [], Documents: []);
+        var empty = new SolutionWriteResult(Written: true, StaleFiles: [], Documents: [], ConflictingFiles: []);
 
         var warning = await SolutionChangeWriter.CommitAsync(
             (_, _) => { called = true; return Task.CompletedTask; }, empty, CancellationToken.None);

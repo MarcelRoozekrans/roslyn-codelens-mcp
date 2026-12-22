@@ -182,7 +182,7 @@ public class IncrementalRebuildTests
     private static IReadOnlyList<SymbolReference> References(SolutionManager manager, string symbol)
     {
         var (loaded, resolver, metadata) = manager.GetAnalysisContext();
-        return FindReferencesLogic.Execute(loaded, resolver, metadata, symbol);
+        return FindReferencesLogic.Execute(loaded, resolver, metadata, symbol).References;
     }
 
     private static int CountReferences(SolutionManager manager, string symbol) => References(manager, symbol).Count;
@@ -190,7 +190,7 @@ public class IncrementalRebuildTests
     private static int CountCallers(SolutionManager manager, string symbol)
     {
         var (loaded, resolver, metadata) = manager.GetAnalysisContext();
-        return FindCallersLogic.Execute(loaded, resolver, metadata, symbol).Count;
+        return FindCallersLogic.Execute(loaded, resolver, metadata, symbol).Callers.Count;
     }
 
     /// <summary>
@@ -208,7 +208,7 @@ public class IncrementalRebuildTests
 
             var (loaded, resolver, metadata) = manager.GetAnalysisContext();
             if (!loaded.Degraded &&
-                FindReferencesLogic.Execute(loaded, resolver, metadata, "ICrossProjectOnly").Count > 0)
+                FindReferencesLogic.Execute(loaded, resolver, metadata, "ICrossProjectOnly").References.Count > 0)
             {
                 return manager;
             }

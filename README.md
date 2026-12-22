@@ -48,7 +48,7 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 - **find_references** — Find all references to any symbol (types, methods, properties, fields, events), each tagged with a kind (`read`, `write`, `readwrite`, `invocation`, `method_group`, `object_creation`, `cast`, `type_check`, `typeof`, `base_type`, `type_constraint`, `type_argument`, `declaration`, `attribute`, `nameof`, `xml_doc`) and reported per occurrence with a column; filter server-side with `kinds` (e.g. `["write","readwrite"]` for mutation sites)
 - **go_to_definition** — Find the source file and line where a symbol is defined
 - **get_method_source** — Full declaration source (XML docs, attributes, signature, body — original formatting) for one or many members by name in a single call: methods (all overloads), constructors, properties, indexers, fields, events; per-item statuses (`ok`/`notFound`/`ambiguous`/`metadata`/`unsupportedKind`) so a batch never fails wholesale
-- **resolve_stack_trace** — Map a pasted .NET stack trace to file/line/symbol, undoing compiler name mangling (async/iterator state machines, lambdas, local functions, generic arity); handles inner-exception chains, log-prefixed lines, and Demystifier traces
+- **resolve_stack_trace** — Map a pasted .NET stack trace to file/line/symbol, undoing compiler name mangling (async/iterator state machines, lambdas, local functions, explicit interface implementations, generic arity); handles inner-exception chains, log-prefixed lines, and Demystifier traces
 - **get_diagnostics** — List compiler errors, warnings, and Roslyn analyzer diagnostics
 - **get_code_fixes** — Get available code fixes with structured text edits for any diagnostic
 - **search_symbols** — Fuzzy workspace symbol search by name
@@ -115,12 +115,18 @@ When `truncated` is `true`, the items are the **top N by the tool's natural sort
 Tools that include a `summary` aggregate today:
 
 - `get_diagnostics` — `{ error, warning, info, hidden }` counts
-- `find_references` — `{ byProject: { name: count }, byKind: { kind: count } }`
-- `find_callers`, `find_attribute_usages` — `{ byProject: { name: count } }`
+- `find_references` — `{ status, byProject: { name: count }, byKind: { kind: count }, unreliable? }`
+- `find_callers` — `{ status, byProject: { name: count }, unreliable? }`
+- `find_implementations` — `{ status, unreliable? }`
+- `find_attribute_usages` — `{ byProject: { name: count } }`
 - `search_symbols`, `find_reflection_usage` — `{ byKind: {...} }`
 - `find_unused_symbols` — `{ byKind, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop, benchmark } }`
 - `find_naming_violations` — `{ byRule: {...}, bySource: { editorconfig, built-in } }`
 - `get_complexity_metrics` — `{ max, avg, overThreshold, maxCognitive }` (the first three describe the selected `metric`)
+
+For `find_references`, `find_callers` and `find_implementations`, `status` is `notFound` when the name resolves to no symbol (for `find_callers` no method, for `find_implementations` no type), and `ok` otherwise, so an empty `ok` result means the symbol exists and nothing matched: no usages of the requested `kinds`, no callers, or no implementing or derived types. When the solution loaded degraded, for example with a project that is not restored, their summaries add `unreliable: { reason, loadDiagnostics }`, as `get_diagnostics` does: results may be incomplete, and each load diagnostic names its cause and fix. `list_solutions` lists the same `loadDiagnostics` per solution. `find_references` and `find_callers` also accept a parameter list to select one overload: `Printer.Print(int)`, `Demo.Printer.Print(System.Int32)`, or a documentation id such as `M:Demo.Printer.Print(System.Int32)`. A qualified parameter type such as `A.Item` selects only the overload whose type ends in it, and a parameter written without `ref`, `out` or `in` means the by-value overload when one exists; when the overloads it matches differ only in ref kinds and none takes it by value, the call fails with `AmbiguousMatch`. `find_implementations` takes a type.
+
+A call with an argument name the tool does not define fails with `InvalidArgument` naming that argument (and suggesting the defined name when only the case differs), and every input schema sets `"additionalProperties": false`.
 
 Single-object tools (`get_type_overview`, `get_symbol_context`, `apply_code_action`, etc.) return their bespoke shape directly — the envelope only wraps list-returning tools.
 

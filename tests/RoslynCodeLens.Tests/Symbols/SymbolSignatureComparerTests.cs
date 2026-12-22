@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens.Symbols;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Symbols;
 
@@ -22,7 +23,7 @@ public class SymbolSignatureComparerTests
 		var libCompilation = CSharpCompilation.Create(
 			"Lib",
 			[libTree],
-			[MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+			[TestReferences.CoreLib],
 			new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
 		// Compile Lib to an in-memory stream so Consumer can reference it as metadata
@@ -38,7 +39,7 @@ public class SymbolSignatureComparerTests
 		var consumerCompilation = CSharpCompilation.Create(
 			"Consumer",
 			[consumerTree],
-			[MetadataReference.CreateFromFile(typeof(object).Assembly.Location), libMetadataRef],
+			[TestReferences.CoreLib, libMetadataRef],
 			new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
 		var sourceSymbol = libCompilation.GlobalNamespace
@@ -159,7 +160,7 @@ public class SymbolSignatureComparerTests
 		var compilation = CSharpCompilation.Create(
 			"Lib",
 			[CSharpSyntaxTree.ParseText(source)],
-			[MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+			[TestReferences.CoreLib],
 			new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
 		return compilation.GetTypeByMetadataName("Lib.C")!.GetMembers("M").OfType<IMethodSymbol>().Single();
@@ -169,7 +170,7 @@ public class SymbolSignatureComparerTests
 	// declaration exists both as a source symbol and as a metadata symbol.
 	private static (CSharpCompilation Lib, CSharpCompilation Consumer) CompileLibWithConsumer(string source)
 	{
-		var corlib = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+		var corlib = TestReferences.CoreLib;
 		var lib = CSharpCompilation.Create(
 			"Lib",
 			[CSharpSyntaxTree.ParseText(source)],
@@ -328,7 +329,7 @@ public class SymbolSignatureComparerTests
 		// Models a framework type seen from two target frameworks: Lib is compiled against a "Core" that declares
 		// N.Widget (like mscorlib for net48), while the consumer references a "Core" facade that forwards N.Widget
 		// to "Impl" (like System.Runtime forwarding to System.Private.CoreLib). The same method must still match.
-		var corlib = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+		var corlib = TestReferences.CoreLib;
 		var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
 		const string widget = "namespace N { public class Widget { } }";
 
@@ -387,7 +388,7 @@ public class SymbolSignatureComparerTests
 		var compilation = CSharpCompilation.Create(
 			"Empty",
 			[],
-			[MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]);
+			[TestReferences.CoreLib]);
 		return compilation.CreateErrorTypeSymbol(container: null, name: "", arity: 0);
 	}
 

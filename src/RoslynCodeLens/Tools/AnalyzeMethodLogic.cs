@@ -18,7 +18,7 @@ public static class AnalyzeMethodLogic
         var projectName = resolver.GetProjectName(target);
         var signature = target.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat);
 
-        var callers = FindCallersLogic.Execute(loaded, resolver, metadata, symbol);
+        var callers = FindCallersLogic.Execute(loaded, resolver, metadata, symbol).Callers;
         var outgoing = FindOutgoingCalls(loaded, target);
 
         return new MethodAnalysis(symbol, file, line, projectName, signature, callers, outgoing);

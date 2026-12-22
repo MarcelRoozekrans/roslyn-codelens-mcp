@@ -28,6 +28,11 @@ public class FindDisposableMisuseHolderTests
             private Stream?[]? _items;
             private Stream?[]?[]? _outer;
             private (Stream?, int) _pair;
+            private (Stream?, int)[]? _pairs;
+            private List<List<Stream?>>? _lists;
+            private (Stream?[], int) _arrayPair;
+            private (Stream?, string) _namedPair;
+            private object?[]? _objects;
             private (Stream?, Stream?) _twoStreams;
             private Duo? _duo;
 
@@ -509,6 +514,295 @@ public class FindDisposableMisuseHolderTests
                 _items = items;
             }
 
+            // 741: the nested write empties the inner array, so the stored array holds nothing.
+            public void NestedElementClearedThenStored()
+            {
+                var s = new MemoryStream();
+                var outer = new[] { new Stream?[] { s } };
+                outer[0][0] = null;
+                _outer = outer;
+            }
+
+            // 741: Array.Clear on an element empties the inner array.
+            public void NestedElementArrayClearedThenStored()
+            {
+                var s = new MemoryStream();
+                var outer = new[] { new Stream?[] { s } };
+                Array.Clear(outer[0]);
+                _outer = outer;
+            }
+
+            // 741: the nested write through `outer` empties the array `items` refers to.
+            public void NestedElementClearedThenInnerStored()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var outer = new[] { items };
+                outer[0][0] = null;
+                _items = items;
+            }
+
+            // 741: a tuple element of the array is changed in place.
+            public void NestedTupleElementClearedThenStored()
+            {
+                var s = new MemoryStream();
+                var outer = new[] { ((Stream?)s, 0) };
+                outer[0].Item1 = null;
+                _pairs = outer;
+            }
+
+            // 741: `b` may refer to `items`, so its write may empty it.
+            public void ArmAliasClearedThenStored(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                b[0] = null;
+                _items = items;
+            }
+
+            // 741: as above through `??`.
+            public void CoalesceAliasClearedThenStored(Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = items ?? other;
+                Array.Clear(b);
+                _items = items;
+            }
+
+            // 741: as above through a switch arm, and a copy of the alias.
+            public void SwitchAliasCopyClearedThenStored(int k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k switch { 0 => items, _ => other };
+                var c = b;
+                c[0] = null;
+                _items = items;
+            }
+
+            // 741: `inner` refers to the array `outer` holds.
+            public void ElementAliasClearedThenStored()
+            {
+                var s = new MemoryStream();
+                var outer = new[] { new Stream?[] { s } };
+                var inner = outer[0];
+                inner[0] = null;
+                _outer = outer;
+            }
+
+            // 741: `inner` refers to the array `items` refers to.
+            public void ElementAliasClearedThenInnerStored()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var outer = new[] { items };
+                var inner = outer[0];
+                inner[0] = null;
+                _items = items;
+            }
+
+            // 741: Clear on a list the outer list holds empties it.
+            public void NestedListClearedThenStored()
+            {
+                var s = new MemoryStream();
+                var lists = new List<List<Stream?>> { new List<Stream?> { s } };
+                lists[0].Clear();
+                _lists = lists;
+            }
+
+            // 741: a release through the alias does not count, since `b` may be `other`.
+            public void ArmAliasStoredOrDisposed(bool k, bool keep, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                if (keep) _items = b; else s.Dispose();
+            }
+
+            // Control: the array is stored before the alias changes it.
+            public void ArmAliasClearedAfterStore(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                _items = items;
+                b[0] = null;
+            }
+
+            // 741: the cast does not hide the nested write.
+            public void CastNestedElementClearedThenStored()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var outer = new object[] { items };
+                ((Stream?[])outer[0])[0] = null;
+                _items = items;
+            }
+
+            // 741: nor an alias taken through a cast.
+            public void CastElementAliasClearedThenStored()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var outer = new object[] { items };
+                var inner = (Stream?[])outer[0];
+                inner[0] = null;
+                _items = items;
+            }
+
+            // 741: the array in the tuple is shared with the alias.
+            public void TupleArrayAliasClearedThenStored()
+            {
+                var s = new MemoryStream();
+                var pair = (new Stream?[] { s }, 0);
+                var inner = pair.Item1;
+                inner[0] = null;
+                _arrayPair = pair;
+            }
+
+            // 741: a copy of the tuple shares the array too.
+            public void TupleArrayCopyClearedThenStored()
+            {
+                var s = new MemoryStream();
+                var pair = (new Stream?[] { s }, 0);
+                var copy = pair;
+                copy.Item1[0] = null;
+                _arrayPair = pair;
+            }
+
+            // Control: the write replaces the slot of `mid` that holds `items`; `items` keeps `s`.
+            public void DeepSlotReplacedInnerStored()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var mid = new[] { items };
+                var outer = new[] { mid };
+                outer[0][0] = null;
+                _items = items;
+            }
+
+            // Control: the alias replaces a slot above `items`.
+            public void ElementAliasSlotReplacedInnerStored()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var mid = new[] { items };
+                var outer = new[] { mid };
+                var inner = outer[0];
+                inner[0] = null;
+                _items = items;
+            }
+
+            // Control: the tuple that holds the array is stored.
+            public void TupleArrayStored()
+            {
+                var s = new MemoryStream();
+                var pair = (new Stream?[] { s }, 0);
+                _arrayPair = pair;
+            }
+
+            // 741: both arms bind `b` to the array, the second time to nothing new.
+            public void ArmAliasRebound(bool k, bool j, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                b = j ? items : other;
+                b[0] = null;
+                _items = items;
+            }
+
+            // Control: an alias in a lambda is not followed, the known limit of VisibleChangeAt.
+            public void ArmAliasInLambda(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                Action clear = () => { var b = k ? items : other; b[0] = null; };
+                _items = items;
+            }
+
+            // Control: a string element holds nothing, so reading it changes nothing.
+            public void TupleTextReadThenStored()
+            {
+                var s = new MemoryStream();
+                var pair = ((Stream?)s, "name");
+                var first = pair.Item2[0];
+                _namedPair = pair;
+            }
+
+            // 741: `items` is 2 reads into `outer` and also 1 read in, so the write empties it.
+            public void ReusedPlaceShallowerReadCleared()
+            {
+                var s = new MemoryStream();
+                var items = new object?[] { s };
+                var outer = new object?[][] { new object?[] { items }, items };
+                outer[1][0] = null;
+                _objects = items;
+            }
+
+            // 741: the alias refers to itself one read deeper, which must not loop.
+            public void AliasCycleClearedThenStored(bool flag)
+            {
+                var s = new MemoryStream();
+                var items = new object?[] { s };
+                var outer = new object?[][] { items };
+                var b = outer[0];
+                if (flag) b = (object?[])b[0]!;
+                b[0] = null;
+                _objects = items;
+            }
+
+            // Control: the cycling alias is only read.
+            public void AliasCycleReadThenStored(bool flag)
+            {
+                var s = new MemoryStream();
+                var items = new object?[] { s };
+                var outer = new object?[][] { items };
+                var b = outer[0];
+                if (flag) b = (object?[])b[0]!;
+                _objects = items;
+            }
+
+            // Control: the nested element is only read.
+            public void NestedElementReadThenStored()
+            {
+                var s = new MemoryStream();
+                var outer = new[] { new Stream?[] { s } };
+                var read = outer[0][0];
+                _outer = outer;
+            }
+
+            // Control: the alias is only read.
+            public void ArmAliasReadThenStored(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                var n = b.Length;
+                _items = items;
+            }
+
+            // Control: the element alias is only read.
+            public void ElementAliasReadThenStored()
+            {
+                var s = new MemoryStream();
+                var outer = new[] { new Stream?[] { s } };
+                var inner = outer[0];
+                var n = inner.Length;
+                _outer = outer;
+            }
+
+            // Control: a member of the stream changes, not the array that holds it.
+            public void ElementMemberChangedThenStored()
+            {
+                var s = new MemoryStream();
+                var outer = new[] { new Stream?[] { s } };
+                outer[0][0]!.Position = 0;
+                _outer = outer;
+            }
+
             // Control: when the cast fails `f` is null and the value is neither stored nor disposed.
             public void StoredOnlyThroughTryCast()
             {
@@ -577,6 +871,17 @@ public class FindDisposableMisuseHolderTests
     [InlineData("StoredOrDisposedInBlockByArrayForEach")]
     [InlineData("DisposedThenReplacedInIncrementorThatNeverRuns")]
     [InlineData("ArrayKeepsValueFromRepeatedRead")]
+    [InlineData("NestedElementReadThenStored")]
+    [InlineData("ArmAliasReadThenStored")]
+    [InlineData("ElementAliasReadThenStored")]
+    [InlineData("ElementMemberChangedThenStored")]
+    [InlineData("ArmAliasClearedAfterStore")]
+    [InlineData("DeepSlotReplacedInnerStored")]
+    [InlineData("ElementAliasSlotReplacedInnerStored")]
+    [InlineData("TupleArrayStored")]
+    [InlineData("ArmAliasInLambda")]
+    [InlineData("TupleTextReadThenStored")]
+    [InlineData("AliasCycleReadThenStored")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
@@ -607,6 +912,24 @@ public class FindDisposableMisuseHolderTests
     [InlineData("StoredOnlyThroughTryCast", "s = new MemoryStream()")]
     [InlineData("ArrayClearedAfterLocalRebound", "s = new MemoryStream()")]
     [InlineData("StoredOrDisposedByAsyncForEachCallbackThenCleared", "s = new MemoryStream()")]
+    [InlineData("NestedElementClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("NestedElementArrayClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("NestedElementClearedThenInnerStored", "s = new MemoryStream()")]
+    [InlineData("NestedTupleElementClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("ArmAliasClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("CoalesceAliasClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("SwitchAliasCopyClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("ElementAliasClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("ElementAliasClearedThenInnerStored", "s = new MemoryStream()")]
+    [InlineData("NestedListClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("ArmAliasStoredOrDisposed", "s = new MemoryStream()")]
+    [InlineData("CastNestedElementClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("CastElementAliasClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("TupleArrayAliasClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("TupleArrayCopyClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("ArmAliasRebound", "s = new MemoryStream()")]
+    [InlineData("ReusedPlaceShallowerReadCleared", "s = new MemoryStream()")]
+    [InlineData("AliasCycleClearedThenStored", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));

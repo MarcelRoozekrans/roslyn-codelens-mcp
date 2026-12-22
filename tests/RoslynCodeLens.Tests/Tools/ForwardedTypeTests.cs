@@ -56,7 +56,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindImplementations_FrameworkInterface_ReportsEveryProject()
     {
-        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "System.IDisposable");
+        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "System.IDisposable").Implementations;
 
         Assert.Equal(ResourceTypes, SourceTypes(results), StringComparer.Ordinal);
     }
@@ -72,7 +72,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindReferences_FrameworkType_ReportsEveryProject()
     {
-        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "System.IDisposable");
+        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "System.IDisposable").References;
 
         Assert.Equal(Projects, results.Select(r => r.Project).Order(StringComparer.Ordinal), StringComparer.Ordinal);
     }
@@ -80,7 +80,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindReferences_FrameworkMethod_ReportsEveryProject()
     {
-        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "System.Console.WriteLine");
+        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "System.Console.WriteLine").References;
 
         Assert.Equal(Projects, results.Select(r => r.Project).Order(StringComparer.Ordinal), StringComparer.Ordinal);
     }
@@ -88,7 +88,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindCallers_FrameworkMethod_ReportsEveryProject()
     {
-        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "System.Console.WriteLine");
+        var results = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "System.Console.WriteLine").Callers;
 
         Assert.Equal(
             ["Net10AppUsages.Write", "Net48LibUsages.Write", "NetStdLibUsages.Write"],
@@ -128,7 +128,7 @@ public class ForwardedTypeTests
     public void FindCallers_OverloadMissingOnFirstScannedFramework_ReportsCaller()
     {
         // Only Net10App calls String.Contains, through an overload the net48 instance lacks.
-        var results = FindCallersLogic.Execute(_loaded, ResolverScanningNet48First(), _metadata, "System.String.Contains");
+        var results = FindCallersLogic.Execute(_loaded, ResolverScanningNet48First(), _metadata, "System.String.Contains").Callers;
 
         var caller = Assert.Single(results);
         Assert.Equal("Net10AppUsages.Mentions", caller.Caller);
@@ -138,7 +138,7 @@ public class ForwardedTypeTests
     [Fact]
     public void FindReferences_OverloadMissingOnFirstScannedFramework_ReportsReference()
     {
-        var results = FindReferencesLogic.Execute(_loaded, ResolverScanningNet48First(), _metadata, "System.String.Contains");
+        var results = FindReferencesLogic.Execute(_loaded, ResolverScanningNet48First(), _metadata, "System.String.Contains").References;
 
         var reference = Assert.Single(results);
         Assert.Equal("Net10App", reference.Project);
@@ -258,9 +258,9 @@ public class ForwardedTypeTests
         Assert.True(result.Success, result.Message);
         Assert.Equal("ThreadId(int offset)", result.NewSignature);
         Assert.Equal(1, result.FilesChanged);
-        var edit = Assert.Single(result.Edits.Distinct());
-        Assert.Equal("SharedUsages.cs", Path.GetFileName(edit.FilePath));
-        Assert.Contains("public static int ThreadId(int offset)", edit.NewText, StringComparison.Ordinal);
+        Assert.All(result.Edits, e => Assert.Equal("SharedUsages.cs", Path.GetFileName(e.FilePath)));
+        var changed = TextEdits.Apply(await File.ReadAllTextAsync(result.Edits[0].FilePath), result.Edits);
+        Assert.Contains("public static int ThreadId(int offset)", changed, StringComparison.Ordinal);
     }
 
     // The resolver scans the projects in file path order, Net10App first. Moving Net48Lib to a

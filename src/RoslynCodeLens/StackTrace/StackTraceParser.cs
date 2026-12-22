@@ -9,14 +9,16 @@ public sealed record ParsedTraceLine(
     bool IsExceptionHeader,
     string TypeFullName,      // exception type (normalized) for headers; declaring type (runtime-mangled form) for frames
     string MethodName,        // empty for headers; mangled method segment for frames; [T] args stripped
-    string? Parameters,       // raw parameter list text, null for headers
+    string? Parameters,       // raw parameter list text; null for headers and for a bare frame that lists none
     string? File,
     int? Line,
     bool IsDemystified,
     bool DemystifiedAsync,
     bool IsFrameLikeUnparsed = false,          // 'at '-anchored line no grammar recognized; only Raw is meaningful
     bool DemystifiedLambda = false,            // Demystifier '+(...) => { }' suffix
-    string? DemystifiedLocalFunction = null);  // Demystifier '+Name(...)' suffix
+    string? DemystifiedLocalFunction = null,   // Demystifier '+Name(...)' suffix
+    int? MethodArity = null,                   // type parameters the frame writes on the method: [T,U] or <T, U>; null when it writes none
+    string? MethodTypeArguments = null);       // the text between those brackets, as written; null when it writes none
 
 /// <summary>
 /// Result of parsing a pasted stack trace. <see cref="Lines"/> is ONE ordered list covering
@@ -102,9 +104,13 @@ public static partial class StackTraceParser
             var body = lastNonEmpty.StartsWith("at ", StringComparison.Ordinal)
                 ? lastNonEmpty[3..].TrimStart()
                 : lastNonEmpty;
-            if (!body.Contains('(')) body += "()";
+            // The line as written first: a "(" can belong to a tuple type argument ("Demo.C.M<(int,int)>") rather than
+            // to a parameter list. A line with a "(" of its own that does not parse is no frame. Parentheses added
+            // for parsing list no parameters: the frame states none, which is not zero of them.
             if (TryParseFrame(lastNonEmpty, body, out var bare))
                 return new StackTraceParseResult([bare]);
+            if (!HasParenthesisOutsideTypeArguments(body) && TryParseFrame(lastNonEmpty, body + "()", out var withoutList))
+                return new StackTraceParseResult([withoutList with { Parameters = null }]);
         }
 
         return new StackTraceParseResult(results);
@@ -127,6 +133,22 @@ public static partial class StackTraceParser
             added = true;
         }
         return added;
+    }
+
+    /// <summary>Whether <paramref name="body"/> has a "(" outside angle brackets: one a parameter list would open.</summary>
+    private static bool HasParenthesisOutsideTypeArguments(string body)
+    {
+        var depth = 0;
+        foreach (var c in body)
+        {
+            if (c == '<')
+                depth++;
+            else if (c == '>')
+                depth--;
+            else if (c == '(' && depth <= 0)
+                return true;
+        }
+        return false;
     }
 
     private static bool TryParseFrame(string raw, string body, out ParsedTraceLine frame)
@@ -203,16 +225,45 @@ public static partial class StackTraceParser
         var type = methodPart[..splitAt];
         var method = methodPart[(splitAt + 1)..];
 
-        // Strip method generic args: GetById[TKey] -> GetById
-        var bracket = method.IndexOf('[');
-        if (bracket > 0 && method.EndsWith("]", StringComparison.Ordinal))
-            method = method[..bracket];
+        (method, var methodTypeArguments) = StripMethodTypeParameters(method);
 
         frame = new ParsedTraceLine(
             raw, IsExceptionHeader: false, type, method, parameters,
             file, lineNo, isDemystified, demystifiedAsync,
-            DemystifiedLambda: lambdaSuffix, DemystifiedLocalFunction: localFunction);
+            DemystifiedLambda: lambdaSuffix, DemystifiedLocalFunction: localFunction,
+            MethodArity: methodTypeArguments == null ? null : CountTypeParameters(methodTypeArguments),
+            MethodTypeArguments: methodTypeArguments);
         return true;
+    }
+
+    /// <summary>Strips method type parameters: runtime GetById[TKey] and demystified
+    /// GetById&lt;TKey&gt; both become GetById, with "TKey" as the type arguments written. A generated name that starts
+    /// with '&lt;' ("&lt;Main&gt;") keeps it, and its type arguments are null, as for a name without any.</summary>
+    private static (string Method, string? TypeArguments) StripMethodTypeParameters(string method)
+    {
+        var bracket = method.EndsWith("]", StringComparison.Ordinal)
+            ? FindMatchingOpen(method, method.Length - 1, '[')
+            : -1;
+        if (bracket > 0)
+            return (method[..bracket], method[(bracket + 1)..^1]);
+        if (!method.EndsWith(">", StringComparison.Ordinal))
+            return (method, null);
+        var angle = FindMatchingOpen(method, method.Length - 1, '<');
+        return angle > 0 ? (method[..angle], method[(angle + 1)..^1]) : (method, null);
+    }
+
+    /// <summary>The number of top-level, comma-separated entries in a type parameter list.</summary>
+    private static int CountTypeParameters(string list)
+    {
+        var count = 1;
+        var depth = 0;
+        foreach (var c in list)
+        {
+            if (c is '<' or '[' or '(') depth++;
+            else if (c is '>' or ']' or ')') depth--;
+            else if (c == ',' && depth == 0) count++;
+        }
+        return count;
     }
 
     /// <summary>Finds the trailing balanced (...) group of <paramref name="s"/>.</summary>

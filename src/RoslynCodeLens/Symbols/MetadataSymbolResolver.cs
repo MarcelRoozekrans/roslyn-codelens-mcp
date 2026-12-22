@@ -14,13 +14,19 @@ public sealed class MetadataSymbolResolver
         _source = source;
     }
 
-    public ResolvedSymbol? Resolve(string name)
+    /// <summary>
+    /// The symbol <paramref name="name"/> names: from source first, else from metadata. A symbol that
+    /// <paramref name="accept"/> rejects is skipped, so a later member of the same name, such as an overload of
+    /// another arity in the base chain, can still match.
+    /// </summary>
+    public ResolvedSymbol? Resolve(string name, Func<ISymbol, bool>? accept = null)
     {
+        accept ??= static _ => true;
         // 1. Source first — matches how the compilation binds. The source resolver's
         //    indexes are built from Compilation.GlobalNamespace, which is a merged view
         //    including referenced metadata, so a hit here may still be a metadata symbol;
         //    ToOrigin inspects Locations to classify accurately.
-        var sourceMatches = _source.FindSymbols(name);
+        var sourceMatches = _source.FindSymbols(name).Where(accept).ToList();
         foreach (var match in sourceMatches)
         {
             if (match.Locations.Any(l => l.IsInSource))
@@ -36,23 +42,32 @@ public sealed class MetadataSymbolResolver
         // 2. Metadata fallback via Compilation.GetTypeByMetadataName (handles names the
         //    source index does not reach, e.g. when SymbolResolver's display-string key
         //    differs from the metadata name).
+        // A parameter list or documentation id selects the overload (SignatureQuery); the lookup uses the bare name.
+        var query = SignatureQuery.Parse(name);
+        var lookupName = query.MetadataName;
         foreach (var compilation in _loaded.Compilations.Values)
         {
-            var type = compilation.GetTypeByMetadataName(name);
-            if (type != null && type.Locations.All(l => !l.IsInSource))
+            var type = compilation.GetTypeByMetadataName(lookupName);
+            if (type != null && type.Locations.All(l => !l.IsInSource) && query.Matches(type) && accept(type))
                 return new ResolvedSymbol(type, ToOrigin(type));
 
-            var lastDot = name.LastIndexOf('.');
+            var lastDot = lookupName.LastIndexOf('.');
             if (lastDot <= 0)
                 continue;
 
-            var typeName = name[..lastDot];
-            var memberName = name[(lastDot + 1)..];
+            var typeName = lookupName[..lastDot];
+            var memberName = lookupName[(lastDot + 1)..];
+            if (typeName.EndsWith('.') && memberName == "ctor")
+            {
+                typeName = typeName[..^1];
+                memberName = WellKnownMemberNames.InstanceConstructorName;
+            }
+
             var container = compilation.GetTypeByMetadataName(typeName);
             if (container == null || container.Locations.Any(l => l.IsInSource))
                 continue;
 
-            var member = FindMemberIncludingInherited(container, memberName);
+            var member = FindMemberIncludingInherited(container, memberName, query, accept);
             if (member != null)
                 return new ResolvedSymbol(member, ToOrigin(member));
         }
@@ -60,11 +75,16 @@ public sealed class MetadataSymbolResolver
         return null;
     }
 
-    private static ISymbol? FindMemberIncludingInherited(INamedTypeSymbol container, string memberName)
+    /// <summary>
+    /// The first member of <paramref name="container"/> or the types it inherits from with the name and the signature
+    /// <paramref name="query"/> asks for, that <paramref name="accept"/> takes.
+    /// </summary>
+    private static ISymbol? FindMemberIncludingInherited(
+        INamedTypeSymbol container, string memberName, SignatureQuery query, Func<ISymbol, bool> accept)
     {
-        var direct = container.GetMembers(memberName);
-        if (direct.Length > 0)
-            return direct[0];
+        var direct = query.Select(container.GetMembers(memberName)).FirstOrDefault(accept);
+        if (direct != null)
+            return direct;
 
         // For interfaces, search AllInterfaces for the member. For classes/structs,
         // walk the base chain. Matches how the compiler resolves member-access on
@@ -73,9 +93,9 @@ public sealed class MetadataSymbolResolver
         {
             foreach (var iface in container.AllInterfaces)
             {
-                var members = iface.GetMembers(memberName);
-                if (members.Length > 0)
-                    return members[0];
+                var member = query.Select(iface.GetMembers(memberName)).FirstOrDefault(accept);
+                if (member != null)
+                    return member;
             }
         }
         else
@@ -83,9 +103,9 @@ public sealed class MetadataSymbolResolver
             var current = container.BaseType;
             while (current != null)
             {
-                var members = current.GetMembers(memberName);
-                if (members.Length > 0)
-                    return members[0];
+                var member = query.Select(current.GetMembers(memberName)).FirstOrDefault(accept);
+                if (member != null)
+                    return member;
                 current = current.BaseType;
             }
         }

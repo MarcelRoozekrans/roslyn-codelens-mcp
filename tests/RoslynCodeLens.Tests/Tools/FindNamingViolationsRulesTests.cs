@@ -4,6 +4,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Tools;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Tools;
 
@@ -644,7 +645,7 @@ public class FindNamingViolationsRulesTests
                     id, VersionStamp.Create(), name, name, LanguageNames.CSharp,
                     filePath: Path.Combine(Root, name + ".csproj"),
                     compilationOptions: new CSharpCompilationOptions(outputKind))
-                .WithMetadataReferences([MetadataReference.CreateFromFile(typeof(object).Assembly.Location)])
+                .WithMetadataReferences([TestReferences.CoreLib])
                 .WithProjectReferences(referenceEarlier ? ids.Select(p => new ProjectReference(p)) : []));
 
             foreach (var (path, source) in files)

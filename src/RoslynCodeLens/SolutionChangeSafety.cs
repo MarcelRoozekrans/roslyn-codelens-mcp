@@ -73,6 +73,10 @@ public static class SolutionChangeSafety
         Func<int, string> describeApplied,
         CommitWrittenDocuments? commitToMemory, CancellationToken ct)
     {
+        // Judge and write the text that will land on disk: for a file in several target
+        // frameworks that is the merge of their edits, in every framework's document.
+        changed = await SolutionChangeWriter.PlanWrittenSolutionAsync(
+            changed, loaded.Solution, ct).ConfigureAwait(false);
         var edits = await SolutionChangeWriter.ExtractTextEditsAsync(
             changed, loaded.Solution, ct).ConfigureAwait(false);
         var conflicts = await ComputeConflictsAsync(loaded, changed, ct).ConfigureAwait(false);
@@ -100,13 +104,12 @@ public static class SolutionChangeSafety
         if (!write.Written)
         {
             // Freshness refusal: something edited these files after the solution snapshot was
-            // taken, so writing snapshot-derived text would clobber those edits. Deliberately NOT
-            // overridable by force — unlike conflicts, this is not a risk the caller can accept,
-            // because the text that would be written was computed from something else entirely.
+            // taken, so writing snapshot-derived text would clobber those edits. Or a
+            // multi-targeted file's target frameworks rewrite one span differently, so no one
+            // text holds them all. Deliberately NOT overridable by force — unlike conflicts, this
+            // is not a risk the caller can accept, because no correct text exists to write.
             return new SolutionChangeOutcome(false, false, edits, filesChanged, conflicts,
-                $"Refused to apply: {write.StaleFiles.Count} file(s) changed on disk after the solution " +
-                $"snapshot was taken: {string.Join(", ", write.StaleFiles)}. No files were written. " +
-                "Run rebuild_solution and retry.");
+                $"Refused to apply: no files were written. {write.RefusalReason()}");
         }
 
         var message = describeApplied(filesChanged);

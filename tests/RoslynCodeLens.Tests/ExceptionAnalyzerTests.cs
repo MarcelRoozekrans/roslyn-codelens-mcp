@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Analysis;
+using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests;
 
@@ -13,7 +14,7 @@ public class ExceptionAnalyzerTests
         var comp = CSharpCompilation.Create(
             "C",
             [tree],
-            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            [TestReferences.CoreLib],
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
         var method = tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.Text == methodName);

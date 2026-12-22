@@ -17,8 +17,9 @@ FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 
 # Restore against the project file alone so the (slow) restore layer survives
-# source-only edits. Directory.Build.props carries the shared analyzer set.
-COPY Directory.Build.props ./
+# source-only edits. Directory.Build.props carries the shared analyzer set, and
+# BannedSymbols.txt is the banned-API list the project file points at.
+COPY Directory.Build.props BannedSymbols.txt ./
 COPY src/RoslynCodeLens/RoslynCodeLens.csproj src/RoslynCodeLens/
 RUN dotnet restore src/RoslynCodeLens/RoslynCodeLens.csproj
 

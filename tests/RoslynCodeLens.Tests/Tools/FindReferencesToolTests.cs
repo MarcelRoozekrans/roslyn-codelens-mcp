@@ -23,7 +23,7 @@ public class FindReferencesToolTests
     [Fact]
     public void FindReferences_ForInterface_ReturnsUsages()
     {
-        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "IGreeter");
+        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "IGreeter").References;
 
         Assert.NotEmpty(results);
         Assert.Contains(results, r => r.File.Contains("GreeterConsumer", StringComparison.Ordinal));
@@ -32,18 +32,32 @@ public class FindReferencesToolTests
     [Fact]
     public void FindReferences_ForMethod_ReturnsCallSites()
     {
-        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "IGreeter.Greet");
+        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "IGreeter.Greet").References;
 
         Assert.NotEmpty(results);
         Assert.Contains(results, r => r.File.Contains("GreeterConsumer", StringComparison.Ordinal));
     }
 
     [Fact]
-    public void FindReferences_UnknownSymbol_ReturnsEmpty()
+    public void FindReferences_GenericInterfaceImplementation_DropsReferencesThroughAnotherConstruction()
     {
-        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "NonExistent");
+        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "TestLib.CallerBag.GetEnumerator").References;
+        var samples = results
+            .Where(r => r.File.EndsWith("GenericInterfaceCallerSamples.cs", StringComparison.Ordinal))
+            .ToList();
 
-        Assert.Empty(results);
+        Assert.Contains(samples, r => r.Snippet.Contains("in bag", StringComparison.Ordinal));
+        Assert.Contains(samples, r => r.Snippet.Contains("s in seq) n += s;", StringComparison.Ordinal));
+        Assert.DoesNotContain(samples, r => r.Snippet.Contains("s.Length", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void FindReferences_UnknownSymbol_IsNotFound()
+    {
+        var result = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "NonExistent");
+
+        Assert.False(result.Found);
+        Assert.Empty(result.References);
     }
 
     [Fact]
@@ -51,7 +65,7 @@ public class FindReferencesToolTests
     {
         var results = FindReferencesLogic.Execute(
             _loaded, _resolver, _metadata,
-            "Microsoft.Extensions.DependencyInjection.IServiceCollection");
+            "Microsoft.Extensions.DependencyInjection.IServiceCollection").References;
 
         Assert.NotEmpty(results);
         Assert.All(results, r => Assert.True(!string.IsNullOrEmpty(r.File)));
@@ -63,7 +77,7 @@ public class FindReferencesToolTests
         // IGreeter is defined in TestLib; GreeterConsumer and CrossProjectGreeter in TestLib2 reference it.
         // Without cross-compilation symbol normalisation, cross-project usages are missed
         // because the target set is built with reference-equality symbols from one compilation.
-        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "IGreeter");
+        var results = FindReferencesLogic.Execute(_loaded, _resolver, _metadata, "IGreeter").References;
 
         Assert.Contains(results, r => r.File.Contains("TestLib2", StringComparison.OrdinalIgnoreCase));
     }
@@ -97,7 +111,7 @@ public class FindReferencesToolTests
     [Fact]
     public void KindsFilter_NarrowsResults()
     {
-        var result = FindReferencesTool.BuildResult(SampleRefs(), ["write", "readwrite"], limit: 500);
+        var result = FindReferencesTool.BuildResult(new FindReferencesResult(true, SampleRefs()), ["write", "readwrite"], limit: 500);
 
         Assert.Equal(["write", "readwrite"], result.Items.Select(r => r.ReferenceKind));
         Assert.Equal(2, result.TotalCount);
@@ -106,7 +120,7 @@ public class FindReferencesToolTests
     [Fact]
     public void KindsFilter_AppliesBeforeLimit()
     {
-        var result = FindReferencesTool.BuildResult(SampleRefs(), ["write", "readwrite"], limit: 1);
+        var result = FindReferencesTool.BuildResult(new FindReferencesResult(true, SampleRefs()), ["write", "readwrite"], limit: 1);
 
         Assert.Single(result.Items);
         Assert.True(result.Truncated);
@@ -118,7 +132,7 @@ public class FindReferencesToolTests
     public void KindsFilter_IsCaseInsensitive()
     {
         FindReferencesTool.ValidateKinds(["Write", "READWRITE"]);
-        var result = FindReferencesTool.BuildResult(SampleRefs(), ["Write", "READWRITE"], limit: 500);
+        var result = FindReferencesTool.BuildResult(new FindReferencesResult(true, SampleRefs()), ["Write", "READWRITE"], limit: 500);
 
         Assert.Equal(["write", "readwrite"], result.Items.Select(r => r.ReferenceKind));
         Assert.Equal(2, result.TotalCount);
@@ -127,7 +141,7 @@ public class FindReferencesToolTests
     [Fact]
     public void NoKindsFilter_ReturnsEverything()
     {
-        var result = FindReferencesTool.BuildResult(SampleRefs(), kinds: null, limit: 500);
+        var result = FindReferencesTool.BuildResult(new FindReferencesResult(true, SampleRefs()), kinds: null, limit: 500);
 
         Assert.Equal(4, result.TotalCount);
     }
@@ -150,7 +164,7 @@ public class FindReferencesToolTests
     [Fact]
     public void ByKind_SummaryMatchesItems()
     {
-        var result = FindReferencesTool.BuildResult(SampleRefs(), kinds: null, limit: 500);
+        var result = FindReferencesTool.BuildResult(new FindReferencesResult(true, SampleRefs()), kinds: null, limit: 500);
         var json = System.Text.Json.JsonSerializer.Serialize(result.Summary);
 
         Assert.Contains("byKind", json, StringComparison.OrdinalIgnoreCase);
@@ -184,7 +198,7 @@ public class FindReferencesToolTests
             new("read", "b.cs", 1, 1, "x", "Bar"),
         };
 
-        var summary = FindReferencesTool.BuildSummary(input);
+        var summary = FindReferencesTool.BuildSummary(true, input);
         var json = System.Text.Json.JsonSerializer.Serialize(summary);
 
         Assert.Contains("\"Foo\":2", json, StringComparison.Ordinal);

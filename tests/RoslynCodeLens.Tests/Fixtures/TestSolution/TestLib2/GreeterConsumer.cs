@@ -12,4 +12,5 @@ public class GreeterConsumer
     }
 
     public string SayHello() => _greeter.Greet("World");
+    public string SayHi() => _greeter.Greet("Hi");
 }

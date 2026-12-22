@@ -60,7 +60,7 @@ public class RenameSymbolLogicTests
     private static (LoadedSolution Loaded, SymbolResolver Resolver) WithRetargetedProject(
         string libSource, string gammaSource, string gammaPath = "Gamma/Helper.cs")
     {
-        var corlib = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var corlib = TestReferences.CoreLib;
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
         var solution = new AdhocWorkspace().CurrentSolution;
         var ids = new List<ProjectId>();
@@ -378,14 +378,18 @@ public class RenameSymbolLogicTests
 
         Assert.True(result.Success, result.Message);
         Assert.Equal(3, result.FilesChanged);
-        // Each linked document reports the same change, so the edits are compared without duplicates.
+        // The linked file is one document per project; its change is reported once.
+        var originals = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Alpha/Helper.cs"] = alpha, ["Beta/Helper.cs"] = beta, ["Shared/Helper.Impl.cs"] = shared,
+        };
         Assert.Equal(
             [
                 ("Alpha/Helper.cs", alpha.Replace(name, "Renamed", StringComparison.Ordinal)),
                 ("Beta/Helper.cs", beta.Replace(name, "Renamed", StringComparison.Ordinal)),
                 ("Shared/Helper.Impl.cs", shared.Replace(name, "Renamed", StringComparison.Ordinal)),
             ],
-            result.Edits.Select(e => (e.FilePath, e.NewText)).Distinct().Order());
+            TextEdits.ApplyPerFile(result.Edits, path => originals[path]));
     }
 
     [Fact]
@@ -1013,7 +1017,7 @@ public class RenameSymbolLogicTests
             var (loaded, resolver) = RenameTestWorkspace.Create(
                 (widgetPath, BasicSource), (otherPath, otherSource));
 
-            var commits = new List<IReadOnlyList<(Microsoft.CodeAnalysis.DocumentId Id, Microsoft.CodeAnalysis.Text.SourceText Text)>>();
+            var commits = new List<IReadOnlyList<WrittenDocument>>();
             var result = await RunAsync(loaded, resolver, "Widget", "Sprocket", preview: false,
                 commit: (docs, _) => { commits.Add(docs); return Task.CompletedTask; });
 

@@ -9,19 +9,22 @@ namespace RoslynCodeLens.Tools;
 
 public static class FindReferencesLogic
 {
-    public static IReadOnlyList<SymbolReference> Execute(
+    public static FindReferencesResult Execute(
         LoadedSolution loaded, SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
     {
+        // "Type.Type" and "Type..ctor" name constructors, which a member lookup under that name never finds.
         var targets = source.FindSymbols(symbol);
+        if (targets.Count == 0)
+            targets = source.FindConstructors(SignatureQuery.Parse(symbol));
         if (targets.Count == 0)
         {
             var resolved = metadata.Resolve(symbol);
             if (resolved == null)
-                return [];
+                return FindReferencesResult.NotFound;
             targets = [resolved.Symbol];
         }
 
-        return ScanForReferences(loaded, source, targets);
+        return new FindReferencesResult(true, ScanForReferences(loaded, source, targets));
     }
 
     private static List<SymbolReference> ScanForReferences(
@@ -44,6 +47,7 @@ public static class FindReferencesLogic
             // same logical symbol as a distinct ISymbol instance.
             var references = SymbolFinder.FindReferencesAsync(target, loaded.Solution)
                 .GetAwaiter().GetResult();
+            var filter = InterfaceConstructionFilter.Create(target, resolver.TypeComparer);
 
             foreach (var referencedSymbol in references)
             {
@@ -58,9 +62,6 @@ public static class FindReferencesLogic
                     var line = lineSpan.StartLinePosition.Line + 1;
                     var column = lineSpan.StartLinePosition.Character + 1;
 
-                    if (!seen.Add((file, line, column)))
-                        continue;
-
                     // getInnermostNodeForTie: a base-type entry such as `class Bar : Foo` has the
                     // same span as its type name, and the default outermost pick would hand the
                     // classifier a node with no SimpleName to read.
@@ -68,9 +69,16 @@ public static class FindReferencesLogic
                         .FindNode(location.Location.SourceSpan, getInnermostNodeForTie: true);
 
                     // Resolved lazily: only the rare argument that omits an explicit `out`/`ref`
-                    // (COM interop) needs a model, so a solution-wide scan no longer builds and
-                    // pins one for every document it touches.
+                    // (COM interop) needs a model, and the interface filter only for a member of a
+                    // type that implements a generic interface, so a solution-wide scan no longer
+                    // builds and pins one for every document it touches.
                     var document = location.Document;
+                    if (filter != null && GetModel(models, document) is { } model && filter.IsUnreachable(node, model))
+                        continue;
+
+                    if (!seen.Add((file, line, column)))
+                        continue;
+
                     var kind = ReferenceClassifier.Classify(
                         node, referencedSymbol.Definition, () => GetModel(models, document));
                     var snippet = ExceptionQueries.StatementSnippet(node);

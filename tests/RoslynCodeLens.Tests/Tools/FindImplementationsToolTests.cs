@@ -23,7 +23,7 @@ public class FindImplementationsToolTests
     [Fact]
     public void FindImplementations_ForInterface_ReturnsImplementors()
     {
-        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "IGreeter");
+        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "IGreeter").Implementations;
 
         Assert.Contains(results, r => r.FullName.Contains("Greeter", StringComparison.Ordinal));
         Assert.True(results.Count >= 1);
@@ -32,7 +32,7 @@ public class FindImplementationsToolTests
     [Fact]
     public void FindImplementations_ForBaseClass_ReturnsDerived()
     {
-        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "Greeter");
+        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "Greeter").Implementations;
 
         Assert.Contains(results, r => r.FullName.Contains("FancyGreeter", StringComparison.Ordinal));
     }
@@ -41,7 +41,7 @@ public class FindImplementationsToolTests
     public void FindImplementations_MetadataInterface_FindsSourceImplementors()
     {
         var results = FindImplementationsLogic.Execute(
-            _loaded, _resolver, _metadata, "System.IDisposable");
+            _loaded, _resolver, _metadata, "System.IDisposable").Implementations;
 
         Assert.Contains(results, r => r.FullName.EndsWith("Greeter", StringComparison.Ordinal));
     }
@@ -52,7 +52,7 @@ public class FindImplementationsToolTests
         // IGreeter is defined in TestLib; CrossProjectGreeter implements it in TestLib2.
         // Without cross-compilation symbol normalisation, only same-project implementors
         // are found because Roslyn produces different ISymbol instances per compilation.
-        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "IGreeter");
+        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "IGreeter").Implementations;
 
         Assert.Contains(results, r => r.FullName.Contains("CrossProjectGreeter", StringComparison.Ordinal));
     }

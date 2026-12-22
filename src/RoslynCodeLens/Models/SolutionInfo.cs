@@ -6,6 +6,7 @@ public sealed record SolutionInfo(
     int ProjectCount,
     string Status,
     IReadOnlyList<SkippedProjectInfo> SkippedProjects,
-    string? FileWatchWarning = null);
+    string? FileWatchWarning = null,
+    IReadOnlyList<string>? LoadDiagnostics = null);
 
 public sealed record SkippedProjectInfo(string Name, string Path, string Kind, string Reason);

@@ -97,7 +97,7 @@ internal static class RenameTestWorkspace
                     filePath: $"{project}/{project}.csproj",
                     compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary),
                     parseOptions: CSharpParseOptions.Default.WithPreprocessorSymbols(symbols))
-                .WithMetadataReferences([MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]));
+                .WithMetadataReferences([TestReferences.CoreLib]));
             foreach (var (path, source) in files)
                 solution = solution.AddDocument(DocumentId.CreateNewId(projectId), Path.GetFileName(path), source, filePath: path);
 
@@ -131,7 +131,7 @@ internal static class RenameTestWorkspace
                     filePath: $"{assemblyName}/{assemblyName}.csproj",
                     compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary),
                     parseOptions: CSharpParseOptions.Default.WithPreprocessorSymbols(symbols))
-                .WithMetadataReferences([MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]));
+                .WithMetadataReferences([TestReferences.CoreLib]));
             foreach (var (path, source) in files)
                 solution = solution.AddDocument(DocumentId.CreateNewId(projectId), Path.GetFileName(path), source, filePath: path);
 
@@ -219,8 +219,8 @@ internal static class RenameTestWorkspace
     {
         IReadOnlyList<MetadataReference> references =
             options.HasFlag(RenameTestWorkspaceOptions.FrameworkReferences)
-                ? FrameworkReferences.Value
-                : [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)];
+                ? TestReferences.TrustedPlatformAssemblies
+                : [TestReferences.CoreLib];
         var parseOptions = options.HasFlag(RenameTestWorkspaceOptions.PreviewLanguage)
             ? new CSharpParseOptions(LanguageVersion.Preview)
             : null;
@@ -267,14 +267,4 @@ internal static class RenameTestWorkspace
         return (loaded, new SymbolResolver(loaded));
     }
 
-    /// <summary>
-    /// The full trusted-platform-assemblies closure of the test host, built once and shared —
-    /// reading ~175 assemblies per workspace would dominate test time.
-    /// </summary>
-    private static readonly Lazy<IReadOnlyList<MetadataReference>> FrameworkReferences =
-        new(() => ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
-            .Split(Path.PathSeparator)
-            .Where(p => p.EndsWith(".dll", StringComparison.Ordinal))
-            .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))
-            .ToList());
 }

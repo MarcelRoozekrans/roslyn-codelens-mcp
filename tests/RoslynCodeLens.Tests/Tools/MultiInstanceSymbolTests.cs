@@ -103,6 +103,30 @@ public class MultiInstanceSymbolTests
     }
 
     [Fact]
+    public void FindCallers_ConstructorsDeclaredOnOneTargetFrameworkEach_ReportsEveryCreationSite()
+    {
+        var result = FindCallersLogic.Execute(_loaded, _resolver, _metadata, "Shared.Gauge.Gauge");
+
+        Assert.True(result.Found);
+        Assert.Equal(
+            ["new Gauge(\"ten\")", "new Gauge(9L)"],
+            result.Callers.Select(c => c.Snippet).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        Assert.Equal(AppProjects, result.Callers.Select(c => c.Project).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void FindInstanceConstructors_ConstructorsDeclaredOnOneTargetFrameworkEach_ReturnsBoth()
+    {
+        var gauge = Assert.Single(_resolver.FindNamedTypes("Shared.Gauge"));
+
+        var constructors = _resolver.FindInstanceConstructors(gauge);
+
+        Assert.Equal(
+            ["Shared.Gauge.Gauge(long)", "Shared.Gauge.Gauge(string)"],
+            constructors.Select(c => c.ToDisplayString()).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
+    [Fact]
     public void FindObsoleteUsage_CallersOnDifferentTargetFrameworks_ReportsEveryUsage()
     {
         var result = FindObsoleteUsageLogic.Execute(_loaded, _resolver, project: null, errorOnly: false);
@@ -163,7 +187,7 @@ public class MultiInstanceSymbolTests
     [Fact]
     public void FindImplementations_SameNamedImplementationsInTwoProjects_ReportsBoth()
     {
-        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "Shared.IRunner");
+        var results = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "Shared.IRunner").Implementations;
 
         Assert.Equal(
             [("AppNet10", "Duplicate.Helper"), ("AppNet9", "Duplicate.Helper")],
