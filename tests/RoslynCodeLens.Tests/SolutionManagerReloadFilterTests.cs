@@ -107,6 +107,49 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
         Assert.Equal(["Removed"], ProjectNames(manager.Resolve(null)));
     }
 
+    // Nothing is loaded, so no project can be stale; the failed reload alone has to make the next query try again.
+    [Fact]
+    public async Task FailedReloadOfAnEmptyWorkspace_IsTriedAgainOnTheNextQuery()
+    {
+        using var solution = new TwoProjectSolution();
+        using var manager = await SolutionManager.CreateAsync(solution.Path, new ProjectFilter([], ["Removed"]));
+        await manager.WaitForWarmupAsync();
+        var text = await File.ReadAllTextAsync(solution.ProjectFile("Removed"));
+        File.Delete(solution.ProjectFile("Removed"));
+        await manager.ForceReloadAsync();
+        solution.WriteSolution("Kept");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ForceReloadAsync());
+        var refusal = Assert.Throws<InvalidOperationException>(manager.EnsureLoaded);
+        Assert.Contains("filter this solution was loaded with", refusal.Message, StringComparison.Ordinal);
+
+        await File.WriteAllTextAsync(solution.ProjectFile("Removed"), text);
+        solution.WriteSolution("Kept", "Removed");
+        manager.EnsureLoaded();
+
+        Assert.Equal(["Removed"], ProjectNames(manager));
+    }
+
+    [Fact]
+    public async Task RebuildSolution_AfterAFailedWarmup_MakesTheSolutionUsableAndWatched()
+    {
+        using var solution = new TwoProjectSolution();
+        using var manager = await SolutionManager.CreateAsync(solution.Path);
+        await manager.WaitForWarmupAsync();
+        manager.FailWarmupForTest(new InvalidOperationException("compilation failed"));
+        Assert.Throws<InvalidOperationException>(manager.EnsureLoaded);
+
+        await manager.ForceReloadAsync();
+
+        manager.EnsureLoaded();
+        var before = manager.GetLoadedSolution().Solution;
+        Assert.Equal(2, before.ProjectIds.Count);
+
+        // Warm-up starts the tracker, so after a failed one the reload has to.
+        manager.SimulateFileChangeForTest(solution.ProjectFile("Kept"));
+
+        Assert.NotEqual(before.Id, manager.GetLoadedSolution().Solution.Id);
+    }
+
     /// <summary>A solution of the projects Kept and Removed in a temporary directory.</summary>
     private sealed class TwoProjectSolution : IDisposable
     {

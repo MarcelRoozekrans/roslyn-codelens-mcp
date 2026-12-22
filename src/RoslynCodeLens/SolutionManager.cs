@@ -130,12 +130,8 @@ public sealed class SolutionManager : IDisposable
                 _resolver = newResolver;
                 _metadataResolver = newMetadataResolver;
 
-                if (_solutionPath != null)
-                {
-                    _tracker = new FileChangeTracker(newLoaded, _solutionPath);
-                    _tracker.OnDllChanged = path => _peCache.Invalidate(path);
-                }
             }
+            EnsureTracker();
 
             var watchFailure = FileWatchFailure;
             if (watchFailure != null)
@@ -148,6 +144,26 @@ public sealed class SolutionManager : IDisposable
         {
             _warmupException = ex;
             await Console.Error.WriteLineAsync($"[roslyn-codelens] Background compilation failed: {ex}").ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The tracker, created over the loaded state when there is none: by warm-up, or by the first reload after a
+    /// warm-up that failed. Returns null without a solution file, or once the manager is disposed, when nothing
+    /// would release the watchers.
+    /// </summary>
+    private FileChangeTracker? EnsureTracker()
+    {
+        lock (_lock)
+        {
+            if (_tracker == null && _solutionPath != null && !_disposed)
+            {
+                _tracker = new FileChangeTracker(_loaded, _solutionPath)
+                {
+                    OnDllChanged = path => _peCache.Invalidate(path)
+                };
+            }
+            return _tracker;
         }
     }
 
@@ -194,9 +210,16 @@ public sealed class SolutionManager : IDisposable
         _warmupTask?.GetAwaiter().GetResult();
         if (_warmupException != null)
             throw new InvalidOperationException("Solution warmup failed.", _warmupException);
+        // A pending reload may be what brings the projects back, so it runs before the refusal.
         if (_loaded.IsEmpty)
+            RebuildIfStale();
+        var loaded = _loaded;
+        if (loaded.IsEmpty)
+        {
+            var reason = DescribeEmptyWorkspace(_solutionPath, loaded.SkippedProjects);
             throw new InvalidOperationException(
-                DescribeEmptyWorkspace(_solutionPath, _loaded.SkippedProjects));
+                loaded.ReloadFailure is { } failure ? $"{reason} {failure}" : reason);
+        }
     }
 
     /// <summary>
@@ -477,6 +500,30 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
+    /// Compiles a reopened solution. When that throws, the state in place stays and nothing would release the new
+    /// workspace, so it is disposed here.
+    /// </summary>
+    private static async Task<LoadedSolution> CompileReopenedAsync(
+        SolutionLoader solutionLoader, SolutionLoader.SolutionOpen open)
+    {
+        try
+        {
+            return new LoadedSolution
+            {
+                Solution = open.Solution,
+                Compilations = await solutionLoader.CompileAllParallelAsync(open.Solution).ConfigureAwait(false),
+                SkippedProjects = open.Skipped,
+                LoadDiagnostics = open.LoadDiagnostics
+            };
+        }
+        catch
+        {
+            open.Workspace.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
     /// Re-opens the solution from disk and recompiles every project. Used for structural
     /// changes (project files, added/removed files) that require MSBuild re-evaluation, and
     /// as the escalation path when an incremental edit can't be applied. Recompiling all
@@ -495,28 +542,29 @@ public sealed class SolutionManager : IDisposable
         lock (_lock) { analyzerLoader = _analyzerLoader; }
 
         var open = await ReopenAsync(solutionLoader, analyzerLoader).ConfigureAwait(false);
-        var solution = open.Solution;
         var workspace = open.Workspace;
-        var compilations = await solutionLoader.CompileAllParallelAsync(solution).ConfigureAwait(false);
-
-        var newLoaded = new LoadedSolution
-        {
-            Solution = solution,
-            Compilations = compilations,
-            SkippedProjects = open.Skipped,
-            LoadDiagnostics = open.LoadDiagnostics
-        };
+        var newLoaded = await CompileReopenedAsync(solutionLoader, open).ConfigureAwait(false);
         var newResolver = new SymbolResolver(newLoaded);
         var newMetadataResolver = new MetadataSymbolResolver(newLoaded, newResolver);
 
         Workspace? oldWorkspace;
+        bool disposed;
         lock (_lock)
         {
             _loaded = newLoaded;
             _resolver = newResolver;
             _metadataResolver = newMetadataResolver;
             oldWorkspace = _workspace;
-            _workspace = workspace;
+            disposed = _disposed;
+            if (!disposed)
+                _workspace = workspace;
+        }
+
+        if (disposed)
+        {
+            // Unloaded while reloading: Dispose released only the workspace it saw.
+            workspace.Dispose();
+            return;
         }
 
         // The reload minted new project ids, so re-resolve what went stale while it ran.
@@ -588,6 +636,21 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
+    /// Leaves the manager as a warm-up that threw does: the failure on record and no tracker.
+    /// </summary>
+    internal void FailWarmupForTest(Exception failure)
+    {
+        FileChangeTracker? previous;
+        lock (_lock)
+        {
+            previous = _tracker;
+            _tracker = null;
+            _warmupException = failure;
+        }
+        previous?.Dispose();
+    }
+
+    /// <summary>
     /// Why this solution's files are not being watched, or <c>null</c> while they are or while no
     /// tracker exists yet. See <see cref="FileChangeTracker.WatchFailure"/>.
     /// </summary>
@@ -650,7 +713,7 @@ public sealed class SolutionManager : IDisposable
     internal async Task<(int ProjectCount, TimeSpan Elapsed)> ReloadAndSwapAsync()
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var tracker = _tracker;
+        var tracker = EnsureTracker();
 
         // An explicit rebuild is what the file-watch warning points the caller to, so it is also where
         // watching resumes once the host has a watch handle free again (#671). Started before the
@@ -693,17 +756,17 @@ public sealed class SolutionManager : IDisposable
             analyzerLoader.Dispose();
             throw new InvalidOperationException(SolutionLoadFailure.Describe(_solutionPath!, ex), ex);
         }
-        var solution = open.Solution;
         var workspace = open.Workspace;
-        var compilations = await solutionLoader.CompileAllParallelAsync(solution).ConfigureAwait(false);
-
-        var newLoaded = new LoadedSolution
+        LoadedSolution newLoaded;
+        try
         {
-            Solution = solution,
-            Compilations = compilations,
-            SkippedProjects = open.Skipped,
-            LoadDiagnostics = open.LoadDiagnostics
-        };
+            newLoaded = await CompileReopenedAsync(solutionLoader, open).ConfigureAwait(false);
+        }
+        catch
+        {
+            analyzerLoader.Dispose();
+            throw;
+        }
         var newResolver = new SymbolResolver(newLoaded);
         var newMetadataResolver = new MetadataSymbolResolver(newLoaded, newResolver);
 
@@ -751,6 +814,7 @@ public sealed class SolutionManager : IDisposable
             oldWorkspace = _workspace;
             _analyzerLoader = analyzerLoader;
             _workspace = workspace;
+            _warmupException = null; // this state replaces the one warm-up failed to compile
             return true;
         }
     }

@@ -6,7 +6,8 @@ namespace RoslynCodeLens.Tests.Fixtures;
 /// The test project runs one host per target framework, side by side, and they share the fixture
 /// folders on disk. A test that edits a file there can have its edit overwritten by the other host
 /// restoring the same file, before its own rebuild has read it. The copy is made in a new temporary
-/// directory, so no other process sees the edits.
+/// directory, so no other process sees the edits. It lies outside the repository, so
+/// the root Directory.Build.props and its analyzers do not apply to it.
 /// </summary>
 public sealed class EditableTestSolutionFixture : IAsyncLifetime
 {
@@ -23,10 +24,18 @@ public sealed class EditableTestSolutionFixture : IAsyncLifetime
         var source = Path.GetFullPath(Path.Combine(
             AppContext.BaseDirectory, "..", "..", "..", "Fixtures", "TestSolution"));
 
-        // Without the build output: its project.assets.json holds the absolute paths of the original.
-        CopySources(new DirectoryInfo(source), _directory);
+        try
+        {
+            // Without the build output: its project.assets.json holds the absolute paths of the original.
+            CopySources(new DirectoryInfo(source), _directory);
 
-        await FixtureRestore.EnsureAsync(SolutionPath, "editable TestSolution copy", () => false).ConfigureAwait(false);
+            await FixtureRestore.EnsureAsync(SolutionPath, "editable TestSolution copy", () => false).ConfigureAwait(false);
+        }
+        catch
+        {
+            await DisposeAsync().ConfigureAwait(false); // xUnit skips it when InitializeAsync throws
+            throw;
+        }
     }
 
     public Task DisposeAsync()
