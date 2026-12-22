@@ -93,8 +93,8 @@ public static class GetDiagnosticsTool
             hidden,
             unreliable = new
             {
-                reason = "The solution loaded degraded, so these diagnostics may include errors that "
-                       + "do not exist in a real build. Verify against 'dotnet build' before acting on them.",
+                reason = "The solution loaded degraded, or its last reload failed, so these diagnostics may "
+                       + "include errors that do not exist in a real build. Verify against 'dotnet build' before acting on them.",
                 loadDiagnostics,
             },
         };

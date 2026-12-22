@@ -130,7 +130,7 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     {
         var note = LoadSolutionTool.DegradedNote(Enumerable.Range(1, 6).Select(i => $"P{i}: x").ToArray());
 
-        Assert.Contains("6 project(s)", note, StringComparison.Ordinal);
+        Assert.Contains("6 load diagnostic(s)", note, StringComparison.Ordinal);
         Assert.Contains("P5: x …", note, StringComparison.Ordinal);
         Assert.DoesNotContain("P6", note, StringComparison.Ordinal);
     }

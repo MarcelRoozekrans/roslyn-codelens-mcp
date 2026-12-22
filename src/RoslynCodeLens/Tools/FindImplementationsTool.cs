@@ -13,7 +13,7 @@ public static class FindImplementationsTool
      Description("Find all classes/structs implementing an interface or extending a class. " +
                  "Returns an envelope with items, totalCount, truncated, limit, and a summary with status: `ok`, " +
                  "or `notFound` when the name resolves to no type (unlike `ok` with no items), plus `unreliable` when " +
-                 "the solution loaded degraded and results may be incomplete.")]
+                 "the solution loaded degraded or its last reload failed, and results may be incomplete or out of date.")]
     public static ToolListResult<SymbolLocation> Execute(
         MultiSolutionManager manager,
         [Description("Type name (simple or fully qualified)")] string symbol,

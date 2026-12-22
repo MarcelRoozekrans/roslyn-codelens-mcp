@@ -13,7 +13,7 @@ public static class RebuildSolutionTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
+        sm.EnsureReloadable();
         var (projectCount, elapsed) = await sm.ForceReloadAsync().ConfigureAwait(false);
         return $"Rebuild complete. {projectCount} project(s) compiled in {elapsed.TotalSeconds:F1}s.";
     }

@@ -93,7 +93,7 @@ public static class LoadSolutionTool
     /// <summary>
     /// The warning for a degraded load, or an empty string. A degraded load means a project opened with unresolved
     /// references: it is not restored, or MSBuildWorkspace dropped them under contention, so results from those projects
-    /// may be incomplete. A retry is suggested only for the cause a retry can clear; each diagnostic names its own fix.
+    /// may be incomplete. A failed reload of a solution that is already loaded is listed too. A retry is suggested only for the cause a retry can clear; each diagnostic names its own fix.
     /// </summary>
     internal static string DegradedNote(IReadOnlyList<string> degraded)
     {
@@ -101,7 +101,7 @@ public static class LoadSolutionTool
             return "";
 
         var retryHint = degraded.Any(SolutionLoader.IsRetryable) ? " Run rebuild_solution to re-attempt the load." : "";
-        return $" ⚠ {degraded.Count} project(s) loaded with unresolved references (results for them may be incomplete): " +
+        return $" ⚠ {degraded.Count} load diagnostic(s), so results may be incomplete or out of date: " +
                $"{string.Join("; ", degraded.Take(5))}{(degraded.Count > 5 ? " …" : "")}.{retryHint}";
     }
 }

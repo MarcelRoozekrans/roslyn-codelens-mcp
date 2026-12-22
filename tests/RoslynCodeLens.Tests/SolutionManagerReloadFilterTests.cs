@@ -1,5 +1,6 @@
 using RoslynCodeLens;
 using RoslynCodeLens.Tests.Fixtures;
+using RoslynCodeLens.Tools;
 
 namespace RoslynCodeLens.Tests;
 
@@ -40,38 +41,99 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
     [Fact]
     public async Task ForceReload_WhenTheFilteredProjectLeftTheSolution_NamesTheFilterAndKeepsTheLoadedState()
     {
-        var dir = Directory.CreateTempSubdirectory("codelens-778-").FullName;
-        try
+        using var solution = new TwoProjectSolution();
+        using var manager = await SolutionManager.CreateAsync(solution.Path, new ProjectFilter([], ["Removed"]));
+        await manager.WaitForWarmupAsync();
+        Assert.Equal(["Removed"], ProjectNames(manager));
+
+        solution.WriteSolution("Kept");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ForceReloadAsync());
+
+        Assert.Contains("filter this solution was loaded with", error.Message, StringComparison.Ordinal);
+        Assert.Contains("unload_solution", error.Message, StringComparison.Ordinal);
+        Assert.Contains("rootProjects names 1 project(s) that do not exist", error.Message, StringComparison.Ordinal);
+        Assert.Equal(["Removed"], ProjectNames(manager));
+        // Later callers did not see the error, so the state left in place carries it until a reload succeeds.
+        Assert.Contains(manager.GetLoadedSolution().LoadDiagnostics,
+            d => d.Contains("filter this solution was loaded with", StringComparison.Ordinal));
+
+        solution.WriteSolution("Kept", "Removed");
+
+        Assert.DoesNotContain(manager.GetLoadedSolution().LoadDiagnostics,
+            d => d.Contains("last reload", StringComparison.Ordinal));
+    }
+
+    // The reload a file change asks for has no caller to throw to, so the state it leaves in place carries the failure.
+    [Fact]
+    public async Task FailedAutomaticReload_IsALoadDiagnosticOnce_UntilAReloadSucceeds()
+    {
+        using var solution = new TwoProjectSolution();
+        using var manager = await SolutionManager.CreateAsync(solution.Path, new ProjectFilter([], ["Removed"]));
+        await manager.WaitForWarmupAsync();
+        var atLoad = manager.GetLoadedSolution().LoadDiagnostics;
+
+        solution.WriteSolution("Kept");
+        manager.SimulateFileChangeForTest(solution.ProjectFile("Removed"));
+        _ = manager.GetLoadedSolution();
+        var failed = manager.GetLoadedSolution();
+
+        Assert.Equal(["Removed"], failed.Solution.Projects.Select(p => p.Name));
+        Assert.Equal(atLoad.Count + 1, failed.LoadDiagnostics.Count);
+        Assert.Contains("last reload", failed.LoadDiagnostics[^1], StringComparison.Ordinal);
+        Assert.Contains("filter this solution was loaded with", failed.LoadDiagnostics[^1], StringComparison.Ordinal);
+        Assert.NotNull(SolutionChangeSafety.DegradedApplyRefusal(failed, force: false, "rename"));
+
+        solution.WriteSolution("Kept", "Removed");
+
+        Assert.Equal(atLoad, manager.GetLoadedSolution().LoadDiagnostics);
+    }
+
+    // The filter still names the project, but its file is gone, so the reload leaves nothing loaded.
+    [Fact]
+    public async Task RebuildSolution_AfterAReloadLeftNoProjects_LoadsThemAgain()
+    {
+        using var solution = new TwoProjectSolution();
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(solution.Path, new ProjectFilter([], ["Removed"]));
+        var text = await File.ReadAllTextAsync(solution.ProjectFile("Removed"));
+        File.Delete(solution.ProjectFile("Removed"));
+        await RebuildSolutionTool.Execute(manager);
+        Assert.True(manager.Resolve(null).GetLoadedSolution().IsEmpty);
+
+        await File.WriteAllTextAsync(solution.ProjectFile("Removed"), text);
+        var result = await RebuildSolutionTool.Execute(manager);
+
+        Assert.Contains("1 project(s)", result, StringComparison.Ordinal);
+        Assert.Equal(["Removed"], ProjectNames(manager.Resolve(null)));
+    }
+
+    /// <summary>A solution of the projects Kept and Removed in a temporary directory.</summary>
+    private sealed class TwoProjectSolution : IDisposable
+    {
+        private readonly string _directory = Directory.CreateTempSubdirectory("codelens-778-").FullName;
+
+        public TwoProjectSolution()
         {
-            var slnx = Path.Combine(dir, "Two.slnx");
             foreach (var name in new[] { "Kept", "Removed" })
             {
-                Directory.CreateDirectory(Path.Combine(dir, name));
-                await File.WriteAllTextAsync(Path.Combine(dir, name, $"{name}.csproj"), """
+                Directory.CreateDirectory(System.IO.Path.Combine(_directory, name));
+                File.WriteAllText(ProjectFile(name), """
                     <Project Sdk="Microsoft.NET.Sdk">
                       <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
                     </Project>
                     """);
             }
-            await File.WriteAllTextAsync(slnx, """
-                <Solution><Project Path="Kept/Kept.csproj" /><Project Path="Removed/Removed.csproj" /></Solution>
-                """);
-            using var manager = await SolutionManager.CreateAsync(slnx, new ProjectFilter([], ["Removed"]));
-            await manager.WaitForWarmupAsync();
-            Assert.Equal(["Removed"], ProjectNames(manager));
-
-            await File.WriteAllTextAsync(slnx, """<Solution><Project Path="Kept/Kept.csproj" /></Solution>""");
-            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ForceReloadAsync());
-
-            Assert.Contains("filter this solution was loaded with", error.Message, StringComparison.Ordinal);
-            Assert.Contains("unload_solution", error.Message, StringComparison.Ordinal);
-            Assert.Contains("rootProjects names 1 project(s) that do not exist", error.Message, StringComparison.Ordinal);
-            Assert.Equal(["Removed"], ProjectNames(manager));
+            WriteSolution("Kept", "Removed");
         }
-        finally
-        {
-            Directory.Delete(dir, recursive: true);
-        }
+
+        public string Path => System.IO.Path.Combine(_directory, "Two.slnx");
+
+        public string ProjectFile(string name) => System.IO.Path.Combine(_directory, name, $"{name}.csproj");
+
+        public void WriteSolution(params string[] projects) => File.WriteAllText(Path,
+            $"<Solution>{string.Concat(projects.Select(p => $"<Project Path=\"{p}/{p}.csproj\" />"))}</Solution>");
+
+        public void Dispose() => Directory.Delete(_directory, recursive: true);
     }
 
     private async Task<SolutionManager> LoadUnrelatedAsync()

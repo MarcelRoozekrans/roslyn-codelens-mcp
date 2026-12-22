@@ -27,7 +27,7 @@ Tools that include a `summary` aggregate:
 - `find_references` — `{ status, byProject: { name: count }, byKind: { kind: count } }`; `status` is `notFound` when the name resolves to no symbol, `ok` otherwise
 - `find_callers` — `{ status, byProject: { name: count } }`; `status` is `notFound` when the name resolves to no method, `ok` otherwise
 - `find_implementations` — `{ status }`; `status` is `notFound` when the name resolves to no type, `ok` otherwise
-- `find_references`, `find_callers` and `find_implementations` add `unreliable: { reason, loadDiagnostics }` when the solution loaded degraded (for example a project that is not restored): results may be incomplete, so read `loadDiagnostics` for the cause and the fix (often `dotnet restore`) before trusting an empty or small result
+- `find_references`, `find_callers` and `find_implementations` add `unreliable: { reason, loadDiagnostics }` when the solution loaded degraded (for example a project that is not restored) or its last reload failed: results may be incomplete or out of date, so read `loadDiagnostics` for the cause and the fix (often `dotnet restore`) before trusting an empty or small result
 - `find_attribute_usages` — `{ byProject: { name: count } }`
 - `search_symbols`, `find_reflection_usage` — `{ byKind: {...} }`
 - `find_unused_symbols` — `{ byKind: {...}, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop, benchmark } }`
@@ -312,7 +312,7 @@ peek_il("Microsoft.Extensions.DependencyInjection.ServiceDescriptor..ctor(System
 Limitations: abstract methods, interface instance members, and properties-as-whole (target the getter/setter accessor instead) are not supported.
 
 ### Solution Management
-- `list_solutions` — loaded solutions, which is active. Includes a `SkippedProjects` array per solution: projects MSBuildWorkspace could not load (legacy non-SDK-style csproj, missing files), with `Kind` and `Reason`. `loadDiagnostics` is set when the solution loaded degraded, such as a project that is not restored; each entry names the cause and the fix.
+- `list_solutions` — loaded solutions, which is active. Includes a `SkippedProjects` array per solution: projects MSBuildWorkspace could not load (legacy non-SDK-style csproj, missing files), with `Kind` and `Reason`. `loadDiagnostics` is set when the solution loaded degraded, such as a project that is not restored, or when its last reload failed; each entry names the cause and the fix.
 - `set_active_solution` — switch active solution by partial name. The active solution is shared by every caller.
 - **Several agents on one server:** pass `solution` on every call instead of `set_active_solution`. Every tool that works on a solution accepts it, matched by absolute path, then exact file name, then substring. It never falls back to the active solution. Load with `load_solution(activate: false)` so the active solution stays as it is for other callers.
 - `load_solution` — load a `.sln`/`.slnx` at runtime. Returns a confirmation; when projects were skipped, the message summarises them and points to `list_solutions` for per-project reasons. For very large solutions (hundreds of projects) that take minutes to open, pass `background: true` to get a `taskId` back immediately and wait with one `get_task_status` call and `waitSeconds: 50` (it returns as soon as the task finishes; repeat only if it is still Running) instead of blocking or polling — the new solution becomes active only once that task succeeds, so other tools keep working against the current solution meanwhile.

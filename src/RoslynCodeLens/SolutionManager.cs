@@ -200,6 +200,17 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
+    /// Throws when there is no solution to reload. An empty workspace is no reason to refuse: a reload that found the
+    /// project files missing leaves one, and another reload is what brings the projects back.
+    /// </summary>
+    public void EnsureReloadable()
+    {
+        ThrowIfLoadFailed();
+        if (_solutionPath == null)
+            throw new InvalidOperationException(DescribeEmptyWorkspace(null, []));
+    }
+
+    /// <summary>
     /// An empty workspace has two very different causes and they need different messages. Saying
     /// "No .sln file found" when a solution WAS found but every project failed to open sends the
     /// reader off hunting for a missing file instead of at the load failure that actually happened
@@ -220,7 +231,7 @@ public sealed class SolutionManager : IDisposable
         var reasons = string.Join("; ", skipped.Take(5).Select(p => $"{p.Name}: {p.Reason}"));
         var more = skipped.Count > 5 ? $" (and {skipped.Count - 5} more)" : "";
         return $"Solution '{name}' loaded but all {skipped.Count} project(s) were skipped, so there is " +
-               $"nothing to query. Reasons: {reasons}{more}";
+               $"nothing to query. Reasons: {reasons}{more}. After fixing them, run rebuild_solution.";
     }
 
     private void ThrowIfLoadFailed()
@@ -258,10 +269,12 @@ public sealed class SolutionManager : IDisposable
             try
             {
                 RebuildAsync(snapshot).GetAwaiter().GetResult();
+                RecordReloadFailure(null);
             }
             catch (Exception ex)
             {
                 _tracker.RestoreStale(snapshot);
+                RecordReloadFailure(DescribeReloadFailure(ex));
                 Console.Error.WriteLine(
                     $"[roslyn-codelens] Rebuild failed: {ex}. Using cached data.");
             }
@@ -270,6 +283,17 @@ public sealed class SolutionManager : IDisposable
         {
             _rebuildGate.Release();
         }
+    }
+
+    private static string DescribeReloadFailure(Exception ex) =>
+        "The last reload failed, so results may be behind the files on disk. It is tried again on the next query. " +
+        $"Cause: {ex.Message}";
+
+    // Queries go on answering from the state in place, so that state has to say it is behind.
+    private void RecordReloadFailure(string? failure)
+    {
+        lock (_lock)
+            _loaded = _loaded.WithReloadFailure(failure);
     }
 
     private async Task RebuildAsync(FileChangeTracker.StaleSnapshot snapshot)
@@ -410,13 +434,14 @@ public sealed class SolutionManager : IDisposable
         });
         await Task.WhenAll(tasks).ConfigureAwait(false);
 
+        // A failed reload stays on record: a written edit brings in only its own files. RebuildIfStale clears it.
         var newLoaded = new LoadedSolution
         {
             Solution = solution,
             Compilations = compilations,
             SkippedProjects = _loaded.SkippedProjects,
-            LoadDiagnostics = _loaded.LoadDiagnostics
-        };
+            LoadDiagnostics = _loaded.WithReloadFailure(null).LoadDiagnostics
+        }.WithReloadFailure(_loaded.ReloadFailure);
         var newResolver = new SymbolResolver(newLoaded);
         var newMetadataResolver = new MetadataSymbolResolver(newLoaded, newResolver);
 
@@ -641,14 +666,14 @@ public sealed class SolutionManager : IDisposable
         {
             return await ReloadAndSwapCoreAsync(sw, tracker).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
             if (staleBefore is { } stale)
                 tracker!.RestoreStale(stale);
-            // Edits made while nothing watched were never recorded, and the warning is gone now that
-            // watching resumed. Until a reload succeeds, the loaded state may be behind the disk.
-            if (resumedWatching)
-                tracker!.RequireFullReload();
+            // What the caller wanted picked up may be in no watched file, or in an edit made while nothing watched.
+            // Until a reload succeeds, the loaded state may be behind the disk, so it says so and the next query retries.
+            tracker?.RequireFullReload();
+            RecordReloadFailure(DescribeReloadFailure(ex));
             throw;
         }
     }
