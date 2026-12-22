@@ -37,10 +37,14 @@ public sealed class SolutionManager : IDisposable
     private Workspace? _workspace;
     private bool _disposed;
 
-    private SolutionManager(LoadedSolution loaded, string? solutionPath)
+    // The filter the solution was loaded with. Every reload applies it again, so it stays the caller's subset (#778).
+    private readonly ProjectFilter? _filter;
+
+    private SolutionManager(LoadedSolution loaded, string? solutionPath, ProjectFilter? filter = null)
     {
         _loaded = loaded;
         _solutionPath = solutionPath;
+        _filter = filter;
         _resolver = new SymbolResolver(loaded);
         _metadataResolver = new MetadataSymbolResolver(loaded, _resolver);
         _ilAdapter = new IlDisassemblerAdapter(_peCache);
@@ -85,7 +89,7 @@ public sealed class SolutionManager : IDisposable
             LoadDiagnostics = open.LoadDiagnostics
         };
 
-        var manager = new SolutionManager(emptyLoaded, solutionPath);
+        var manager = new SolutionManager(emptyLoaded, solutionPath, filter);
         manager._analyzerLoader = analyzerLoader;
         manager._workspace = open.Workspace;
         manager._warmupTask = manager.WarmupAsync(solutionLoader, open.Solution, open.Skipped, open.LoadDiagnostics);
@@ -429,6 +433,25 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
+    /// Opens the solution again with the filter it was loaded with. When the solution changed so that the filter no
+    /// longer fits, the caller of rebuild_solution passed no filter itself, so the error says where it came from.
+    /// </summary>
+    private async Task<SolutionLoader.SolutionOpen> ReopenAsync(
+        SolutionLoader solutionLoader, ShadowCopyAnalyzerAssemblyLoader? analyzerLoader)
+    {
+        try
+        {
+            return await solutionLoader.OpenAsync(_solutionPath!, _filter, analyzerLoader).ConfigureAwait(false);
+        }
+        catch (ProjectFilterException ex)
+        {
+            throw new ProjectFilterException(
+                "the project filter this solution was loaded with no longer fits it. Call load_solution with a new " +
+                $"filter, or unload_solution and load it again without one. {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
     /// Re-opens the solution from disk and recompiles every project. Used for structural
     /// changes (project files, added/removed files) that require MSBuild re-evaluation, and
     /// as the escalation path when an incremental edit can't be applied. Recompiling all
@@ -446,7 +469,7 @@ public sealed class SolutionManager : IDisposable
         ShadowCopyAnalyzerAssemblyLoader? analyzerLoader;
         lock (_lock) { analyzerLoader = _analyzerLoader; }
 
-        var open = await solutionLoader.OpenAsync(_solutionPath!, null, analyzerLoader).ConfigureAwait(false);
+        var open = await ReopenAsync(solutionLoader, analyzerLoader).ConfigureAwait(false);
         var solution = open.Solution;
         var workspace = open.Workspace;
         var compilations = await solutionLoader.CompileAllParallelAsync(solution).ConfigureAwait(false);
@@ -638,7 +661,7 @@ public sealed class SolutionManager : IDisposable
         SolutionLoader.SolutionOpen open;
         try
         {
-            open = await solutionLoader.OpenAsync(_solutionPath!, null, analyzerLoader).ConfigureAwait(false);
+            open = await ReopenAsync(solutionLoader, analyzerLoader).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

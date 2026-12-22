@@ -78,7 +78,7 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 - **set_active_solution** — Switch the active solution by partial name (all subsequent tools operate on it)
 - **load_solution** — Load an additional .sln/.slnx at runtime and make it the active solution; pass `activate: false` to load it without switching
 - **unload_solution** — Unload a loaded solution to free memory
-- **rebuild_solution** — Force a full reload of the analyzed solution
+- **rebuild_solution** — Force a full reload of the analyzed solution; a solution loaded with a project filter keeps it
 - **start_background_task** — Queue a long-running tool (currently `rebuild_solution`) to run in the background; returns a `taskId` to poll
 - **get_task_status** — Get the current status, result, or error of a background task by its `taskId`. Optional `waitSeconds` (default 0, capped at 50) waits on the server until the task finishes instead of polling
 - **list_running_tasks** — List background tasks running or completed within the last 5 minutes
