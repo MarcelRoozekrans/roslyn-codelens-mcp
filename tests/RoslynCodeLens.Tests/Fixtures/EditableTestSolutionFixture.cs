@@ -24,18 +24,10 @@ public sealed class EditableTestSolutionFixture : IAsyncLifetime
         var source = Path.GetFullPath(Path.Combine(
             AppContext.BaseDirectory, "..", "..", "..", "Fixtures", "TestSolution"));
 
-        try
-        {
-            // Without the build output: its project.assets.json holds the absolute paths of the original.
-            CopySources(new DirectoryInfo(source), _directory);
+        // Without the build output: its project.assets.json holds the absolute paths of the original.
+        CopySources(new DirectoryInfo(source), _directory);
 
-            await FixtureRestore.EnsureAsync(SolutionPath, "editable TestSolution copy", () => false).ConfigureAwait(false);
-        }
-        catch
-        {
-            await DisposeAsync().ConfigureAwait(false); // xUnit skips it when InitializeAsync throws
-            throw;
-        }
+        await FixtureRestore.EnsureAsync(SolutionPath, "editable TestSolution copy", () => false).ConfigureAwait(false);
     }
 
     public Task DisposeAsync()

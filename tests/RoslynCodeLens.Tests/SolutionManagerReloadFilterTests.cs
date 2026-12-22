@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis;
 using RoslynCodeLens;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
@@ -148,6 +149,86 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
         manager.SimulateFileChangeForTest(solution.ProjectFile("Kept"));
 
         Assert.NotEqual(before.Id, manager.GetLoadedSolution().Solution.Id);
+    }
+
+    // The failed rebuild leaves a full reload pending, and that reload is what recovers from the failed warm-up.
+    [Fact]
+    public async Task Query_AfterAFailedWarmupAndAFailedRebuild_RecoversOnceTheSolutionLoads()
+    {
+        using var solution = new TwoProjectSolution();
+        using var manager = await SolutionManager.CreateAsync(solution.Path, new ProjectFilter([], ["Removed"]));
+        await manager.WaitForWarmupAsync();
+        manager.FailWarmupForTest(new InvalidOperationException("compilation failed"));
+        solution.WriteSolution("Kept");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ForceReloadAsync());
+        Assert.Throws<InvalidOperationException>(manager.GetLoadedSolution);
+
+        solution.WriteSolution("Kept", "Removed");
+
+        Assert.Equal(["Removed"], ProjectNames(manager));
+        manager.EnsureLoaded();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReloadThatFailsToCompile_DisposesTheNewWorkspaceAndKeepsTheLoadedState(bool explicitReload)
+    {
+        using var solution = new TwoProjectSolution();
+        using var manager = await SolutionManager.CreateAsync(solution.Path);
+        await manager.WaitForWarmupAsync();
+        var before = manager.GetLoadedSolution().Solution;
+        Workspace? reopened = null;
+        manager.WorkspaceReopenedForTest = workspace =>
+        {
+            reopened = workspace;
+            Assert.NotEmpty(workspace.CurrentSolution.ProjectIds);
+            throw new InvalidOperationException("compilation failed");
+        };
+
+        if (explicitReload)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ForceReloadAsync());
+        }
+        else
+        {
+            manager.SimulateFileChangeForTest(solution.ProjectFile("Kept"));
+        }
+        var after = manager.GetLoadedSolution();
+
+        // Disposing a workspace clears its solution.
+        Assert.Empty(reopened!.CurrentSolution.ProjectIds);
+        Assert.Same(before, after.Solution);
+        Assert.Contains("compilation failed", after.ReloadFailure, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReloadOfASolutionUnloadedMeanwhile_DisposesTheNewWorkspace(bool explicitReload)
+    {
+        using var solution = new TwoProjectSolution();
+        using var manager = await SolutionManager.CreateAsync(solution.Path);
+        await manager.WaitForWarmupAsync();
+        Workspace? reopened = null;
+        manager.WorkspaceReopenedForTest = workspace =>
+        {
+            reopened = workspace;
+            Assert.NotEmpty(workspace.CurrentSolution.ProjectIds);
+            manager.Dispose();
+        };
+
+        if (explicitReload)
+        {
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.ForceReloadAsync());
+        }
+        else
+        {
+            manager.SimulateFileChangeForTest(solution.ProjectFile("Kept"));
+            _ = manager.GetLoadedSolution();
+        }
+
+        Assert.Empty(reopened!.CurrentSolution.ProjectIds);
     }
 
     /// <summary>A solution of the projects Kept and Removed in a temporary directory.</summary>

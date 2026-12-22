@@ -174,31 +174,19 @@ public sealed class SolutionManager : IDisposable
 
     public LoadedSolution GetLoadedSolution()
     {
-        ThrowIfLoadFailed();
-        _warmupTask?.GetAwaiter().GetResult();
-        if (_warmupException != null)
-            throw new InvalidOperationException("Solution warmup failed.", _warmupException);
-        RebuildIfStale();
+        BringUpToDate();
         return _loaded;
     }
 
     public SymbolResolver GetResolver()
     {
-        ThrowIfLoadFailed();
-        _warmupTask?.GetAwaiter().GetResult();
-        if (_warmupException != null)
-            throw new InvalidOperationException("Solution warmup failed.", _warmupException);
-        RebuildIfStale();
+        BringUpToDate();
         return _resolver;
     }
 
     public MetadataSymbolResolver GetMetadataResolver()
     {
-        ThrowIfLoadFailed();
-        _warmupTask?.GetAwaiter().GetResult();
-        if (_warmupException != null)
-            throw new InvalidOperationException("Solution warmup failed.", _warmupException);
-        RebuildIfStale();
+        BringUpToDate();
         return _metadataResolver;
     }
 
@@ -206,13 +194,7 @@ public sealed class SolutionManager : IDisposable
 
     public void EnsureLoaded()
     {
-        ThrowIfLoadFailed();
-        _warmupTask?.GetAwaiter().GetResult();
-        if (_warmupException != null)
-            throw new InvalidOperationException("Solution warmup failed.", _warmupException);
-        // A pending reload may be what brings the projects back, so it runs before the refusal.
-        if (_loaded.IsEmpty)
-            RebuildIfStale();
+        BringUpToDate();
         var loaded = _loaded;
         if (loaded.IsEmpty)
         {
@@ -255,6 +237,19 @@ public sealed class SolutionManager : IDisposable
         var more = skipped.Count > 5 ? $" (and {skipped.Count - 5} more)" : "";
         return $"Solution '{name}' loaded but all {skipped.Count} project(s) were skipped, so there is " +
                $"nothing to query. Reasons: {reasons}{more}. After fixing them, run rebuild_solution.";
+    }
+
+    /// <summary>
+    /// What every query does first: waits for warm-up and applies pending changes. The rebuild runs before a failed
+    /// warm-up is reported, because a pending full reload is what recovers from one.
+    /// </summary>
+    private void BringUpToDate()
+    {
+        ThrowIfLoadFailed();
+        _warmupTask?.GetAwaiter().GetResult();
+        RebuildIfStale();
+        if (_warmupException != null)
+            throw new InvalidOperationException("Solution warmup failed.", _warmupException);
     }
 
     private void ThrowIfLoadFailed()
@@ -503,11 +498,12 @@ public sealed class SolutionManager : IDisposable
     /// Compiles a reopened solution. When that throws, the state in place stays and nothing would release the new
     /// workspace, so it is disposed here.
     /// </summary>
-    private static async Task<LoadedSolution> CompileReopenedAsync(
+    private async Task<LoadedSolution> CompileReopenedAsync(
         SolutionLoader solutionLoader, SolutionLoader.SolutionOpen open)
     {
         try
         {
+            WorkspaceReopenedForTest?.Invoke(open.Workspace);
             return new LoadedSolution
             {
                 Solution = open.Solution,
@@ -555,6 +551,7 @@ public sealed class SolutionManager : IDisposable
             _resolver = newResolver;
             _metadataResolver = newMetadataResolver;
             oldWorkspace = _workspace;
+            _warmupException = null;
             disposed = _disposed;
             if (!disposed)
                 _workspace = workspace;
@@ -636,6 +633,12 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
+    /// Runs between reopening the solution and compiling it, so a test can fail that step or unload the solution
+    /// during it, and can see what happens to the new workspace.
+    /// </summary>
+    internal Action<Workspace>? WorkspaceReopenedForTest { get; set; }
+
+    /// <summary>
     /// Leaves the manager as a warm-up that threw does: the failure on record and no tracker.
     /// </summary>
     internal void FailWarmupForTest(Exception failure)
@@ -669,11 +672,7 @@ public sealed class SolutionManager : IDisposable
     /// </summary>
     public SolutionAnalysisContext GetAnalysisContext()
     {
-        ThrowIfLoadFailed();
-        _warmupTask?.GetAwaiter().GetResult();
-        if (_warmupException != null)
-            throw new InvalidOperationException("Solution warmup failed.", _warmupException);
-        RebuildIfStale();
+        BringUpToDate();
         lock (_lock)
             return new SolutionAnalysisContext(_loaded, _resolver, _metadataResolver);
     }
