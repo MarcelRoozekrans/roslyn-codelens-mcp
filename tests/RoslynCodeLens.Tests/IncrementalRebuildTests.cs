@@ -1,5 +1,6 @@
 using RoslynCodeLens;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
 
 namespace RoslynCodeLens.Tests;
@@ -13,21 +14,15 @@ namespace RoslynCodeLens.Tests;
 /// solution in place (Solution.WithDocumentText), preserving identity. These tests exercise the
 /// SymbolFinder-backed tools end-to-end across the edit-then-query flow that triggered the bug.
 /// </summary>
-public class IncrementalRebuildTests
+public class IncrementalRebuildTests(EditableTestSolutionFixture solution) : IClassFixture<EditableTestSolutionFixture>
 {
-    private static string SolutionPath => Path.GetFullPath(Path.Combine(
-        AppContext.BaseDirectory, "..", "..", "..", "Fixtures", "TestSolution", "TestSolution.slnx"));
-
-    private static string FixtureFile(params string[] parts) =>
-        Path.Combine(new[] { Path.GetDirectoryName(SolutionPath)! }.Concat(parts).ToArray());
-
     [Fact]
     public async Task IncrementalRebuild_AfterCsEdit_FindReferencesReflectsNewUsage()
     {
         // ICrossProjectOnly is declared in TestLib and used only in TestLib2/CrossProjectGreeter.cs
         // — the exact cross-project shape from the #282 repro (a symbol from an unchanged project,
         // referenced from the edited project).
-        var consumerPath = FixtureFile("TestLib2", "CrossProjectGreeter.cs");
+        var consumerPath = solution.FileIn("TestLib2", "CrossProjectGreeter.cs");
         var original = await File.ReadAllTextAsync(consumerPath).ConfigureAwait(false);
 
         SolutionManager? manager = null;
@@ -60,7 +55,7 @@ public class IncrementalRebuildTests
         // find_callers is the other SymbolFinder-backed tool called out in #282. GreeterConsumer
         // (TestLib2) calls IGreeter.Greet (declared in TestLib); adding a second call site must be
         // reflected after the incremental rebuild rather than collapsing to 0.
-        var consumerPath = FixtureFile("TestLib2", "GreeterConsumer.cs");
+        var consumerPath = solution.FileIn("TestLib2", "GreeterConsumer.cs");
         var original = await File.ReadAllTextAsync(consumerPath).ConfigureAwait(false);
 
         SolutionManager? manager = null;
@@ -94,7 +89,7 @@ public class IncrementalRebuildTests
         // transitive staleness, its dependents too. Cross-project references must still resolve —
         // a naive rebuild that recompiled only the defining project would leave dependents bound to
         // the old symbol and drop the reference. Also verifies a second sequential edit stays sound.
-        var defPath = FixtureFile("TestLib", "ICrossProjectOnly.cs");
+        var defPath = solution.FileIn("TestLib", "ICrossProjectOnly.cs");
         var original = await File.ReadAllTextAsync(defPath).ConfigureAwait(false);
 
         SolutionManager? manager = null;
@@ -136,7 +131,7 @@ public class IncrementalRebuildTests
         // own result back — discarding the reload and leaving _loaded forked off a disposed workspace.
         // With the shared gate every query stays internally consistent under contention: the invariant
         // "the cross-project reference always resolves and nothing throws" holds regardless of timing.
-        var consumerPath = FixtureFile("TestLib2", "CrossProjectGreeter.cs");
+        var consumerPath = solution.FileIn("TestLib2", "CrossProjectGreeter.cs");
 
         SolutionManager? manager = null;
         try
@@ -198,12 +193,12 @@ public class IncrementalRebuildTests
     /// healthy — retrying on the MSBuildWorkspace design-time-build reference-drop flake (#260) so a
     /// degraded load never masquerades as a real result.
     /// </summary>
-    private static async Task<SolutionManager> CreateHealthyManagerAsync()
+    private async Task<SolutionManager> CreateHealthyManagerAsync()
     {
         const int maxAttempts = 6;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            var manager = await SolutionManager.CreateAsync(SolutionPath).ConfigureAwait(false);
+            var manager = await SolutionManager.CreateAsync(solution.SolutionPath).ConfigureAwait(false);
             await manager.WaitForWarmupAsync().ConfigureAwait(false);
 
             var (loaded, resolver, metadata) = manager.GetAnalysisContext();
