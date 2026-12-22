@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.3...v2.25.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* **find_unused_symbols:** filter types and members declared only in source-generator output ([#729](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/729)) ([274273a](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/274273aa0b233604a129a865dd7fbfe406e298e8)), refs [#725](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/725)
+
 ## [2.25.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.2...v2.25.3) (2026-12-21)
 
 
