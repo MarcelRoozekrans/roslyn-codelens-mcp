@@ -14,9 +14,8 @@ public sealed class IlDisassemblerAdapter
 
     public PEFileCache Cache => _cache;
 
-    public string DisassembleMethod(string assemblyPath, int metadataToken)
+    public static string DisassembleMethod(PEFile pe, int metadataToken)
     {
-        var pe = _cache.Get(assemblyPath);
         using var writer = new StringWriter();
         var output = new PlainTextOutput(writer);
         var disasm = new ReflectionDisassembler(output, default)

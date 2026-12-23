@@ -122,6 +122,7 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.Lib.IStore.Tag<T>(string)", "Store.Tag<T>")]
     [InlineData("Lib.Store.Lib.IStore.Tag(String value)", "Store.Tag")]
     [InlineData("Lib.Store.Lib.IStore.Tag<T>(String value)", "Store.Tag<T>")]
+    [InlineData("Lib.Store.Lib.IStore.Tag[T](String value)", "Store.Tag<T>")]
     // A default interface method.
     [InlineData("Lib.IDefaulted.Lib.IStore.Load()", "IDefaulted.Load")]
     // Documentation comment ids.
@@ -181,15 +182,14 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.Pick(String value)", "Pick(string)")]
     [InlineData("Lib.Store.One(Int32 value)", "One")]
     [InlineData("Lib.Holder.Take(Item item)", "Take(Lib.Item)")]
-    // An accessor, by its metadata name and as peek_il prints it.
     [InlineData("Lib.Indexed.get_Label()", "Label.get")]
-    [InlineData("Lib.Indexed.Label.get", "Label.get")]
     // Overloads that differ in arity alone.
     [InlineData("Lib.Store.Mark(string)", "Mark")]
     [InlineData("Lib.Store.Mark<T>(string)", "Mark<T>")]
     [InlineData("Lib.Store.Mark<T>", "Mark<T>")]
     [InlineData("Lib.Store.Mark(String value)", "Mark")]
     [InlineData("Lib.Store.Mark<T>(String value)", "Mark<T>")]
+    [InlineData("Lib.Store.Mark[T](String value)", "Mark<T>")]
     [InlineData("Lib.IDefaulted.Plain()", "IDefaulted.Plain")]
     public void OrdinaryMethod_ReturnsItsOwnIl(string symbol, string body)
         => Assert.Contains($"ldstr \"{body}\"", _library.Peek(symbol).Il, StringComparison.Ordinal);
@@ -209,7 +209,6 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     // A constructor is not inherited.
     [InlineData("Lib.Derived..ctor(int)")]
     [InlineData("Lib.Holder.Take(Other.Item item)")]
-    [InlineData("Lib.Indexed.Label.set")]
     [InlineData("Lib.Box`2.Lib.IRepo<int>.Get(int)")]
     [InlineData("Lib.Store.Lib.IRepo<System.Int64>.Get(int)")]
     [InlineData("Lib.Store.Lib.IStore.Load<T>")]
@@ -252,6 +251,35 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     }
 
     [Fact]
+    public void AssemblyReplacedAfterItWasRead_IsNotReadAgain()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // An open assembly cannot be replaced there.
+        using var library = new Library();
+        Assert.Contains("One", library.Peek("Lib.Store.One(int)").Il, StringComparison.Ordinal);
+
+        library.ReplaceOnDisk("namespace Lib { public class Store { public int Other() => 1; } }");
+
+        var error = Assert.Throws<McpToolException>(() => library.Peek("Lib.Store.One(int)"));
+        Assert.Contains("rebuild_solution", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AssemblyReplacedWithTheSameTimestamp_IsReadAfterAReload()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // An open assembly cannot be replaced there.
+        using var library = new Library();
+        Assert.Contains("One", library.Peek("Lib.Store.One(int)").Il, StringComparison.Ordinal);
+
+        library.ReplaceOnDisk(
+            "namespace Lib { public class Store { public string Other() => \"Other\"; } }", keepTimestamp: true);
+        library.Load();
+
+        Assert.Contains("ldstr \"Other\"", library.Peek("Lib.Store.Other()").Il, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void FullName_WinsOverALongerNameThatEndsInIt()
     {
         // App.Lib.Map, declared in source, also ends in "Lib.Map".
@@ -279,13 +307,19 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     {
         private readonly string _directory = Directory.CreateTempSubdirectory("peek-il-").FullName;
         private readonly PEFileCache _peCache = new();
-        private readonly LoadedSolution _loaded;
+        private LoadedSolution _loaded = null!;
 
         public Library()
         {
+            Compile(LibrarySource, Path.Combine(_directory, "Lib.dll"));
+            Load();
+        }
+
+        /// <summary>Loads a project that references the library as it is on disk now.</summary>
+        public void Load()
+        {
             var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
             var path = Path.Combine(_directory, "Lib.dll");
-            Compile(LibrarySource, path);
 
             var id = ProjectId.CreateNewId();
             var solution = new AdhocWorkspace().CurrentSolution
@@ -304,15 +338,17 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
             Metadata = new MetadataSymbolResolver(_loaded, Resolver);
         }
 
-        public SymbolResolver Resolver { get; }
+        public SymbolResolver Resolver { get; private set; } = null!;
 
-        public MetadataSymbolResolver Metadata { get; }
+        public MetadataSymbolResolver Metadata { get; private set; } = null!;
 
-        public void ReplaceOnDisk(string source)
+        public void ReplaceOnDisk(string source, bool keepTimestamp = false)
         {
             var path = Path.Combine(_directory, "Lib.dll");
+            var timestamp = File.GetLastWriteTimeUtc(path);
+            File.Delete(path);
             Compile(source, path);
-            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(1));
+            File.SetLastWriteTimeUtc(path, keepTimestamp ? timestamp : timestamp.AddMinutes(1));
         }
 
         private static void Compile(string source, string path)

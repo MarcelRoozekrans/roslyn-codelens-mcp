@@ -106,12 +106,9 @@ public static class ResolveStackTraceLogic
             cache.Methods[key] = method;
         }
         var kind = KindOf(target, method);
-        // An explicit implementation is printed in full: peek_il takes that name, and its short form, "Store.IStore.Save()",
-        // could be the full name of another type's member.
-        var format = method is IMethodSymbol { ExplicitInterfaceImplementations.Length: > 0 }
-            ? SymbolDisplayFormat.CSharpErrorMessageFormat
-            : SymbolDisplayFormat.CSharpShortErrorMessageFormat;
-        var symbol = method?.ToDisplayString(format)
+        var symbol = (method is IMethodSymbol { ExplicitInterfaceImplementations.Length: > 0 } implementation
+                         ? ExplicitImplementationName(implementation)
+                         : method?.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat))
                      ?? $"{target.TypeName}.{target.MethodName}";
 
         var (origin, file, srcLine, project) = Locate(resolver, method);
@@ -125,6 +122,19 @@ public static class ResolveStackTraceLogic
         return new StackFrameInfo(index, line.Raw, kind, symbol,
             target.Kind is DemangledKind.Lambda or DemangledKind.LocalFunction ? target.EnclosingMethod : null,
             file, srcLine, origin, project);
+    }
+
+    /// <summary>
+    /// An explicit implementation in full, the name peek_il takes: the short form, "Store.IStore.Save()", could be the
+    /// full name of another type's member. An accessor keeps its runtime name, "Ns.Store.Ns.IStore.get_Count()", since
+    /// the displayed "Ns.Store.Ns.IStore.Count.get" could be an ordinary method's.
+    /// </summary>
+    private static string ExplicitImplementationName(IMethodSymbol method)
+    {
+        if (method.AssociatedSymbol == null)
+            return method.ToDisplayString();
+        var parameters = method.Parameters.Select(p => p.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat));
+        return $"{method.ContainingType.ToDisplayString()}.{method.Name}({string.Join(", ", parameters)})";
     }
 
     /// <summary>Demystifier lines carry display-form names plus optional

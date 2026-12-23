@@ -1,4 +1,5 @@
 using System.Reflection.Metadata;
+using ICSharpCode.Decompiler.Metadata;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Metadata;
 using RoslynCodeLens.Models;
@@ -25,8 +26,8 @@ public static class PeekIlLogic
             ?? throw new ArgumentException(
                 $"Could not locate on-disk path for assembly '{assembly.Identity.Name}'.", nameof(methodSymbol));
 
-        EnsureSameBinary(method, disassembler.Cache, assemblyPath);
-        var ilText = disassembler.DisassembleMethod(assemblyPath, method.OriginalDefinition.MetadataToken);
+        var file = OpenLoadedBuild(method, disassembler.Cache, assemblyPath);
+        var ilText = IlDisassemblerAdapter.DisassembleMethod(file, method.OriginalDefinition.MetadataToken);
 
         return new IlPeekResult(
             method.ToDisplayString(),
@@ -57,8 +58,6 @@ public static class PeekIlLogic
         else
         {
             var found = request.Select(FindExplicitImplementations(resolver, request));
-            if (found.Count == 0)
-                found = FindDisplayedAccessors(resolver, methodSymbol);
             if (found.Count == 0)
                 throw new ArgumentException(
                     $"Symbol '{methodSymbol}' not found. Pass a fully-qualified method name with parameter types.", nameof(methodSymbol));
@@ -104,36 +103,6 @@ public static class PeekIlLogic
             .SelectMany(type => resolver.GetMembersOfAllInstances(type));
     }
 
-    /// <summary>
-    /// The property and event accessors displayed as <paramref name="text"/>: this tool and resolve_stack_trace print
-    /// <c>Ns.Store.Count.get</c> for the method whose metadata name is <c>get_Count</c>.
-    /// </summary>
-    private static List<IMethodSymbol> FindDisplayedAccessors(SymbolResolver resolver, string text)
-    {
-        text = text.Trim();
-        var accessor = text[(text.LastIndexOf('.') + 1)..];
-        if (accessor is not ("get" or "set" or "init" or "add" or "remove"))
-            return [];
-
-        var name = TypeNameNormalizer.StripInstantiations(text);
-        var arities = ExplicitImplementationLookup.BacktickArities(name);
-        var segments = TypeNameNormalizer.StripAngleGenerics(TypeNameNormalizer.Normalize(name)).Split('.');
-        // The property and the accessor follow the type; an explicit implementation's interface comes in between.
-        for (var split = segments.Length - 2; split >= 1; split--)
-        {
-            var accessors = ExplicitImplementationLookup
-                .FindTypes(resolver, string.Join('.', segments[..split]), arities).Types
-                .SelectMany(type => resolver.GetMembersOfAllInstances(type))
-                .OfType<IMethodSymbol>()
-                .Where(m => m.AssociatedSymbol != null && string.Equals(m.ToDisplayString(), text, StringComparison.Ordinal))
-                .ToList();
-            if (accessors.Count > 0)
-                return accessors;
-        }
-
-        return [];
-    }
-
     private static IMethodSymbol SingleOverload(
         IReadOnlyList<ISymbol> candidates, SymbolResolver resolver, string methodSymbol)
     {
@@ -163,18 +132,28 @@ public static class PeekIlLogic
     }
 
     /// <summary>
-    /// A metadata token names a method only in the build it was read from. The file can have been replaced since the
-    /// solution was loaded, and the token would then name whatever method the new build has there.
+    /// The assembly's file, in the build <paramref name="method"/> was loaded from. A metadata token names a method only
+    /// in its own build, and the file can have been replaced since. The cache tells builds apart by timestamp, which a
+    /// replaced file can share, so a cached build that does not match is read again.
     /// </summary>
-    private static void EnsureSameBinary(IMethodSymbol method, PEFileCache cache, string assemblyPath)
+    private static PEFile OpenLoadedBuild(IMethodSymbol method, PEFileCache cache, string assemblyPath)
     {
-        var onDisk = cache.Get(assemblyPath).Metadata;
-        var onDiskVersion = onDisk.GetGuid(onDisk.GetModuleDefinition().Mvid);
-        if (method.ContainingModule.GetMetadata()?.GetModuleVersionId() != onDiskVersion)
-            throw new McpToolException(ToolErrorCode.InvalidArgument,
-                $"Assembly '{method.ContainingAssembly.Identity.Name}' on disk is not the build the solution was loaded with. "
-                    + "Run rebuild_solution and try again.",
-                new { assemblyPath });
+        var loaded = method.ContainingModule.GetMetadata()?.GetModuleVersionId();
+        var file = cache.Get(assemblyPath);
+        if (BuildId(file) == loaded)
+            return file;
+
+        cache.Invalidate(assemblyPath);
+        file = cache.Get(assemblyPath);
+        if (BuildId(file) == loaded)
+            return file;
+
+        throw new McpToolException(ToolErrorCode.InvalidArgument,
+            $"Assembly '{method.ContainingAssembly.Identity.Name}' on disk is not the build the solution was loaded with. "
+                + "Run rebuild_solution and try again.",
+            new { assemblyPath });
+
+        static Guid BuildId(PEFile file) => file.Metadata.GetGuid(file.Metadata.GetModuleDefinition().Mvid);
     }
 
     // The file of the very assembly symbol the method came from: a metadata token holds only within its own file, and

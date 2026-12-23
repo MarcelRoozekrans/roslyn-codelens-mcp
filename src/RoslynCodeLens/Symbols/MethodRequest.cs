@@ -37,7 +37,7 @@ internal sealed class MethodRequest
 
     public static MethodRequest Parse(string text)
     {
-        text = text.Trim();
+        text = WithAngleTypeParameters(text.Trim());
         var signature = SignatureQuery.Parse(text);
         if (signature.IsDocumentationId)
             return new MethodRequest(signature.MetadataName, null, signature, false, null);
@@ -52,6 +52,15 @@ internal sealed class MethodRequest
             : null;
         return new MethodRequest(
             name, arity, signature, hasParameterList, parameters is { AreAllNamed: true } ? parameters : null);
+    }
+
+    /// <summary>A stack frame writes a method's type parameters in brackets: "Mark[T](String value)" is
+    /// "Mark&lt;T&gt;(String value)".</summary>
+    private static string WithAngleTypeParameters(string text)
+    {
+        var close = text.LastIndexOf("](", StringComparison.Ordinal);
+        var open = close < 0 ? -1 : text.LastIndexOf('[', close);
+        return open <= 0 ? text : $"{text[..open]}<{text[(open + 1)..close]}>{text[(close + 1)..]}";
     }
 
     /// <summary>
