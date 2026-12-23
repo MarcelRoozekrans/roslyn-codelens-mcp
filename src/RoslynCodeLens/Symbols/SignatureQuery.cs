@@ -347,20 +347,25 @@ public sealed partial class SignatureQuery
     /// <summary>
     /// A type name split into its qualified names, each as its parts with a keyword spelled as its type
     /// (<c>int</c> is <c>System.Int32</c>), and the punctuation between them without whitespace:
-    /// <c>List&lt;int&gt;</c> becomes <c>[List]</c>, <c>&lt;</c>, <c>[System, Int32]</c>, <c>&gt;</c>.
+    /// <c>List&lt;int&gt;</c> becomes <c>[List]</c>, <c>&lt;</c>, <c>[System, Int32]</c>, <c>&gt;</c>. A name after
+    /// <c>global::</c> is marked as rooted, without that prefix.
     /// </summary>
     private static List<TypeToken> Tokenize(string type)
     {
-        var text = type.Replace("global::", "", StringComparison.Ordinal);
+        const string rootMark = "!";
+        var text = type.Replace("global::", rootMark, StringComparison.Ordinal);
         var tokens = new List<TypeToken>();
         var position = 0;
         foreach (Match name in QualifiedNamePattern().Matches(text))
         {
-            AddPunctuation(tokens, text[position..name.Index]);
+            var before = text[position..name.Index].TrimEnd();
+            var isRooted = before.EndsWith(rootMark, StringComparison.Ordinal);
+            AddPunctuation(tokens, isRooted ? before[..^rootMark.Length] : before);
             var parts = name.Value.Split('.').Select(p => p.Trim().TrimStart('@')).ToArray();
             tokens.Add(new TypeToken(
                 parts is [var keyword] && KeywordTypes.TryGetValue(keyword, out var typeName) ? ["System", typeName] : parts,
-                null));
+                null,
+                isRooted));
             position = name.Index + name.Length;
         }
 
@@ -377,7 +382,7 @@ public sealed partial class SignatureQuery
 
     /// <summary>
     /// Whether a requested type names <paramref name="actual"/>: the same shape, with each requested qualified name
-    /// ending the actual one.
+    /// ending the actual one, or being all of it when it is rooted.
     /// </summary>
     private static bool TypeMatches(List<TypeToken> requested, List<TypeToken> actual)
     {
@@ -393,6 +398,7 @@ public sealed partial class SignatureQuery
                     return false;
             }
             else if (want.Parts.Length > have.Parts.Length
+                     || (want.IsRooted && want.Parts.Length != have.Parts.Length)
                      || !want.Parts.AsSpan().SequenceEqual(have.Parts.AsSpan(have.Parts.Length - want.Parts.Length)))
             {
                 return false;
@@ -403,7 +409,7 @@ public sealed partial class SignatureQuery
     }
 
     /// <summary>A qualified name's parts, or the punctuation between names.</summary>
-    private sealed record TypeToken(string[]? Parts, string? Punctuation);
+    private sealed record TypeToken(string[]? Parts, string? Punctuation, bool IsRooted = false);
 
     [GeneratedRegex(@"^[TMPFE]:", RegexOptions.CultureInvariant)]
     private static partial Regex DocumentationIdPrefix();

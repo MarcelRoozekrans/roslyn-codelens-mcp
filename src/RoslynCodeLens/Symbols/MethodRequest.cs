@@ -36,14 +36,25 @@ internal sealed class MethodRequest
     public bool HasSignature => _signature.HasSignature || Arity != null;
 
     /// <summary>
-    /// The full name of <paramref name="method"/>, which peek_il reads back. An accessor keeps its runtime name,
-    /// "Ns.Store.Ns.IStore.get_Count()": the displayed "Ns.Store.Ns.IStore.Count.get" could be an ordinary method's.
+    /// The full name of <paramref name="method"/>, which peek_il reads back. Methods that C# displays under another name
+    /// than the runtime's, accessors, constructors and operators, keep the runtime name: "Ns.Store.get_Count()",
+    /// "Ns.Store..ctor(int)". The displayed "Ns.Store.Count.get" could be an ordinary method's.
     /// </summary>
     public static string FullName(IMethodSymbol method)
     {
-        if (method.AssociatedSymbol == null)
+        var hasRuntimeName = method.AssociatedSymbol != null || method.MethodKind is MethodKind.Constructor
+            or MethodKind.StaticConstructor or MethodKind.UserDefinedOperator or MethodKind.Conversion;
+        if (!hasRuntimeName)
             return method.ToDisplayString();
-        var parameters = method.Parameters.Select(p => p.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat));
+        // Without parameter names, as a method's own display string has them; a parameter's always has the name.
+        var parameters = method.Parameters.Select(p => p.RefKind switch
+        {
+            RefKind.Ref => "ref ",
+            RefKind.Out => "out ",
+            RefKind.In => "in ",
+            RefKind.RefReadOnlyParameter => "ref readonly ",
+            _ => "",
+        } + p.Type.ToDisplayString());
         return $"{method.ContainingType.ToDisplayString()}.{method.Name}({string.Join(", ", parameters)})";
     }
 
@@ -56,12 +67,9 @@ internal sealed class MethodRequest
 
         var hasParameterList = SignatureQuery.TrySplitParameterList(text, out var written, out var parameterList);
         var name = TypeArgumentLists.Strip(written);
-        int? arity = name.Length == written.Length ? null : TypeArgumentLists.Count(written[name.Length..]);
-        // A frame writes simple type names. FrameParameters does not compare namespaces, so a list that has them is not
-        // read as one: "Take(Other.Item item)" must not fit Take(Lib.Item).
-        var parameters = hasParameterList && !parameterList.Contains('.', StringComparison.Ordinal)
-            ? FrameParameters.Parse(parameterList)
-            : null;
+        var typeArguments = name.Length == written.Length ? null : written[name.Length..];
+        int? arity = typeArguments == null ? null : TypeArgumentLists.Count(typeArguments);
+        var parameters = hasParameterList ? FrameParameters.Parse(parameterList, typeArguments?[1..^1]) : null;
         return new MethodRequest(
             name, arity, signature, hasParameterList, parameters is { AreAllNamed: true } ? parameters : null);
     }
@@ -71,8 +79,16 @@ internal sealed class MethodRequest
     private static string WithAngleTypeParameters(string text)
     {
         var close = text.LastIndexOf("](", StringComparison.Ordinal);
-        var open = close < 0 ? -1 : text.LastIndexOf('[', close);
-        return open <= 0 ? text : $"{text[..open]}<{text[(open + 1)..close]}>{text[(close + 1)..]}";
+        // The bracket that opens the list, not one of a type argument: "Echo[Int32[]](Int32[] value)".
+        var depth = 0;
+        for (var i = close; i > 0; i--)
+        {
+            if (text[i] == ']')
+                depth++;
+            else if (text[i] == '[' && --depth == 0)
+                return $"{text[..i]}<{text[(i + 1)..close]}>{text[(close + 1)..]}";
+        }
+        return text;
     }
 
     /// <summary>
@@ -84,7 +100,7 @@ internal sealed class MethodRequest
         var methods = candidates.OfType<IMethodSymbol>().Where(m => Arity == null || m.Arity == Arity).ToList();
         var selected = _signature.Select(methods).ToList();
         if (selected.Count == 0 && _frameParameters != null)
-            selected = methods.Where(_frameParameters.Matches).ToList();
+            selected = methods.Where(m => _frameParameters.Matches(m, compareNamespaces: true)).ToList();
         if (Arity != null || !_hasParameterList)
             return selected;
 

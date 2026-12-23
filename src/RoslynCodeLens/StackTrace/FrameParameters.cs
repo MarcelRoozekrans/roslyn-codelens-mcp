@@ -26,6 +26,8 @@ internal sealed class FrameParameters
 
     private const int MaxDepth = 32;
 
+    private const string GlobalAlias = "global::";
+
     private static readonly string[] Modifiers = ["ref readonly ", "ref ", "out ", "in ", "params ", "this ", "scoped ", "readonly "];
 
     private readonly IReadOnlyList<FrameType?> _types;
@@ -62,11 +64,13 @@ internal sealed class FrameParameters
 
     /// <summary>Whether <paramref name="method"/> takes as many parameters as the frame lists, of the types it names and
     /// passed the way the frame says.</summary>
-    public bool Matches(IMethodSymbol method)
+    /// <param name="method">The method to compare.</param>
+    /// <param name="compareNamespaces">Whether a type written with more than its simple name must be the type of that name.</param>
+    public bool Matches(IMethodSymbol method, bool compareNamespaces = false)
     {
         // Type arguments of another count than the method's type parameters bind none of them.
         var bindings = _methodTypeArguments is { } written && written.Count == method.Arity ? written : null;
-        if (!MatchesTypes(method.Parameters.Select(p => p.Type).ToImmutableArray(), bindings, compareNamespaces: false))
+        if (!MatchesTypes(method.Parameters.Select(p => p.Type).ToImmutableArray(), bindings, compareNamespaces))
             return false;
         for (var i = 0; i < _passing.Count; i++)
         {
@@ -151,9 +155,15 @@ internal sealed class FrameParameters
 
     /// <summary>A type a frame writes: its names from outermost to innermost, and the array ranks, pointers and "?"
     /// written after them, without the by-ref markers a frame can add.</summary>
-    private sealed record FrameType(IReadOnlyList<TypeLevel> Levels, string Suffix)
+    /// <param name="Levels">The names, outermost first, without "global::".</param>
+    /// <param name="Suffix">The array ranks, pointers and "?".</param>
+    /// <param name="IsRooted">Whether the names start with "global::", so that even a single one is a full name.</param>
+    private sealed record FrameType(IReadOnlyList<TypeLevel> Levels, string Suffix, bool IsRooted = false)
     {
         public TypeLevel Type => Levels[^1];
+
+        /// <summary>Whether more than the type's simple name is written.</summary>
+        public bool IsQualified => IsRooted || Levels.Count > 1;
     }
 
     private static List<string> SplitTopLevel(string text)
@@ -210,6 +220,9 @@ internal sealed class FrameParameters
             return new FrameType([new TypeLevel("ValueTuple", elements.Count, elements, IsTuple: true)], suffix);
         }
 
+        var isRooted = core.StartsWith(GlobalAlias, StringComparison.Ordinal);
+        if (isRooted)
+            core = core[GlobalAlias.Length..];
         var segments = SplitLevels(core);
         // A compiler-generated name ("<>f__AnonymousType0`1[System.Int32]", "Outer+<>c") is not one a frame can be
         // held to, nor is "__Canon", the runtime's stand-in for the reference types shared generic code runs over.
@@ -223,7 +236,7 @@ internal sealed class FrameParameters
         DistributeRuntimeArguments(levels);
         if (Keywords.TryGetValue(levels[^1].Name, out var clrName))
             levels[^1] = levels[^1] with { Name = clrName };
-        return new FrameType(levels, suffix);
+        return new FrameType(levels, suffix, isRooted);
     }
 
     /// <summary>
@@ -425,7 +438,7 @@ internal sealed class FrameParameters
             return false;
         if (core is not INamedTypeSymbol named)
             return written.Type.Arity is null or 0;
-        if (compareNamespaces && written.Levels.Count > 1 && !SpellsFullName(written, named))
+        if (compareNamespaces && written.IsQualified && !SpellsFullName(written, named))
             return false;
         if (!FitsLevel(written.Type, named, bindings, compareNamespaces))
             return false;
@@ -445,14 +458,10 @@ internal sealed class FrameParameters
     /// namespaces around it.</summary>
     private static bool SpellsFullName(FrameType written, INamedTypeSymbol type)
     {
-        const string globalAlias = "global::";
         INamespaceOrTypeSymbol? current = type;
         for (var i = written.Levels.Count - 1; i >= 0; i--)
         {
-            var name = written.Levels[i].Name;
-            if (i == 0 && name.StartsWith(globalAlias, StringComparison.Ordinal))
-                name = name[globalAlias.Length..];
-            if (current == null || !string.Equals(name, current.Name, StringComparison.Ordinal))
+            if (current == null || !string.Equals(written.Levels[i].Name, current.Name, StringComparison.Ordinal))
                 return false;
             current = (INamespaceOrTypeSymbol?)current.ContainingType ?? current.ContainingNamespace;
         }

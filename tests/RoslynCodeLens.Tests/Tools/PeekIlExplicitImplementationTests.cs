@@ -38,6 +38,27 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
             public class Base { public Base(int value) { } }
             public class Derived : Base { public Derived() : base(1) { } }
             public class Item { }
+            public class Wrap
+            {
+                public Wrap(Item item, ref int count) { }
+                public Wrap(Item item, string name) { }
+                public Wrap(out Item item) { item = null; }
+                public Wrap(in int count, Item item) { }
+                public Wrap(ref readonly Item item, int count) { }
+                public string this[Item item] { get => "Wrap.get"; }
+            }
+            public class Loose { }
+            public class LooseHolder { public string Take(Loose item) => "Take(Lib.Loose)"; }
+            public class LooseTaker { public string Take(global::Loose item) => "Take(global::Loose)"; }
+            public interface ISum<T> where T : ISum<T> { static abstract string operator +(T a, T b); }
+            public class Sum : ISum<Sum>
+            {
+                static string ISum<Sum>.operator +(Sum a, Sum b) => "Sum.ISum.+";
+                public static string operator -(Sum a, Sum b) => "Sum.-";
+                public static implicit operator string(Sum a) => "Sum.string";
+            }
+            public class LibBin : IRepo<Loose> { string IRepo<Loose>.Get(int id) => "LibBin.Get"; }
+            public class Bin : IRepo<global::Loose> { string IRepo<global::Loose>.Get(int id) => "Bin.Get"; }
             public class Holder { public string Take(Item item) => "Take(Lib.Item)"; }
             public interface IRepo<T> { string Get(int id); }
             public interface IMap<K, V> { string Get(K key); }
@@ -60,6 +81,9 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
                 public string One(int value) => "One";
                 public string Many(System.Collections.Generic.List<int> values) => "Many<int>";
                 public string Many(System.Collections.Generic.List<string> values) => "Many<string>";
+                public string Echo<T>(T value) => "Echo<T>";
+                public string Make<T>(T value) => "Make<T>(T)";
+                public string Make<T>(int value) => "Make<T>(int)";
                 public string Pick(int value) => "Pick(int)";
                 public string Pick(string value) => "Pick(string)";
                 public class Nested : IRepo<int>
@@ -105,6 +129,7 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
             }
         }
         namespace Other { public class Item { } }
+        public class Loose { }
         """;
 
     private const string AppSource = """
@@ -160,6 +185,9 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Slots.Lib.IRepo<Lib.Rack+Slot>.Get(int)", "Slots.Get")]
     [InlineData("Lib.Mixed.Lib.IRepo<Other.Item>.Get(int)", "Mixed.Get(Other)")]
     [InlineData("Lib.Mixed.Lib.IRepo<global::Other.Item>.Get(int)", "Mixed.Get(Other)")]
+    [InlineData("Lib.Bin.Lib.IRepo<global::Loose>.Get(int)", "Bin.Get")]
+    [InlineData("Lib.Bin.Lib.IRepo<Loose>.Get(int)", "Bin.Get")]
+    [InlineData("Lib.LibBin.Lib.IRepo<Loose>.Get(int)", "LibBin.Get")]
     [InlineData("Lib.Multi.Lib.IKeyed.Key()", "Multi.Key")]
     [InlineData("Lib.Multi.Lib.IKeyed`1.Key()", "Multi.Key<int>")]
     // A default interface method.
@@ -209,6 +237,17 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.Lib.IStore.get_Count()")]
     [InlineData("Lib.Indexed.Lib.IIndexed.set_Item(int, string)")]
     [InlineData("Lib.Indexed.get_Label()")]
+    [InlineData("Lib.Store..ctor()")]
+    [InlineData("Lib.Wrap..ctor(Lib.Item, ref int)")]
+    [InlineData("Lib.Wrap.get_Item(Lib.Item)")]
+    [InlineData("Lib.Wrap..ctor(out Lib.Item)")]
+    [InlineData("Lib.Wrap..ctor(in int, Lib.Item)")]
+    [InlineData("Lib.Wrap..ctor(ref readonly Lib.Item, int)")]
+    [InlineData("Lib.Base..ctor(int)")]
+    [InlineData("Lib.Store.Mark<T>(string)")]
+    [InlineData("Lib.Sum.op_Subtraction")]
+    [InlineData("Lib.Sum.op_Implicit")]
+    [InlineData("Lib.Sum.Lib.ISum<Lib.Sum>.op_Addition")]
     [InlineData("Lib.Twin.Lib.IHas<string>.get_Value()")]
     public void SymbolThatPeekIlPrints_ReturnsTheSameIl(string symbol)
     {
@@ -261,6 +300,19 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.Mark(String value)", "Mark")]
     [InlineData("Lib.Store.Mark<T>(String value)", "Mark<T>")]
     [InlineData("Lib.Store.Mark[T](String value)", "Mark<T>")]
+    [InlineData("Lib.LooseTaker.Take(global::Loose)", "Take(global::Loose)")]
+    [InlineData("Lib.LooseTaker.Take(global::Loose item)", "Take(global::Loose)")]
+    [InlineData("Lib.Holder.Take(Lib.Item item)", "Take(Lib.Item)")]
+    [InlineData("Lib.Store.Many(List`1[System.String] values)", "Many<string>")]
+    [InlineData("Lib.Store.Many(System.Collections.Generic.List<int> values)", "Many<int>")]
+    [InlineData("Lib.Holder.Take(global::Lib.Item)", "Take(Lib.Item)")]
+    // The type arguments a stack frame writes on the method.
+    [InlineData("Lib.Store.Echo[Int32[]](Int32[] value)", "Echo<T>")]
+    [InlineData("Lib.Store.Echo[List`1[Int32]](List`1 value)", "Echo<T>")]
+    [InlineData("Lib.Store.Make<Boolean>(Int32 value)", "Make<T>(int)")]
+    [InlineData("Lib.Store.Make[Boolean](Int32 value)", "Make<T>(int)")]
+    [InlineData("Lib.Store.Make[Boolean](Boolean value)", "Make<T>(T)")]
+    [InlineData("Lib.Store.Make[T](T value)", "Make<T>(T)")]
     [InlineData("Lib.IDefaulted.Plain()", "IDefaulted.Plain")]
     public void OrdinaryMethod_ReturnsItsOwnIl(string symbol, string body)
         => Assert.Contains($"ldstr \"{body}\"", _library.Peek(symbol).Il, StringComparison.Ordinal);
@@ -287,6 +339,13 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Slots.Lib.IRepo<Lib.Other.Slot>.Get(int)")]
     [InlineData("Lib.Slots.Lib.IRepo<Other.Lib.Rack.Slot>.Get(int)")]
     [InlineData("Lib.Slots.Lib.IRepo<Rack.Slot>.Get(int)")]
+    [InlineData("Lib.LibBin.Lib.IRepo<global::Loose>.Get(int)")]
+    [InlineData("Lib.LooseHolder.Take(global::Loose item)")]
+    [InlineData("Lib.LooseHolder.Take(global::Loose)")]
+    [InlineData("Lib.Store.Many(System.Collections.Generic.List<global::Int32>)")]
+    [InlineData("Lib.Store.One<T>")]
+    [InlineData("Lib.Store.One<T>(int)")]
+    [InlineData("Lib.Store.Echo[Boolean](Int32 value)")]
     [InlineData("Lib.Box.Lib.IRepo`2.Get(int)")]
     [InlineData("Lib.Single.Lib.IKeyed`1.Key()")]
     [InlineData("Lib.Store.Lib.IStore.Load<T>")]
@@ -328,11 +387,9 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         Assert.Contains("rebuild_solution", error.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
+    [NonWindowsFact]
     public void AssemblyReplacedAfterItWasRead_IsNotReadAgain()
     {
-        if (OperatingSystem.IsWindows())
-            return; // An open assembly cannot be replaced there.
         using var library = new Library();
         Assert.Contains("One", library.Peek("Lib.Store.One(int)").Il, StringComparison.Ordinal);
 
@@ -342,11 +399,9 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         Assert.Contains("rebuild_solution", error.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
+    [NonWindowsFact]
     public void AssemblyReplacedWithTheSameTimestamp_IsReadAfterAReload()
     {
-        if (OperatingSystem.IsWindows())
-            return; // An open assembly cannot be replaced there.
         using var library = new Library();
         Assert.Contains("One", library.Peek("Lib.Store.One(int)").Il, StringComparison.Ordinal);
 
@@ -378,6 +433,15 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     {
         var error = Assert.Throws<ArgumentException>(() => _library.Peek("App.Store.App.IStore.Insert()"));
         Assert.Contains("source symbol", error.Message, StringComparison.Ordinal);
+    }
+
+    private sealed class NonWindowsFactAttribute : FactAttribute
+    {
+        public NonWindowsFactAttribute()
+        {
+            if (OperatingSystem.IsWindows())
+                Skip = "An open assembly cannot be replaced on Windows.";
+        }
     }
 
     /// <summary>The library compiled to a file, since the IL is read from disk, and a project that references it.</summary>
