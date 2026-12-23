@@ -30,7 +30,7 @@ public static class PeekIlLogic
         var ilText = IlDisassemblerAdapter.DisassembleMethod(file, method.OriginalDefinition.MetadataToken);
 
         return new IlPeekResult(
-            method.ToDisplayString(),
+            MethodRequest.FullName(method),
             assembly.Identity.Name,
             assembly.Identity.Version.ToString(),
             ilText);
@@ -92,7 +92,7 @@ public static class PeekIlLogic
             var arities = request.Name.AsSpan().IndexOfAny('`', '<') < 0
                 ? null
                 : ExplicitImplementationLookup.BacktickArities(TypeNameNormalizer.StripInstantiations(request.Name));
-            return ExplicitImplementationLookup.Find(resolver, TypeNameNormalizer.Normalize(request.Name), arities, []);
+            return ExplicitImplementationLookup.Find(resolver, TypeNameNormalizer.Normalize(request.Name), arities, [], isRequest: true);
         }
 
         var lastDot = request.Name.LastIndexOf('.');
@@ -109,7 +109,8 @@ public static class PeekIlLogic
         var overloads = LogicalMemberGroups.DistinctOverloads(candidates, resolver);
         if (overloads.Count > 1)
         {
-            var described = LogicalMemberGroups.DescribeDeclarations(overloads, resolver);
+            var described = LogicalMemberGroups.DescribeDeclarations(
+                overloads, resolver, symbol => MethodRequest.FullName((IMethodSymbol)symbol));
             throw new McpToolException(ToolErrorCode.AmbiguousMatch,
                 $"'{methodSymbol}' matches several methods: {string.Join(", ", described)}. "
                     + "Pass the full name of one of them, with its parameter types.",

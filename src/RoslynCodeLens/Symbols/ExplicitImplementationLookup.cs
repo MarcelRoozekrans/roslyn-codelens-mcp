@@ -40,15 +40,21 @@ internal static class ExplicitImplementationLookup
     /// IKeyed and IKeyed&lt;T&gt;. When the frame's spelling picks none of them and the
     /// stripped name fits more than one interface, nothing is returned rather than a guess.
     /// </para>
+    /// <para>
+    /// A name someone asks for (<paramref name="isRequest"/>) can be answered with the choices, so there every member it
+    /// fits is returned: an interface written without type arguments fits any, and a type argument written with a
+    /// namespace fits only the type of that full name.
+    /// </para>
     /// </summary>
     /// <param name="resolver">The resolver whose types are searched.</param>
     /// <param name="name">The type, interface and member without backtick arities, with '.' between nested types.</param>
     /// <param name="arityTypeName">A name that starts with the containing type's and states arities with backticks.</param>
     /// <param name="implementing">The members that explicitly implement an interface member, by type name and stated
     /// arities; filled here, and shared between lookups.</param>
+    /// <param name="isRequest">Whether the name is a request rather than a stack frame's.</param>
     public static IReadOnlyList<ISymbol> Find(
         SymbolResolver resolver, string name, string? arityTypeName,
-        Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing)
+        Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing, bool isRequest = false)
     {
         var frameName = RemoveWhitespace(name);
         var segments = TypeNameNormalizer.StripAngleGenerics(frameName).Split('.');
@@ -61,7 +67,7 @@ internal static class ExplicitImplementationLookup
         {
             var matches = MatchMembers(
                 resolver, string.Join('.', segments[..split]), string.Join('.', segments[split..]), frameName,
-                arityTypeName, implementing);
+                arityTypeName, implementing, isRequest);
             if (matches != null)
                 return matches;
         }
@@ -71,10 +77,11 @@ internal static class ExplicitImplementationLookup
 
     /// <summary>The members of <paramref name="typeName"/> that explicitly implement
     /// <paramref name="interfaceMember"/> (interface type arguments stripped), narrowed by
-    /// <paramref name="frameName"/>; null when no member fits, empty when the fit is ambiguous.</summary>
+    /// <paramref name="frameName"/>; null when no member has that name, empty when
+    /// none fits or, for a frame, when several interfaces do.</summary>
     private static IReadOnlyList<ISymbol>? MatchMembers(
         SymbolResolver resolver, string typeName, string interfaceMember, string frameName, string? arityTypeName,
-        Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing)
+        Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing, bool isRequest)
     {
         if (!implementing.TryGetValue((typeName, arityTypeName), out var members))
         {
@@ -94,6 +101,9 @@ internal static class ExplicitImplementationLookup
             .ToList();
         if (matches.Count == 0)
             return null;
+        // Before the spelling is compared: "IKeyed`1" is not IKeyed, whose name the request's equals without arities.
+        if (isRequest)
+            matches.RemoveAll(m => StatesOtherArities(arityTypeName, m.Implemented!));
 
         var exact = matches
             .Where(m => SpellsInterfaceMember(frameName, m.Implemented!, ConstructedInterfaceFormat)
@@ -105,7 +115,13 @@ internal static class ExplicitImplementationLookup
 
         // The frame's spelling matched none exactly, e.g. "IRepo<int>" for IRepo<Int32>: a construction whose type
         // arguments the frame readably contradicts is ruled out, and of the rest only one interface may remain.
-        var compatible = matches.Where(m => !ContradictsInterface(frameName, m.Implemented!)).ToList();
+        // A request gets all that remain, to choose from.
+        var compatible = matches
+            .Where(m => !ContradictsInterface(frameName, m.Implemented!, isRequest))
+            .ToList();
+        if (isRequest)
+            return compatible.Select(m => (ISymbol)m.Method).ToList();
+
         var interfaces = compatible
             .Select(m => m.Implemented!.ContainingType)
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
@@ -260,9 +276,9 @@ internal static class ExplicitImplementationLookup
     /// Whether the interface <paramref name="frameName"/> spells before the member's name has type arguments other than
     /// <paramref name="implemented"/>'s: "Ns.IRepo&lt;System.Int32&gt;.Get" against IRepo&lt;string&gt;. An interface nested in
     /// a generic type is compared level by level, so "Ns.Outer&lt;int&gt;.IInner" is not Outer&lt;string&gt;.IInner. Type
-    /// arguments it writes unreadably contradict nothing.
+    /// arguments it writes unreadably contradict nothing, nor do those a request leaves out.
     /// </summary>
-    private static bool ContradictsInterface(string frameName, IMethodSymbol implemented)
+    private static bool ContradictsInterface(string frameName, IMethodSymbol implemented, bool isRequest)
     {
         var end = frameName.Length - implemented.Name.Length - 1;
         for (var level = implemented.ContainingType; level != null && end > 0; level = level.ContainingType)
@@ -272,13 +288,26 @@ internal static class ExplicitImplementationLookup
             var open = segment.IndexOf('<', StringComparison.Ordinal);
             var arguments = open > 0 && segment.EndsWith('>') ? segment[(open + 1)..^1] : null;
             var contradicts = arguments == null
-                ? level.TypeArguments.Length > 0
-                : !FrameParameters.Parse(arguments).MatchesTypes(level.TypeArguments);
+                ? level.TypeArguments.Length > 0 && !isRequest
+                : !FrameParameters.Parse(arguments).MatchesTypes(level.TypeArguments, compareNamespaces: isRequest);
             if (contradicts)
                 return true;
             end = start - 1;
         }
         return false;
+    }
+
+    /// <summary>Whether <paramref name="arityTypeName"/>, which ends in the member's name, states arities on the interface
+    /// that are not <paramref name="implemented"/>'s: "Ns.Box.Ns.IRepo`2.Get" against IRepo&lt;T&gt;.</summary>
+    private static bool StatesOtherArities(string? arityTypeName, IMethodSymbol implemented)
+    {
+        if (arityTypeName == null)
+            return false;
+        var levels = 0;
+        for (var type = implemented.ContainingType; type != null; type = type.ContainingType)
+            levels++;
+        var stated = RuntimeSegments(arityTypeName).SkipLast(1).TakeLast(levels).ToList();
+        return stated.Any(segment => segment.Arity != 0) && !HasArities(implemented.ContainingType, stated);
     }
 
     /// <summary>Where the '.' separated segment of <paramref name="name"/> that ends at <paramref name="end"/> starts,

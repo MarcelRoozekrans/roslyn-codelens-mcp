@@ -35,6 +35,18 @@ internal sealed class MethodRequest
     /// <summary>Whether the request states which overload it means.</summary>
     public bool HasSignature => _signature.HasSignature || Arity != null;
 
+    /// <summary>
+    /// The full name of <paramref name="method"/>, which peek_il reads back. An accessor keeps its runtime name,
+    /// "Ns.Store.Ns.IStore.get_Count()": the displayed "Ns.Store.Ns.IStore.Count.get" could be an ordinary method's.
+    /// </summary>
+    public static string FullName(IMethodSymbol method)
+    {
+        if (method.AssociatedSymbol == null)
+            return method.ToDisplayString();
+        var parameters = method.Parameters.Select(p => p.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat));
+        return $"{method.ContainingType.ToDisplayString()}.{method.Name}({string.Join(", ", parameters)})";
+    }
+
     public static MethodRequest Parse(string text)
     {
         text = WithAngleTypeParameters(text.Trim());

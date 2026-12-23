@@ -66,7 +66,7 @@ internal sealed class FrameParameters
     {
         // Type arguments of another count than the method's type parameters bind none of them.
         var bindings = _methodTypeArguments is { } written && written.Count == method.Arity ? written : null;
-        if (!MatchesTypes(method.Parameters.Select(p => p.Type).ToImmutableArray(), bindings))
+        if (!MatchesTypes(method.Parameters.Select(p => p.Type).ToImmutableArray(), bindings, compareNamespaces: false))
             return false;
         for (var i = 0; i < _passing.Count; i++)
         {
@@ -124,16 +124,19 @@ internal sealed class FrameParameters
     }
 
     /// <summary>Whether <paramref name="types"/> are as many as the listed types, and of the types they name: the
-    /// parameters of a method, or the type arguments of an interface a frame spells.</summary>
-    public bool MatchesTypes(ImmutableArray<ITypeSymbol> types) => MatchesTypes(types, bindings: null);
+    /// parameters of a method, or the type arguments of an interface a frame spells. With
+    /// <paramref name="compareNamespaces"/>, a type written with more than its simple name is held to its full name.</summary>
+    public bool MatchesTypes(ImmutableArray<ITypeSymbol> types, bool compareNamespaces = false)
+        => MatchesTypes(types, bindings: null, compareNamespaces);
 
-    private bool MatchesTypes(ImmutableArray<ITypeSymbol> types, IReadOnlyList<FrameType?>? bindings)
+    private bool MatchesTypes(
+        ImmutableArray<ITypeSymbol> types, IReadOnlyList<FrameType?>? bindings, bool compareNamespaces)
     {
         if (types.Length != _types.Count)
             return false;
         for (var i = 0; i < _types.Count; i++)
         {
-            if (_types[i] is { } written && !Fits(written, types[i], bindings))
+            if (_types[i] is { } written && !Fits(written, types[i], bindings, compareNamespaces))
                 return false;
         }
         return true;
@@ -355,13 +358,14 @@ internal sealed class FrameParameters
 
     /// <summary>Whether the frame's <paramref name="written"/> type fits <paramref name="type"/>, with the method's type
     /// parameters standing for <paramref name="bindings"/> when the frame writes them.</summary>
-    private static bool Fits(FrameType written, ITypeSymbol type, IReadOnlyList<FrameType?>? bindings)
+    private static bool Fits(
+        FrameType written, ITypeSymbol type, IReadOnlyList<FrameType?>? bindings, bool compareNamespaces)
     {
         if (type is IFunctionPointerTypeSymbol)
             return true;
         foreach (var (core, suffix) in Shapes(type))
         {
-            if (FitsShape(written, core, suffix, bindings))
+            if (FitsShape(written, core, suffix, bindings, compareNamespaces))
                 return true;
         }
         return false;
@@ -393,7 +397,8 @@ internal sealed class FrameParameters
         }
     }
 
-    private static bool FitsShape(FrameType written, ITypeSymbol core, string suffix, IReadOnlyList<FrameType?>? bindings)
+    private static bool FitsShape(
+        FrameType written, ITypeSymbol core, string suffix, IReadOnlyList<FrameType?>? bindings, bool compareNamespaces)
     {
         if (core is ITypeParameterSymbol parameter)
         {
@@ -409,32 +414,54 @@ internal sealed class FrameParameters
                 || Equivalent(written with { Suffix = written.Suffix[..^suffix.Length] }, bound);
         }
         return string.Equals(written.Suffix, suffix, StringComparison.Ordinal)
-            && FitsNamed(written, core, bindings);
+            && FitsNamed(written, core, bindings, compareNamespaces);
     }
 
-    private static bool FitsNamed(FrameType written, ITypeSymbol core, IReadOnlyList<FrameType?>? bindings)
+    private static bool FitsNamed(
+        FrameType written, ITypeSymbol core, IReadOnlyList<FrameType?>? bindings, bool compareNamespaces)
     {
         var name = core is IDynamicTypeSymbol ? "Object" : core.Name;
         if (!string.Equals(written.Type.Name, name, StringComparison.Ordinal))
             return false;
         if (core is not INamedTypeSymbol named)
             return written.Type.Arity is null or 0;
-        if (!FitsLevel(written.Type, named, bindings))
+        if (compareNamespaces && written.Levels.Count > 1 && !SpellsFullName(written, named))
+            return false;
+        if (!FitsLevel(written.Type, named, bindings, compareNamespaces))
             return false;
         // An enclosing generic type is held to the type arguments the frame writes on it: "Outer<int>.Inner". Its name
         // is not compared, as a frame's '.' does not tell an enclosing type from a namespace.
         var container = named.ContainingType;
         for (var i = written.Levels.Count - 2; i >= 0 && container != null; i--)
         {
-            if (!FitsLevel(written.Levels[i], container, bindings))
+            if (!FitsLevel(written.Levels[i], container, bindings, compareNamespaces))
                 return false;
             container = container.ContainingType;
         }
         return true;
     }
 
+    /// <summary>Whether <paramref name="written"/>'s names are <paramref name="type"/>'s and those of the types and
+    /// namespaces around it.</summary>
+    private static bool SpellsFullName(FrameType written, INamedTypeSymbol type)
+    {
+        const string globalAlias = "global::";
+        INamespaceOrTypeSymbol? current = type;
+        for (var i = written.Levels.Count - 1; i >= 0; i--)
+        {
+            var name = written.Levels[i].Name;
+            if (i == 0 && name.StartsWith(globalAlias, StringComparison.Ordinal))
+                name = name[globalAlias.Length..];
+            if (current == null || !string.Equals(name, current.Name, StringComparison.Ordinal))
+                return false;
+            current = (INamespaceOrTypeSymbol?)current.ContainingType ?? current.ContainingNamespace;
+        }
+        return current is null or INamespaceSymbol { IsGlobalNamespace: true };
+    }
+
     /// <summary>Whether the arity and type arguments <paramref name="level"/> writes fit <paramref name="type"/>'s.</summary>
-    private static bool FitsLevel(TypeLevel level, INamedTypeSymbol type, IReadOnlyList<FrameType?>? bindings)
+    private static bool FitsLevel(
+        TypeLevel level, INamedTypeSymbol type, IReadOnlyList<FrameType?>? bindings, bool compareNamespaces)
     {
         var arguments = level.IsTuple && type.IsTupleType
             ? type.TupleElements.Select(e => e.Type).ToImmutableArray()
@@ -447,7 +474,7 @@ internal sealed class FrameParameters
             return false;
         for (var i = 0; i < written.Count; i++)
         {
-            if (written[i] is { } argument && !Fits(argument, arguments[i], bindings))
+            if (written[i] is { } argument && !Fits(argument, arguments[i], bindings, compareNamespaces))
                 return false;
         }
         return true;

@@ -107,7 +107,7 @@ public static class ResolveStackTraceLogic
         }
         var kind = KindOf(target, method);
         var symbol = (method is IMethodSymbol { ExplicitInterfaceImplementations.Length: > 0 } implementation
-                         ? ExplicitImplementationName(implementation)
+                         ? MethodRequest.FullName(implementation)
                          : method?.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat))
                      ?? $"{target.TypeName}.{target.MethodName}";
 
@@ -122,19 +122,6 @@ public static class ResolveStackTraceLogic
         return new StackFrameInfo(index, line.Raw, kind, symbol,
             target.Kind is DemangledKind.Lambda or DemangledKind.LocalFunction ? target.EnclosingMethod : null,
             file, srcLine, origin, project);
-    }
-
-    /// <summary>
-    /// An explicit implementation in full, the name peek_il takes: the short form, "Store.IStore.Save()", could be the
-    /// full name of another type's member. An accessor keeps its runtime name, "Ns.Store.Ns.IStore.get_Count()", since
-    /// the displayed "Ns.Store.Ns.IStore.Count.get" could be an ordinary method's.
-    /// </summary>
-    private static string ExplicitImplementationName(IMethodSymbol method)
-    {
-        if (method.AssociatedSymbol == null)
-            return method.ToDisplayString();
-        var parameters = method.Parameters.Select(p => p.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat));
-        return $"{method.ContainingType.ToDisplayString()}.{method.Name}({string.Join(", ", parameters)})";
     }
 
     /// <summary>Demystifier lines carry display-form names plus optional

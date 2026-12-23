@@ -77,7 +77,34 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
                 string Plain() => "IDefaulted.Plain";
             }
             public class Crate<T> : IRepo<int> { string IRepo<int>.Get(int id) => "Crate<T>.Get"; }
+            public class Shelf : IRepo<Item> { string IRepo<Item>.Get(int id) => "Shelf.Get"; }
+            public class Rack : IRepo<System.Collections.Generic.List<Item[]>>
+            {
+                string IRepo<System.Collections.Generic.List<Item[]>>.Get(int id) => "Rack.Get";
+                public class Slot { }
+            }
+            public class Slots : IRepo<Rack.Slot> { string IRepo<Rack.Slot>.Get(int id) => "Slots.Get"; }
+            public class Mixed : IRepo<Item>, IRepo<global::Other.Item>
+            {
+                string IRepo<Item>.Get(int id) => "Mixed.Get(Lib)";
+                string IRepo<global::Other.Item>.Get(int id) => "Mixed.Get(Other)";
+            }
+            public interface IKeyed { string Key(); }
+            public interface IKeyed<T> { string Key(); }
+            public class Multi : IKeyed, IKeyed<int>
+            {
+                string IKeyed.Key() => "Multi.Key";
+                string IKeyed<int>.Key() => "Multi.Key<int>";
+            }
+            public class Single : IKeyed { string IKeyed.Key() => "Single.Key"; }
+            public interface IHas<T> { string Value { get; } }
+            public class Twin : IHas<int>, IHas<string>
+            {
+                string IHas<int>.Value => "Twin.Value<int>";
+                string IHas<string>.Value => "Twin.Value<string>";
+            }
         }
+        namespace Other { public class Item { } }
         """;
 
     private const string AppSource = """
@@ -123,6 +150,18 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.Lib.IStore.Tag(String value)", "Store.Tag")]
     [InlineData("Lib.Store.Lib.IStore.Tag<T>(String value)", "Store.Tag<T>")]
     [InlineData("Lib.Store.Lib.IStore.Tag[T](String value)", "Store.Tag<T>")]
+    // Type arguments of the interface: with their namespace, by simple name, or left out where one interface fits.
+    [InlineData("Lib.Shelf.Lib.IRepo<Lib.Item>.Get(int)", "Shelf.Get")]
+    [InlineData("Lib.Shelf.Lib.IRepo<Item>.Get(int)", "Shelf.Get")]
+    [InlineData("Lib.Shelf.Lib.IRepo.Get(int)", "Shelf.Get")]
+    [InlineData("Lib.Shelf.Lib.IRepo`1.Get(int)", "Shelf.Get")]
+    [InlineData("Lib.Box`1.Lib.IRepo.Get(int)", "Box<T>.Get")]
+    [InlineData("Lib.Rack.Lib.IRepo<List<Lib.Item[]>>.Get(int)", "Rack.Get")]
+    [InlineData("Lib.Slots.Lib.IRepo<Lib.Rack+Slot>.Get(int)", "Slots.Get")]
+    [InlineData("Lib.Mixed.Lib.IRepo<Other.Item>.Get(int)", "Mixed.Get(Other)")]
+    [InlineData("Lib.Mixed.Lib.IRepo<global::Other.Item>.Get(int)", "Mixed.Get(Other)")]
+    [InlineData("Lib.Multi.Lib.IKeyed.Key()", "Multi.Key")]
+    [InlineData("Lib.Multi.Lib.IKeyed`1.Key()", "Multi.Key<int>")]
     // A default interface method.
     [InlineData("Lib.IDefaulted.Lib.IStore.Load()", "IDefaulted.Load")]
     // Documentation comment ids.
@@ -165,11 +204,43 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         Assert.Contains(expected, _library.Peek(printed.Symbol).Il, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void SymbolThatPeekIlPrints_ReturnsTheSameIl()
+    [Theory]
+    [InlineData("Lib.Box`1.Lib.IRepo<T>.Get(int)")]
+    [InlineData("Lib.Store.Lib.IStore.get_Count()")]
+    [InlineData("Lib.Indexed.Lib.IIndexed.set_Item(int, string)")]
+    [InlineData("Lib.Indexed.get_Label()")]
+    [InlineData("Lib.Twin.Lib.IHas<string>.get_Value()")]
+    public void SymbolThatPeekIlPrints_ReturnsTheSameIl(string symbol)
     {
-        var first = _library.Peek("Lib.Box`1.Lib.IRepo<T>.Get(int)");
+        var first = _library.Peek(symbol);
         Assert.Equal(first.Il, _library.Peek(first.MethodFullName).Il);
+    }
+
+    [Theory]
+    [InlineData("Lib.Store.Lib.IRepo.Get", "Lib.Store.Lib.IRepo<int>.Get(int)", "Lib.Store.Lib.IRepo<string>.Get(int)")]
+    [InlineData("Lib.Store.Lib.IRepo.Get(int)", "Lib.Store.Lib.IRepo<int>.Get(int)", "Lib.Store.Lib.IRepo<string>.Get(int)")]
+    [InlineData("Lib.Mixed.Lib.IRepo<Item>.Get(int)", "Lib.Mixed.Lib.IRepo<Lib.Item>.Get(int)", "Lib.Mixed.Lib.IRepo<Other.Item>.Get(int)")]
+    [InlineData("Lib.Twin.Lib.IHas.get_Value", "Lib.Twin.Lib.IHas<System.Int32>.get_Value()", "Lib.Twin.Lib.IHas<System.String>.get_Value()")]
+    public void NameThatFitsSeveralInterfaces_ListsNamesThatCanBeRead(string symbol, params string[] candidates)
+    {
+        var error = Assert.Throws<McpToolException>(() => _library.Peek(symbol));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        foreach (var candidate in candidates)
+        {
+            Assert.Contains(candidate, error.Message, StringComparison.Ordinal);
+            Assert.Contains("ldstr", _library.Peek(candidate).Il, StringComparison.Ordinal);
+        }
+    }
+
+    // resolve_stack_trace does not list choices, so it holds a frame to other rules than peek_il does a request.
+    [Theory]
+    [InlineData("at Lib.Store.Lib.IRepo.Get(Int32 id)", "unresolved")]
+    [InlineData("at Lib.Shelf.Lib.IRepo.Get(Int32 id)", "unresolved")]
+    [InlineData("at Lib.Slots.Lib.IRepo<Rack.Slot>.Get(Int32 id)", "metadata")]
+    public void FrameWithAnIncompleteInterface_ResolvesAsBefore(string line, string origin)
+    {
+        var frame = Assert.Single(ResolveStackTraceLogic.Execute(_library.Resolver, _library.Metadata, line).Frames);
+        Assert.Equal(origin, frame.Origin);
     }
 
     // Overloads that share their parameter names, and a nested type, whose metadata row has no namespace.
@@ -211,6 +282,13 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Holder.Take(Other.Item item)")]
     [InlineData("Lib.Box`2.Lib.IRepo<int>.Get(int)")]
     [InlineData("Lib.Store.Lib.IRepo<System.Int64>.Get(int)")]
+    [InlineData("Lib.Shelf.Lib.IRepo<Other.Item>.Get(int)")]
+    [InlineData("Lib.Rack.Lib.IRepo<List<Other.Item[]>>.Get(int)")]
+    [InlineData("Lib.Slots.Lib.IRepo<Lib.Other.Slot>.Get(int)")]
+    [InlineData("Lib.Slots.Lib.IRepo<Other.Lib.Rack.Slot>.Get(int)")]
+    [InlineData("Lib.Slots.Lib.IRepo<Rack.Slot>.Get(int)")]
+    [InlineData("Lib.Box.Lib.IRepo`2.Get(int)")]
+    [InlineData("Lib.Single.Lib.IKeyed`1.Key()")]
     [InlineData("Lib.Store.Lib.IStore.Load<T>")]
     [InlineData("Store.IRepo.Get(int)")]
     [InlineData("M:Lib.Store.Lib#IStore#Missing")]
