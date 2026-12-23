@@ -156,12 +156,18 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
     public async Task Query_AfterAFailedWarmupAndAFailedRebuild_RecoversOnceTheSolutionLoads()
     {
         using var solution = new TwoProjectSolution();
-        using var manager = await SolutionManager.CreateAsync(solution.Path, new ProjectFilter([], ["Removed"]));
+        using var solutions = MultiSolutionManager.CreateEmpty();
+        await solutions.LoadSolutionAsync(solution.Path, new ProjectFilter([], ["Removed"]));
+        var manager = solutions.Resolve(null);
         await manager.WaitForWarmupAsync();
         manager.FailWarmupForTest(new InvalidOperationException("compilation failed"));
         solution.WriteSolution("Kept");
         await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ForceReloadAsync());
-        Assert.Throws<InvalidOperationException>(manager.GetLoadedSolution);
+        var refusal = Assert.Throws<InvalidOperationException>(manager.GetLoadedSolution);
+        Assert.Contains("filter this solution was loaded with", refusal.Message, StringComparison.Ordinal);
+        var listed = Assert.Single(solutions.ListSolutions());
+        Assert.Equal("error", listed.Status);
+        Assert.Contains("filter this solution was loaded with", Assert.Single(listed.LoadDiagnostics!), StringComparison.Ordinal);
 
         solution.WriteSolution("Kept", "Removed");
 
@@ -210,6 +216,7 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
         using var solution = new TwoProjectSolution();
         using var manager = await SolutionManager.CreateAsync(solution.Path);
         await manager.WaitForWarmupAsync();
+        var before = manager.GetLoadedSolution().Solution;
         Workspace? reopened = null;
         manager.WorkspaceReopenedForTest = workspace =>
         {
@@ -225,7 +232,7 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
         else
         {
             manager.SimulateFileChangeForTest(solution.ProjectFile("Kept"));
-            _ = manager.GetLoadedSolution();
+            Assert.Same(before, manager.GetLoadedSolution().Solution);
         }
 
         Assert.Empty(reopened!.CurrentSolution.ProjectIds);

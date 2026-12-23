@@ -249,7 +249,20 @@ public sealed class SolutionManager : IDisposable
         _warmupTask?.GetAwaiter().GetResult();
         RebuildIfStale();
         if (_warmupException != null)
-            throw new InvalidOperationException("Solution warmup failed.", _warmupException);
+        {
+            throw new InvalidOperationException(
+                ReloadFailure is { } failure ? $"Solution warmup failed. {failure}" : "Solution warmup failed.",
+                _warmupException);
+        }
+    }
+
+    /// <summary>
+    /// Why the last reload failed, or <c>null</c> when none has since the last one that succeeded. Reads the state in
+    /// place without bringing it up to date, so it also answers while queries are refused.
+    /// </summary>
+    public string? ReloadFailure
+    {
+        get { lock (_lock) return _loaded.ReloadFailure; }
     }
 
     private void ThrowIfLoadFailed()
@@ -543,21 +556,7 @@ public sealed class SolutionManager : IDisposable
         var newResolver = new SymbolResolver(newLoaded);
         var newMetadataResolver = new MetadataSymbolResolver(newLoaded, newResolver);
 
-        Workspace? oldWorkspace;
-        bool disposed;
-        lock (_lock)
-        {
-            _loaded = newLoaded;
-            _resolver = newResolver;
-            _metadataResolver = newMetadataResolver;
-            oldWorkspace = _workspace;
-            _warmupException = null;
-            disposed = _disposed;
-            if (!disposed)
-                _workspace = workspace;
-        }
-
-        if (disposed)
+        if (!TrySwapIn(newLoaded, newResolver, newMetadataResolver, analyzerLoader, workspace, out _, out var oldWorkspace))
         {
             // Unloaded while reloading: Dispose released only the workspace it saw.
             workspace.Dispose();
@@ -796,7 +795,7 @@ public sealed class SolutionManager : IDisposable
     /// </summary>
     private bool TrySwapIn(
         LoadedSolution loaded, SymbolResolver resolver, MetadataSymbolResolver metadataResolver,
-        ShadowCopyAnalyzerAssemblyLoader analyzerLoader, Workspace workspace,
+        ShadowCopyAnalyzerAssemblyLoader? analyzerLoader, Workspace workspace,
         out ShadowCopyAnalyzerAssemblyLoader? oldLoader, out Workspace? oldWorkspace)
     {
         lock (_lock)
