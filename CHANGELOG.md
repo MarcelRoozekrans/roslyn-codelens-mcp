@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.6](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.5...v2.25.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* **peek_il:** read explicit interface implementations and the right overload ([#800](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/800)) ([5e4a7aa](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/5e4a7aa57711e168b9d60e1dec2b84b05141cfa9)), refs [#776](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/776)
+
 ## [2.25.5](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.4...v2.25.5) (2026-12-23)
 
 
