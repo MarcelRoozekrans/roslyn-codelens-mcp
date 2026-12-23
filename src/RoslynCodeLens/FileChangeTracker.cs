@@ -148,9 +148,13 @@ public sealed class FileChangeTracker : IDisposable
         return watcher;
     }
 
+    /// <summary>
+    /// Whether anything waits for a rebuild. A pending full reload counts on its own: while no project is loaded,
+    /// there is none to mark stale.
+    /// </summary>
     public bool HasStaleProjects
     {
-        get { lock (_lock) return _staleProjects.Count > 0; }
+        get { lock (_lock) return _staleProjects.Count > 0 || _requiresFullReload; }
     }
 
     public IReadOnlySet<ProjectId> GetStaleProjectIds()

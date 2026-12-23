@@ -19,7 +19,8 @@ public static class LoadSolutionTool
                  "silently fall back to a full load; if unsure of exact names, do a no-filter load " +
                  "first and call list_solutions to discover them. If the same `path` is already loaded, " +
                  "providing a new filter disposes the previous workspace (replace semantics). " +
-                 "If the solution is already loaded with no filter, it simply activates it (~instant). " +
+                 "If you pass no filter for a solution that is already loaded, it simply activates it (~instant), with the filter it " +
+                 "was loaded with; rebuild_solution keeps that filter too. To get the whole solution, call unload_solution first. " +
                  "New solutions take ~3 seconds to load and compile. " +
                  "For very large solutions (hundreds of projects) that take minutes to open, pass " +
                  "`background: true` to return a taskId immediately instead of blocking; wait on it with " +
@@ -92,15 +93,15 @@ public static class LoadSolutionTool
     /// <summary>
     /// The warning for a degraded load, or an empty string. A degraded load means a project opened with unresolved
     /// references: it is not restored, or MSBuildWorkspace dropped them under contention, so results from those projects
-    /// may be incomplete. A retry is suggested only for the cause a retry can clear; each diagnostic names its own fix.
+    /// may be incomplete. A failed reload of a solution that is already loaded is listed too. A retry is suggested only for the cause a retry can clear; each diagnostic names its own fix.
     /// </summary>
     internal static string DegradedNote(IReadOnlyList<string> degraded)
     {
         if (degraded.Count == 0)
             return "";
 
-        var retryHint = degraded.Any(SolutionLoader.IsRetryable) ? " Run rebuild_solution to re-attempt the load, or for a filtered load call load_solution again with the same filter." : "";
-        return $" ⚠ {degraded.Count} project(s) loaded with unresolved references (results for them may be incomplete): " +
+        var retryHint = degraded.Any(SolutionLoader.IsRetryable) ? " Run rebuild_solution to re-attempt the load." : "";
+        return $" ⚠ {degraded.Count} load diagnostic(s), so results may be incomplete or out of date: " +
                $"{string.Join("; ", degraded.Take(5))}{(degraded.Count > 5 ? " …" : "")}.{retryHint}";
     }
 }

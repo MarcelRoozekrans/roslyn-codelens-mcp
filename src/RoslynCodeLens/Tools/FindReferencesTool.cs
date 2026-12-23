@@ -24,7 +24,7 @@ public static class FindReferencesTool
                  "(rare fallback). Pass `kinds` to return " +
                  "only some (e.g. `[\"write\",\"readwrite\"]` for mutation sites). Envelope adds a `byKind` " +
                  "summary and a `status`: `ok`, or `notFound` when the name resolves to no symbol (unlike `ok` with no " +
-                 "items), plus `unreliable` when the solution loaded degraded and results may be incomplete. Multiple references on one line are reported separately with a `column`.")]
+                 "items), plus `unreliable` when the solution loaded degraded or its last reload failed, and results may be incomplete or out of date. Multiple references on one line are reported separately with a `column`.")]
     public static ToolListResult<SymbolReference> Execute(
         MultiSolutionManager manager,
         [Description("Symbol name: simple type (`MyClass`), fully qualified (`Namespace.MyClass`), or member (`MyClass.MyProperty`)")]

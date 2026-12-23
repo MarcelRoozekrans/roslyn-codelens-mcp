@@ -132,6 +132,8 @@ public sealed class MultiSolutionManager : IDisposable
                     catch (InvalidOperationException ex) when (ex.Message.Contains("warmup failed", StringComparison.OrdinalIgnoreCase))
                     {
                         status = "error";
+                        if (m.ReloadFailure is { } failure)
+                            loadDiagnostics = [failure];
                     }
                     catch (Exception ex)
                     {

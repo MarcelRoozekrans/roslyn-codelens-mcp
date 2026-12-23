@@ -16,9 +16,36 @@ public class LoadedSolution
     /// Non-empty means the load is degraded — some projects opened with dropped
     /// references, so results from those projects may be incomplete. Surfaced so
     /// callers can warn instead of silently returning empty/partial results.
+    /// A failed reload is one too, see <see cref="WithReloadFailure"/>.
     /// </summary>
     public IReadOnlyList<string> LoadDiagnostics { get; init; } = Array.Empty<string>();
     public bool Degraded => LoadDiagnostics.Count > 0;
+
+    /// <summary>
+    /// The last entry of <see cref="LoadDiagnostics"/> when the reload after a file change failed, so this state is
+    /// behind the disk; otherwise null.
+    /// </summary>
+    public string? ReloadFailure { get; private init; }
+
+    /// <summary>
+    /// This state with <paramref name="failure"/> as its reload failure in place of an earlier one, or without one
+    /// when it is null.
+    /// </summary>
+    public LoadedSolution WithReloadFailure(string? failure)
+    {
+        if (string.Equals(failure, ReloadFailure, StringComparison.Ordinal))
+            return this;
+
+        var fromLoad = ReloadFailure == null ? LoadDiagnostics : LoadDiagnostics.SkipLast(1).ToArray();
+        return new LoadedSolution
+        {
+            Solution = Solution,
+            Compilations = Compilations,
+            SkippedProjects = SkippedProjects,
+            LoadDiagnostics = failure == null ? fromLoad : [.. fromLoad, failure],
+            ReloadFailure = failure
+        };
+    }
 
     public static LoadedSolution Empty { get; } = CreateEmpty();
 
