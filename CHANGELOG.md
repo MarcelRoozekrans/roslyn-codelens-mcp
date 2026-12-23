@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.5](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.4...v2.25.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **rebuild_solution:** keep the load_solution project filter on every reload ([#795](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/795)) ([436193a](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/436193a755219812e12dc5a15c1f47bf7c16c236)), refs [#778](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/778)
+
 ## [2.25.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.3...v2.25.4) (2026-12-22)
 
 
