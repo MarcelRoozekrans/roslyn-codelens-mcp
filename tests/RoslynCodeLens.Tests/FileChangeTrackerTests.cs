@@ -75,7 +75,7 @@ public class FileChangeTrackerTests : IAsyncLifetime
     }
 
     [Fact]
-    public void FindProjectForFile_ReturnsCorrectProject()
+    public void FindProjectsForFile_ReturnsCorrectProject()
     {
         var tracker = new FileChangeTracker(_loaded, _solutionPath);
         var project = _loaded.Solution.Projects.First();
@@ -83,7 +83,7 @@ public class FileChangeTrackerTests : IAsyncLifetime
 
         if (doc != null)
         {
-            var foundId = tracker.FindProjectForFile(doc.FilePath!);
+            var foundId = Assert.Single(tracker.FindProjectsForFile(doc.FilePath!));
             Assert.Equal(project.Id, foundId);
         }
         tracker.Dispose();

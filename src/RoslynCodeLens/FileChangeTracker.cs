@@ -5,7 +5,9 @@ namespace RoslynCodeLens;
 
 public sealed class FileChangeTracker : IDisposable
 {
-    private readonly Dictionary<string, ProjectId> _fileToProject;
+    // A file belongs to several projects when it is linked, or when its project targets several frameworks: each
+    // target framework is a project of its own, with the same documents and the same project file.
+    private readonly Dictionary<string, List<ProjectId>> _fileToProjects;
     private readonly Dictionary<ProjectId, List<ProjectId>> _reverseDeps;
     private readonly HashSet<ProjectId> _staleProjects = new();
     private readonly HashSet<string> _changedDocumentPaths = new(StringComparer.OrdinalIgnoreCase);
@@ -15,6 +17,7 @@ public sealed class FileChangeTracker : IDisposable
     private bool _disposed;
     private readonly string _solutionDir;
     private readonly Action<FileSystemWatcher> _startWatcher;
+    private readonly TimeSpan _debounce;
     private readonly Lock _lock = new();
     private Timer? _debounceTimer;
     private readonly HashSet<string> _pendingChanges = new(StringComparer.OrdinalIgnoreCase);
@@ -31,9 +34,13 @@ public sealed class FileChangeTracker : IDisposable
 
     /// <param name="startWatcher">Starts one configured watcher. Injected by tests, so they can simulate
     /// a host that has no file-watch handle left without using one.</param>
-    internal FileChangeTracker(LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher)
+    /// <param name="debounce">How long to collect changes before classifying them, 200 ms by default. Injected by
+    /// tests, so that a change stays pending until a query asks for it.</param>
+    internal FileChangeTracker(
+        LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null)
     {
-        _fileToProject = new Dictionary<string, ProjectId>(StringComparer.OrdinalIgnoreCase);
+        _debounce = debounce ?? TimeSpan.FromMilliseconds(200);
+        _fileToProjects = new Dictionary<string, List<ProjectId>>(StringComparer.OrdinalIgnoreCase);
         _reverseDeps = new Dictionary<ProjectId, List<ProjectId>>();
         PopulateMappings(loaded);
 
@@ -222,11 +229,11 @@ public sealed class FileChangeTracker : IDisposable
         }
     }
 
-    public ProjectId? FindProjectForFile(string filePath)
+    public IReadOnlyList<ProjectId> FindProjectsForFile(string filePath)
     {
         lock (_lock)
         {
-            return _fileToProject.TryGetValue(filePath, out var id) ? id : null;
+            return _fileToProjects.TryGetValue(filePath, out var ids) ? ids.ToArray() : [];
         }
     }
 
@@ -274,8 +281,7 @@ public sealed class FileChangeTracker : IDisposable
             if (requiresFullReload)
             {
                 _requiresFullReload = true;
-                foreach (var projectId in _fileToProject.Values)
-                    _staleProjects.Add(projectId);
+                MarkAllStale();
             }
         }
     }
@@ -289,8 +295,7 @@ public sealed class FileChangeTracker : IDisposable
         lock (_lock)
         {
             _requiresFullReload = true;
-            foreach (var projectId in _fileToProject.Values)
-                _staleProjects.Add(projectId);
+            MarkAllStale();
         }
     }
 
@@ -298,7 +303,7 @@ public sealed class FileChangeTracker : IDisposable
     {
         lock (_lock)
         {
-            _fileToProject.Clear();
+            _fileToProjects.Clear();
             _reverseDeps.Clear();
             PopulateMappings(loaded);
         }
@@ -311,10 +316,10 @@ public sealed class FileChangeTracker : IDisposable
             foreach (var doc in project.Documents)
             {
                 if (doc.FilePath != null)
-                    _fileToProject[doc.FilePath] = project.Id;
+                    AddFile(doc.FilePath, project.Id);
             }
             if (project.FilePath != null)
-                _fileToProject[project.FilePath] = project.Id;
+                AddFile(project.FilePath, project.Id);
         }
 
         foreach (var project in loaded.Solution.Projects)
@@ -331,6 +336,16 @@ public sealed class FileChangeTracker : IDisposable
         }
     }
 
+    private void AddFile(string filePath, ProjectId projectId)
+    {
+        if (!_fileToProjects.TryGetValue(filePath, out var projectIds))
+        {
+            projectIds = new List<ProjectId>(1);
+            _fileToProjects[filePath] = projectIds;
+        }
+        projectIds.Add(projectId);
+    }
+
     /// <summary>
     /// Classifies one changed path and records its effect. Must be called under <see cref="_lock"/>.
     /// A change to a known <c>.cs</c> document is incremental (its text can be re-applied in
@@ -344,9 +359,10 @@ public sealed class FileChangeTracker : IDisposable
         if (filePath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
             return;
 
-        if (_fileToProject.TryGetValue(filePath, out var projectId))
+        if (_fileToProjects.TryGetValue(filePath, out var projectIds))
         {
-            MarkStaleTransitive(projectId);
+            foreach (var projectId in projectIds)
+                MarkStaleTransitive(projectId);
             if (filePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
                 _changedDocumentPaths.Add(filePath);
             else
@@ -357,9 +373,14 @@ public sealed class FileChangeTracker : IDisposable
             // Unknown file (new source file, props/targets, unmapped import) — mark all
             // projects stale and force a full reload.
             _requiresFullReload = true;
-            foreach (var pid in _fileToProject.Values)
-                _staleProjects.Add(pid);
+            MarkAllStale();
         }
+    }
+
+    private void MarkAllStale()
+    {
+        foreach (var projectIds in _fileToProjects.Values)
+            _staleProjects.UnionWith(projectIds);
     }
 
     private void MarkStaleTransitive(ProjectId projectId)
@@ -379,7 +400,8 @@ public sealed class FileChangeTracker : IDisposable
         OnFileChangedPath(e.FullPath);
     }
 
-    private void OnFileChangedPath(string fullPath)
+    /// <summary>What a watcher event does. Internal so a test can raise one without a file watcher.</summary>
+    internal void OnFileChangedPath(string fullPath)
     {
         if (fullPath.Contains("/obj/") || fullPath.Contains("\\obj\\")
             || fullPath.Contains("/bin/") || fullPath.Contains("\\bin\\"))
@@ -391,15 +413,24 @@ public sealed class FileChangeTracker : IDisposable
                 return; // a late event must not start a timer that nothing disposes
             _pendingChanges.Add(fullPath);
             _debounceTimer?.Dispose();
-            _debounceTimer = new Timer(ProcessPendingChanges, null, 200, Timeout.Infinite);
+            _debounceTimer = new Timer(ProcessPendingChanges, null, _debounce, Timeout.InfiniteTimeSpan);
         }
     }
+
+    /// <summary>
+    /// Classifies the changes that still wait for the debounce timer. A query calls this before it looks for stale
+    /// projects, so a save made just before it counts (#788). An event the operating system has not delivered yet
+    /// is still missed.
+    /// </summary>
+    public void ClassifyPendingChanges() => ProcessPendingChanges(null);
 
     private void ProcessPendingChanges(object? state)
     {
         HashSet<string> changes;
         lock (_lock)
         {
+            if (_disposed)
+                return;
             changes = new HashSet<string>(_pendingChanges, StringComparer.OrdinalIgnoreCase);
             _pendingChanges.Clear();
 

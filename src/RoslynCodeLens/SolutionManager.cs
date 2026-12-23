@@ -298,6 +298,7 @@ public sealed class SolutionManager : IDisposable
 
     private void RebuildIfStale()
     {
+        _tracker?.ClassifyPendingChanges();
         if (_tracker == null || !_tracker.HasStaleProjects)
             return;
 
@@ -376,12 +377,15 @@ public sealed class SolutionManager : IDisposable
     /// preserved, the stale ids still resolve, unchanged projects reuse their carried-over
     /// compilations, and the resulting symbols stay valid against the same solution — so
     /// <c>SymbolFinder</c> works. Returns false (escalate to a full reload) if a changed file
-    /// can't be read or isn't a document in the current solution.
+    /// can't be read or isn't a document in the current solution. Recompiles nothing when every
+    /// text is already compiled in: one save raises several events, and a late one arrives after
+    /// a query, or the tool that wrote the file, applied it.
     /// </summary>
     private async Task<bool> TryRebuildIncrementalAsync(
         IReadOnlySet<ProjectId> staleIds, IReadOnlyList<string> changedDocumentPaths)
     {
         var solution = _loaded.Solution;
+        var changed = false;
 
         foreach (var path in changedDocumentPaths)
         {
@@ -394,8 +398,17 @@ public sealed class SolutionManager : IDisposable
                 return false; // deleted or unreadable — reload
 
             foreach (var docId in docIds)
+            {
+                if (CompiledText(docId) is { } compiled && HoldsSameFile(compiled, text))
+                    continue;
+
                 solution = solution.WithDocumentText(docId, text);
+                changed = true;
+            }
         }
+
+        if (!changed)
+            return true;
 
         await RecompileAndSwapAsync(solution, staleIds).ConfigureAwait(false);
 
@@ -599,6 +612,27 @@ public sealed class SolutionManager : IDisposable
         await Console.Error.WriteLineAsync("[roslyn-codelens] Rebuild complete.").ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// The text a document was compiled from, which is what queries answer from. The document itself may load its text
+    /// from disk again, and would then already hold a save that is not compiled in yet.
+    /// </summary>
+    private Microsoft.CodeAnalysis.Text.SourceText? CompiledText(DocumentId documentId)
+    {
+        var path = _loaded.Solution.GetDocument(documentId)?.FilePath;
+        return _loaded.Compilations.TryGetValue(documentId.ProjectId, out var compilation)
+            ? compilation.SyntaxTrees.FirstOrDefault(t => string.Equals(t.FilePath, path, StringComparison.Ordinal))?.GetText()
+            : null;
+    }
+
+    /// <summary>
+    /// Whether two texts have the same content and the same byte order mark. A write tool saves a file in the encoding
+    /// of the loaded text, so a save that only added or removed the mark counts as a change.
+    /// </summary>
+    private static bool HoldsSameFile(
+        Microsoft.CodeAnalysis.Text.SourceText compiled, Microsoft.CodeAnalysis.Text.SourceText disk) =>
+        compiled.ContentEquals(disk)
+        && Enumerable.SequenceEqual(compiled.Encoding?.GetPreamble() ?? [], disk.Encoding?.GetPreamble() ?? []);
+
     /// <summary>Whether the file at <paramref name="path"/> holds exactly <paramref name="text"/>.
     /// False for a document without a file and for a file that cannot be read.</summary>
     private static async Task<bool> DiskHoldsAsync(string? path, Microsoft.CodeAnalysis.Text.SourceText text)
@@ -732,6 +766,7 @@ public sealed class SolutionManager : IDisposable
 
         // Everything stale so far is covered by the reload below. Taken now rather than cleared after
         // the swap, so changes made while the reload runs stay stale; put back if the reload fails.
+        tracker?.ClassifyPendingChanges();
         var staleBefore = tracker?.DrainStale();
         try
         {
