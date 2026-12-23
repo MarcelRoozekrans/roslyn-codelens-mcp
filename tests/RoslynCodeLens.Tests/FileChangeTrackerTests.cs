@@ -90,6 +90,14 @@ public class FileChangeTrackerTests : IAsyncLifetime
     }
 
     [Fact]
+    public void FindProjectsForFile_UnknownFile_IsEmpty()
+    {
+        using var tracker = new FileChangeTracker(_loaded, _solutionPath);
+
+        Assert.Empty(tracker.FindProjectsForFile(Path.Combine(Path.GetDirectoryName(_solutionPath)!, "Unknown.cs")));
+    }
+
+    [Fact]
     public void Constructor_WithRelativePath_DoesNotThrow()
     {
         // This was the bug: a relative path like "TestSolution.slnx" caused

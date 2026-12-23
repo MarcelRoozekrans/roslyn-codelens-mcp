@@ -399,7 +399,7 @@ public sealed class SolutionManager : IDisposable
 
             foreach (var docId in docIds)
             {
-                if (CompiledText(docId) is { } compiled && HoldsSameFile(compiled, text))
+                if (CompiledText(docId.ProjectId, path) is { } compiled && HoldsSameFile(compiled, text))
                     continue;
 
                 solution = solution.WithDocumentText(docId, text);
@@ -613,25 +613,22 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
-    /// The text a document was compiled from, which is what queries answer from. The document itself may load its text
-    /// from disk again, and would then already hold a save that is not compiled in yet.
+    /// The text a file was compiled from in one project, which is what queries answer from. The document may load its
+    /// text from disk again, and would then already hold a save that is not compiled in yet. Null when it was not compiled.
     /// </summary>
-    private Microsoft.CodeAnalysis.Text.SourceText? CompiledText(DocumentId documentId)
-    {
-        var path = _loaded.Solution.GetDocument(documentId)?.FilePath;
-        return _loaded.Compilations.TryGetValue(documentId.ProjectId, out var compilation)
-            ? compilation.SyntaxTrees.FirstOrDefault(t => string.Equals(t.FilePath, path, StringComparison.Ordinal))?.GetText()
-            : null;
-    }
+    private Microsoft.CodeAnalysis.Text.SourceText? CompiledText(ProjectId projectId, string path) =>
+        _loaded.Compilations.GetValueOrDefault(projectId)?.SyntaxTrees
+            .FirstOrDefault(t => string.Equals(t.FilePath, path, StringComparison.Ordinal))?.GetText();
 
     /// <summary>
     /// Whether two texts have the same content and the same byte order mark. A write tool saves a file in the encoding
-    /// of the loaded text, so a save that only added or removed the mark counts as a change.
+    /// of the loaded text, so a save that only added or removed the mark counts as a change. The text from disk was read
+    /// from a stream, so it always has an encoding.
     /// </summary>
     private static bool HoldsSameFile(
         Microsoft.CodeAnalysis.Text.SourceText compiled, Microsoft.CodeAnalysis.Text.SourceText disk) =>
         compiled.ContentEquals(disk)
-        && Enumerable.SequenceEqual(compiled.Encoding?.GetPreamble() ?? [], disk.Encoding?.GetPreamble() ?? []);
+        && Enumerable.SequenceEqual(compiled.Encoding?.GetPreamble() ?? [], disk.Encoding!.GetPreamble());
 
     /// <summary>Whether the file at <paramref name="path"/> holds exactly <paramref name="text"/>.
     /// False for a document without a file and for a file that cannot be read.</summary>

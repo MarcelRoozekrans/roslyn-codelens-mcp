@@ -140,6 +140,26 @@ public sealed class PendingChangeTests : IDisposable
         Assert.All(context.Loaded.Compilations.Values, c => Assert.NotNull(c.GetTypeByMetadataName("Gadget")));
     }
 
+    [Fact]
+    public void SaveInAProjectWithoutACompilation_CompilesIt()
+    {
+        var (compiled, _) = RenameTestWorkspace.CreateFromDisk(_file);
+
+        var context = QueryAfterSave(new LoadedSolution { Solution = compiled.Solution, Compilations = new() }, Original);
+
+        Assert.NotNull(CompilationOf(context).GetTypeByMetadataName("Widget"));
+    }
+
+    [Fact]
+    public void SaveWithoutAChange_DoesNotRecompile_WhenTheLoadedTextHasNoEncoding()
+    {
+        var (loaded, _) = RenameTestWorkspace.Create((_file, Original));
+
+        var context = QueryAfterSave(loaded, Original);
+
+        Assert.Same(Assert.Single(loaded.Compilations.Values), CompilationOf(context));
+    }
+
     private SolutionAnalysisContext QueryAfterSave(LoadedSolution loaded, string text)
     {
         using var manager = SolutionManager.CreateFromLoaded(loaded);
