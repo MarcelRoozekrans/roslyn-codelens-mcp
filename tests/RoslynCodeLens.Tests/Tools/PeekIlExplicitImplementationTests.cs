@@ -56,6 +56,17 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
                 static string ISum<Sum>.operator +(Sum a, Sum b) => "Sum.ISum.+";
                 public static string operator -(Sum a, Sum b) => "Sum.-";
                 public static implicit operator string(Sum a) => "Sum.string";
+                public static implicit operator int(Sum a) => "Sum.int".Length;
+            }
+            public interface ICast<T> where T : ICast<T>
+            {
+                static abstract explicit operator int(T a);
+                static abstract explicit operator long(T a);
+            }
+            public class Cast : ICast<Cast>
+            {
+                static explicit ICast<Cast>.operator int(Cast a) => "Cast.int".Length;
+                static explicit ICast<Cast>.operator long(Cast a) => "Cast.long".Length;
             }
             public class LibBin : IRepo<Loose> { string IRepo<Loose>.Get(int id) => "LibBin.Get"; }
             public class Bin : IRepo<global::Loose> { string IRepo<global::Loose>.Get(int id) => "Bin.Get"; }
@@ -247,6 +258,8 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.Mark<T>(string)")]
     [InlineData("Lib.Sum.op_Subtraction")]
     [InlineData("Lib.Sum.op_Implicit")]
+    [InlineData("M:Lib.Sum.op_Implicit(Lib.Sum)~System.Int32")]
+    [InlineData("M:Lib.Sum.op_Implicit(Lib.Sum)~System.String")]
     [InlineData("Lib.Sum.Lib.ISum<Lib.Sum>.op_Addition")]
     [InlineData("Lib.Twin.Lib.IHas<string>.get_Value()")]
     public void SymbolThatPeekIlPrints_ReturnsTheSameIl(string symbol)
@@ -260,15 +273,16 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.Lib.IRepo.Get(int)", "Lib.Store.Lib.IRepo<int>.Get(int)", "Lib.Store.Lib.IRepo<string>.Get(int)")]
     [InlineData("Lib.Mixed.Lib.IRepo<Item>.Get(int)", "Lib.Mixed.Lib.IRepo<Lib.Item>.Get(int)", "Lib.Mixed.Lib.IRepo<Other.Item>.Get(int)")]
     [InlineData("Lib.Twin.Lib.IHas.get_Value", "Lib.Twin.Lib.IHas<System.Int32>.get_Value()", "Lib.Twin.Lib.IHas<System.String>.get_Value()")]
-    public void NameThatFitsSeveralInterfaces_ListsNamesThatCanBeRead(string symbol, params string[] candidates)
+    [InlineData("Lib.Sum.op_Implicit(Lib.Sum)", "M:Lib.Sum.op_Implicit(Lib.Sum)~System.Int32", "M:Lib.Sum.op_Implicit(Lib.Sum)~System.String")]
+    [InlineData("Lib.Cast.Lib.ICast.op_Explicit", "~System.Int32", "~System.Int64")]
+    public void NameThatFitsSeveral_ListsNamesThatCanBeRead(string symbol, params string[] candidates)
     {
         var error = Assert.Throws<McpToolException>(() => _library.Peek(symbol));
         Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
-        foreach (var candidate in candidates)
-        {
-            Assert.Contains(candidate, error.Message, StringComparison.Ordinal);
-            Assert.Contains("ldstr", _library.Peek(candidate).Il, StringComparison.Ordinal);
-        }
+        var listed = (IReadOnlyList<string>)error.Details!.GetType().GetProperty("candidates")!.GetValue(error.Details)!;
+        Assert.Equal(candidates.Length, listed.Count);
+        Assert.All(candidates, candidate => Assert.Contains(listed, name => name.EndsWith(candidate, StringComparison.Ordinal)));
+        Assert.Equal(listed.Count, listed.Select(name => _library.Peek(name).Il).Distinct(StringComparer.Ordinal).Count());
     }
 
     // resolve_stack_trace does not list choices, so it holds a frame to other rules than peek_il does a request.
@@ -311,6 +325,10 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.Echo[List`1[Int32]](List`1 value)", "Echo<T>")]
     [InlineData("Lib.Store.Make<Boolean>(Int32 value)", "Make<T>(int)")]
     [InlineData("Lib.Store.Make[Boolean](Int32 value)", "Make<T>(int)")]
+    [InlineData("Lib.Store.Make[Boolean] (Int32 value)", "Make<T>(int)")]
+    [InlineData("Lib.Store.Echo<Lib.Item>(Lib.Item value)", "Echo<T>")]
+    [InlineData("Lib.Store.Echo<Lib.Item>(Item value)", "Echo<T>")]
+    [InlineData("Lib.Store.Echo<List<Lib.Item>>(List<Item> value)", "Echo<T>")]
     [InlineData("Lib.Store.Make[Boolean](Boolean value)", "Make<T>(T)")]
     [InlineData("Lib.Store.Make[T](T value)", "Make<T>(T)")]
     [InlineData("Lib.IDefaulted.Plain()", "IDefaulted.Plain")]
@@ -346,6 +364,9 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.One<T>")]
     [InlineData("Lib.Store.One<T>(int)")]
     [InlineData("Lib.Store.Echo[Boolean](Int32 value)")]
+    [InlineData("Lib.Store.Echo<Other.Item>(Lib.Item value)")]
+    [InlineData("Lib.Store.Echo<global::Item>(Lib.Item value)")]
+    [InlineData("Lib.Store.Echo<List<Other.Item>>(List<Lib.Item> value)")]
     [InlineData("Lib.Box.Lib.IRepo`2.Get(int)")]
     [InlineData("Lib.Single.Lib.IKeyed`1.Key()")]
     [InlineData("Lib.Store.Lib.IStore.Load<T>")]
@@ -382,6 +403,18 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         // The metadata token of the loaded assembly can name another method in the new file.
         using var library = new Library();
         library.ReplaceOnDisk("namespace Lib { public class Store { public int Other() => 1; } }");
+
+        var error = Assert.Throws<McpToolException>(() => library.Peek("Lib.Store.One(int)"));
+        Assert.Contains("rebuild_solution", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AssemblyThatCannotBeReadAnymore_AsksForARebuild(bool deleted)
+    {
+        using var library = new Library();
+        library.DamageOnDisk(deleted);
 
         var error = Assert.Throws<McpToolException>(() => library.Peek("Lib.Store.One(int)"));
         Assert.Contains("rebuild_solution", error.Message, StringComparison.Ordinal);
@@ -491,6 +524,16 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
             File.Delete(path);
             Compile(source, path);
             File.SetLastWriteTimeUtc(path, keepTimestamp ? timestamp : timestamp.AddMinutes(1));
+        }
+
+        /// <summary>Cuts the library's file short, as an interrupted build can leave it, or deletes it.</summary>
+        public void DamageOnDisk(bool delete)
+        {
+            var path = Path.Combine(_directory, "Lib.dll");
+            var bytes = File.ReadAllBytes(path);
+            File.Delete(path);
+            if (!delete)
+                File.WriteAllBytes(path, bytes[..(bytes.Length / 3)]);
         }
 
         private static void Compile(string source, string path)

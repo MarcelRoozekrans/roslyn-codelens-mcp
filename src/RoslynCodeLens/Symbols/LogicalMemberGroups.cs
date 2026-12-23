@@ -30,12 +30,12 @@ internal static class LogicalMemberGroups
     /// <summary>
     /// One symbol per overload of each logical target of <paramref name="symbols"/>: the instances of one method in
     /// several compilations or target frameworks count once, its overloads and same-named methods of another assembly
-    /// each on their own.
+    /// each on their own. The declaration id has the return type of every conversion operator; the documentation comment
+    /// id lacks it for one that implements an interface member explicitly.
     /// </summary>
     public static IReadOnlyList<ISymbol> DistinctOverloads(IReadOnlyList<ISymbol> symbols, SymbolResolver resolver)
         => GroupLogicalTargets(symbols, resolver)
-            .SelectMany(group => group.DistinctBy(
-                s => s.GetDocumentationCommentId() ?? s.ToDisplayString(), StringComparer.Ordinal))
+            .SelectMany(group => group.DistinctBy(DocumentationCommentId.CreateDeclarationId, StringComparer.Ordinal))
             .ToList();
 
     /// <summary>

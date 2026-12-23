@@ -424,7 +424,7 @@ internal sealed class FrameParameters
                 ? bindings[parameter.Ordinal]
                 : null;
             return bound == null
-                || Equivalent(written with { Suffix = written.Suffix[..^suffix.Length] }, bound);
+                || Equivalent(written with { Suffix = written.Suffix[..^suffix.Length] }, bound, compareNamespaces);
         }
         return string.Equals(written.Suffix, suffix, StringComparison.Ordinal)
             && FitsNamed(written, core, bindings, compareNamespaces);
@@ -489,8 +489,9 @@ internal sealed class FrameParameters
         return true;
     }
 
-    /// <summary>Whether two types a frame writes can be one type: what either leaves out contradicts nothing.</summary>
-    private static bool Equivalent(FrameType a, FrameType b)
+    /// <summary>Whether two types a frame writes can be one type: what either leaves out contradicts nothing. With
+    /// <paramref name="compareNamespaces"/>, two types written with more than their simple names have the same full name.</summary>
+    private static bool Equivalent(FrameType a, FrameType b, bool compareNamespaces)
     {
         // The runtime writes Nullable`1 where Demystifier writes "int?": both are one type. A "?" is not dropped
         // otherwise: without a symbol it cannot tell an annotated reference type from Nullable<T>.
@@ -504,10 +505,14 @@ internal sealed class FrameParameters
         }
         if (!string.Equals(a.Suffix, b.Suffix, StringComparison.Ordinal))
             return false;
-        // Names are compared innermost only: a namespace one of them writes is no enclosing type the other leaves out.
+        var compareAllNames = compareNamespaces && a.IsQualified && b.IsQualified;
+        if (compareAllNames && a.Levels.Count != b.Levels.Count)
+            return false;
+        // Otherwise names are compared innermost only: a namespace one of them writes is no enclosing type the other leaves out.
         for (int i = a.Levels.Count - 1, j = b.Levels.Count - 1; i >= 0 && j >= 0; i--, j--)
         {
-            if (!EquivalentLevels(a.Levels[i], b.Levels[j], compareNames: i == a.Levels.Count - 1))
+            if (!EquivalentLevels(
+                    a.Levels[i], b.Levels[j], compareNames: compareAllNames || i == a.Levels.Count - 1, compareNamespaces))
                 return false;
         }
         return true;
@@ -527,7 +532,7 @@ internal sealed class FrameParameters
     private static bool IsNullable(TypeLevel level)
         => level.Arity is null or 1 && string.Equals(level.Name, "Nullable", StringComparison.Ordinal);
 
-    private static bool EquivalentLevels(TypeLevel a, TypeLevel b, bool compareNames)
+    private static bool EquivalentLevels(TypeLevel a, TypeLevel b, bool compareNames, bool compareNamespaces)
     {
         if (compareNames && !string.Equals(a.Name, b.Name, StringComparison.Ordinal))
             return false;
@@ -539,7 +544,7 @@ internal sealed class FrameParameters
             return false;
         for (var i = 0; i < first.Count; i++)
         {
-            if (first[i] is { } x && second[i] is { } y && !Equivalent(x, y))
+            if (first[i] is { } x && second[i] is { } y && !Equivalent(x, y, compareNamespaces))
                 return false;
         }
         return true;

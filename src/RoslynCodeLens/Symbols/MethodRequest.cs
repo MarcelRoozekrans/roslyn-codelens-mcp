@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens.StackTrace;
 
@@ -7,7 +8,7 @@ namespace RoslynCodeLens.Symbols;
 /// A request for one method, read once: its name, and what it states of the method's type parameters and parameters.
 /// Parameters are a C# list (<c>Pick(string)</c>), a documentation id's, or a stack frame's (<c>Pick(String value)</c>).
 /// </summary>
-internal sealed class MethodRequest
+internal sealed partial class MethodRequest
 {
     private readonly SignatureQuery _signature;
     private readonly FrameParameters? _frameParameters;
@@ -38,12 +39,18 @@ internal sealed class MethodRequest
     /// <summary>
     /// The full name of <paramref name="method"/>, which peek_il reads back. Methods that C# displays under another name
     /// than the runtime's, accessors, constructors and operators, keep the runtime name: "Ns.Store.get_Count()",
-    /// "Ns.Store..ctor(int)". The displayed "Ns.Store.Count.get" could be an ordinary method's.
+    /// "Ns.Store..ctor(int)". The displayed "Ns.Store.Count.get" could be an ordinary method's. Conversion operators
+    /// can differ in their return type alone, which only a documentation id states.
     /// </summary>
     public static string FullName(IMethodSymbol method)
     {
+        // An explicit implementation's name starts with the interface's: "Ns.ICast<Ns.Cast>.op_Explicit".
+        if (method.Name[(method.Name.LastIndexOf('.') + 1)..] is WellKnownMemberNames.ImplicitConversionName
+                or WellKnownMemberNames.ExplicitConversionName or WellKnownMemberNames.CheckedExplicitConversionName)
+            return DocumentationCommentId.CreateDeclarationId(method.OriginalDefinition);
+
         var hasRuntimeName = method.AssociatedSymbol != null || method.MethodKind is MethodKind.Constructor
-            or MethodKind.StaticConstructor or MethodKind.UserDefinedOperator or MethodKind.Conversion;
+            or MethodKind.UserDefinedOperator;
         if (!hasRuntimeName)
             return method.ToDisplayString();
         // Without parameter names, as a method's own display string has them; a parameter's always has the name.
@@ -78,7 +85,7 @@ internal sealed class MethodRequest
     /// "Mark&lt;T&gt;(String value)".</summary>
     private static string WithAngleTypeParameters(string text)
     {
-        var close = text.LastIndexOf("](", StringComparison.Ordinal);
+        var close = BracketBeforeParameterList().Matches(text).LastOrDefault()?.Index ?? -1;
         // The bracket that opens the list, not one of a type argument: "Echo[Int32[]](Int32[] value)".
         var depth = 0;
         for (var i = close; i > 0; i--)
@@ -90,6 +97,9 @@ internal sealed class MethodRequest
         }
         return text;
     }
+
+    [GeneratedRegex(@"\]\s*\(", RegexOptions.CultureInvariant)]
+    private static partial Regex BracketBeforeParameterList();
 
     /// <summary>
     /// The methods of <paramref name="candidates"/> with the requested signature. "Save()" also fits Save&lt;T&gt;(),

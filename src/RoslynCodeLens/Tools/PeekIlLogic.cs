@@ -140,21 +140,32 @@ public static class PeekIlLogic
     private static PEFile OpenLoadedBuild(IMethodSymbol method, PEFileCache cache, string assemblyPath)
     {
         var loaded = method.ContainingModule.GetMetadata()?.GetModuleVersionId();
-        var file = cache.Get(assemblyPath);
-        if (BuildId(file) == loaded)
-            return file;
+        if (TryOpen() is { } cached)
+            return cached;
 
         cache.Invalidate(assemblyPath);
-        file = cache.Get(assemblyPath);
-        if (BuildId(file) == loaded)
-            return file;
+        if (TryOpen() is { } reread)
+            return reread;
 
         throw new McpToolException(ToolErrorCode.InvalidArgument,
             $"Assembly '{method.ContainingAssembly.Identity.Name}' on disk is not the build the solution was loaded with. "
                 + "Run rebuild_solution and try again.",
             new { assemblyPath });
 
-        static Guid BuildId(PEFile file) => file.Metadata.GetGuid(file.Metadata.GetModuleDefinition().Mvid);
+        // Null for another build, and for a file that is gone or cut short, as a build in progress leaves it.
+        PEFile? TryOpen()
+        {
+            try
+            {
+                var file = cache.Get(assemblyPath);
+                return file.Metadata.GetGuid(file.Metadata.GetModuleDefinition().Mvid) == loaded ? file : null;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or BadImageFormatException
+                or MetadataFileNotSupportedException)
+            {
+                return null;
+            }
+        }
     }
 
     // The file of the very assembly symbol the method came from: a metadata token holds only within its own file, and
