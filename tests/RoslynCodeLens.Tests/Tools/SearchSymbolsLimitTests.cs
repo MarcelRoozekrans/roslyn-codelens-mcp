@@ -122,19 +122,56 @@ public class SearchSymbolsLimitTests
         Assert.Equal("Lib.cs", widget.File);
     }
 
-    // App references a compiled Lib.dll and Zed the Lib project, with the same assembly identity. App comes first in
-    // the index, so the compiled copy is met before the source.
+    // App references a compiled Lib.dll and Zed the Lib project. App's compilation comes first in the index.
     [Theory]
     [InlineData("Widget", "Lib.Widget")]
     [InlineData("Spin", "void Widget.Spin()")]
     public async Task SymbolOfAProjectThatIsAlsoReferencedAsADll_IsListedOnce_FromSource(string query, string fullName)
     {
-        var (lib, _) = RenameTestWorkspace.Create(
-            ("Lib", [("Lib.cs", "namespace Lib; public class Widget { public void Spin() { } }")]));
-        var libProject = Assert.Single(lib.Solution.Projects);
-        using var image = new MemoryStream();
-        Assert.True(lib.Compilations[libProject.Id].Emit(image).Success);
+        const string source = "namespace Lib; public class Widget { public void Spin() { } }";
 
+        var results = await SearchWithProjectAndDll(source, source, query);
+
+        var symbol = Assert.Single(results);
+        Assert.Equal(fullName, symbol.FullName);
+        Assert.Equal("Lib.cs", symbol.File);
+    }
+
+    // A nested type and a type in a namespace can have the same display string.
+    [Fact]
+    public async Task TypeOfADllThatOnlyLooksLikeTheProjectsType_IsListedToo()
+    {
+        var results = await SearchWithProjectAndDll(
+            "namespace N; public class Outer { public class Widget { } }",
+            "namespace N.Outer; public class Widget { }",
+            "Widget");
+
+        Assert.Equal(["N.Outer.Widget", "N.Outer.Widget"], results.Select(s => s.FullName));
+        Assert.Single(results, s => string.Equals(s.File, "Lib.cs", StringComparison.Ordinal));
+        Assert.Single(results, s => string.Equals(s.Origin?.Kind, "metadata", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task TypeWithoutAFile_IsStillListedFromTheDll()
+    {
+        const string source = "namespace Lib; public class Widget { }";
+
+        var results = await SearchWithProjectAndDll(source, source, "Widget", projectFile: "");
+
+        Assert.Contains(results, s => string.Equals(s.FullName, "Lib.Widget", StringComparison.Ordinal));
+    }
+
+    // The DLL is an older version. With the same identity as the project, only one of the two would be searched.
+    private static async Task<IReadOnlyList<SymbolLocation>> SearchWithProjectAndDll(
+        string projectSource, string dllSource, string query, string projectFile = "Lib.cs")
+    {
+        const string version = "[assembly: System.Reflection.AssemblyVersion(\"0.9.0.0\")] ";
+        var (dll, _) = RenameTestWorkspace.Create(("Lib", [("Lib.cs", version + dllSource)]));
+        using var image = new MemoryStream();
+        Assert.True(Assert.Single(dll.Compilations.Values).Emit(image).Success);
+
+        var (lib, _) = RenameTestWorkspace.Create(("Lib", [(projectFile, projectSource)]));
+        var libProject = Assert.Single(lib.Solution.Projects);
         var solution = AddProject(lib.Solution, "App", MetadataReference.CreateFromImage(image.ToArray()), project: null);
         solution = AddProject(solution, "Zed", dll: null, new ProjectReference(libProject.Id));
         var loaded = new LoadedSolution { Solution = solution, Compilations = new() };
@@ -142,12 +179,8 @@ public class SearchSymbolsLimitTests
             loaded.Compilations[project.Id] = (await project.GetCompilationAsync())!;
         var resolver = new RoslynCodeLens.SymbolResolver(loaded);
 
-        var results = SearchSymbolsLogic.Execute(
+        return SearchSymbolsLogic.Execute(
             resolver, new RoslynCodeLens.Symbols.MetadataSymbolResolver(loaded, resolver), query);
-
-        var symbol = Assert.Single(results);
-        Assert.Equal(fullName, symbol.FullName);
-        Assert.Equal("Lib.cs", symbol.File);
     }
 
     private static Solution AddProject(Solution solution, string name, MetadataReference? dll, ProjectReference? project)
