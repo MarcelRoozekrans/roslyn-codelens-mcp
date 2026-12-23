@@ -68,8 +68,7 @@ public static class CheckArchitectureTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
 
         var parsed = ToModel(rules);
         var raw = CheckArchitectureLogic.Execute(

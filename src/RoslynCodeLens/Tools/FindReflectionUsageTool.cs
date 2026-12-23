@@ -20,8 +20,7 @@ public static class FindReflectionUsageTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var raw = FindReflectionUsageLogic.Execute(context.Loaded, context.Resolver, symbol);
 
         var sorted = Sort(raw);

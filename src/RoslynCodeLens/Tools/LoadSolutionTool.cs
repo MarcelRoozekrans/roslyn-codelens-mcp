@@ -52,9 +52,11 @@ public static class LoadSolutionTool
             return store.Start("load_solution", async _ =>
             {
                 var loadedPath = await manager.LoadSolutionAsync(path, filter, activate).ConfigureAwait(false);
-                var skippedProjects = manager.GetSkippedProjects(loadedPath);
-                var degraded = manager.GetLoadDiagnostics(loadedPath);
-                var projectCount = manager.Resolve(loadedPath).GetLoadedSolution().Solution.Projects.Count();
+                // Read once: each read retries a reload that keeps failing (#798).
+                var loaded = manager.Resolve(loadedPath).GetLoadedSolution();
+                var skippedProjects = loaded.SkippedProjects;
+                var degraded = loaded.LoadDiagnostics;
+                var projectCount = loaded.Solution.ProjectIds.Count;
                 return new
                 {
                     path = loadedPath,
@@ -72,11 +74,13 @@ public static class LoadSolutionTool
         }
 
         // Read the result from the solution just loaded, not from the active one: with
-        // activate: false, or a concurrent switch by another caller, those differ.
+        // activate: false, or a concurrent switch by another caller, those differ. Read it once: each read
+        // retries a reload that keeps failing (#798).
         var normalised = await manager.LoadSolutionAsync(path, filter, activate).ConfigureAwait(false);
-        var skipped = manager.GetSkippedProjects(normalised);
-        var degraded = manager.GetLoadDiagnostics(normalised);
-        var loadedCount = manager.Resolve(normalised).GetLoadedSolution().Solution.Projects.Count();
+        var loadedSolution = manager.Resolve(normalised).GetLoadedSolution();
+        var skipped = loadedSolution.SkippedProjects;
+        var degraded = loadedSolution.LoadDiagnostics;
+        var loadedCount = loadedSolution.Solution.ProjectIds.Count;
 
         var degradedNote = DegradedNote(degraded);
         degradedNote += manager.GetFileWatchWarning(normalised) is { } watchWarning ? $" ⚠ {watchWarning}" : "";

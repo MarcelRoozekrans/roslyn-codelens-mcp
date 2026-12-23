@@ -32,8 +32,7 @@ public static class GenerateTestSkeletonTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         return GenerateTestSkeletonLogic.Execute(
             context.Loaded,
             context.Resolver,

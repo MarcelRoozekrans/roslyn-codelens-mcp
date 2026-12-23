@@ -18,8 +18,7 @@ public static class GetFileOverviewTool
         CancellationToken ct = default)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         return await GetFileOverviewLogic.ExecuteAsync(context.Loaded, context.Resolver, filePath, ct).ConfigureAwait(false);
     }
 }

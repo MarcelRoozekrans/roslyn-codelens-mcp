@@ -39,8 +39,7 @@ public static class FindReferencesTool
         ValidateKinds(kinds);
 
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var raw = FindReferencesLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
 
         return BuildResult(raw, kinds, limit ?? DefaultLimit, context.Loaded.LoadDiagnostics);

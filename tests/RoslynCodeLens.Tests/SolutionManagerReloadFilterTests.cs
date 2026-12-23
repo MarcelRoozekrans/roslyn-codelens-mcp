@@ -1,5 +1,8 @@
+using System.Text.Json;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens;
+using RoslynCodeLens.BackgroundTasks;
+using RoslynCodeLens.Models;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
 
@@ -80,8 +83,8 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
 
         Assert.Equal(["Removed"], failed.Solution.Projects.Select(p => p.Name));
         Assert.Equal(atLoad.Count + 1, failed.LoadDiagnostics.Count);
-        Assert.Contains("last reload", failed.LoadDiagnostics[^1], StringComparison.Ordinal);
-        Assert.Contains("filter this solution was loaded with", failed.LoadDiagnostics[^1], StringComparison.Ordinal);
+        Assert.Contains("last reload", failed.LoadDiagnostics[0], StringComparison.Ordinal);
+        Assert.Contains("filter this solution was loaded with", failed.LoadDiagnostics[0], StringComparison.Ordinal);
         Assert.NotNull(SolutionChangeSafety.DegradedApplyRefusal(failed, force: false, "rename"));
 
         solution.WriteSolution("Kept", "Removed");
@@ -120,7 +123,7 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
         await manager.ForceReloadAsync();
         solution.WriteSolution("Kept");
         await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ForceReloadAsync());
-        var refusal = Assert.Throws<InvalidOperationException>(manager.EnsureLoaded);
+        var refusal = Assert.Throws<InvalidOperationException>(() => manager.EnsureLoaded());
         Assert.Contains("filter this solution was loaded with", refusal.Message, StringComparison.Ordinal);
 
         await File.WriteAllTextAsync(solution.ProjectFile("Removed"), text);
@@ -137,7 +140,7 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
         using var manager = await SolutionManager.CreateAsync(solution.Path);
         await manager.WaitForWarmupAsync();
         manager.FailWarmupForTest(new InvalidOperationException("compilation failed"));
-        Assert.Throws<InvalidOperationException>(manager.EnsureLoaded);
+        Assert.Throws<InvalidOperationException>(() => manager.EnsureLoaded());
 
         await manager.ForceReloadAsync();
 
@@ -173,6 +176,65 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
 
         Assert.Equal(["Removed"], ProjectNames(manager));
         manager.EnsureLoaded();
+    }
+
+    // Issue 798: a reload that fails late has already opened the solution through MSBuild, so one call pays for it once.
+    [Theory]
+    [InlineData("find_references")]
+    [InlineData("get_project_dependencies")]
+    [InlineData("inspect_external_assembly")]
+    [InlineData("load_solution")]
+    [InlineData("load_solution in the background")]
+    public async Task ToolCall_WhileTheReloadKeepsFailing_TriesItOnce_AndTheNextCallTriesAgain(string tool)
+    {
+        using var solution = new TwoProjectSolution();
+        using var solutions = MultiSolutionManager.CreateEmpty();
+        using var store = new BackgroundTaskStore();
+        await solutions.LoadSolutionAsync(solution.Path);
+        var manager = solutions.Resolve(null);
+        await manager.WaitForWarmupAsync();
+        var attempts = 0;
+        manager.WorkspaceReopenedForTest = _ =>
+        {
+            attempts++;
+            throw new InvalidOperationException("compilation failed");
+        };
+        manager.SimulateFileChangeForTest(solution.ProjectFile("Kept"));
+
+        await CallAsync();
+        Assert.Equal(1, attempts);
+
+        await CallAsync();
+        Assert.Equal(2, attempts);
+
+        async Task CallAsync()
+        {
+            switch (tool)
+            {
+                case "find_references":
+                    FindReferencesTool.Execute(solutions, "Missing");
+                    break;
+                case "get_project_dependencies":
+                    GetProjectDependenciesTool.Execute(solutions, "Kept");
+                    break;
+                case "inspect_external_assembly":
+                    InspectExternalAssemblyTool.Execute(solutions, "System.Runtime");
+                    break;
+                case "load_solution":
+                    var note = Assert.IsType<string>(await LoadSolutionTool.Execute(solutions, store, solution.Path));
+                    Assert.Contains("Loaded 2 project(s)", note, StringComparison.Ordinal);
+                    Assert.Contains("compilation failed", note, StringComparison.Ordinal);
+                    break;
+                default:
+                    var started = Assert.IsType<BackgroundTaskInfo>(
+                        await LoadSolutionTool.Execute(solutions, store, solution.Path, background: true));
+                    var done = await store.WaitAsync(started.TaskId, TimeSpan.FromSeconds(50), CancellationToken.None);
+                    var result = JsonSerializer.Serialize(done!.Result);
+                    Assert.Contains("\"loadedProjects\":2", result, StringComparison.Ordinal);
+                    Assert.Contains("compilation failed", result, StringComparison.Ordinal);
+                    break;
+            }
+        }
     }
 
     [Theory]

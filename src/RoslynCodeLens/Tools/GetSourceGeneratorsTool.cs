@@ -21,8 +21,7 @@ public static class GetSourceGeneratorsTool
         CancellationToken ct = default)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var raw = await GetSourceGeneratorsLogic.ExecuteAsync(context.Loaded, project, ct).ConfigureAwait(false);
 
         var sorted = Sort(raw);

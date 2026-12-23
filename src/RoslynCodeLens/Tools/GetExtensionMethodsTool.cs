@@ -43,8 +43,7 @@ public static class GetExtensionMethodsTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var items = GetExtensionMethodsLogic.Execute(
             context.Loaded, context.Resolver, context.Metadata, type, nameFilter);
 

@@ -22,8 +22,8 @@ public class LoadedSolution
     public bool Degraded => LoadDiagnostics.Count > 0;
 
     /// <summary>
-    /// The last entry of <see cref="LoadDiagnostics"/> when the reload after a file change failed, so this state is
-    /// behind the disk; otherwise null.
+    /// The first entry of <see cref="LoadDiagnostics"/> when the last reload failed, so this state is behind the
+    /// disk; otherwise null. First, because summaries show only the first few entries.
     /// </summary>
     public string? ReloadFailure { get; private init; }
 
@@ -36,13 +36,13 @@ public class LoadedSolution
         if (string.Equals(failure, ReloadFailure, StringComparison.Ordinal))
             return this;
 
-        var fromLoad = ReloadFailure == null ? LoadDiagnostics : LoadDiagnostics.SkipLast(1).ToArray();
+        var fromLoad = ReloadFailure == null ? LoadDiagnostics : LoadDiagnostics.Skip(1).ToArray();
         return new LoadedSolution
         {
             Solution = Solution,
             Compilations = Compilations,
             SkippedProjects = SkippedProjects,
-            LoadDiagnostics = failure == null ? fromLoad : [.. fromLoad, failure],
+            LoadDiagnostics = failure == null ? fromLoad : [failure, .. fromLoad],
             ReloadFailure = failure
         };
     }

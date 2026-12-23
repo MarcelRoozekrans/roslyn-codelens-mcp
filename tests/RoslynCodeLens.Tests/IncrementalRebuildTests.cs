@@ -176,7 +176,7 @@ public class IncrementalRebuildTests(EditableTestSolutionFixture solution) : ICl
 
     private static IReadOnlyList<SymbolReference> References(SolutionManager manager, string symbol)
     {
-        var (loaded, resolver, metadata) = manager.GetAnalysisContext();
+        var (loaded, resolver, metadata) = manager.EnsureLoaded();
         return FindReferencesLogic.Execute(loaded, resolver, metadata, symbol).References;
     }
 
@@ -184,7 +184,7 @@ public class IncrementalRebuildTests(EditableTestSolutionFixture solution) : ICl
 
     private static int CountCallers(SolutionManager manager, string symbol)
     {
-        var (loaded, resolver, metadata) = manager.GetAnalysisContext();
+        var (loaded, resolver, metadata) = manager.EnsureLoaded();
         return FindCallersLogic.Execute(loaded, resolver, metadata, symbol).Callers.Count;
     }
 
@@ -201,7 +201,7 @@ public class IncrementalRebuildTests(EditableTestSolutionFixture solution) : ICl
             var manager = await SolutionManager.CreateAsync(solution.SolutionPath).ConfigureAwait(false);
             await manager.WaitForWarmupAsync().ConfigureAwait(false);
 
-            var (loaded, resolver, metadata) = manager.GetAnalysisContext();
+            var (loaded, resolver, metadata) = manager.EnsureLoaded();
             if (!loaded.Degraded &&
                 FindReferencesLogic.Execute(loaded, resolver, metadata, "ICrossProjectOnly").References.Count > 0)
             {

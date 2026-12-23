@@ -23,8 +23,7 @@ public static class GetOperatorsTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         return GetOperatorsLogic.Execute(context.Resolver, context.Metadata, symbol);
     }
 }

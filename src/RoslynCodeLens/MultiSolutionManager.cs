@@ -147,34 +147,6 @@ public sealed class MultiSolutionManager : IDisposable
             .ToList();
     }
 
-    /// <summary>Projects the loader skipped in the given solution (see <see cref="Resolve"/>); empty if it cannot be read.</summary>
-    public IReadOnlyList<SkippedProjectInfo> GetSkippedProjects(string? solution)
-    {
-        try
-        {
-            return Resolve(solution).GetLoadedSolution().SkippedProjects
-                .Select(s => new SkippedProjectInfo(s.Name, s.Path, s.Kind, s.Reason))
-                .ToList();
-        }
-        catch
-        {
-            return Array.Empty<SkippedProjectInfo>();
-        }
-    }
-
-    /// <summary>Reference-resolution failures on the given solution (see <see cref="Resolve"/>).</summary>
-    public IReadOnlyList<string> GetLoadDiagnostics(string? solution)
-    {
-        try
-        {
-            return Resolve(solution).GetLoadedSolution().LoadDiagnostics;
-        }
-        catch
-        {
-            return Array.Empty<string>();
-        }
-    }
-
     /// <summary>
     /// The warning to show when the given solution's files are not being watched (see <see cref="Resolve"/>),
     /// or <c>null</c> while they are.

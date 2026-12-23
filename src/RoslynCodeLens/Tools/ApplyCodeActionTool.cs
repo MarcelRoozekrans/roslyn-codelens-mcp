@@ -25,9 +25,9 @@ public static class ApplyCodeActionTool
         CancellationToken ct = default)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
+        var loaded = sm.EnsureLoaded().Loaded;
         return await ApplyCodeActionLogic.ExecuteAsync(
-            sm.GetLoadedSolution(), filePath, line, column,
+            loaded, filePath, line, column,
             endLine, endColumn, actionTitle, preview,
             // After a successful apply, push the written texts into the in-memory snapshot so
             // follow-up queries see them immediately (no watcher-debounce stale window).

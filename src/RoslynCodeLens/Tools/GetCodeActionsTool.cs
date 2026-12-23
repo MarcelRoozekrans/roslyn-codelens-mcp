@@ -27,9 +27,9 @@ public static class GetCodeActionsTool
         CancellationToken ct = default)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
+        var loaded = sm.EnsureLoaded().Loaded;
         var raw = await GetCodeActionsLogic.ExecuteAsync(
-            sm.GetLoadedSolution(), filePath, line, column,
+            loaded, filePath, line, column,
             endLine, endColumn, ct).ConfigureAwait(false);
 
         var sorted = Sort(raw);

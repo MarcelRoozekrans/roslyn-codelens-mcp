@@ -21,8 +21,7 @@ public static class SearchSymbolsTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var raw = SearchSymbolsLogic.Execute(context.Resolver, context.Metadata, query);
 
         var sorted = SortByMatchQuality(query, raw);

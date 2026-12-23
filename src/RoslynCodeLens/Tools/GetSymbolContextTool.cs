@@ -15,8 +15,7 @@ public static class GetSymbolContextTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         return GetSymbolContextLogic.Execute(
             context.Loaded,
             context.Resolver,

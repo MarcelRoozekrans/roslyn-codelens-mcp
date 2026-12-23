@@ -23,8 +23,7 @@ public static class FindCallersTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var result = FindCallersLogic.Execute(context.Loaded, context.Resolver, context.Metadata, symbol);
         return BuildResult(result, limit ?? DefaultLimit, context.Loaded.LoadDiagnostics);
     }

@@ -15,7 +15,7 @@ public static class GetNugetDependenciesTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        return GetNugetDependenciesLogic.Execute(sm.GetLoadedSolution(), project);
+        var loaded = sm.EnsureLoaded().Loaded;
+        return GetNugetDependenciesLogic.Execute(loaded, project);
     }
 }
