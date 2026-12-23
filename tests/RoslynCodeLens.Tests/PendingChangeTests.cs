@@ -1,5 +1,6 @@
 using System.Text;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests;
@@ -71,6 +72,24 @@ public sealed class PendingChangeTests : IDisposable
 
         Assert.Same(CompilationOf(first), CompilationOf(second));
         Assert.False(_tracker.HasStaleProjects);
+    }
+
+    // The query applies nothing, because the restored text is already compiled in. The tool's commit comes after it.
+    [Fact]
+    public async Task CommitAfterAQuerySawTheFileRestored_LeavesTheSnapshotMatchingTheDisk()
+    {
+        const string written = "public class Written { }";
+        var solution = _manager.EnsureLoaded().Loaded.Solution;
+        var id = Assert.Single(solution.GetDocumentIdsWithFilePath(_file));
+        Save(written);
+        Save(Original);
+        _manager.EnsureLoaded();
+
+        await _manager.CommitDocumentTextsAsync([new WrittenDocument(id, SourceText.From(written))]);
+
+        var compilation = CompilationOf(_manager.EnsureLoaded());
+        Assert.NotNull(compilation.GetTypeByMetadataName("Widget"));
+        Assert.Null(compilation.GetTypeByMetadataName("Written"));
     }
 
     // rename_symbol writes a file back in the encoding of the loaded document.

@@ -384,14 +384,7 @@ public static class SolutionChangeWriter
         foreach (var plan in plans)
         {
             foreach (var id in plan.DocumentIds)
-            {
-                // Read from the snapshot, not the disk, so this cannot fail after the write.
-                var original = originalSolution.GetDocument(id);
-                var version = original == null
-                    ? (VersionStamp?)null
-                    : await original.GetTextVersionAsync(CancellationToken.None).ConfigureAwait(false);
-                written.Add(new WrittenDocument(id, version, plan.NewText));
-            }
+                written.Add(new WrittenDocument(id, plan.NewText));
         }
 
         return new SolutionWriteResult(true, [], written, []);
