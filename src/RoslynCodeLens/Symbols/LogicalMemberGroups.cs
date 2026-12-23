@@ -28,6 +28,17 @@ internal static class LogicalMemberGroups
     }
 
     /// <summary>
+    /// One symbol per overload of each logical target of <paramref name="symbols"/>: the instances of one method in
+    /// several compilations or target frameworks count once, its overloads and same-named methods of another assembly
+    /// each on their own. The declaration id has the return type of every conversion operator; the documentation comment
+    /// id lacks it for one that implements an interface member explicitly.
+    /// </summary>
+    public static IReadOnlyList<ISymbol> DistinctOverloads(IReadOnlyList<ISymbol> symbols, SymbolResolver resolver)
+        => GroupLogicalTargets(symbols, resolver)
+            .SelectMany(group => group.DistinctBy(DocumentationCommentId.CreateDeclarationId, StringComparer.Ordinal))
+            .ToList();
+
+    /// <summary>
     /// One symbol per source declaration of <paramref name="symbols"/>: a declaration in a file linked into several
     /// projects appears once per compilation. Symbols without a source declaration are all kept, and so are distinct
     /// symbols of one compilation, e.g. overloads whose linked parts compile into one method in another project.
@@ -133,11 +144,14 @@ internal static class LogicalMemberGroups
     /// </summary>
     /// <param name="declarations">Distinct declarations, as returned by <see cref="DistinctDeclarations"/>.</param>
     /// <param name="resolver">The resolver that names the declaring projects.</param>
+    /// <param name="nameOf">The name a tool reads back for a declaration. Defaults to its display string.</param>
     /// <returns>One entry per declaration, in ordinal order.</returns>
-    public static IReadOnlyList<string> DescribeDeclarations(IReadOnlyList<ISymbol> declarations, SymbolResolver resolver)
+    public static IReadOnlyList<string> DescribeDeclarations(
+        IReadOnlyList<ISymbol> declarations, SymbolResolver resolver, Func<ISymbol, string>? nameOf = null)
     {
+        nameOf ??= declaration => declaration.ToDisplayString();
         return declarations
-            .GroupBy(d => d.ToDisplayString(), StringComparer.Ordinal)
+            .GroupBy(nameOf, StringComparer.Ordinal)
             .SelectMany(same => same.Skip(1).Any() ? same.Select(d => $"{same.Key} ({Origin([d], resolver)})") : [same.Key])
             .Order(StringComparer.Ordinal)
             .ToList();

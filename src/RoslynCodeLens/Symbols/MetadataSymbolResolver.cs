@@ -86,6 +86,10 @@ public sealed class MetadataSymbolResolver
         if (direct != null)
             return direct;
 
+        // Constructors are not inherited.
+        if (string.Equals(memberName, WellKnownMemberNames.InstanceConstructorName, StringComparison.Ordinal))
+            return null;
+
         // For interfaces, search AllInterfaces for the member. For classes/structs,
         // walk the base chain. Matches how the compiler resolves member-access on
         // the static type.

@@ -213,7 +213,7 @@ public class CodeGraphBenchmarks
     public object PeekIl()
     {
         return PeekIlLogic.Execute(
-            _loaded, _metadata, _ilDisassembler,
+            _loaded, _resolver, _metadata, _ilDisassembler,
             "Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddScoped(Microsoft.Extensions.DependencyInjection.IServiceCollection, System.Type)");
     }
 

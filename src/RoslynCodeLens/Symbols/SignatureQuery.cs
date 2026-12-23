@@ -240,11 +240,19 @@ public sealed partial class SignatureQuery
     /// <summary>
     /// Whether the declaration id of <paramref name="symbol"/> is the requested one. Roslyn may append the return type
     /// ("~System.Int32"), which only a conversion operator needs to be told apart; a request without one ignores it.
+    /// The compiler's id, which XML documentation files hold and this server prints, differs for an explicit
+    /// implementation of a generic interface: <c>IRepo{System#String}#Get</c> where the declaration id has
+    /// <c>IRepo&lt;System#String&gt;#Get</c>.
     /// </summary>
     private bool DocumentationIdMatches(ISymbol symbol)
+        => DocumentationIdMatches(DocumentationCommentId.CreateDeclarationId(symbol))
+            || DocumentationIdMatches(symbol.GetDocumentationCommentId());
+
+    private bool DocumentationIdMatches(string? id)
     {
-        // A symbol without an id, such as a local, gets an empty one, which no requested id equals.
-        var id = DocumentationCommentId.CreateDeclarationId(symbol) ?? "";
+        // A symbol without an id, such as a local, matches no requested one.
+        if (string.IsNullOrEmpty(id))
+            return false;
 
         var returnType = id.IndexOf('~', StringComparison.Ordinal);
         if (returnType >= 0 && !_documentationId!.Contains('~', StringComparison.Ordinal))
@@ -274,7 +282,7 @@ public sealed partial class SignatureQuery
     /// Splits "Type.Method(params)" into the name and the text between the parentheses. False when the request does not
     /// end in a parameter list, or the list is part of a type argument (a tuple type in <c>Box&lt;(int, int)&gt;</c>).
     /// </summary>
-    private static bool TrySplitParameterList(string text, out string name, out string parameterList)
+    internal static bool TrySplitParameterList(string text, out string name, out string parameterList)
     {
         name = text;
         parameterList = "";
@@ -339,20 +347,25 @@ public sealed partial class SignatureQuery
     /// <summary>
     /// A type name split into its qualified names, each as its parts with a keyword spelled as its type
     /// (<c>int</c> is <c>System.Int32</c>), and the punctuation between them without whitespace:
-    /// <c>List&lt;int&gt;</c> becomes <c>[List]</c>, <c>&lt;</c>, <c>[System, Int32]</c>, <c>&gt;</c>.
+    /// <c>List&lt;int&gt;</c> becomes <c>[List]</c>, <c>&lt;</c>, <c>[System, Int32]</c>, <c>&gt;</c>. A name after
+    /// <c>global::</c> is marked as rooted, without that prefix.
     /// </summary>
     private static List<TypeToken> Tokenize(string type)
     {
-        var text = type.Replace("global::", "", StringComparison.Ordinal);
+        const string rootMark = "!";
+        var text = type.Replace("global::", rootMark, StringComparison.Ordinal);
         var tokens = new List<TypeToken>();
         var position = 0;
         foreach (Match name in QualifiedNamePattern().Matches(text))
         {
-            AddPunctuation(tokens, text[position..name.Index]);
+            var before = text[position..name.Index].TrimEnd();
+            var isRooted = before.EndsWith(rootMark, StringComparison.Ordinal);
+            AddPunctuation(tokens, isRooted ? before[..^rootMark.Length] : before);
             var parts = name.Value.Split('.').Select(p => p.Trim().TrimStart('@')).ToArray();
             tokens.Add(new TypeToken(
                 parts is [var keyword] && KeywordTypes.TryGetValue(keyword, out var typeName) ? ["System", typeName] : parts,
-                null));
+                null,
+                isRooted));
             position = name.Index + name.Length;
         }
 
@@ -369,7 +382,7 @@ public sealed partial class SignatureQuery
 
     /// <summary>
     /// Whether a requested type names <paramref name="actual"/>: the same shape, with each requested qualified name
-    /// ending the actual one.
+    /// ending the actual one, or being all of it when it is rooted.
     /// </summary>
     private static bool TypeMatches(List<TypeToken> requested, List<TypeToken> actual)
     {
@@ -385,6 +398,7 @@ public sealed partial class SignatureQuery
                     return false;
             }
             else if (want.Parts.Length > have.Parts.Length
+                     || (want.IsRooted && want.Parts.Length != have.Parts.Length)
                      || !want.Parts.AsSpan().SequenceEqual(have.Parts.AsSpan(have.Parts.Length - want.Parts.Length)))
             {
                 return false;
@@ -395,7 +409,7 @@ public sealed partial class SignatureQuery
     }
 
     /// <summary>A qualified name's parts, or the punctuation between names.</summary>
-    private sealed record TypeToken(string[]? Parts, string? Punctuation);
+    private sealed record TypeToken(string[]? Parts, string? Punctuation, bool IsRooted = false);
 
     [GeneratedRegex(@"^[TMPFE]:", RegexOptions.CultureInvariant)]
     private static partial Regex DocumentationIdPrefix();

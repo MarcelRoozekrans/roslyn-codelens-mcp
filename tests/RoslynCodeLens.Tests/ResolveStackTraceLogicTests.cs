@@ -528,7 +528,8 @@ public class ResolveStackTraceLogicTests
         var f = Assert.Single(Resolve("at System.Collections.Generic.List`1.System.Collections.IList.Add(Object item)"));
         Assert.Equal("metadata", f.Origin);
         Assert.Equal("method", f.Kind);
-        Assert.Contains("IList.Add", f.Symbol, StringComparison.Ordinal);
+        // The full name, which peek_il reads: a short one could be the full name of another type's member.
+        Assert.Equal("System.Collections.Generic.List<T>.System.Collections.IList.Add(object)", f.Symbol);
     }
 
     // One type can implement several constructions or arities of an interface; the frame's

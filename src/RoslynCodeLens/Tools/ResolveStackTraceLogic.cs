@@ -1,5 +1,3 @@
-using System.Globalization;
-using System.Text;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.StackTrace;
@@ -82,7 +80,7 @@ public static class ResolveStackTraceLogic
         var spelledTypeName = line.IsDemystified ? TypeNameNormalizer.Normalize(line.TypeFullName) : target.TypeName;
         // A runtime frame states a generic type's arity with a backtick ("Box`1"), a demystified one with its type
         // parameters ("Box<T>"); both become the backtick form.
-        var arityTypeName = line.IsDemystified ? BacktickArities(spelledTypeName) : target.RuntimeTypeName;
+        var arityTypeName = line.IsDemystified ? ExplicitImplementationLookup.BacktickArities(spelledTypeName) : target.RuntimeTypeName;
         // A frame writes a generic method's type parameters ("Run[T]", "Run<T>"), so a plain
         // method frame without them names a non-generic method. A runtime frame of generated code
         // names the method only through its generated type or member: type parameters it writes
@@ -108,7 +106,9 @@ public static class ResolveStackTraceLogic
             cache.Methods[key] = method;
         }
         var kind = KindOf(target, method);
-        var symbol = method?.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat)
+        var symbol = (method is IMethodSymbol { ExplicitInterfaceImplementations.Length: > 0 } implementation
+                         ? MethodRequest.FullName(implementation)
+                         : method?.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat))
                      ?? $"{target.TypeName}.{target.MethodName}";
 
         var (origin, file, srcLine, project) = Locate(resolver, method);
@@ -154,7 +154,7 @@ public static class ResolveStackTraceLogic
     {
         var isConstructor = target.Kind == DemangledKind.Constructor;
         // The types the frame names, once, for every path below.
-        var (types, arityCorrected) = FindTypes(resolver, target.TypeName, arityTypeName);
+        var (types, arityCorrected) = ExplicitImplementationLookup.FindTypes(resolver, target.TypeName, arityTypeName);
         IReadOnlyList<ISymbol> candidates;
         if (isConstructor)
         {
@@ -171,11 +171,13 @@ public static class ResolveStackTraceLogic
             candidates = arityCorrected
                 ? types.SelectMany(type => resolver.GetMembersOfAllInstances(type, target.MethodName)).ToList()
                 : resolver.FindSymbols($"{target.TypeName}.{target.MethodName}")
-                    .Where(symbol => symbol.ContainingType is { } type && IsNamed(type, target.TypeName))
+                    .Where(symbol => symbol.ContainingType is { } type && ExplicitImplementationLookup.IsNamed(type, target.TypeName))
                     .ToList();
             if (candidates.Count == 0)
             {
-                candidates = FindExplicitImplementations(resolver, target, spelledTypeName, arityTypeName, cache);
+                candidates = ExplicitImplementationLookup.Find(
+                    resolver, $"{spelledTypeName}.{target.MethodName}", arityTypeName,
+                    cache.ExplicitImplementations);
             }
         }
 
@@ -209,211 +211,7 @@ public static class ResolveStackTraceLogic
             candidates = sameCount.Where(c => parameters.Matches((IMethodSymbol)c)).ToList();
         }
 
-        var oneMethod = LogicalMemberGroups.GroupLogicalTargets(candidates, resolver).Count == 1
-            && !candidates.Select(c => c.GetDocumentationCommentId() ?? c.ToDisplayString())
-                .Distinct(StringComparer.Ordinal).Skip(1).Any();
-        return oneMethod ? candidates[0] : null;
-    }
-
-    private const int MaxExplicitFrameSegments = 64;
-
-    private static readonly SymbolDisplayFormat InterfaceNameFormat = new(
-        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
-        genericsOptions: SymbolDisplayGenericsOptions.None);
-
-    // The runtime spells an explicit implementation's interface with qualified type
-    // arguments: "Ns.IRepo<System.String>". Demystifier writes keywords: "Ns.IRepo<string>".
-    private static readonly SymbolDisplayFormat ConstructedInterfaceFormat = new(
-        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
-        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters);
-
-    private static readonly SymbolDisplayFormat ConstructedInterfaceKeywordFormat =
-        ConstructedInterfaceFormat.AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
-
-    /// <summary>
-    /// Explicit interface implementations (#755). The runtime names such a member after the
-    /// interface member, so "Ns.Store.Ns.IStore.Insert" holds no type/method split the index
-    /// knows: the containing type is "Ns.Store" and the member is "Ns.IStore.Insert". Each
-    /// split point is tried, longest containing type first, and a member matches when it
-    /// explicitly implements the remaining interface member. The type index includes
-    /// referenced metadata, so this covers framework frames too.
-    /// <para>
-    /// Members are found with interface type arguments stripped, then narrowed by the
-    /// frame's own spelling: one type can implement IRepo&lt;int&gt; and IRepo&lt;string&gt;, or
-    /// IKeyed and IKeyed&lt;T&gt;. When the frame's spelling picks none of them and the
-    /// stripped name fits more than one interface, nothing is returned rather than a guess.
-    /// </para>
-    /// </summary>
-    private static IReadOnlyList<ISymbol> FindExplicitImplementations(
-        SymbolResolver resolver, DemangledTarget target, string spelledTypeName, string? arityTypeName,
-        ResolutionCache cache)
-    {
-        var frameName = RemoveWhitespace($"{spelledTypeName}.{target.MethodName}");
-        var segments = TypeNameNormalizer.StripAngleGenerics(frameName).Split('.');
-        // Each split point looks the type up and reads its members; a frame name longer than any real one is not tried.
-        if (segments.Length > MaxExplicitFrameSegments)
-            return [];
-
-        // The containing type needs at least one segment, the interface member at least two.
-        for (var split = segments.Length - 2; split >= 1; split--)
-        {
-            var matches = MatchExplicitImplementations(
-                resolver, string.Join('.', segments[..split]), string.Join('.', segments[split..]), frameName,
-                arityTypeName, cache);
-            if (matches != null)
-                return matches;
-        }
-
-        return [];
-    }
-
-    /// <summary>The members of <paramref name="typeName"/> that explicitly implement
-    /// <paramref name="interfaceMember"/> (interface type arguments stripped), narrowed by
-    /// <paramref name="frameName"/>; null when no member fits, empty when the fit is ambiguous.</summary>
-    private static IReadOnlyList<ISymbol>? MatchExplicitImplementations(
-        SymbolResolver resolver, string typeName, string interfaceMember, string frameName, string? arityTypeName,
-        ResolutionCache cache)
-    {
-        if (!cache.ExplicitImplementations.TryGetValue((typeName, arityTypeName), out var implementing))
-        {
-            implementing = FindTypes(resolver, typeName, arityTypeName).Types
-                .SelectMany(type => resolver.GetMembersOfAllInstances(type))
-                .OfType<IMethodSymbol>()
-                .Where(method => method.ExplicitInterfaceImplementations.Length > 0)
-                .ToList();
-            cache.ExplicitImplementations[(typeName, arityTypeName)] = implementing;
-        }
-        var matches = implementing
-            .Select(method => (Method: method, Implemented: method.ExplicitInterfaceImplementations
-                .FirstOrDefault(implemented => string.Equals(
-                    $"{implemented.ContainingType.ToDisplayString(InterfaceNameFormat)}.{implemented.Name}",
-                    interfaceMember, StringComparison.Ordinal))))
-            .Where(match => match.Implemented != null)
-            .ToList();
-        if (matches.Count == 0)
-            return null;
-
-        var exact = matches
-            .Where(match => SpellsInterfaceMember(frameName, match.Implemented!, ConstructedInterfaceFormat)
-                || SpellsInterfaceMember(frameName, match.Implemented!, ConstructedInterfaceKeywordFormat))
-            .Select(match => (ISymbol)match.Method)
-            .ToList();
-        if (exact.Count > 0)
-            return exact;
-
-        // The frame's spelling matched none exactly, e.g. "IRepo<int>" for IRepo<Int32>: a construction whose type
-        // arguments the frame readably contradicts is ruled out, and of the rest only one interface may remain.
-        var compatible = matches.Where(match => !ContradictsInterface(frameName, match.Implemented!)).ToList();
-        var interfaces = compatible
-            .Select(match => match.Implemented!.ContainingType)
-            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
-            .Count();
-        return interfaces == 1 ? compatible.Select(match => (ISymbol)match.Method).ToList() : [];
-    }
-
-    /// <summary>
-    /// The types <paramref name="typeName"/> names, held to the arities the runtime name states.
-    /// The lookup name drops backtick arity, so "Box`1" also finds a non-generic Box, and
-    /// "Outer`2.Inner" finds the Inner of every Outer. When <paramref name="arityTypeName"/>
-    /// states arities the found types lack, the types that have them are returned instead and
-    /// Corrected is true; that list is empty when no type has them, and when a stated arity is
-    /// not a number an int holds. Demystified frames pass null: they state no backtick arity.
-    /// </summary>
-    private static (IReadOnlyList<INamedTypeSymbol> Types, bool Corrected) FindTypes(
-        SymbolResolver resolver, string typeName, string? arityTypeName)
-    {
-        // The frame names its type in full, so a global "Store" is not "Ns.Store".
-        var types = resolver.FindNamedTypes(typeName).Where(type => IsNamed(type, typeName)).ToList();
-        if (arityTypeName == null || types.Count == 0 || StatedArities(arityTypeName, typeName) is not { } stated
-            || types.All(type => HasArities(type, stated)))
-            return (types, false);
-
-        var fitting = resolver.TypesBySimpleName.TryGetValue(stated[^1].Name, out var sameName)
-            ? sameName
-                .Where(type => HasArities(type, stated) && IsNamed(type, typeName))
-                .ToList()
-            : [];
-        return (fitting, true);
-    }
-
-    /// <summary>
-    /// The segments of <paramref name="runtimeTypeName"/> that spell <paramref name="typeName"/>,
-    /// each with the arity its backtick states: 0 without one, null when the number does not fit
-    /// an int. An explicit implementation's runtime name continues with the interface
-    /// ("Ns.Box`1.Ns.IKeyed" for "Ns.Box"), so only the leading segments count. Null when the
-    /// runtime name does not start with <paramref name="typeName"/>'s segments.
-    /// </summary>
-    private static List<(string Name, int? Arity)>? StatedArities(string runtimeTypeName, string typeName)
-    {
-        var names = typeName.Split('.');
-        var segments = RuntimeSegments(runtimeTypeName);
-        if (segments.Count < names.Length)
-            return null;
-
-        segments = segments.GetRange(0, names.Length);
-        for (var i = 0; i < names.Length; i++)
-        {
-            if (!string.Equals(segments[i].Name, names[i], StringComparison.Ordinal))
-                return null;
-        }
-        return segments;
-    }
-
-    /// <summary>Splits a runtime type name at its top-level '.' and '+'. Dots inside an
-    /// interface's type arguments ("IRepo&lt;System.String&gt;") stay in their segment, whose
-    /// type arguments are then dropped; a generated name such as "&lt;Run&gt;d__2" is kept whole.</summary>
-    private static List<(string Name, int? Arity)> RuntimeSegments(string runtimeTypeName)
-    {
-        var segments = new List<(string Name, int? Arity)>();
-        var depth = 0;
-        var start = 0;
-        for (var i = 0; i <= runtimeTypeName.Length; i++)
-        {
-            var c = i < runtimeTypeName.Length ? runtimeTypeName[i] : '.';
-            if (c is '<' or '[')
-                depth++;
-            else if (c is '>' or ']')
-                depth--;
-            else if (c is '.' or '+' && depth == 0)
-            {
-                segments.Add(ParseSegment(runtimeTypeName[start..i]));
-                start = i + 1;
-            }
-        }
-        return segments;
-    }
-
-    private static (string Name, int? Arity) ParseSegment(string segment)
-    {
-        var angle = segment.IndexOf('<');
-        if (angle > 0)
-            segment = segment[..angle];
-
-        var backtick = segment.LastIndexOf('`');
-        if (backtick <= 0 || backtick == segment.Length - 1)
-            return (segment, 0);
-
-        var digits = segment[(backtick + 1)..];
-        if (!digits.All(char.IsAsciiDigit))
-            return (segment, 0);
-
-        return int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var arity)
-            ? (segment[..backtick], arity)
-            : (segment[..backtick], null);
-    }
-
-    /// <summary>Whether <paramref name="type"/> and the types containing it have the arities the
-    /// innermost segments state: "Outer`2.Inner" asks Inner for 0 and Outer for 2. The segments
-    /// beyond the outermost type are namespaces, which have no arity.</summary>
-    private static bool HasArities(INamedTypeSymbol type, List<(string Name, int? Arity)> stated)
-    {
-        var current = type;
-        for (var i = stated.Count - 1; i >= 0 && current != null; i--, current = current.ContainingType)
-        {
-            if (stated[i].Arity != current.Arity)
-                return false;
-        }
-        return true;
+        return LogicalMemberGroups.DistinctOverloads(candidates, resolver).Count == 1 ? candidates[0] : null;
     }
 
     /// <summary>Whether <paramref name="owner"/> is a base type or an interface of <paramref name="type"/>.</summary>
@@ -559,95 +357,6 @@ public static class ResolveStackTraceLogic
         }
     }
 
-    /// <summary>Whether <paramref name="type"/>'s full name, without type parameters, is <paramref name="typeName"/>.</summary>
-    private static bool IsNamed(INamedTypeSymbol type, string typeName)
-        => string.Equals(type.ToDisplayString(InterfaceNameFormat), typeName, StringComparison.Ordinal);
-
-    /// <summary>
-    /// "Ns.Box&lt;T&gt;.Inner" as "Ns.Box`1.Inner": a demystified frame states a generic type's arity through its type
-    /// parameters, the runtime through a backtick. Commas inside a type argument's own brackets do not count.
-    /// </summary>
-    private static string BacktickArities(string typeName)
-    {
-        var sb = new StringBuilder(typeName.Length);
-        var depth = 0;
-        var entries = 0;
-        foreach (var c in typeName)
-        {
-            if (depth == 0 && c != '<')
-            {
-                sb.Append(c);
-                continue;
-            }
-            switch (c)
-            {
-                case '<' or '(' or '[':
-                    if (depth++ == 0)
-                        entries = 1;
-                    break;
-                case '>' or ')' or ']':
-                    if (--depth == 0)
-                        sb.Append('`').Append(entries);
-                    break;
-                case ',' when depth == 1:
-                    entries++;
-                    break;
-            }
-        }
-        return sb.ToString();
-    }
-
-    /// <summary>
-    /// Whether the interface <paramref name="frameName"/> spells before the member's name has type arguments other than
-    /// <paramref name="implemented"/>'s: "Ns.IRepo&lt;System.Int32&gt;.Get" against IRepo&lt;string&gt;. An interface nested in
-    /// a generic type is compared level by level, so "Ns.Outer&lt;int&gt;.IInner" is not Outer&lt;string&gt;.IInner. Type
-    /// arguments it writes unreadably contradict nothing.
-    /// </summary>
-    private static bool ContradictsInterface(string frameName, IMethodSymbol implemented)
-    {
-        var end = frameName.Length - implemented.Name.Length - 1;
-        for (var level = implemented.ContainingType; level != null && end > 0; level = level.ContainingType)
-        {
-            var start = SegmentStart(frameName, end);
-            var segment = frameName[start..end];
-            var open = segment.IndexOf('<', StringComparison.Ordinal);
-            var arguments = open > 0 && segment.EndsWith('>') ? segment[(open + 1)..^1] : null;
-            var contradicts = arguments == null
-                ? level.TypeArguments.Length > 0
-                : !FrameParameters.Parse(arguments).MatchesTypes(level.TypeArguments);
-            if (contradicts)
-                return true;
-            end = start - 1;
-        }
-        return false;
-    }
-
-    /// <summary>Where the '.' separated segment of <paramref name="name"/> that ends at <paramref name="end"/> starts,
-    /// outside angle brackets.</summary>
-    private static int SegmentStart(string name, int end)
-    {
-        var depth = 0;
-        for (var i = end - 1; i >= 0; i--)
-        {
-            var c = name[i];
-            if (c == '>')
-                depth++;
-            else if (c == '<')
-                depth--;
-            else if (c == '.' && depth == 0)
-                return i + 1;
-        }
-        return 0;
-    }
-
-    private static bool SpellsInterfaceMember(string frameName, IMethodSymbol implemented, SymbolDisplayFormat format)
-        => frameName.EndsWith(
-            $".{RemoveWhitespace(implemented.ContainingType.ToDisplayString(format))}.{implemented.Name}",
-            StringComparison.Ordinal);
-
-    private static string RemoveWhitespace(string text)
-        => string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
-
     /// <summary>
     /// Metadata fallback. GetTypeByMetadataName speaks the runtime name form ('+' nesting,
     /// backtick arity), so RuntimeTypeName goes first, the display-normalized name second;
@@ -672,18 +381,18 @@ public static class ResolveStackTraceLogic
     {
         var skipDisplayName = string.Equals(target.RuntimeTypeName, target.TypeName, StringComparison.Ordinal)
             || target.RuntimeTypeName.Contains('`', StringComparison.Ordinal);
-        var stated = arityTypeName == null ? null : StatedArities(arityTypeName, target.TypeName);
+        var stated = arityTypeName == null ? null : ExplicitImplementationLookup.StatedArities(arityTypeName, target.TypeName);
         // Only a type of the frame's name answers for the arity the frame states. A member inherited from a base
         // ("Derived : Base<int>") is declared on another type, reached through the frame's own type.
         bool HasStatedArities(INamedTypeSymbol? type) => stated == null || type == null
-            || !IsNamed(type, target.TypeName) || HasArities(type, stated);
+            || !ExplicitImplementationLookup.IsNamed(type, target.TypeName) || ExplicitImplementationLookup.HasArities(type, stated);
         // The resolver looks in source first, by a name that can be partial: "Store" finds "Ns.Store". A frame names its
         // type in full, so a type answers only under that name, and a member only when declared on one of the
         // frameTypes or on a base or interface of any of their instances: a base can differ per target framework.
         bool OnFrameType(ISymbol symbol)
         {
             var owner = symbol as INamedTypeSymbol ?? symbol.ContainingType;
-            if (owner == null || IsNamed(owner, target.TypeName))
+            if (owner == null || ExplicitImplementationLookup.IsNamed(owner, target.TypeName))
                 return true;
             return symbol is not INamedTypeSymbol && frameTypes.Any(type =>
                 resolver.GetAllInstances(type).Any(instance => Inherits(instance, owner)));
