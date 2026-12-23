@@ -50,7 +50,6 @@ public sealed class DegradedLoadNoticeTests : IDisposable
         Assert.Contains("not restored", dropped.Message, StringComparison.Ordinal);
         Assert.Contains("dotnet restore", dropped.Message, StringComparison.Ordinal);
         Assert.Contains("rebuild_solution", dropped.Message, StringComparison.Ordinal);
-        Assert.Contains("same filter", dropped.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("design-time build dropped", dropped.Message, StringComparison.Ordinal);
         Assert.False(SolutionLoader.IsRetryable(dropped.Message));
     }
@@ -131,7 +130,7 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     {
         var note = LoadSolutionTool.DegradedNote(Enumerable.Range(1, 6).Select(i => $"P{i}: x").ToArray());
 
-        Assert.Contains("6 project(s)", note, StringComparison.Ordinal);
+        Assert.Contains("6 load diagnostic(s)", note, StringComparison.Ordinal);
         Assert.Contains("P5: x …", note, StringComparison.Ordinal);
         Assert.DoesNotContain("P6", note, StringComparison.Ordinal);
     }

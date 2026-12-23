@@ -62,7 +62,7 @@ public static class ProjectClosure
 
         if (missingRoots.Count > 0)
         {
-            throw new InvalidOperationException(
+            throw new ProjectFilterException(
                 $"rootProjects names {missingRoots.Count} project(s) that do not exist in the solution: " +
                 string.Join(", ", missingRoots) + ".");
         }
@@ -70,7 +70,7 @@ public static class ProjectClosure
         if (seeds.Count == 0)
         {
             var available = string.Join(", ", allSet.OrderBy(n => n, StringComparer.Ordinal).Take(10));
-            throw new InvalidOperationException(
+            throw new ProjectFilterException(
                 $"Filter matched 0 projects. Available project names (first 10): {available}. " +
                 "Call list_solutions after loading without a filter to enumerate all.");
         }

@@ -119,10 +119,15 @@ internal static class FixtureRestore
         }
     }
 
-    private static async Task<FileStream> AcquireAsync(string solutionPath)
+    internal static string LockPath(string solutionPath)
     {
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(solutionPath)))[..16];
-        var lockPath = Path.Combine(Path.GetTempPath(), $"roslyn-codelens-fixture-restore-{key}.lock");
+        return Path.Combine(Path.GetTempPath(), $"roslyn-codelens-fixture-restore-{key}.lock");
+    }
+
+    private static async Task<FileStream> AcquireAsync(string solutionPath)
+    {
+        var lockPath = LockPath(solutionPath);
         var deadline = DateTime.UtcNow + s_timeout;
 
         while (true)

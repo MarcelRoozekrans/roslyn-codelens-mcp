@@ -71,7 +71,7 @@ public class ProjectClosureTests
         var graph = Graph(("Lonely", Array.Empty<string>()));
         var filter = new ProjectFilter(Include: new[] { "DoesNotMatch.*" }, RootProjects: Array.Empty<string>());
 
-        var ex = Assert.Throws<InvalidOperationException>(
+        var ex = Assert.Throws<ProjectFilterException>(
             () => ProjectClosure.Compute(filter, allProjectNames: graph.Keys, graph));
         Assert.Contains("matched 0 projects", ex.Message);
         Assert.Contains("Lonely", ex.Message);
@@ -85,7 +85,7 @@ public class ProjectClosureTests
             Include: Array.Empty<string>(),
             RootProjects: new[] { "App.Api", "App.Ghost", "App.Phantom" });
 
-        var ex = Assert.Throws<InvalidOperationException>(
+        var ex = Assert.Throws<ProjectFilterException>(
             () => ProjectClosure.Compute(filter, allProjectNames: graph.Keys, graph));
         Assert.Contains("App.Ghost", ex.Message);
         Assert.Contains("App.Phantom", ex.Message);

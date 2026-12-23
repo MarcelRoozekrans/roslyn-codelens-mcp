@@ -14,7 +14,7 @@ public static class FindCallersTool
                  "`Type..ctor`): creation sites of every overload are returned, target-typed `new(...)` included. " +
                  "Returns an envelope with items, totalCount, truncated, limit, and a summary with byProject and " +
                  "status: `ok`, or `notFound` when the name resolves to no method (unlike `ok` with no items). The summary " +
-                 "adds `unreliable` when the solution loaded degraded and results may be incomplete.")]
+                 "adds `unreliable` when the solution loaded degraded or its last reload failed, and results may be incomplete or out of date.")]
     public static ToolListResult<CallerInfo> Execute(
         MultiSolutionManager manager,
         [Description("Method name as Type.Method, or Type.Type for a constructor (simple or fully qualified)")] string symbol,
