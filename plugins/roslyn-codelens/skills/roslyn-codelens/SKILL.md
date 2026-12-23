@@ -278,6 +278,8 @@ External symbols have `origin.kind = "metadata"` in tool results. Supply fully-q
 - `peek_il` — read ilasm-style IL for a single method in a referenced assembly:
   - Input: fully-qualified method name with parameter types (e.g. `Namespace.Type.Method(ParamType1, ParamType2)`)
   - For constructors: use `..ctor` notation (e.g. `Namespace.Type..ctor(ParamType)`)
+  - For explicit interface implementations: continue the type's name with the interface member (e.g. ``System.Collections.Generic.List`1.System.Collections.IList.Add(object)``), or pass the symbol `resolve_stack_trace` prints (`List<T>.IList.Add(object)`)
+  - A documentation id (`M:...`) also works
   - Output: raw IL instructions (`IL_0000: ldarg.0`, etc.) — not decompiled C#
   - When to use: after `find_callers` / `get_symbol_context` identifies an interesting external method and you want to understand its implementation
 
@@ -309,7 +311,7 @@ Use `peek_il` with the fully-qualified method name including parameter types:
 peek_il("Microsoft.Extensions.DependencyInjection.ServiceDescriptor..ctor(System.Type, System.Type, Microsoft.Extensions.DependencyInjection.ServiceLifetime)")
 → returns ilasm-style IL text, assembly name, and version
 ```
-Limitations: abstract methods, interface instance members, and properties-as-whole (target the getter/setter accessor instead) are not supported.
+Limitations: abstract methods, interface members without a default implementation, and properties-as-whole (target the getter/setter accessor instead) are not supported.
 
 ### Solution Management
 - `list_solutions` — loaded solutions, which is active. Includes a `SkippedProjects` array per solution: projects MSBuildWorkspace could not load (legacy non-SDK-style csproj, missing files), with `Kind` and `Reason`. `loadDiagnostics` is set when the solution loaded degraded, such as a project that is not restored, or when its last reload failed; each entry names the cause and the fix.
@@ -434,7 +436,7 @@ State the reason when you take the exception. If you're about to type a Grep/Glo
 | `find_callers` | Yes — finds source invocations of external methods | | |
 | `find_implementations` | Yes — finds source implementors of external interfaces/classes | | |
 | `inspect_external_assembly` | Metadata only — this is its purpose | Assembly must be referenced by a project in the solution | `get_nuget_dependencies` to discover assembly names |
-| `peek_il` | Metadata only — this is its purpose | Abstract methods and interface instance members not supported | Use `go_to_definition` to confirm the method exists first |
+| `peek_il` | Metadata only — this is its purpose | Abstract methods and interface members without a default implementation not supported | Use `go_to_definition` to confirm the method exists first |
 | `get_diagnostics` | No — source only | | |
 | `get_code_fixes` | No — source only | | |
 | `get_code_actions` | No — source only | | |

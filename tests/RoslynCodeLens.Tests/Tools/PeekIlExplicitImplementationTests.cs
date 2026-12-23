@@ -1,0 +1,282 @@
+using System.Collections.Concurrent;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using RoslynCodeLens.Metadata;
+using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
+using RoslynCodeLens.Tests.Fixtures;
+using RoslynCodeLens.Tools;
+
+namespace RoslynCodeLens.Tests.Tools;
+
+/// <summary>
+/// peek_il against a compiled library whose method bodies each load a string of their own, so a test sees which
+/// method's IL came back.
+/// </summary>
+public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExplicitImplementationTests.Library>
+{
+    private const string LibrarySource = """
+        namespace Lib
+        {
+            public interface IStore
+            {
+                string Insert(object item);
+                string Insert(string item);
+                string Save();
+                string Save<T>();
+                string Load();
+                string Count { get; }
+            }
+            public interface IRepo<T> { string Get(int id); }
+            public interface IMap<K, V> { string Get(K key); }
+            public class Map : IMap<int, string> { string IMap<int, string>.Get(int key) => "Map.Get"; }
+            public class Store : IStore, IRepo<int>, IRepo<string>
+            {
+                string IStore.Insert(object item) => "Store.Insert(object)";
+                string IStore.Insert(string item) => "Store.Insert(string)";
+                string IStore.Save() => "Store.Save";
+                string IStore.Save<T>() => "Store.Save<T>";
+                string IStore.Load() => "Store.Load";
+                string IStore.Count => "Store.Count";
+                string IRepo<int>.Get(int id) => "Store.IRepo<int>.Get";
+                string IRepo<string>.Get(int id) => "Store.IRepo<string>.Get";
+                public Store() { }
+                public string One(int value) => "One";
+                public string Many(System.Collections.Generic.List<int> values) => "Many<int>";
+                public string Many(System.Collections.Generic.List<string> values) => "Many<string>";
+                public string Pick(int value) => "Pick(int)";
+                public string Pick(string value) => "Pick(string)";
+                public class Nested : IRepo<int>
+                {
+                    string IRepo<int>.Get(int id) => "Nested.Get";
+                    public string Plain() => "Nested.Plain";
+                }
+            }
+            public class Box : IRepo<int> { string IRepo<int>.Get(int id) => "Box.Get"; }
+            public class Box<T> : IRepo<T> { string IRepo<T>.Get(int id) => "Box<T>.Get"; }
+            public interface IDefaulted : IStore
+            {
+                string IStore.Load() => "IDefaulted.Load";
+                abstract string IStore.Save();
+                string Plain() => "IDefaulted.Plain";
+            }
+            public class Crate<T> : IRepo<int> { string IRepo<int>.Get(int id) => "Crate<T>.Get"; }
+        }
+        """;
+
+    private const string AppSource = """
+        namespace App
+        {
+            public interface ILoad { void Load(); }
+            public class Box : ILoad { void ILoad.Load() { } }
+            namespace Other { public class Box : ILoad { void ILoad.Load() { } } }
+            namespace Lib { public class Map : global::Lib.IMap<int, string> { string global::Lib.IMap<int, string>.Get(int key) => ""; } }
+            public interface IStore { void Insert(); }
+            public class Store : IStore { void IStore.Insert() { } }
+        }
+        """;
+
+    private readonly Library _library;
+
+    public PeekIlExplicitImplementationTests(Library library) => _library = library;
+
+    [Theory]
+    // The runtime's spelling, as a stack frame writes it.
+    [InlineData("Lib.Store.Lib.IStore.Load()", "Store.Load")]
+    [InlineData("Lib.Store.Lib.IStore.Load", "Store.Load")]
+    [InlineData("Lib.Store.Lib.IStore.get_Count()", "Store.Count")]
+    [InlineData("Lib.Store.Lib.IRepo<System.Int32>.Get(System.Int32)", "Store.IRepo<int>.Get")]
+    [InlineData("Lib.Store.Lib.IRepo<string>.Get(int)", "Store.IRepo<string>.Get")]
+    [InlineData("Lib.Store+Nested.Lib.IRepo<System.Int32>.Get(System.Int32)", "Nested.Get")]
+    [InlineData("Lib.Store.Nested.Lib.IRepo<int>.Get(int)", "Nested.Get")]
+    [InlineData("Lib.Store.Lib.IStore.Insert(String item)", "Store.Insert(string)")]
+    // Overloads by parameter type and by arity.
+    [InlineData("Lib.Store.Lib.IStore.Insert(System.Object)", "Store.Insert(object)")]
+    [InlineData("Lib.Store.Lib.IStore.Insert(string)", "Store.Insert(string)")]
+    [InlineData("Lib.Store.Lib.IStore.Save<T>()", "Store.Save<T>")]
+    [InlineData("Lib.Store.Lib.IStore.Save<T>", "Store.Save<T>")]
+    [InlineData("Lib.Store.Lib.IStore.Save()", "Store.Save")]
+    // The arity of the containing type: a backtick, type parameters, or left out where it names one type.
+    [InlineData("Lib.Box.Lib.IRepo<int>.Get(int)", "Box.Get")]
+    [InlineData("Lib.Box`1.Lib.IRepo<T>.Get(int)", "Box<T>.Get")]
+    [InlineData("Lib.Box<T>.Lib.IRepo<T>.Get(int)", "Box<T>.Get")]
+    [InlineData("Lib.Crate`1.Lib.IRepo<int>.Get(int)", "Crate<T>.Get")]
+    // Names without the namespace.
+    [InlineData("Store.IStore.Load()", "Store.Load")]
+    [InlineData("Store.Nested.IRepo<int>.Get(int)", "Nested.Get")]
+    [InlineData("Box<T>.IRepo<T>.Get(int)", "Box<T>.Get")]
+    [InlineData("Lib.Crate.Lib.IRepo<int>.Get(int)", "Crate<T>.Get")]
+    // A default interface method.
+    [InlineData("Lib.IDefaulted.Lib.IStore.Load()", "IDefaulted.Load")]
+    // Documentation comment ids.
+    [InlineData("M:Lib.Store.Lib#IStore#Load", "Store.Load")]
+    [InlineData("M:Lib.Store.Lib#IStore#Insert(System.String)", "Store.Insert(string)")]
+    [InlineData("M:Lib.Store.Lib#IStore#Save``1", "Store.Save<T>")]
+    [InlineData("M:Lib.Store.Lib#IRepo{System#String}#Get(System.Int32)", "Store.IRepo<string>.Get")]
+    [InlineData("M:Lib.Map.Lib#IMap{System#Int32,System#String}#Get(System.Int32)", "Map.Get")]
+    [InlineData("Lib.Map.Lib.IMap<System.Int32,System.String>.Get(int)", "Map.Get")]
+    [InlineData("M:Lib.Box`1.Lib#IRepo{T}#Get(System.Int32)", "Box<T>.Get")]
+    [InlineData("M:Lib.Box.Lib#IRepo{System#Int32}#Get(System.Int32)", "Box.Get")]
+    [InlineData("M:Lib.Store.Nested.Lib#IRepo{System#Int32}#Get(System.Int32)", "Nested.Get")]
+    public void ExplicitImplementation_ReturnsItsIl(string symbol, string body)
+        => Assert.Contains($"ldstr \"{body}\"", _library.Peek(symbol).Il, StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("System.Collections.Generic.List`1.System.Collections.IList.Add(System.Object)")]
+    [InlineData("System.Collections.Generic.List<T>.System.Collections.IList.Add(object)")]
+    [InlineData("System.Collections.Generic.List.System.Collections.IList.Add(object)")]
+    [InlineData("M:System.Collections.Generic.List`1.System#Collections#IList#Add(System.Object)")]
+    public void ExplicitImplementation_OfAFrameworkType_ReturnsItsIl(string symbol)
+    {
+        var result = _library.Peek(symbol);
+        Assert.Contains("System.Collections.IList.Add", result.Il, StringComparison.Ordinal);
+        Assert.Contains("IL_", result.Il, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("at System.Collections.Generic.List`1.System.Collections.IList.Add(Object item)", "System.Collections.IList.Add")]
+    [InlineData("at Lib.Store.Lib.IStore.Insert(String item)", "Store.Insert(string)")]
+    [InlineData("at Lib.Store.Lib.IRepo<System.String>.Get(Int32 id)", "Store.IRepo<string>.Get")]
+    public void SymbolThatResolveStackTracePrints_ReturnsItsIl(string frame, string expected)
+    {
+        var printed = Assert.Single(ResolveStackTraceLogic.Execute(_library.Resolver, _library.Metadata, frame).Frames);
+        Assert.Equal("metadata", printed.Origin);
+        Assert.Contains(expected, _library.Peek(printed.Symbol).Il, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SymbolThatPeekIlPrints_ReturnsTheSameIl()
+    {
+        var first = _library.Peek("Lib.Box`1.Lib.IRepo<T>.Get(int)");
+        Assert.Equal(first.Il, _library.Peek(first.MethodFullName).Il);
+    }
+
+    // Overloads that share their parameter names, and a nested type, whose metadata row has no namespace.
+    [Theory]
+    [InlineData("Lib.Store.Pick(int)", "Pick(int)")]
+    [InlineData("Lib.Store.Pick(string)", "Pick(string)")]
+    [InlineData("Lib.Store.Nested.Plain()", "Nested.Plain")]
+    [InlineData("Lib.Store+Nested.Plain()", "Nested.Plain")]
+    // The parameters as a stack frame writes them.
+    [InlineData("Lib.Store.Pick(String value)", "Pick(string)")]
+    [InlineData("Lib.Store.One(Int32 value)", "One")]
+    [InlineData("Lib.IDefaulted.Plain()", "IDefaulted.Plain")]
+    public void OrdinaryMethod_ReturnsItsOwnIl(string symbol, string body)
+        => Assert.Contains($"ldstr \"{body}\"", _library.Peek(symbol).Il, StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("Lib.Store.Lib.IStore.Missing()")]
+    [InlineData("Lib.Store.Lib.IStore.Load(int)")]
+    [InlineData("Lib.Store.One(long)")]
+    [InlineData("Lib.Store.One(Int64 value)")]
+    [InlineData("Lib.Store.Pick(long)")]
+    [InlineData("Lib.Store..ctor(int)")]
+    [InlineData("Lib.Box`2.Lib.IRepo<int>.Get(int)")]
+    [InlineData("Lib.Store.Lib.IRepo<System.Int64>.Get(int)")]
+    [InlineData("Lib.Store.Lib.IStore.Load<T>")]
+    [InlineData("Store.IRepo.Get(int)")]
+    [InlineData("M:Lib.Store.Lib#IStore#Missing")]
+    [InlineData("M:Load")]
+    public void NameThatNoImplementationHas_IsNotFound(string symbol)
+    {
+        var error = Assert.Throws<ArgumentException>(() => _library.Peek(symbol));
+        Assert.Contains("not found", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Lib.IStore.Load()")]
+    [InlineData("Lib.IDefaulted.Lib.IStore.Save()")]
+    public void AbstractInterfaceMember_HasNoBody(string symbol)
+    {
+        var error = Assert.Throws<ArgumentException>(() => _library.Peek(symbol));
+        Assert.Contains("has no body", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OverloadedExplicitImplementation_WithoutParameters_NamesTheOverloads()
+    {
+        var error = Assert.Throws<McpToolException>(() => _library.Peek("Lib.Store.Lib.IStore.Insert"));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        Assert.Contains("Insert(object)", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Insert(string)", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FullName_WinsOverALongerNameThatEndsInIt()
+    {
+        // App.Lib.Map, declared in source, also ends in "Lib.Map".
+        Assert.Contains("Map.Get", _library.Peek("Lib.Map.Lib.IMap<int, string>.Get(int)").Il, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FrameParametersThatFitTwoOverloads_NameBoth()
+    {
+        var error = Assert.Throws<McpToolException>(() => _library.Peek("Lib.Store.Many(List`1 values)"));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        Assert.Contains("Many(System.Collections.Generic.List<int>)", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Many(System.Collections.Generic.List<string>)", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ShortNameOfTwoTypes_NamesBothImplementations()
+    {
+        var error = Assert.Throws<McpToolException>(() => _library.Peek("Box.ILoad.Load()"));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        Assert.Contains("App.Box.App.ILoad.Load()", error.Message, StringComparison.Ordinal);
+        Assert.Contains("App.Other.Box.App.ILoad.Load()", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ExplicitImplementationInSource_IsReportedAsSource()
+    {
+        var error = Assert.Throws<ArgumentException>(() => _library.Peek("App.Store.App.IStore.Insert()"));
+        Assert.Contains("source symbol", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The library compiled to a file, since the IL is read from disk, and a project that references it.</summary>
+    public sealed class Library : IDisposable
+    {
+        private readonly string _directory = Directory.CreateTempSubdirectory("peek-il-").FullName;
+        private readonly PEFileCache _peCache = new();
+        private readonly LoadedSolution _loaded;
+
+        public Library()
+        {
+            var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
+            var path = Path.Combine(_directory, "Lib.dll");
+            var emitted = CSharpCompilation
+                .Create("Lib", [CSharpSyntaxTree.ParseText(LibrarySource)], [TestReferences.CoreLib], options)
+                .Emit(path);
+            Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+
+            var id = ProjectId.CreateNewId();
+            var solution = new AdhocWorkspace().CurrentSolution
+                .AddProject(ProjectInfo
+                    .Create(id, VersionStamp.Create(), "App", "App", LanguageNames.CSharp, compilationOptions: options)
+                    .WithMetadataReferences(
+                        [TestReferences.CoreLib, MetadataReference.CreateFromImage(File.ReadAllBytes(path), filePath: path)]))
+                .AddDocument(DocumentId.CreateNewId(id), "App.cs", AppSource, filePath: "App/App.cs");
+            _loaded = new LoadedSolution
+            {
+                Solution = solution,
+                Compilations = new ConcurrentDictionary<ProjectId, Compilation>(
+                    [KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!)]),
+            };
+            Resolver = new SymbolResolver(_loaded);
+            Metadata = new MetadataSymbolResolver(_loaded, Resolver);
+        }
+
+        public SymbolResolver Resolver { get; }
+
+        public MetadataSymbolResolver Metadata { get; }
+
+        public IlPeekResult Peek(string symbol)
+            => PeekIlLogic.Execute(_loaded, Resolver, Metadata, new IlDisassemblerAdapter(_peCache), symbol);
+
+        public void Dispose()
+        {
+            _peCache.Dispose();
+            Directory.Delete(_directory, recursive: true);
+        }
+    }
+}

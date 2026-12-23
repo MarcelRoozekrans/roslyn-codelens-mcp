@@ -240,11 +240,19 @@ public sealed partial class SignatureQuery
     /// <summary>
     /// Whether the declaration id of <paramref name="symbol"/> is the requested one. Roslyn may append the return type
     /// ("~System.Int32"), which only a conversion operator needs to be told apart; a request without one ignores it.
+    /// The compiler's id, which XML documentation files hold and this server prints, differs for an explicit
+    /// implementation of a generic interface: <c>IRepo{System#String}#Get</c> where the declaration id has
+    /// <c>IRepo&lt;System#String&gt;#Get</c>.
     /// </summary>
     private bool DocumentationIdMatches(ISymbol symbol)
+        => DocumentationIdMatches(DocumentationCommentId.CreateDeclarationId(symbol))
+            || DocumentationIdMatches(symbol.GetDocumentationCommentId());
+
+    private bool DocumentationIdMatches(string? id)
     {
-        // A symbol without an id, such as a local, gets an empty one, which no requested id equals.
-        var id = DocumentationCommentId.CreateDeclarationId(symbol) ?? "";
+        // A symbol without an id, such as a local, matches no requested one.
+        if (string.IsNullOrEmpty(id))
+            return false;
 
         var returnType = id.IndexOf('~', StringComparison.Ordinal);
         if (returnType >= 0 && !_documentationId!.Contains('~', StringComparison.Ordinal))
@@ -274,7 +282,7 @@ public sealed partial class SignatureQuery
     /// Splits "Type.Method(params)" into the name and the text between the parentheses. False when the request does not
     /// end in a parameter list, or the list is part of a type argument (a tuple type in <c>Box&lt;(int, int)&gt;</c>).
     /// </summary>
-    private static bool TrySplitParameterList(string text, out string name, out string parameterList)
+    internal static bool TrySplitParameterList(string text, out string name, out string parameterList)
     {
         name = text;
         parameterList = "";

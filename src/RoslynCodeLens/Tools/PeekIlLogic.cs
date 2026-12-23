@@ -1,9 +1,7 @@
-using System.Reflection.Metadata;
-using System.Reflection.Metadata.Ecma335;
-using ICSharpCode.Decompiler.Metadata;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Metadata;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.StackTrace;
 using RoslynCodeLens.Symbols;
 
 namespace RoslynCodeLens.Tools;
@@ -12,11 +10,12 @@ public static class PeekIlLogic
 {
     public static IlPeekResult Execute(
         LoadedSolution loaded,
+        SymbolResolver resolver,
         MetadataSymbolResolver metadata,
         IlDisassemblerAdapter disassembler,
         string methodSymbol)
     {
-        var method = ResolveMethod(loaded, metadata, methodSymbol);
+        var method = ResolveMethod(resolver, metadata, methodSymbol);
 
         var assembly = method.ContainingAssembly
             ?? throw new ArgumentException($"Could not determine containing assembly for '{methodSymbol}'.", nameof(methodSymbol));
@@ -25,13 +24,7 @@ public static class PeekIlLogic
             ?? throw new ArgumentException(
                 $"Could not locate on-disk path for assembly '{assembly.Identity.Name}'.", nameof(methodSymbol));
 
-        // Try fast reflection-based token first; fall back to PE metadata scan
-        var token = MetadataTokenOf(method)
-            ?? MetadataTokenFromPE(disassembler.Cache, assemblyPath, method)
-            ?? throw new ArgumentException(
-                $"Could not determine metadata token for '{methodSymbol}'.", nameof(methodSymbol));
-
-        var ilText = disassembler.DisassembleMethod(assemblyPath, token);
+        var ilText = disassembler.DisassembleMethod(assemblyPath, method.OriginalDefinition.MetadataToken);
 
         return new IlPeekResult(
             method.ToDisplayString(),
@@ -41,11 +34,10 @@ public static class PeekIlLogic
     }
 
     private static IMethodSymbol ResolveMethod(
-        LoadedSolution loaded,
+        SymbolResolver resolver,
         MetadataSymbolResolver metadata,
         string methodSymbol)
     {
-        // First try the existing metadata resolver (works for simple member names)
         var resolved = metadata.Resolve(methodSymbol);
         if (resolved != null)
         {
@@ -53,9 +45,8 @@ public static class PeekIlLogic
             return (IMethodSymbol)resolved.Symbol;
         }
 
-        // Fall back to direct PE-metadata lookup for fully-qualified signatures
-        // like "Ns.Type..ctor(T1, T2)" or "Ns.Type.Method(T1, T2)"
-        var method = ResolveBySignature(loaded, metadata, methodSymbol)
+        var method = ResolveFrameForm(resolver, metadata, methodSymbol)
+            ?? ResolveExplicitImplementation(resolver, methodSymbol)
             ?? throw new ArgumentException(
                 $"Symbol '{methodSymbol}' not found. Pass a fully-qualified method name with parameter types.", nameof(methodSymbol));
 
@@ -72,83 +63,114 @@ public static class PeekIlLogic
             throw new ArgumentException(
                 $"'{methodSymbol}' is not a method. peek_il only works on methods.", nameof(methodSymbol));
 
-        if (method.IsAbstract ||
-            (method.ContainingType?.TypeKind == TypeKind.Interface && !method.IsStatic))
-            throw new ArgumentException(
-                $"'{methodSymbol}' has no body (abstract or interface instance member).", nameof(methodSymbol));
+        ValidateMethodBody(method, methodSymbol);
     }
 
-    private static IMethodSymbol? ResolveBySignature(
-        LoadedSolution loaded,
-        MetadataSymbolResolver metadata,
-        string methodSymbol)
+    /// <summary>
+    /// The parameters of a request that writes them as a stack frame does, each with its name:
+    /// <c>Pick(String value)</c>. Null for any other request, whose types <see cref="SignatureQuery"/> reads.
+    /// </summary>
+    private static (string Name, FrameParameters Parameters)? FrameForm(string methodSymbol)
     {
-        // Parse "Namespace.Type.MethodOrCtor(ParamType1, ParamType2)"
-        // or    "Namespace.Type..ctor(ParamType1, ParamType2)"
-        var parenIdx = methodSymbol.IndexOf('(', StringComparison.Ordinal);
-        var nameWithoutParams = parenIdx >= 0 ? methodSymbol[..parenIdx] : methodSymbol;
-        string? paramSignature = parenIdx >= 0 ? methodSymbol[parenIdx..] : null;
+        if (!SignatureQuery.TrySplitParameterList(methodSymbol.Trim(), out var name, out var parameterList))
+            return null;
+        var parameters = FrameParameters.Parse(parameterList);
+        return parameters.AreAllNamed ? (name, parameters) : null;
+    }
 
-        // Split type vs member name; handle ".ctor" double-dot
-        string typeName;
-        string memberName;
+    private static IMethodSymbol? ResolveFrameForm(
+        SymbolResolver resolver, MetadataSymbolResolver metadata, string methodSymbol)
+    {
+        if (FrameForm(methodSymbol) is not { } frame)
+            return null;
 
-        var ctorIdx = nameWithoutParams.LastIndexOf("..ctor", StringComparison.Ordinal);
-        if (ctorIdx >= 0)
+        bool Fits(ISymbol symbol) => symbol is IMethodSymbol m && frame.Parameters.Matches(m);
+        if (metadata.Resolve(frame.Name, Fits) is not { } resolved)
+            return null;
+
+        ValidateResolved(resolved, methodSymbol);
+        // A frame leaves out namespaces and type arguments, so its types can fit more than one overload.
+        var fitting = resolved.Symbol.ContainingType.GetMembers(resolved.Symbol.Name).Where(Fits).ToList();
+        return SingleOverload(fitting, resolver, methodSymbol);
+    }
+
+    /// <summary>
+    /// The explicit interface implementation <paramref name="methodSymbol"/> names, whose member name is itself
+    /// qualified: <c>System.Collections.Generic.List`1.System.Collections.IList.Add(System.Object)</c>. A name that is
+    /// no full name is then tried as a partial one, since resolve_stack_trace prints <c>List&lt;T&gt;.IList.Add(object)</c>.
+    /// </summary>
+    private static IMethodSymbol? ResolveExplicitImplementation(SymbolResolver resolver, string methodSymbol)
+    {
+        var query = SignatureQuery.Parse(methodSymbol);
+        IReadOnlyList<ISymbol> candidates;
+        if (query.IsDocumentationId)
         {
-            typeName = nameWithoutParams[..ctorIdx];
-            memberName = ".ctor";
+            candidates = MembersOfDocumentationIdType(resolver, query);
         }
         else
         {
-            var lastDot = nameWithoutParams.LastIndexOf('.');
-            if (lastDot <= 0)
-                return null;
-            typeName = nameWithoutParams[..lastDot];
-            memberName = nameWithoutParams[(lastDot + 1)..];
-        }
-
-        // Look up the type in all compilations
-        foreach (var compilation in loaded.Compilations.Values)
-        {
-            var container = compilation.GetTypeByMetadataName(typeName);
-            if (container == null || container.Locations.Any(l => l.IsInSource))
-                continue;
-
-            var candidates = container.GetMembers(memberName).OfType<IMethodSymbol>().ToList();
+            var frame = FrameForm(methodSymbol)?.Parameters;
+            var written = query.Name.Trim();
+            var name = TypeArgumentLists.Strip(written);
+            int? arity = name.Length == written.Length ? null : TypeArgumentLists.Count(written[name.Length..]);
+            candidates = SelectExplicitImplementations(resolver, query, frame, name, arity, NameMatch.Full);
             if (candidates.Count == 0)
-                continue;
-
-            // If no param signature, return the first overload
-            if (paramSignature == null || candidates.Count == 1)
-            {
-                var m = candidates[0];
-                ValidateMethodBody(m, methodSymbol);
-                return m;
-            }
-
-            // Match by display-string suffix or by param count
-            foreach (var candidate in candidates)
-            {
-                var display = candidate.ToDisplayString();
-                if (display.Contains(paramSignature, StringComparison.OrdinalIgnoreCase))
-                {
-                    ValidateMethodBody(candidate, methodSymbol);
-                    return candidate;
-                }
-            }
-
-            // Fallback: match by parameter count from the signature string
-            var paramTypes = ParseParamTypes(paramSignature!.TrimStart('(').TrimEnd(')'));
-            var byCount = candidates.Where(c => c.Parameters.Length == paramTypes.Count).ToList();
-            if (byCount.Count == 1)
-            {
-                ValidateMethodBody(byCount[0], methodSymbol);
-                return byCount[0];
-            }
+                candidates = SelectExplicitImplementations(resolver, query, frame, name, arity, NameMatch.Partial);
         }
 
-        return null;
+        if (candidates.Count == 0)
+            return null;
+
+        var method = SingleOverload(candidates, resolver, methodSymbol);
+        ValidateMethodBody(method, methodSymbol);
+        return method;
+    }
+
+    private static IMethodSymbol SingleOverload(
+        IReadOnlyList<ISymbol> candidates, SymbolResolver resolver, string methodSymbol)
+    {
+        var overloads = LogicalMemberGroups.DistinctOverloads(candidates, resolver);
+        if (overloads.Count > 1)
+        {
+            var described = LogicalMemberGroups.DescribeDeclarations(overloads, resolver);
+            throw new McpToolException(ToolErrorCode.AmbiguousMatch,
+                $"'{methodSymbol}' matches several methods: {string.Join(", ", described)}. "
+                    + "Pass the full name of one of them, with its parameter types.",
+                new { candidates = described });
+        }
+
+        return (IMethodSymbol)overloads[0];
+    }
+
+    private static List<ISymbol> SelectExplicitImplementations(
+        SymbolResolver resolver, SignatureQuery query, FrameParameters? frame, string name, int? arity, NameMatch match)
+    {
+        var found = ExplicitImplementationLookup.Find(
+            resolver, TypeNameNormalizer.Normalize(name),
+            ExplicitImplementationLookup.BacktickArities(TypeNameNormalizer.StripInstantiations(name)), match, []);
+        var selected = query.Select(found);
+        if (selected.Count == 0 && frame != null)
+            selected = found.Where(s => s is IMethodSymbol m && frame.Matches(m)).ToList();
+        var methods = selected.OfType<IMethodSymbol>()
+            .Where(m => arity == null || m.Arity == arity)
+            .ToList<ISymbol>();
+        // "Save()" also fits Save<T>(), but where a non-generic Save() exists it is the one written.
+        var nonGeneric = query.HasSignature ? methods.Where(m => m is IMethodSymbol { Arity: 0 }).ToList() : [];
+        return nonGeneric.Count > 0 ? nonGeneric : methods;
+    }
+
+    // A documentation id writes the dots of an explicit implementation's member name as '#', so its last dot does end
+    // the containing type.
+    private static IReadOnlyList<ISymbol> MembersOfDocumentationIdType(SymbolResolver resolver, SignatureQuery query)
+    {
+        var lastDot = query.MetadataName.LastIndexOf('.');
+        if (lastDot <= 0)
+            return [];
+
+        var typeName = query.MetadataName[..lastDot];
+        var types = ExplicitImplementationLookup
+            .FindTypes(resolver, TypeNameNormalizer.Normalize(typeName), typeName).Types;
+        return query.Select(types.SelectMany(type => resolver.GetMembersOfAllInstances(type)).OfType<IMethodSymbol>());
     }
 
     private static void ValidateMethodBody(IMethodSymbol method, string methodSymbol)
@@ -157,39 +179,14 @@ public static class PeekIlLogic
             throw new ArgumentException(
                 $"'{methodSymbol}' is a source symbol. Use go_to_definition to navigate to source.", nameof(methodSymbol));
 
-        if (method.IsAbstract ||
-            (method.ContainingType?.TypeKind == TypeKind.Interface && !method.IsStatic))
+        // A default interface method is an interface member with a body, so only abstract members have none.
+        if (method.IsAbstract)
             throw new ArgumentException(
-                $"'{methodSymbol}' has no body (abstract or interface instance member).", nameof(methodSymbol));
+                $"'{methodSymbol}' has no body (abstract member).", nameof(methodSymbol));
     }
 
-    private static List<string> ParseParamTypes(string paramList)
-    {
-        var result = new List<string>();
-        if (string.IsNullOrWhiteSpace(paramList))
-            return result;
-
-        var depth = 0;
-        var start = 0;
-        for (var i = 0; i < paramList.Length; i++)
-        {
-            var c = paramList[i];
-            if (c is '<' or '(') depth++;
-            else if (c is '>' or ')') depth--;
-            else if (c == ',' && depth == 0)
-            {
-                result.Add(paramList[start..i].Trim());
-                start = i + 1;
-            }
-        }
-        var last = paramList[start..].Trim();
-        if (last.Length > 0)
-            result.Add(last);
-        return result;
-    }
-
-    // Returns first match; in multi-TFM solutions the same assembly may appear under multiple TFMs.
-    // Non-deterministic order is acceptable since IL is identical across TFM-specific metadata references.
+    // The file of the very assembly symbol the method came from: a metadata token holds only within its own file, and
+    // another target framework's copy of the assembly is another symbol.
     private static string? FindAssemblyPath(LoadedSolution loaded, IAssemblySymbol assembly)
     {
         foreach (var compilation in loaded.Compilations.Values)
@@ -203,86 +200,6 @@ public static class PeekIlLogic
                     return pe.FilePath;
             }
         }
-        return null;
-    }
-
-    private static int? MetadataTokenOf(IMethodSymbol method)
-    {
-        var prop = method.GetType().GetProperty("MetadataToken",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public
-            | System.Reflection.BindingFlags.Instance);
-        if (prop?.GetValue(method) is int token && token != 0)
-            return token;
-        return null;
-    }
-
-    /// <summary>
-    /// Fallback: walk the PE metadata to find a method handle matching the Roslyn symbol
-    /// by type name + method name + parameter names. Returns its raw metadata token.
-    /// </summary>
-    private static int? MetadataTokenFromPE(PEFileCache cache, string assemblyPath, IMethodSymbol method)
-    {
-        var pe = cache.Get(assemblyPath);
-        var reader = pe.Metadata;
-
-        var typeName = method.ContainingType?.MetadataName ?? "";
-        var ns = method.ContainingNamespace?.ToDisplayString() ?? "";
-        var roslynParamNames = method.Parameters.Select(p => p.Name).ToArray();
-        var roslynParamCount = method.Parameters.Length;
-
-        foreach (var typeHandle in reader.TypeDefinitions)
-        {
-            var typeDef = reader.GetTypeDefinition(typeHandle);
-            if (!string.Equals(reader.GetString(typeDef.Name), typeName, StringComparison.Ordinal))
-                continue;
-            if (!string.IsNullOrEmpty(ns) &&
-                !string.Equals(reader.GetString(typeDef.Namespace), ns, StringComparison.Ordinal))
-                continue;
-
-            var candidates = new List<MethodDefinitionHandle>();
-            foreach (var methodHandle in typeDef.GetMethods())
-            {
-                var methodDef = reader.GetMethodDefinition(methodHandle);
-                var name = reader.GetString(methodDef.Name);
-                if (!string.Equals(name, method.Name, StringComparison.Ordinal))
-                    continue;
-
-                // Count non-return params (sequenceNumber > 0)
-                var peParams = methodDef.GetParameters()
-                    .Select(ph => reader.GetParameter(ph))
-                    .Where(p => p.SequenceNumber > 0)
-                    .ToList();
-
-                if (peParams.Count != roslynParamCount)
-                    continue;
-
-                candidates.Add(methodHandle);
-            }
-
-            if (candidates.Count == 0)
-                return null;
-
-            if (candidates.Count == 1)
-                return MetadataTokens.GetToken(candidates[0]);
-
-            // Multiple overloads with same param count — match by parameter names
-            foreach (var methodHandle in candidates)
-            {
-                var methodDef = reader.GetMethodDefinition(methodHandle);
-                var peParamNames = methodDef.GetParameters()
-                    .Select(ph => reader.GetParameter(ph))
-                    .Where(p => p.SequenceNumber > 0)
-                    .Select(p => reader.GetString(p.Name))
-                    .ToArray();
-
-                if (roslynParamNames.SequenceEqual(peParamNames, StringComparer.Ordinal))
-                    return MetadataTokens.GetToken(methodHandle);
-            }
-
-            // Last resort: return first candidate if only name/count mismatch remains
-            return MetadataTokens.GetToken(candidates[0]);
-        }
-
         return null;
     }
 }

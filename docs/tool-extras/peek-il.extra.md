@@ -10,6 +10,13 @@ Use peek_il for JsonConvert.DeserializeObject
 Use peek_il for SqlOrderRepository..ctor
 ```
 
+**Disassemble an explicit interface implementation (name it after the interface member):**
+```
+Use peek_il for System.Collections.Generic.List`1.System.Collections.IList.Add(System.Object)
+```
+
+The name can be the one a stack trace shows, the symbol `resolve_stack_trace` returns (`List<T>.IList.Add(object)`) or a documentation comment id (``M:System.Collections.Generic.List`1.System#Collections#IList#Add(System.Object)``). A name that fits several implementations fails with `AmbiguousMatch` and lists them.
+
 ## When to use
 
 Use `peek_il` when you need to understand what a closed-source method actually does — for example, to verify thread-safety, understand exception handling, or check whether a method has side effects not apparent from its signature.

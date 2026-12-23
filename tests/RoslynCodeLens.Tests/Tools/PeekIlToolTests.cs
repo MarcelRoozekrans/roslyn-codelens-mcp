@@ -30,7 +30,7 @@ public class PeekIlToolTests : IDisposable
     public void Peek_MetadataCtor_ReturnsIlText()
     {
         var result = PeekIlLogic.Execute(
-            _loaded, _metadata, _adapter,
+            _loaded, _resolver, _metadata, _adapter,
             "Microsoft.Extensions.DependencyInjection.ServiceDescriptor..ctor(System.Type, System.Type, Microsoft.Extensions.DependencyInjection.ServiceLifetime)");
 
         Assert.NotNull(result);
@@ -42,14 +42,14 @@ public class PeekIlToolTests : IDisposable
     public void Peek_SourceSymbol_Throws()
     {
         Assert.Throws<ArgumentException>(() => PeekIlLogic.Execute(
-            _loaded, _metadata, _adapter, "TestLib.Greeter.Greet"));
+            _loaded, _resolver, _metadata, _adapter, "TestLib.Greeter.Greet"));
     }
 
     [Fact]
     public void Peek_AbstractMethod_Throws()
     {
         Assert.Throws<ArgumentException>(() => PeekIlLogic.Execute(
-            _loaded, _metadata, _adapter,
+            _loaded, _resolver, _metadata, _adapter,
             "Microsoft.Extensions.DependencyInjection.IServiceCollection.Add"));
     }
 }

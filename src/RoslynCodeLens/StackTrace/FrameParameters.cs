@@ -32,15 +32,19 @@ internal sealed class FrameParameters
     private readonly IReadOnlyList<FrameType?>? _methodTypeArguments;
 
     private FrameParameters(
-        IReadOnlyList<(FrameType? Type, Passing Passing)> parameters, IReadOnlyList<FrameType?>? methodTypeArguments)
+        IReadOnlyList<(FrameType? Type, Passing Passing, bool IsNamed)> parameters, IReadOnlyList<FrameType?>? methodTypeArguments)
     {
         _types = parameters.Select(p => p.Type).ToList();
         _passing = parameters.Select(p => p.Passing).ToList();
+        AreAllNamed = parameters.Count > 0 && parameters.All(p => p.IsNamed);
         _methodTypeArguments = methodTypeArguments;
     }
 
     /// <summary>The number of parameters the frame lists.</summary>
     public int Count => _types.Count;
+
+    /// <summary>Whether there are parameters and each is written with its name, "Int32 id", as a frame does.</summary>
+    public bool AreAllNamed { get; }
 
     /// <summary>
     /// Reads <paramref name="parameters"/>, the text between a frame's parentheses, and
@@ -104,16 +108,16 @@ internal sealed class FrameParameters
     };
 
     /// <summary>
-    /// One "Type name" entry: its type, and whether it is passed by reference. The runtime marks that with "&amp;"
+    /// One "Type name" entry: its type, whether it is passed by reference, and whether it has a name. The runtime marks that with "&amp;"
     /// ("Int32&amp; x"), Demystifier with a modifier ("ref int x", "out int x", "in int x").
     /// </summary>
-    private static (FrameType? Type, Passing Passing) ParseParameter(string parameter)
+    private static (FrameType? Type, Passing Passing, bool IsNamed) ParseParameter(string parameter)
     {
         var (text, passing) = SkipModifiers(parameter.Trim());
         var type = TypePart(text);
         if (passing == Passing.Value && type.TrimEnd().EndsWith('&'))
             passing = Passing.Reference;
-        return (ParseType(type, depth: 0), passing);
+        return (ParseType(type, depth: 0), passing, type.Length < text.Length);
     }
 
     /// <summary>Whether <paramref name="types"/> are as many as the listed types, and of the types they name: the

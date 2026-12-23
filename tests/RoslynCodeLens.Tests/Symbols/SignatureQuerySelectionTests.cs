@@ -399,4 +399,26 @@ public class SignatureQuerySelectionTests
 
         Assert.Equal(intermediate, detached.CompilationOutputInfo.AssemblyPath);
     }
+
+    // Roslyn's declaration id writes the interface as IMap<...>, the compiler's id, which the server prints, as IMap{...}.
+    [Theory]
+    [InlineData("M:Demo.Map.Demo#IMap{System#Int32,System#String}#Get(System.Int32)")]
+    [InlineData("M:Demo.Map.Demo#IMap<System#Int32,System#String>#Get(System.Int32)")]
+    public void DocumentationId_OfAGenericInterfaceImplementation_SelectsIt(string id)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Map.cs", """
+            namespace Demo;
+            public interface IMap<K, V> { V Get(K key); }
+            public class Map : IMap<int, string>, IMap<string, string>
+            {
+                string IMap<int, string>.Get(int key) => "";
+                string IMap<string, string>.Get(string key) => "";
+            }
+            """));
+        var methods = resolver.TypesBySimpleName["Map"].Single().GetMembers().OfType<IMethodSymbol>();
+
+        var selected = Assert.Single(SignatureQuery.Parse(id).Select(methods));
+
+        Assert.Equal(SpecialType.System_Int32, selected.Parameters.Single().Type.SpecialType);
+    }
 }
