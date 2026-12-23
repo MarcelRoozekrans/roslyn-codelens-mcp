@@ -106,7 +106,12 @@ public static class ResolveStackTraceLogic
             cache.Methods[key] = method;
         }
         var kind = KindOf(target, method);
-        var symbol = method?.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat)
+        // An explicit implementation is printed in full: peek_il takes that name, and its short form, "Store.IStore.Save()",
+        // could be the full name of another type's member.
+        var format = method is IMethodSymbol { ExplicitInterfaceImplementations.Length: > 0 }
+            ? SymbolDisplayFormat.CSharpErrorMessageFormat
+            : SymbolDisplayFormat.CSharpShortErrorMessageFormat;
+        var symbol = method?.ToDisplayString(format)
                      ?? $"{target.TypeName}.{target.MethodName}";
 
         var (origin, file, srcLine, project) = Locate(resolver, method);
@@ -174,7 +179,7 @@ public static class ResolveStackTraceLogic
             if (candidates.Count == 0)
             {
                 candidates = ExplicitImplementationLookup.Find(
-                    resolver, $"{spelledTypeName}.{target.MethodName}", arityTypeName, NameMatch.Full,
+                    resolver, $"{spelledTypeName}.{target.MethodName}", arityTypeName,
                     cache.ExplicitImplementations);
             }
         }

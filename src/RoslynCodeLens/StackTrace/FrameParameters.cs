@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Text;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 
 namespace RoslynCodeLens.StackTrace;
 
@@ -117,7 +118,9 @@ internal sealed class FrameParameters
         var type = TypePart(text);
         if (passing == Passing.Value && type.TrimEnd().EndsWith('&'))
             passing = Passing.Reference;
-        return (ParseType(type, depth: 0), passing, type.Length < text.Length);
+        // What follows the type is its name only if it can be one: "int []" is an array type, not a parameter "[]".
+        var isNamed = SyntaxFacts.IsValidIdentifier(text[type.Length..].Trim().TrimStart('@'));
+        return (ParseType(type, depth: 0), passing, isNamed);
     }
 
     /// <summary>Whether <paramref name="types"/> are as many as the listed types, and of the types they name: the

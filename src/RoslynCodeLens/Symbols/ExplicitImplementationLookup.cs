@@ -44,11 +44,10 @@ internal static class ExplicitImplementationLookup
     /// <param name="resolver">The resolver whose types are searched.</param>
     /// <param name="name">The type, interface and member without backtick arities, with '.' between nested types.</param>
     /// <param name="arityTypeName">A name that starts with the containing type's and states arities with backticks.</param>
-    /// <param name="match">Whether <paramref name="name"/> is a full name.</param>
     /// <param name="implementing">The members that explicitly implement an interface member, by type name and stated
-    /// arities; filled here, and only shared between lookups with the same <paramref name="match"/>.</param>
+    /// arities; filled here, and shared between lookups.</param>
     public static IReadOnlyList<ISymbol> Find(
-        SymbolResolver resolver, string name, string? arityTypeName, NameMatch match,
+        SymbolResolver resolver, string name, string? arityTypeName,
         Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing)
     {
         var frameName = RemoveWhitespace(name);
@@ -62,7 +61,7 @@ internal static class ExplicitImplementationLookup
         {
             var matches = MatchMembers(
                 resolver, string.Join('.', segments[..split]), string.Join('.', segments[split..]), frameName,
-                arityTypeName, match, implementing);
+                arityTypeName, implementing);
             if (matches != null)
                 return matches;
         }
@@ -75,14 +74,11 @@ internal static class ExplicitImplementationLookup
     /// <paramref name="frameName"/>; null when no member fits, empty when the fit is ambiguous.</summary>
     private static IReadOnlyList<ISymbol>? MatchMembers(
         SymbolResolver resolver, string typeName, string interfaceMember, string frameName, string? arityTypeName,
-        NameMatch match, Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing)
+        Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing)
     {
         if (!implementing.TryGetValue((typeName, arityTypeName), out var members))
         {
-            var types = match == NameMatch.Full
-                ? FindTypes(resolver, typeName, arityTypeName).Types
-                : FindTypesByPartialName(resolver, typeName, arityTypeName);
-            members = types
+            members = FindTypes(resolver, typeName, arityTypeName).Types
                 .SelectMany(type => resolver.GetMembersOfAllInstances(type))
                 .OfType<IMethodSymbol>()
                 .Where(method => method.ExplicitInterfaceImplementations.Length > 0)
@@ -91,9 +87,9 @@ internal static class ExplicitImplementationLookup
         }
         var matches = members
             .Select(method => (Method: method, Implemented: method.ExplicitInterfaceImplementations
-                .FirstOrDefault(implemented => Names(
-                    interfaceMember, $"{implemented.ContainingType.ToDisplayString(InterfaceNameFormat)}.{implemented.Name}",
-                    match))))
+                .FirstOrDefault(implemented => string.Equals(
+                    $"{implemented.ContainingType.ToDisplayString(InterfaceNameFormat)}.{implemented.Name}",
+                    interfaceMember, StringComparison.Ordinal))))
             .Where(m => m.Implemented != null)
             .ToList();
         if (matches.Count == 0)
@@ -110,9 +106,6 @@ internal static class ExplicitImplementationLookup
         // The frame's spelling matched none exactly, e.g. "IRepo<int>" for IRepo<Int32>: a construction whose type
         // arguments the frame readably contradicts is ruled out, and of the rest only one interface may remain.
         var compatible = matches.Where(m => !ContradictsInterface(frameName, m.Implemented!)).ToList();
-        // A partial name can fit same-named interfaces and types alike; the caller tells those apart by the signature.
-        if (match == NameMatch.Partial)
-            return compatible.Select(m => (ISymbol)m.Method).ToList();
         var interfaces = compatible
             .Select(m => m.Implemented!.ContainingType)
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
@@ -144,26 +137,6 @@ internal static class ExplicitImplementationLookup
             : [];
         return (fitting, true);
     }
-
-    /// <summary>
-    /// The types whose full name ends in <paramref name="typeName"/> and that contradict no arity
-    /// <paramref name="arityTypeName"/> states; a segment without a stated arity fits any.
-    /// </summary>
-    private static List<INamedTypeSymbol> FindTypesByPartialName(
-        SymbolResolver resolver, string typeName, string? arityTypeName)
-    {
-        var stated = arityTypeName == null ? null : StatedArities(arityTypeName, typeName);
-        return resolver.TypesBySimpleName.TryGetValue(typeName[(typeName.LastIndexOf('.') + 1)..], out var sameName)
-            ? sameName
-                .Where(type => Names(typeName, type.ToDisplayString(InterfaceNameFormat), NameMatch.Partial)
-                    && (stated == null || HasArities(type, stated, unstatedFitsAny: true)))
-                .ToList()
-            : [];
-    }
-
-    private static bool Names(string name, string fullName, NameMatch match)
-        => string.Equals(name, fullName, StringComparison.Ordinal)
-            || (match == NameMatch.Partial && fullName.EndsWith($".{name}", StringComparison.Ordinal));
 
     /// <summary>
     /// The segments of <paramref name="runtimeTypeName"/> that spell <paramref name="typeName"/>,
@@ -233,15 +206,13 @@ internal static class ExplicitImplementationLookup
 
     /// <summary>Whether <paramref name="type"/> and the types containing it have the arities the
     /// innermost segments state: "Outer`2.Inner" asks Inner for 0 and Outer for 2. The segments
-    /// beyond the outermost type are namespaces, which have no arity. A segment without a backtick asks for 0, or with
-    /// <paramref name="unstatedFitsAny"/> for nothing.</summary>
-    public static bool HasArities(
-        INamedTypeSymbol type, List<(string Name, int? Arity)> stated, bool unstatedFitsAny = false)
+    /// beyond the outermost type are namespaces, which have no arity.</summary>
+    public static bool HasArities(INamedTypeSymbol type, List<(string Name, int? Arity)> stated)
     {
         var current = type;
         for (var i = stated.Count - 1; i >= 0 && current != null; i--, current = current.ContainingType)
         {
-            if (stated[i].Arity != current.Arity && !(unstatedFitsAny && stated[i].Arity == 0))
+            if (stated[i].Arity != current.Arity)
                 return false;
         }
         return true;

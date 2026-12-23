@@ -25,6 +25,8 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
                 string Save();
                 string Save<T>();
                 string Load();
+                string Tag<T>(string value);
+                string Tag(string value);
                 string Count { get; }
             }
             public interface IRepo<T> { string Get(int id); }
@@ -37,6 +39,10 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
                 string IStore.Save() => "Store.Save";
                 string IStore.Save<T>() => "Store.Save<T>";
                 string IStore.Load() => "Store.Load";
+                string IStore.Tag<T>(string value) => "Store.Tag<T>";
+                string IStore.Tag(string value) => "Store.Tag";
+                public string Mark<T>(string value) => "Mark<T>";
+                public string Mark(string value) => "Mark";
                 string IStore.Count => "Store.Count";
                 string IRepo<int>.Get(int id) => "Store.IRepo<int>.Get";
                 string IRepo<string>.Get(int id) => "Store.IRepo<string>.Get";
@@ -101,11 +107,11 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Box`1.Lib.IRepo<T>.Get(int)", "Box<T>.Get")]
     [InlineData("Lib.Box<T>.Lib.IRepo<T>.Get(int)", "Box<T>.Get")]
     [InlineData("Lib.Crate`1.Lib.IRepo<int>.Get(int)", "Crate<T>.Get")]
-    // Names without the namespace.
-    [InlineData("Store.IStore.Load()", "Store.Load")]
-    [InlineData("Store.Nested.IRepo<int>.Get(int)", "Nested.Get")]
-    [InlineData("Box<T>.IRepo<T>.Get(int)", "Box<T>.Get")]
-    [InlineData("Lib.Crate.Lib.IRepo<int>.Get(int)", "Crate<T>.Get")]
+    // Overloads that differ in arity alone.
+    [InlineData("Lib.Store.Lib.IStore.Tag(string)", "Store.Tag")]
+    [InlineData("Lib.Store.Lib.IStore.Tag<T>(string)", "Store.Tag<T>")]
+    [InlineData("Lib.Store.Lib.IStore.Tag(String value)", "Store.Tag")]
+    [InlineData("Lib.Store.Lib.IStore.Tag<T>(String value)", "Store.Tag<T>")]
     // A default interface method.
     [InlineData("Lib.IDefaulted.Lib.IStore.Load()", "IDefaulted.Load")]
     // Documentation comment ids.
@@ -160,6 +166,12 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     // The parameters as a stack frame writes them.
     [InlineData("Lib.Store.Pick(String value)", "Pick(string)")]
     [InlineData("Lib.Store.One(Int32 value)", "One")]
+    // Overloads that differ in arity alone.
+    [InlineData("Lib.Store.Mark(string)", "Mark")]
+    [InlineData("Lib.Store.Mark<T>(string)", "Mark<T>")]
+    [InlineData("Lib.Store.Mark<T>", "Mark<T>")]
+    [InlineData("Lib.Store.Mark(String value)", "Mark")]
+    [InlineData("Lib.Store.Mark<T>(String value)", "Mark<T>")]
     [InlineData("Lib.IDefaulted.Plain()", "IDefaulted.Plain")]
     public void OrdinaryMethod_ReturnsItsOwnIl(string symbol, string body)
         => Assert.Contains($"ldstr \"{body}\"", _library.Peek(symbol).Il, StringComparison.Ordinal);
@@ -170,6 +182,11 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.One(long)")]
     [InlineData("Lib.Store.One(Int64 value)")]
     [InlineData("Lib.Store.Pick(long)")]
+    [InlineData("Lib.Store.Pick(int [])")]
+    [InlineData("Lib.Store.Pick(int *)")]
+    [InlineData("Lib.Map.Lib.IMap<int, string>.Get(long)")]
+    // Short names are not completed: they could name another type's member.
+    [InlineData("Store.IStore.Load()")]
     [InlineData("Lib.Store..ctor(int)")]
     [InlineData("Lib.Box`2.Lib.IRepo<int>.Get(int)")]
     [InlineData("Lib.Store.Lib.IRepo<System.Int64>.Get(int)")]
@@ -202,6 +219,17 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     }
 
     [Fact]
+    public void AssemblyReplacedOnDisk_IsNotRead()
+    {
+        // The metadata token of the loaded assembly can name another method in the new file.
+        using var library = new Library();
+        library.ReplaceOnDisk("namespace Lib { public class Store { public int Other() => 1; } }");
+
+        var error = Assert.Throws<McpToolException>(() => library.Peek("Lib.Store.One(int)"));
+        Assert.Contains("rebuild_solution", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void FullName_WinsOverALongerNameThatEndsInIt()
     {
         // App.Lib.Map, declared in source, also ends in "Lib.Map".
@@ -215,15 +243,6 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
         Assert.Contains("Many(System.Collections.Generic.List<int>)", error.Message, StringComparison.Ordinal);
         Assert.Contains("Many(System.Collections.Generic.List<string>)", error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void ShortNameOfTwoTypes_NamesBothImplementations()
-    {
-        var error = Assert.Throws<McpToolException>(() => _library.Peek("Box.ILoad.Load()"));
-        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
-        Assert.Contains("App.Box.App.ILoad.Load()", error.Message, StringComparison.Ordinal);
-        Assert.Contains("App.Other.Box.App.ILoad.Load()", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -244,10 +263,7 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         {
             var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
             var path = Path.Combine(_directory, "Lib.dll");
-            var emitted = CSharpCompilation
-                .Create("Lib", [CSharpSyntaxTree.ParseText(LibrarySource)], [TestReferences.CoreLib], options)
-                .Emit(path);
-            Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+            Compile(LibrarySource, path);
 
             var id = ProjectId.CreateNewId();
             var solution = new AdhocWorkspace().CurrentSolution
@@ -269,6 +285,22 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         public SymbolResolver Resolver { get; }
 
         public MetadataSymbolResolver Metadata { get; }
+
+        public void ReplaceOnDisk(string source)
+        {
+            var path = Path.Combine(_directory, "Lib.dll");
+            Compile(source, path);
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(1));
+        }
+
+        private static void Compile(string source, string path)
+        {
+            var emitted = CSharpCompilation
+                .Create("Lib", [CSharpSyntaxTree.ParseText(source)], [TestReferences.CoreLib],
+                    new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                .Emit(path);
+            Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics.Select(d => d.ToString())));
+        }
 
         public IlPeekResult Peek(string symbol)
             => PeekIlLogic.Execute(_loaded, Resolver, Metadata, new IlDisassemblerAdapter(_peCache), symbol);

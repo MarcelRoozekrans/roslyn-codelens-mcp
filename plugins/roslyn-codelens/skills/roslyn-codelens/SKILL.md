@@ -278,7 +278,7 @@ External symbols have `origin.kind = "metadata"` in tool results. Supply fully-q
 - `peek_il` — read ilasm-style IL for a single method in a referenced assembly:
   - Input: fully-qualified method name with parameter types (e.g. `Namespace.Type.Method(ParamType1, ParamType2)`)
   - For constructors: use `..ctor` notation (e.g. `Namespace.Type..ctor(ParamType)`)
-  - For explicit interface implementations: continue the type's name with the interface member (e.g. ``System.Collections.Generic.List`1.System.Collections.IList.Add(object)``), or pass the symbol `resolve_stack_trace` prints (`List<T>.IList.Add(object)`)
+  - For explicit interface implementations: continue the type's name with the interface member (e.g. ``System.Collections.Generic.List`1.System.Collections.IList.Add(object)``); the symbol `resolve_stack_trace` prints for one has this form
   - A documentation id (`M:...`) also works
   - Output: raw IL instructions (`IL_0000: ldarg.0`, etc.) — not decompiled C#
   - When to use: after `find_callers` / `get_symbol_context` identifies an interesting external method and you want to understand its implementation
