@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.6...v2.25.7) (2026-12-23)
+
+
+### Bug Fixes
+
+* retry a failed reload once per tool call and always name its cause ([#804](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/804)) ([6cba496](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/6cba4967067e53760daa118530c454f6c1b69b47)), refs [#798](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/798)
+
 ## [2.25.6](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.5...v2.25.6) (2026-12-23)
 
 
