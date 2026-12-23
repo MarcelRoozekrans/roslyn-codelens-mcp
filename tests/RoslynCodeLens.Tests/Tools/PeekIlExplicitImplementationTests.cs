@@ -29,6 +29,16 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
                 string Tag(string value);
                 string Count { get; }
             }
+            public interface IIndexed { string this[int index] { get; set; } }
+            public class Indexed : IIndexed
+            {
+                string IIndexed.this[int index] { get => "Indexed.get"; set => System.GC.KeepAlive("Indexed.set"); }
+                public string Label { get => "Label.get"; }
+            }
+            public class Base { public Base(int value) { } }
+            public class Derived : Base { public Derived() : base(1) { } }
+            public class Item { }
+            public class Holder { public string Take(Item item) => "Take(Lib.Item)"; }
             public interface IRepo<T> { string Get(int id); }
             public interface IMap<K, V> { string Get(K key); }
             public class Map : IMap<int, string> { string IMap<int, string>.Get(int key) => "Map.Get"; }
@@ -143,6 +153,10 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("at System.Collections.Generic.List`1.System.Collections.IList.Add(Object item)", "System.Collections.IList.Add")]
     [InlineData("at Lib.Store.Lib.IStore.Insert(String item)", "Store.Insert(string)")]
     [InlineData("at Lib.Store.Lib.IRepo<System.String>.Get(Int32 id)", "Store.IRepo<string>.Get")]
+    [InlineData("at Lib.Box`1.Lib.IRepo<T>.Get(Int32 id)", "Box<T>.Get")]
+    [InlineData("at Lib.Store.Lib.IStore.get_Count()", "Store.Count")]
+    [InlineData("at Lib.Indexed.Lib.IIndexed.get_Item(Int32 index)", "Indexed.get")]
+    [InlineData("at Lib.Indexed.Lib.IIndexed.set_Item(Int32 index, String value)", "Indexed.set")]
     public void SymbolThatResolveStackTracePrints_ReturnsItsIl(string frame, string expected)
     {
         var printed = Assert.Single(ResolveStackTraceLogic.Execute(_library.Resolver, _library.Metadata, frame).Frames);
@@ -166,6 +180,10 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     // The parameters as a stack frame writes them.
     [InlineData("Lib.Store.Pick(String value)", "Pick(string)")]
     [InlineData("Lib.Store.One(Int32 value)", "One")]
+    [InlineData("Lib.Holder.Take(Item item)", "Take(Lib.Item)")]
+    // An accessor, by its metadata name and as peek_il prints it.
+    [InlineData("Lib.Indexed.get_Label()", "Label.get")]
+    [InlineData("Lib.Indexed.Label.get", "Label.get")]
     // Overloads that differ in arity alone.
     [InlineData("Lib.Store.Mark(string)", "Mark")]
     [InlineData("Lib.Store.Mark<T>(string)", "Mark<T>")]
@@ -188,6 +206,10 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     // Short names are not completed: they could name another type's member.
     [InlineData("Store.IStore.Load()")]
     [InlineData("Lib.Store..ctor(int)")]
+    // A constructor is not inherited.
+    [InlineData("Lib.Derived..ctor(int)")]
+    [InlineData("Lib.Holder.Take(Other.Item item)")]
+    [InlineData("Lib.Indexed.Label.set")]
     [InlineData("Lib.Box`2.Lib.IRepo<int>.Get(int)")]
     [InlineData("Lib.Store.Lib.IRepo<System.Int64>.Get(int)")]
     [InlineData("Lib.Store.Lib.IStore.Load<T>")]

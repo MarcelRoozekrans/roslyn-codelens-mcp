@@ -34,7 +34,7 @@ To find available assembly names, call `get_nuget_dependencies`.
 
 `peek_il` disassembles a specific method to MSIL using [ICSharpCode.Decompiler](https://github.com/icsharpcode/ILSpy) (MIT license). Useful for understanding non-obvious behavior in third-party code.
 
-The PEFile cache is invalidated automatically when a DLL changes on disk.
+When a DLL has changed on disk since the solution was loaded, the call fails and asks for `rebuild_solution`.
 
 ## Which assembly name to use?
 

@@ -45,7 +45,11 @@ internal sealed class MethodRequest
         var hasParameterList = SignatureQuery.TrySplitParameterList(text, out var written, out var parameterList);
         var name = TypeArgumentLists.Strip(written);
         int? arity = name.Length == written.Length ? null : TypeArgumentLists.Count(written[name.Length..]);
-        var parameters = hasParameterList ? FrameParameters.Parse(parameterList) : null;
+        // A frame writes simple type names. FrameParameters does not compare namespaces, so a list that has them is not
+        // read as one: "Take(Other.Item item)" must not fit Take(Lib.Item).
+        var parameters = hasParameterList && !parameterList.Contains('.', StringComparison.Ordinal)
+            ? FrameParameters.Parse(parameterList)
+            : null;
         return new MethodRequest(
             name, arity, signature, hasParameterList, parameters is { AreAllNamed: true } ? parameters : null);
     }

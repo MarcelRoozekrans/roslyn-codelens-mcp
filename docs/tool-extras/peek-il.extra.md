@@ -15,7 +15,9 @@ Use peek_il for SqlOrderRepository..ctor
 Use peek_il for System.Collections.Generic.List`1.System.Collections.IList.Add(System.Object)
 ```
 
-The name can be the one a stack trace shows, the symbol `resolve_stack_trace` returns (`System.Collections.Generic.List<T>.System.Collections.IList.Add(object)`) or a documentation comment id (``M:System.Collections.Generic.List`1.System#Collections#IList#Add(System.Object)``). A request that fits several methods fails with `AmbiguousMatch` and lists them.
+The name can be the one a stack trace shows, the symbol `resolve_stack_trace` returns (`System.Collections.Generic.List<T>.System.Collections.IList.Add(object)`) or a documentation comment id (``M:System.Collections.Generic.List`1.System#Collections#IList#Add(System.Object)``). A name that fits several implementations fails with `AmbiguousMatch` and lists them.
+
+For an ordinary method, a name without parameter types returns the first overload.
 
 ## When to use
 

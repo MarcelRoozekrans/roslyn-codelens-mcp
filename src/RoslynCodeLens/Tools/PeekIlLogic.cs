@@ -56,11 +56,13 @@ public static class PeekIlLogic
         }
         else
         {
-            var implementations = request.Select(FindExplicitImplementations(resolver, request));
-            if (implementations.Count == 0)
+            var found = request.Select(FindExplicitImplementations(resolver, request));
+            if (found.Count == 0)
+                found = FindDisplayedAccessors(resolver, methodSymbol);
+            if (found.Count == 0)
                 throw new ArgumentException(
                     $"Symbol '{methodSymbol}' not found. Pass a fully-qualified method name with parameter types.", nameof(methodSymbol));
-            method = SingleOverload(implementations, resolver, methodSymbol);
+            method = SingleOverload(found, resolver, methodSymbol);
         }
 
         ValidateMethodBody(method, methodSymbol);
@@ -100,6 +102,36 @@ public static class PeekIlLogic
         var typeName = request.Name[..lastDot];
         return ExplicitImplementationLookup.FindTypes(resolver, TypeNameNormalizer.Normalize(typeName), typeName).Types
             .SelectMany(type => resolver.GetMembersOfAllInstances(type));
+    }
+
+    /// <summary>
+    /// The property and event accessors displayed as <paramref name="text"/>: this tool and resolve_stack_trace print
+    /// <c>Ns.Store.Count.get</c> for the method whose metadata name is <c>get_Count</c>.
+    /// </summary>
+    private static List<IMethodSymbol> FindDisplayedAccessors(SymbolResolver resolver, string text)
+    {
+        text = text.Trim();
+        var accessor = text[(text.LastIndexOf('.') + 1)..];
+        if (accessor is not ("get" or "set" or "init" or "add" or "remove"))
+            return [];
+
+        var name = TypeNameNormalizer.StripInstantiations(text);
+        var arities = ExplicitImplementationLookup.BacktickArities(name);
+        var segments = TypeNameNormalizer.StripAngleGenerics(TypeNameNormalizer.Normalize(name)).Split('.');
+        // The property and the accessor follow the type; an explicit implementation's interface comes in between.
+        for (var split = segments.Length - 2; split >= 1; split--)
+        {
+            var accessors = ExplicitImplementationLookup
+                .FindTypes(resolver, string.Join('.', segments[..split]), arities).Types
+                .SelectMany(type => resolver.GetMembersOfAllInstances(type))
+                .OfType<IMethodSymbol>()
+                .Where(m => m.AssociatedSymbol != null && string.Equals(m.ToDisplayString(), text, StringComparison.Ordinal))
+                .ToList();
+            if (accessors.Count > 0)
+                return accessors;
+        }
+
+        return [];
     }
 
     private static IMethodSymbol SingleOverload(
