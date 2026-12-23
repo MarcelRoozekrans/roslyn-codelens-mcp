@@ -22,30 +22,9 @@ public static class SearchSymbolsTool
     {
         var sm = manager.Resolve(solution);
         var context = sm.EnsureLoaded();
-        var raw = SearchSymbolsLogic.Execute(context.Resolver, context.Metadata, query);
-
-        var sorted = SortByMatchQuality(query, raw);
-        var summary = BuildSummary(raw);
+        var sorted = SearchSymbolsLogic.Execute(context.Resolver, context.Metadata, query);
+        var summary = BuildSummary(sorted);
         return ToolListResult.Create(sorted, limit ?? DefaultLimit, summary);
-    }
-
-    internal static IReadOnlyList<SymbolLocation> SortByMatchQuality(string query, IReadOnlyList<SymbolLocation> items)
-        => items
-            .OrderBy(s => MatchRank(SimpleName(s.FullName), query))
-            .ThenBy(s => s.FullName, StringComparer.Ordinal)
-            .ToList();
-
-    private static string SimpleName(string fullName)
-    {
-        var lastDot = fullName.LastIndexOf('.');
-        return lastDot < 0 ? fullName : fullName[(lastDot + 1)..];
-    }
-
-    private static int MatchRank(string name, string query)
-    {
-        if (string.Equals(name, query, StringComparison.OrdinalIgnoreCase)) return 0;
-        if (name.StartsWith(query, StringComparison.OrdinalIgnoreCase)) return 1;
-        return 2;
     }
 
     internal static object BuildSummary(IReadOnlyList<SymbolLocation> items)
