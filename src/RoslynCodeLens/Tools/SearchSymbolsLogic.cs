@@ -7,25 +7,46 @@ namespace RoslynCodeLens.Tools;
 
 public static class SearchSymbolsLogic
 {
-    private const int MaxResults = 50;
     private const int MinMetadataQueryLength = 3;
 
+    /// <summary>A match with the symbol's own name, which its display string buries in parameters and type arguments.</summary>
+    internal readonly record struct Match(string Name, SymbolLocation Location);
+
+    /// <summary>
+    /// Returns every match, sorted by match quality. Nothing is cut here: only the caller's limit, applied after the
+    /// sort, may leave matches out, so that it drops the weakest ones and the total stays known.
+    /// </summary>
     public static IReadOnlyList<SymbolLocation> Execute(
         SymbolResolver resolver, MetadataSymbolResolver metadata, string query)
     {
-        var results = new List<SymbolLocation>();
+        var results = new List<Match>();
 
         SearchTypes(resolver, query, results);
-        if (results.Count < MaxResults)
-            SearchMembers(resolver, query, results);
+        SearchMembers(resolver, query, results);
 
-        if (results.Count < MaxResults && query.Length >= MinMetadataQueryLength)
-            SearchMetadata(metadata, query, sourceHitCount: results.Count, results);
+        if (query.Length >= MinMetadataQueryLength)
+            SearchMetadata(resolver, metadata, query, sourceHitCount: results.Count, results);
 
-        return results;
+        return SortByMatchQuality(query, results);
     }
 
-    private static void SearchTypes(SymbolResolver resolver, string query, List<SymbolLocation> results)
+    internal static IReadOnlyList<SymbolLocation> SortByMatchQuality(string query, IReadOnlyList<Match> matches)
+        => matches
+            .OrderBy(m => MatchRank(m.Name, query))
+            .ThenBy(m => m.Location.FullName, StringComparer.Ordinal)
+            .Select(m => m.Location)
+            .ToList();
+
+    private static int MatchRank(string symbolName, string query)
+    {
+        // An explicit interface implementation is named after its interface: "Demo.IRunner.Run".
+        var name = symbolName[(symbolName.LastIndexOf('.') + 1)..];
+        if (string.Equals(name, query, StringComparison.OrdinalIgnoreCase)) return 0;
+        if (name.StartsWith(query, StringComparison.OrdinalIgnoreCase)) return 1;
+        return 2;
+    }
+
+    private static void SearchTypes(SymbolResolver resolver, string query, List<Match> results)
     {
         foreach (var (simpleName, types) in resolver.TypesBySimpleName)
         {
@@ -48,19 +69,16 @@ public static class SearchSymbolsLogic
                 };
 
                 var project = resolver.GetProjectName(type);
-                results.Add(new SymbolLocation(
+                results.Add(new Match(type.Name, new SymbolLocation(
                     kind, type.ToDisplayString(), file, line, project,
                     IsGenerated: resolver.IsGenerated(file),
                     Origin: MetadataSymbolResolver.SourceOrigin,
-                    GeneratedFrom: resolver.GetMarkupSource(file)));
-
-                if (results.Count >= MaxResults)
-                    return;
+                    GeneratedFrom: resolver.GetMarkupSource(file))));
             }
         }
     }
 
-    private static void SearchMembers(SymbolResolver resolver, string query, List<SymbolLocation> results)
+    private static void SearchMembers(SymbolResolver resolver, string query, List<Match> results)
     {
         foreach (var (memberName, members) in resolver.MembersBySimpleName)
         {
@@ -87,24 +105,28 @@ public static class SearchSymbolsLogic
                     continue;
 
                 var project = resolver.GetProjectName(member);
-                results.Add(new SymbolLocation(
+                results.Add(new Match(member.Name, new SymbolLocation(
                     kind, member.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
                     file, line, project,
                     IsGenerated: resolver.IsGenerated(file),
                     Origin: MetadataSymbolResolver.SourceOrigin,
-                    GeneratedFrom: resolver.GetMarkupSource(file)));
-
-                if (results.Count >= MaxResults)
-                    return;
+                    GeneratedFrom: resolver.GetMarkupSource(file))));
             }
         }
     }
 
+    // A project is among the referenced assemblies of the projects that use it, as a project reference or as a DLL.
+    // The source pass lists every type that has a file, so neither copy of such a type is a metadata match.
+    private static bool IsListedFromSource(SymbolResolver resolver, INamedTypeSymbol type) =>
+        resolver.TypesBySimpleName.TryGetValue(type.Name, out var sameName)
+        && sameName.Exists(t => resolver.TypeComparer.Equals(t, type) && !string.IsNullOrEmpty(resolver.GetFileAndLine(t).File));
+
     private static void SearchMetadata(
+        SymbolResolver resolver,
         MetadataSymbolResolver metadata,
         string query,
         int sourceHitCount,
-        List<SymbolLocation> results)
+        List<Match> results)
     {
         // Budget heuristic (token cost concern): walking every type in
         // System.Private.CoreLib or the Microsoft.Extensions.* graph is expensive
@@ -135,6 +157,9 @@ public static class SearchSymbolsLogic
                 if (!type.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
                     continue;
 
+                if (IsListedFromSource(resolver, type))
+                    continue;
+
                 var kind = type.TypeKind switch
                 {
                     TypeKind.Interface => "interface",
@@ -144,14 +169,11 @@ public static class SearchSymbolsLogic
                     _ => "class",
                 };
 
-                results.Add(new SymbolLocation(
+                results.Add(new Match(type.Name, new SymbolLocation(
                     kind, type.ToDisplayString(),
                     File: "", Line: 0, Project: "",
                     IsGenerated: false,
-                    Origin: MetadataSymbolResolver.ToOrigin(type)));
-
-                if (results.Count >= MaxResults)
-                    return;
+                    Origin: MetadataSymbolResolver.ToOrigin(type))));
             }
         }
     }

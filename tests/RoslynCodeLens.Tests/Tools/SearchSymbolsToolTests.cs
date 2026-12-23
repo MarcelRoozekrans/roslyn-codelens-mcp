@@ -67,14 +67,14 @@ public class SearchSymbolsToolTests
     [Fact]
     public void SortByMatchQuality_ExactBeforePrefixBeforeSubstring()
     {
-        var input = new List<SymbolLocation>
+        var input = new List<SearchSymbolsLogic.Match>
         {
-            new("class", "Foo.MyBarBaz", "x.cs", 1, "P"),    // substring
-            new("class", "Foo.Bar",      "x.cs", 1, "P"),    // exact
-            new("class", "Foo.BarHelper","x.cs", 1, "P"),    // prefix
+            new("MyBarBaz", new("class", "Foo.MyBarBaz", "x.cs", 1, "P")), // substring
+            new("Bar", new("class", "Foo.Bar", "x.cs", 1, "P")), // exact
+            new("BarHelper", new("class", "Foo.BarHelper", "x.cs", 1, "P")), // prefix
         };
 
-        var sorted = SearchSymbolsTool.SortByMatchQuality("Bar", input);
+        var sorted = SearchSymbolsLogic.SortByMatchQuality("Bar", input);
 
         Assert.Collection(sorted,
             s => Assert.Equal("Foo.Bar", s.FullName),
