@@ -25,7 +25,7 @@ public static class SearchSymbolsLogic
         SearchMembers(resolver, query, results);
 
         if (query.Length >= MinMetadataQueryLength)
-            SearchMetadata(metadata, query, sourceHitCount: results.Count, results);
+            SearchMetadata(resolver, metadata, query, sourceHitCount: results.Count, results);
 
         return SortByMatchQuality(query, results);
     }
@@ -115,7 +115,16 @@ public static class SearchSymbolsLogic
         }
     }
 
+    // A project is among the referenced assemblies of the projects that use it, as a project reference or as a DLL.
+    // The source pass lists the types that a project declares, so neither copy of them is a metadata match.
+    private static bool IsDeclaredByAProject(SymbolResolver resolver, INamedTypeSymbol type) =>
+        resolver.TypesBySimpleName.TryGetValue(type.Name, out var sameName)
+        && sameName.Exists(t => t.Locations.Any(l => l.IsInSource)
+            && string.Equals(t.ContainingAssembly.Identity.Name, type.ContainingAssembly.Identity.Name, StringComparison.Ordinal)
+            && string.Equals(t.ToDisplayString(), type.ToDisplayString(), StringComparison.Ordinal));
+
     private static void SearchMetadata(
+        SymbolResolver resolver,
         MetadataSymbolResolver metadata,
         string query,
         int sourceHitCount,
@@ -150,8 +159,7 @@ public static class SearchSymbolsLogic
                 if (!type.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                // A project reference is among the referenced assemblies too; the source pass already lists its types.
-                if (type.Locations.Any(l => l.IsInSource))
+                if (IsDeclaredByAProject(resolver, type))
                     continue;
 
                 var kind = type.TypeKind switch

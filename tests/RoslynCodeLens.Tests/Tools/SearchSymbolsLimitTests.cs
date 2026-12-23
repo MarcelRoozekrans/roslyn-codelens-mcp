@@ -1,3 +1,4 @@
+using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
@@ -119,5 +120,42 @@ public class SearchSymbolsLimitTests
 
         var widget = Assert.Single(results, s => string.Equals(s.FullName, "Lib.Widget", StringComparison.Ordinal));
         Assert.Equal("Lib.cs", widget.File);
+    }
+
+    // App references a compiled Lib.dll and Zed the Lib project, with the same assembly identity. App comes first in
+    // the index, so the compiled copy is met before the source.
+    [Theory]
+    [InlineData("Widget", "Lib.Widget")]
+    [InlineData("Spin", "void Widget.Spin()")]
+    public async Task SymbolOfAProjectThatIsAlsoReferencedAsADll_IsListedOnce_FromSource(string query, string fullName)
+    {
+        var (lib, _) = RenameTestWorkspace.Create(
+            ("Lib", [("Lib.cs", "namespace Lib; public class Widget { public void Spin() { } }")]));
+        var libProject = Assert.Single(lib.Solution.Projects);
+        using var image = new MemoryStream();
+        Assert.True(lib.Compilations[libProject.Id].Emit(image).Success);
+
+        var solution = AddProject(lib.Solution, "App", MetadataReference.CreateFromImage(image.ToArray()), project: null);
+        solution = AddProject(solution, "Zed", dll: null, new ProjectReference(libProject.Id));
+        var loaded = new LoadedSolution { Solution = solution, Compilations = new() };
+        foreach (var project in solution.Projects)
+            loaded.Compilations[project.Id] = (await project.GetCompilationAsync())!;
+        var resolver = new RoslynCodeLens.SymbolResolver(loaded);
+
+        var results = SearchSymbolsLogic.Execute(
+            resolver, new RoslynCodeLens.Symbols.MetadataSymbolResolver(loaded, resolver), query);
+
+        var symbol = Assert.Single(results);
+        Assert.Equal(fullName, symbol.FullName);
+        Assert.Equal("Lib.cs", symbol.File);
+    }
+
+    private static Solution AddProject(Solution solution, string name, MetadataReference? dll, ProjectReference? project)
+    {
+        var id = ProjectId.CreateNewId();
+        return solution.AddProject(ProjectInfo.Create(id, VersionStamp.Create(), name, name, LanguageNames.CSharp)
+            .WithCompilationOptions(new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+            .WithMetadataReferences(dll is null ? [TestReferences.CoreLib] : [TestReferences.CoreLib, dll])
+            .WithProjectReferences(project is null ? [] : [project]));
     }
 }

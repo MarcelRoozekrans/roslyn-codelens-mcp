@@ -318,26 +318,28 @@ public class RenameSymbolLogicTests
     [Fact]
     public void ResolveSingleTarget_FullNameOfARetargetedProjectAndAnotherProject_NamesBothProjects()
     {
-        // App comes first, so the index holds Lib's type as App sees it: through a retargeted assembly symbol, which is
-        // not Lib's own compilation assembly but still declared by Lib.
-        var (_, resolver) = WithRetargetedProject(
+        // App comes first and sees Lib's type through a retargeted assembly symbol, but the index holds the type as Lib
+        // declares it.
+        var (loaded, resolver) = WithRetargetedProject(
             "namespace Duplicate; public class Helper { public Dep.D Use() => null; public int Common() => 1; }",
             "namespace Duplicate; public class Helper { public int Common() => 3; }");
+        var libAssembly = loaded.Compilations.Values.Single(c => string.Equals(c.AssemblyName, "Lib", StringComparison.Ordinal)).Assembly;
+        Assert.Contains(resolver.FindNamedTypes("Duplicate.Helper"), t => ReferenceEquals(t.ContainingAssembly, libAssembly));
 
         var ex = Assert.Throws<McpToolException>(() => RenameSymbolLogic.ResolveSingleTarget(resolver, "Duplicate.Helper.Common"));
 
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
         Assert.Equal(
-            "Symbol 'Duplicate.Helper.Common' matched 2 distinct symbols: Duplicate.Helper.Common() (project Lib), "
-                + "Duplicate.Helper.Common() (project Gamma). Candidates marked with their origin cannot be selected by the listed name.",
+            "Symbol 'Duplicate.Helper.Common' matched 2 distinct symbols: Duplicate.Helper.Common() (project Gamma), "
+                + "Duplicate.Helper.Common() (project Lib). Candidates marked with their origin cannot be selected by the listed name.",
             ex.Message);
     }
 
     [Fact]
     public void ResolveSingleTarget_FileLinkedIntoARetargetedProjectAndAnotherProject_IsOneTarget()
     {
-        // Lib and Gamma link the same file. The index holds Lib's type as App sees it, through a retargeted assembly
-        // symbol; the linked file is still a regular document of Lib, so both projects compile one declaration.
+        // Lib and Gamma link the same file, so both projects compile one declaration. That App also sees it, through a
+        // retargeted assembly symbol, adds no target.
         const string source = "namespace Duplicate; public class Helper { public Dep.D Use() => null; public int Common() => 1; }";
         var (_, resolver) = WithRetargetedProject(source, source, gammaPath: "Lib/Helper.cs");
 

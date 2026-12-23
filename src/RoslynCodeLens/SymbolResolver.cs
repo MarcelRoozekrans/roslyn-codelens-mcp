@@ -71,6 +71,8 @@ public class SymbolResolver
 
     // Every logical type once, represented by the instance found first. Same-named types of different assemblies
     // stay separate entries unless type forwarding makes them one (see TypeForwardingMap).
+    // The types that the projects declare come first: one project may reference a compiled copy of another, and the
+    // copy has no source location, so as the representative it would hide the declaration.
     // Per logical type the index also keeps one instance per distinct assembly — a forwarded framework type has
     // one per target framework family — for the tools that must query each of them (see GetInstances).
     private static (List<INamedTypeSymbol>, Dictionary<INamedTypeSymbol, INamedTypeSymbol[]>) CollectAllTypes(
@@ -79,6 +81,8 @@ public class SymbolResolver
         var allTypes = new List<INamedTypeSymbol>();
         var instances = new Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>>(comparer);
 
+        foreach (var compilation in compilations)
+            Collect(compilation.Assembly.GlobalNamespace);
         foreach (var compilation in compilations)
             Collect(compilation.GlobalNamespace);
 
