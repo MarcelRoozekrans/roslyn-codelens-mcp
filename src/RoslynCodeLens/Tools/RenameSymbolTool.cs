@@ -26,8 +26,7 @@ public static class RenameSymbolTool
         CancellationToken ct = default)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         return await RenameSymbolLogic.ExecuteAsync(
             context.Loaded, context.Resolver, symbol, newName,
             renameOverloads, renameInStrings, renameInComments, preview, force,

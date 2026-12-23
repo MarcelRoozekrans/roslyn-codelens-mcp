@@ -46,6 +46,22 @@ public class SolutionManagerTests : IAsyncLifetime
         manager.Dispose();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Warmup_InstallsItsResult_UnlessTheSolutionWasUnloaded(bool unloaded)
+    {
+        using var workspace = new AdhocWorkspace();
+        var project = workspace.AddProject("P", LanguageNames.CSharp);
+        using var manager = SolutionManager.CreateEmpty();
+        if (unloaded)
+            manager.Dispose();
+
+        await manager.WarmupAsync(new SolutionLoader(), project.Solution, [], []);
+
+        Assert.Equal(unloaded, manager.GetLoadedSolution().IsEmpty);
+    }
+
     // Issue #399: an empty workspace has two causes that need different messages. Reporting
     // "No .sln file found" for a solution that WAS found but whose projects all failed to open
     // sends the reader hunting for a missing file instead of at the actual load failure.
@@ -121,7 +137,7 @@ public class SolutionManagerTests : IAsyncLifetime
         try
         {
             await manager.WaitForWarmupAsync();
-            var before = manager.GetAnalysisContext();
+            var before = manager.EnsureLoaded();
             Assert.Empty(before.Resolver.FindSymbols("CommittedProbe"));
 
             var doc = before.Loaded.Solution.Projects
@@ -134,7 +150,7 @@ public class SolutionManagerTests : IAsyncLifetime
             await manager.CommitDocumentTextsAsync(
                 [new WrittenDocument(doc.Id, await doc.GetTextVersionAsync(), newText)]);
 
-            var after = manager.GetAnalysisContext();
+            var after = manager.EnsureLoaded();
             // Resolver rebuilt from the committed snapshot sees the new type immediately.
             Assert.NotEmpty(after.Resolver.FindSymbols("CommittedProbe"));
             // The solution text and the cached compilation were both refreshed.
@@ -159,14 +175,14 @@ public class SolutionManagerTests : IAsyncLifetime
         try
         {
             await manager.WaitForWarmupAsync();
-            var before = manager.GetAnalysisContext();
+            var before = manager.EnsureLoaded();
 
             var foreignId = Microsoft.CodeAnalysis.DocumentId.CreateNewId(
                 Microsoft.CodeAnalysis.ProjectId.CreateNewId());
             await manager.CommitDocumentTextsAsync(
                 [new WrittenDocument(foreignId, VersionStamp.Create(), SourceText.From("public class Ghost { }"))]);
 
-            var after = manager.GetAnalysisContext();
+            var after = manager.EnsureLoaded();
             Assert.Same(before.Loaded, after.Loaded);   // nothing applied — no snapshot swap
         }
         finally

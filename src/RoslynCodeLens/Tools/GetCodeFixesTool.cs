@@ -25,8 +25,7 @@ public static class GetCodeFixesTool
         CancellationToken ct = default)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var raw = await GetCodeFixesLogic.ExecuteAsync(context.Loaded, context.Resolver, diagnosticId, filePath, line, trustStore, allowlist, ct).ConfigureAwait(false);
 
         var sorted = Sort(raw);

@@ -26,8 +26,7 @@ public static class GetMethodSourceTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var items = GetMethodSourceLogic.Execute(context.Resolver, context.Metadata, symbols);
 
         int ok = 0, notFound = 0, ambiguous = 0, metadata = 0, unsupportedKind = 0;

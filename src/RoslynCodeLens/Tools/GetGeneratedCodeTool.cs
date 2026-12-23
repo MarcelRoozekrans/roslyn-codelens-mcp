@@ -21,8 +21,7 @@ public static class GetGeneratedCodeTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var raw = GetGeneratedCodeLogic.Execute(
             context.Loaded, context.Resolver, generator, file);
 

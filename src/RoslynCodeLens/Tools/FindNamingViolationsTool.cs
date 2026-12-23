@@ -24,8 +24,7 @@ public static class FindNamingViolationsTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var raw = FindNamingViolationsLogic.Execute(context.Loaded, context.Resolver, project);
 
         var sorted = Sort(raw);

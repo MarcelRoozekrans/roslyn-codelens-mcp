@@ -107,7 +107,11 @@ public sealed class SolutionManager : IDisposable
     /// </summary>
     internal static SolutionManager CreateFromLoaded(LoadedSolution loaded) => new(loaded, null);
 
-    private async Task WarmupAsync(SolutionLoader loader, Solution solution, IReadOnlyList<SkippedProject> skipped, IReadOnlyList<string> loadDiagnostics)
+    /// <summary>
+    /// Compiles the opened solution and installs the result, unless the manager was disposed meanwhile. Internal so a
+    /// test can run it on a manager that already is.
+    /// </summary>
+    internal async Task WarmupAsync(SolutionLoader loader, Solution solution, IReadOnlyList<SkippedProject> skipped, IReadOnlyList<string> loadDiagnostics)
     {
         try
         {
@@ -121,15 +125,10 @@ public sealed class SolutionManager : IDisposable
                 SkippedProjects = skipped,
                 LoadDiagnostics = loadDiagnostics
             };
-            var newResolver = new SymbolResolver(newLoaded);
-            var newMetadataResolver = new MetadataSymbolResolver(newLoaded, newResolver);
-
-            lock (_lock)
+            if (!TryInstallWarmupResult(newLoaded))
             {
-                _loaded = newLoaded;
-                _resolver = newResolver;
-                _metadataResolver = newMetadataResolver;
-
+                await Console.Error.WriteLineAsync("[roslyn-codelens] Solution unloaded during background compilation; result dropped.").ConfigureAwait(false);
+                return;
             }
             EnsureTracker();
 
@@ -144,6 +143,26 @@ public sealed class SolutionManager : IDisposable
         {
             _warmupException = ex;
             await Console.Error.WriteLineAsync($"[roslyn-codelens] Background compilation failed: {ex}").ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Installs what warm-up compiled unless the manager was disposed meanwhile. Returns false, and changes nothing,
+    /// when it was.
+    /// </summary>
+    private bool TryInstallWarmupResult(LoadedSolution compiled)
+    {
+        var resolver = new SymbolResolver(compiled);
+        var metadataResolver = new MetadataSymbolResolver(compiled, resolver);
+        lock (_lock)
+        {
+            if (_disposed)
+                return false;
+
+            _loaded = compiled;
+            _resolver = resolver;
+            _metadataResolver = metadataResolver;
+            return true;
         }
     }
 
@@ -184,24 +203,30 @@ public sealed class SolutionManager : IDisposable
         return _resolver;
     }
 
-    public MetadataSymbolResolver GetMetadataResolver()
-    {
-        BringUpToDate();
-        return _metadataResolver;
-    }
-
     public IlDisassemblerAdapter GetIlDisassembler() => _ilAdapter;
 
-    public void EnsureLoaded()
+    /// <summary>
+    /// The state a tool call runs on, brought up to date first. Throws when there is nothing to query. The loaded
+    /// solution and both resolvers are read under one lock, so they come from the same swap: a rebuild between two
+    /// separate reads could pair a solution with a resolver of another snapshot, the identity mismatch behind #282.
+    /// A tool calls this once and uses the result for the whole call, because every call retries a reload that keeps
+    /// failing (#798).
+    /// </summary>
+    public SolutionAnalysisContext EnsureLoaded()
     {
         BringUpToDate();
-        var loaded = _loaded;
+        SolutionAnalysisContext context;
+        lock (_lock)
+            context = new SolutionAnalysisContext(_loaded, _resolver, _metadataResolver);
+
+        var loaded = context.Loaded;
         if (loaded.IsEmpty)
         {
             var reason = DescribeEmptyWorkspace(_solutionPath, loaded.SkippedProjects);
             throw new InvalidOperationException(
                 loaded.ReloadFailure is { } failure ? $"{reason} {failure}" : reason);
         }
+        return context;
     }
 
     /// <summary>
@@ -659,21 +684,6 @@ public sealed class SolutionManager : IDisposable
     public string? FileWatchFailure
     {
         get { lock (_lock) return _tracker?.WatchFailure; }
-    }
-
-    /// <summary>
-    /// Rebuilds if stale, then snapshots the loaded solution and both resolvers under one lock
-    /// so they are guaranteed to come from the same swap. Tools that need more than one of these
-    /// must use this instead of the individual getters: each getter rebuilds independently, so a
-    /// watcher-driven rebuild racing between two getter calls could otherwise pair a solution with
-    /// a resolver built from a different snapshot — the same identity mismatch behind #282, just in
-    /// a narrow window.
-    /// </summary>
-    public SolutionAnalysisContext GetAnalysisContext()
-    {
-        BringUpToDate();
-        lock (_lock)
-            return new SolutionAnalysisContext(_loaded, _resolver, _metadataResolver);
     }
 
     public async Task<(int ProjectCount, TimeSpan Elapsed)> ForceReloadAsync()

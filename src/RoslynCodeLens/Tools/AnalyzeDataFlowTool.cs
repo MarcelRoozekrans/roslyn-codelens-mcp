@@ -20,8 +20,8 @@ public static class AnalyzeDataFlowTool
         CancellationToken ct = default)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
+        var loaded = sm.EnsureLoaded().Loaded;
         return await AnalyzeDataFlowLogic.ExecuteAsync(
-            sm.GetLoadedSolution(), filePath, startLine, endLine, ct).ConfigureAwait(false);
+            loaded, filePath, startLine, endLine, ct).ConfigureAwait(false);
     }
 }

@@ -37,8 +37,7 @@ public static class GetInstantiationOptionsTool
         CancellationToken cancellationToken = default)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         return GetInstantiationOptionsLogic.Execute(
             context.Loaded, context.Resolver, symbol, fromProject, cancellationToken);
     }

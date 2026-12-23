@@ -24,8 +24,7 @@ public static class GetOverloadsTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         return GetOverloadsLogic.Execute(
             context.Resolver,
             context.Metadata,

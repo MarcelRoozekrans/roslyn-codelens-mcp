@@ -136,6 +136,23 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     }
 
     [Fact]
+    public void LoadSolutionNote_WithFiveEarlierDiagnostics_StillNamesTheReloadFailure()
+    {
+        var loaded = new LoadedSolution
+        {
+            Solution = LoadedSolution.Empty.Solution,
+            Compilations = LoadedSolution.Empty.Compilations,
+            LoadDiagnostics = Enumerable.Range(1, 5).Select(i => $"P{i}: x").ToArray()
+        };
+
+        var failed = loaded.WithReloadFailure("first cause").WithReloadFailure("reload cause");
+
+        Assert.Contains("reload cause", LoadSolutionTool.DegradedNote(failed.LoadDiagnostics), StringComparison.Ordinal);
+        Assert.Equal(["reload cause", .. loaded.LoadDiagnostics], failed.LoadDiagnostics);
+        Assert.Equal(loaded.LoadDiagnostics, failed.WithReloadFailure(null).LoadDiagnostics);
+    }
+
+    [Fact]
     public void FindReferences_DegradedLoad_SummaryCarriesUnreliable()
     {
         var envelope = FindReferencesTool.BuildResult(new FindReferencesResult(true, []), null, 500, LoadDiagnostics);

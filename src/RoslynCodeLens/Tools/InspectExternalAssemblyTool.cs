@@ -17,8 +17,8 @@ public static class InspectExternalAssemblyTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
+        var metadata = sm.EnsureLoaded().Metadata;
         return InspectExternalAssemblyLogic.Execute(
-            sm.GetMetadataResolver(), assemblyName, mode, namespaceFilter);
+            metadata, assemblyName, mode, namespaceFilter);
     }
 }

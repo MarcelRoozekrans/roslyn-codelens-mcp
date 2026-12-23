@@ -23,8 +23,7 @@ public static class FindUnusedSymbolsTool
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var (raw, filteredCounts) = FindUnusedSymbolsLogic.Execute(
             context.Loaded, context.Resolver, project, includeInternal);
 

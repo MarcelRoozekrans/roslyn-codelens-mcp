@@ -27,8 +27,7 @@ public static class GetDiagnosticsTool
         CancellationToken ct = default)
     {
         var sm = manager.Resolve(solution);
-        sm.EnsureLoaded();
-        var context = sm.GetAnalysisContext();
+        var context = sm.EnsureLoaded();
         var raw = await GetDiagnosticsLogic.ExecuteAsync(
             context.Loaded, context.Resolver,
             project, severity, includeAnalyzers, trustStore, allowlist, ct).ConfigureAwait(false);
