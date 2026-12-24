@@ -950,7 +950,7 @@ public partial class SymbolResolver
             if (counterpart is null)
                 continue;
 
-            if (symbol is INamedTypeSymbol || counterpart.GetMembers(symbol.Name).Any(m => _symbolComparer.Equals(m, definition)))
+            if (symbol is INamedTypeSymbol || CounterpartCandidates(counterpart, symbol).Any(m => _symbolComparer.Equals(m, definition)))
                 result.Add(candidate);
         }
 
@@ -970,12 +970,17 @@ public partial class SymbolResolver
         // The first assembly is the member's own.
         var declarations = GetCompilationAssemblies(member)
             .Skip(1)
-            .SelectMany(a => a.GetTypeByMetadataName(FullMetadataName(type.OriginalDefinition))!.GetMembers(member.Name))
+            .SelectMany(a => CounterpartCandidates(a.GetTypeByMetadataName(FullMetadataName(type.OriginalDefinition))!, member))
             .Where(m => _symbolComparer.Equals(m, member.OriginalDefinition)
                 && SymbolSignatureComparer.HaveSameType(m, member.OriginalDefinition))
             .ToList();
         return declarations.Count > 0 ? declarations : [member];
     }
+
+    // The members of a type among which the counterpart of a member is. An explicit implementation can have another name
+    // there, see SymbolSignatureComparer.
+    private static IEnumerable<ISymbol> CounterpartCandidates(INamedTypeSymbol type, ISymbol member)
+        => SymbolSignatureComparer.ExplicitlyImplemented(member) is null ? type.GetMembers(member.Name) : type.GetMembers();
 
     private static string StripArity(string typeName) => ArityPattern().Replace(typeName, "");
 

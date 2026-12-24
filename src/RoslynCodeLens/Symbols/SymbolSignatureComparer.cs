@@ -77,6 +77,28 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 		_ => true,
 	};
 
+	// The name of an explicit implementation holds the type arguments of its interface, "Lib.IW<T>.Run", so the interface
+	// is compared as a type.
+	private static bool NamesEqual(ISymbol x, ISymbol y)
+	{
+		if (ExplicitlyImplemented(x) is { } a && ExplicitlyImplemented(y) is { } b)
+			return string.Equals(a.MetadataName, b.MetadataName, StringComparison.Ordinal) && TypesEqual(a.ContainingType, b.ContainingType);
+		return string.Equals(x.MetadataName, y.MetadataName, StringComparison.Ordinal);
+	}
+
+	// The part of the name that NamesEqual compares for every member, for the hash code.
+	private static string SimpleName(ISymbol symbol)
+		=> symbol.MetadataName[(symbol.MetadataName.LastIndexOf('.') + 1)..];
+
+	/// <summary>The interface member that <paramref name="symbol"/> implements explicitly, or null.</summary>
+	public static ISymbol? ExplicitlyImplemented(ISymbol symbol) => symbol switch
+	{
+		IMethodSymbol { ExplicitInterfaceImplementations: [var method, ..] } => method,
+		IPropertySymbol { ExplicitInterfaceImplementations: [var property, ..] } => property,
+		IEventSymbol { ExplicitInterfaceImplementations: [var @event, ..] } => @event,
+		_ => null,
+	};
+
 	private static bool TypesEqual(ITypeSymbol x, ITypeSymbol y)
 		=> string.Equals(TypeKey(x), TypeKey(y), StringComparison.Ordinal);
 
@@ -122,7 +144,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 	private bool MethodEquals(IMethodSymbol? x, IMethodSymbol? y)
 	{
 		if (x is null || y is null) return false;
-		if (!string.Equals(x.MetadataName, y.MetadataName, StringComparison.Ordinal)) return false;
+		if (!NamesEqual(x, y)) return false;
 		if (x.Arity != y.Arity) return false;
 		if (!_typeComparer.Equals(x.ContainingType, y.ContainingType)) return false;
 		if (!ParametersEqual(x.Parameters, y.Parameters)) return false;
@@ -134,7 +156,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 	private int MethodHashCode(IMethodSymbol m)
 	{
 		var hc = new HashCode();
-		hc.Add(m.MetadataName, StringComparer.Ordinal);
+		hc.Add(SimpleName(m), StringComparer.Ordinal);
 		hc.Add(m.Arity);
 		hc.Add(_typeComparer.GetHashCode(m.ContainingType));
 		AddParameters(ref hc, m.Parameters);
@@ -147,7 +169,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 	// parameter lists are empty.
 	private bool MemberEquals(ISymbol x, ISymbol y)
 	{
-		if (!string.Equals(x.MetadataName, y.MetadataName, StringComparison.Ordinal)) return false;
+		if (!NamesEqual(x, y)) return false;
 		if (!ContainerEquals(x, y)) return false;
 		return ParametersEqual(IndexerParameters(x), IndexerParameters(y));
 	}
@@ -155,7 +177,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 	private int MemberHashCode(ISymbol s)
 	{
 		var hc = new HashCode();
-		hc.Add(s.MetadataName, StringComparer.Ordinal);
+		hc.Add(SimpleName(s), StringComparer.Ordinal);
 		hc.Add(ContainerHashCode(s));
 		AddParameters(ref hc, IndexerParameters(s));
 		return hc.ToHashCode();

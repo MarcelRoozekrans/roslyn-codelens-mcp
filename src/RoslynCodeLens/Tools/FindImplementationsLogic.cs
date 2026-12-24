@@ -29,7 +29,7 @@ public static class FindImplementationsLogic
                 var members = FindMembers(source, metadata, symbol);
                 // The constructor of a compiled type that only its metadata name reaches, such as List`1..ctor.
                 if (members.Count == 0 && resolved?.Symbol is IMethodSymbol { MethodKind: MethodKind.Constructor })
-                    members = [resolved.Symbol];
+                    members = [new RequestedMember(resolved.Symbol.ContainingType, resolved.Symbol)];
                 return members.Count > 0 ? ForMembers(source, members) : FindImplementationsResult.NotFound;
             }
         }
@@ -72,13 +72,15 @@ public static class FindImplementationsLogic
     /// The members a name refers to. "Type.Type" and "Type..ctor" name constructors, which nothing implements, but which
     /// exist: the result is found and empty. They go first, because a type can inherit a method of its own name.
     /// </summary>
-    private static IReadOnlyList<ISymbol> FindMembers(SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
+    private static IReadOnlyList<RequestedMember> FindMembers(SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
     {
         var constructors = source.FindConstructors(SignatureQuery.Parse(symbol));
-        return constructors.Count > 0 ? constructors : metadata.FindMembers(symbol);
+        return constructors.Count > 0
+            ? constructors.Select(c => new RequestedMember(c.ContainingType, c)).ToList()
+            : metadata.FindMembers(symbol);
     }
 
-    private static FindImplementationsResult ForMembers(SymbolResolver source, IReadOnlyList<ISymbol> targets)
+    private static FindImplementationsResult ForMembers(SymbolResolver source, IReadOnlyList<RequestedMember> targets)
     {
         var results = new List<SymbolLocation>();
         foreach (var member in MemberImplementations.Find(source, targets))

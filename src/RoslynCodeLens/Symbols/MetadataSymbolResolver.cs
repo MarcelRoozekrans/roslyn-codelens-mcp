@@ -81,7 +81,7 @@ public sealed class MetadataSymbolResolver
     /// <see cref="Resolve"/> gives one symbol, so one overload. A member that is inherited from a constructed type is the
     /// member of that construction.
     /// </summary>
-    internal IReadOnlyList<ISymbol> FindMembers(string name)
+    internal IReadOnlyList<RequestedMember> FindMembers(string name)
     {
         var query = SignatureQuery.Parse(name);
         var lastDot = query.Name.LastIndexOf('.');
@@ -98,12 +98,14 @@ public sealed class MetadataSymbolResolver
         }
 
         return types
-            .SelectMany(t => _source.GetAllInstances(t).Concat(_source.GetOtherBuilds(t)))
+            .SelectMany(type => _source.GetAllInstances(type).Concat(_source.GetOtherBuilds(type)))
             // A documentation id names the declaring type, and spells the member in its own way: Item for an indexer,
             // Demo#IWorker#Run for an explicit implementation.
-            .SelectMany(t => query.Select(
-                query.IsDocumentationId ? t.GetMembers().Where(m => m is not INamedTypeSymbol) : MembersIn(t, memberName),
-                ofOneType: true))
+            .SelectMany(t => query
+                .Select(
+                    query.IsDocumentationId ? t.GetMembers().Where(m => m is not INamedTypeSymbol) : MembersIn(t, memberName),
+                    ofOneType: true)
+                .Select(m => new RequestedMember(t, m)))
             .ToList();
     }
 

@@ -710,6 +710,19 @@ public class FindMemberImplementationsTests
             "namespace Lib; " + earlier, "namespace Lib; " + current,
             $"namespace App; public class W : Lib.IW {{ public void {method} {{ }} }}", "Lib.IW.Run"));
 
+    /// <summary>The name of an explicit implementation holds the type arguments of its interface.</summary>
+    [Theory]
+    [InlineData("void Run();", "void Lib.IW<T>.Run() { }", "Lib.IW<U>.Run()")]
+    [InlineData("int Size { get; }", "int Lib.IW<T>.Size => 0;", "Lib.IW<U>.Size")]
+    public void RenamedTypeParameter_OfAnExplicitImplementation_IsStillTheSameMember(string member, string implementation, string expected)
+    {
+        var earlier = $"namespace Lib; public interface IW<T> {{ {member} }} public class Plain<T> : IW<T> {{ {implementation} }}";
+
+        Assert.Equal([$"Lib.Plain<U>.{expected} Lib.cs"], NamesAgainstEarlierLib(
+            earlier, earlier.Replace("<T>", "<U>", StringComparison.Ordinal),
+            "namespace App; public class R : Lib.Plain<int> { }", "Lib.IW." + expected.Split('.')[^1].TrimEnd('(', ')')));
+    }
+
     /// <summary>A declaration stands for a compiled member only while it has the same type.</summary>
     [Theory]
     [InlineData("int Count { get; }", "public int Count => 0;", "public int Count => 1;", "Lib.Plain.Count Lib.cs")]
@@ -772,6 +785,8 @@ public class FindMemberImplementationsTests
     [InlineData("Demo.Open<T>.Get", "Demo.Closer.Get(long)", "Demo.Generic<T>.Get(T)", "Demo.Text.Get(string)")]
     [InlineData("ILongRepo.Load", "Demo.LongRepo.Load()")]
     [InlineData("Demo.IRepo<T>.Load", "Demo.LongRepo.Load()", "Demo.TextRepo.Load()")]
+    // Variance converts the string source to an object one, and cannot convert a value type.
+    [InlineData("IObjectSource.Next", "Demo.TextSource.Next()")]
     // Only the containing type is constructed.
     [InlineData("LongInner.Go", "Demo.LongInnermost.Go()")]
     // Both types are named Shared, and each inherits another construction.
@@ -790,6 +805,10 @@ public class FindMemberImplementationsTests
                 public interface ILongRepo : IRepo<long> { }
                 public class LongRepo : ILongRepo { public long Load() => 0; }
                 public class TextRepo : IRepo<string> { public string Load() => ""; }
+                public interface ISource<out T> { T Next(); }
+                public interface IObjectSource : ISource<object> { }
+                public class TextSource : ISource<string> { public string Next() => ""; }
+                public class LongSource : ISource<long> { public long Next() => 0; }
                 public class Outer<T> { public class Inner { public virtual void Go() { } } }
                 public class LongInner : Outer<long>.Inner { }
                 public class LongInnermost : LongInner { public override void Go() { } }
@@ -858,6 +877,35 @@ public class FindMemberImplementationsTests
         static Compilation Build(string source)
             => RenameTestWorkspace.Create(("Ext", [("Ext.cs", source)])).Item1.Compilations.Values.Single();
     }
+
+    /// <summary>Derived inherits Run in one build and overrides it in the other, and is what the request names in both.</summary>
+    [Fact]
+    public void MemberThatOneBuildInheritsAndAnotherOverrides_IsNotItsOwnOverride()
+    {
+        const string start = "namespace Ext; public class Base { public virtual void Run() { } } public class Derived : Base ";
+        var first = RenameTestWorkspace.Create(("Ext", [("Ext.cs", start + "{ }")])).Item1.Compilations.Values.Single();
+        var second = RenameTestWorkspace.Create(("Ext", [("Ext.cs", start
+            + "{ public override void Run() { } } public class Leaf : Derived { public override void Run() { } }")])).Item1.Compilations.Values.Single();
+
+        foreach (var (one, other) in new[] { (first, second), (second, first) })
+        {
+            var loaded = WithAppOnCompiled(one, new AdhocWorkspace().CurrentSolution, "class A { }").Loaded;
+            Assert.Equal(["Ext.Leaf.Run()"], Names(Find(WithAppOnCompiled(other, loaded.Solution, "class B { }"), "Ext.Derived.Run")));
+        }
+    }
+
+    /// <summary>Two types of one name, of which one overrides the member of the other: the override is an answer.</summary>
+    [Fact]
+    public void OverrideInAnotherTypeOfTheRequestedName_IsReported()
+        => Assert.Equal(["Two.W.Run()"], Names(
+            "namespace One { public class W { public virtual void Run() { } } } namespace Two { public class W : One.W { public override void Run() { } } }",
+            "W.Run"));
+
+    /// <summary>An interface can implement a member it inherits, which the request then names through it.</summary>
+    [Fact]
+    public void InheritedInterfaceMember_ImplementedByTheRequestedInterface_IsReported()
+        => Assert.Equal(["Demo.IDerived.Demo.IW.Run()"], Names(
+            "namespace Demo; public interface IW { void Run(); } public interface IDerived : IW { void IW.Run() { } }", "IDerived.Run"));
 
     /// <summary>The declarations of a loaded project are the current ones, so earlier builds of it add nothing.</summary>
     [Fact]

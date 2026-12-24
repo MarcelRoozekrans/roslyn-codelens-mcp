@@ -2,6 +2,9 @@ using Microsoft.CodeAnalysis;
 
 namespace RoslynCodeLens.Symbols;
 
+/// <summary>A member that a request names through <paramref name="Type"/>, which declares or inherits it.</summary>
+internal readonly record struct RequestedMember(INamedTypeSymbol Type, ISymbol Member);
+
 /// <summary>
 /// The members that implement or override a member, in every type the solution knows, compiled ones included.
 /// </summary>
@@ -11,22 +14,26 @@ internal static class MemberImplementations
     /// The definitions that implement or override one of <paramref name="targets"/>, each declaration once: for an interface member
     /// the implementations, implicit and explicit, with their overrides; for a class member the overrides at every level.
     /// A default interface member that a type leaves as it is does not count as its own implementation. For a member of a
-    /// constructed type, those of the other constructions are left out.
+    /// constructed type, those of the other constructions are left out. A type can inherit the member in one instance and
+    /// override it in another: that override is the member asked for, and no answer.
     /// </summary>
-    public static IReadOnlyList<ISymbol> Find(SymbolResolver resolver, IReadOnlyList<ISymbol> targets)
+    public static IReadOnlyList<ISymbol> Find(SymbolResolver resolver, IReadOnlyList<RequestedMember> targets)
     {
         var found = new List<ISymbol>();
-        foreach (var group in targets
-                     .Where(t => t is IMethodSymbol or IPropertySymbol or IEventSymbol && t.ContainingType is not null)
-                     .GroupBy(t => t.ContainingType.OriginalDefinition, resolver.TypeComparer))
+        foreach (var request in targets
+                     .Where(t => t.Member is IMethodSymbol or IPropertySymbol or IEventSymbol && t.Member.ContainingType is not null)
+                     .GroupBy(t => t.Type, t => t.Member, resolver.TypeComparer))
         {
-            var members = new RequestedMembers(resolver, group);
-            var isInterface = group.Key.TypeKind == TypeKind.Interface;
-            foreach (var type in CandidateTypes(resolver, group.Key))
+            var requested = request.Select(m => m.OriginalDefinition).ToHashSet(resolver.SymbolComparer);
+            foreach (var group in request.GroupBy(m => m.ContainingType.OriginalDefinition, resolver.TypeComparer))
             {
-                found.AddRange(isInterface
-                    ? InterfaceImplementations(resolver, type, group.Key, members)
-                    : Overrides(type, members));
+                var members = new MembersOfType(resolver, group);
+                var isInterface = group.Key.TypeKind == TypeKind.Interface;
+                found.AddRange(CandidateTypes(resolver, group.Key)
+                    .SelectMany(type => isInterface
+                        ? InterfaceImplementations(resolver, type, group.Key, members)
+                        : Overrides(type, members))
+                    .Where(m => !requested.Contains(m.OriginalDefinition)));
             }
         }
 
@@ -59,7 +66,7 @@ internal static class MemberImplementations
     /// have the interface are then no implementations.
     /// </summary>
     private static IEnumerable<ISymbol> InterfaceImplementations(
-        SymbolResolver resolver, INamedTypeSymbol type, INamedTypeSymbol @interface, RequestedMembers members)
+        SymbolResolver resolver, INamedTypeSymbol type, INamedTypeSymbol @interface, MembersOfType members)
     {
         // The interface as this type binds to it: Roslyn does not recognize the instance of another compilation.
         foreach (var construction in type.AllInterfaces.Where(i => resolver.TypeComparer.Equals(i, @interface)))
@@ -122,18 +129,18 @@ internal static class MemberImplementations
         return null;
     }
 
-    private static IEnumerable<ISymbol> Overrides(INamedTypeSymbol type, RequestedMembers members)
+    private static IEnumerable<ISymbol> Overrides(INamedTypeSymbol type, MembersOfType members)
         => members.Names
             .SelectMany(n => type.GetMembers(n))
             .Where(m => OverriddenMembers(m).Any(members.Contains));
 
     /// <summary>The members asked for, all of one type, each with the constructions of that type it is asked for in.</summary>
-    private sealed class RequestedMembers
+    private sealed class MembersOfType
     {
         private readonly NamedTypeSignatureComparer _typeComparer;
         private readonly Dictionary<ISymbol, List<INamedTypeSymbol>> _constructions;
 
-        public RequestedMembers(SymbolResolver resolver, IEnumerable<ISymbol> members)
+        public MembersOfType(SymbolResolver resolver, IEnumerable<ISymbol> members)
         {
             _typeComparer = resolver.TypeComparer;
             _constructions = members
