@@ -77,18 +77,17 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 		_ => true,
 	};
 
-	// The name of an explicit implementation holds the type arguments of its interface, "Lib.IW<T>.Run", so the interface
-	// is compared as a type.
 	private static bool NamesEqual(ISymbol x, ISymbol y)
-	{
-		if (ExplicitlyImplemented(x) is { } a && ExplicitlyImplemented(y) is { } b)
-			return string.Equals(a.MetadataName, b.MetadataName, StringComparison.Ordinal) && TypesEqual(a.ContainingType, b.ContainingType);
-		return string.Equals(x.MetadataName, y.MetadataName, StringComparison.Ordinal);
-	}
+		=> string.Equals(NameKey(x), NameKey(y), StringComparison.Ordinal);
 
-	// The part of the name that NamesEqual compares for every member, for the hash code.
-	private static string SimpleName(ISymbol symbol)
-		=> symbol.MetadataName[(symbol.MetadataName.LastIndexOf('.') + 1)..];
+	// The metadata name. That of an explicit implementation in C# holds the type arguments of its interface,
+	// "Lib.IW<T>.Run", so a type parameter in it is replaced by its position there too. Visual Basic gives an
+	// implementation a name of its own, which says nothing about the interface.
+	private static string NameKey(ISymbol symbol)
+		=> symbol.MetadataName.Contains('.', StringComparison.Ordinal)
+			&& ExplicitlyImplemented(symbol) is { } implemented && ContainsTypeParameter(implemented.ContainingType)
+				? $"{TypeKey(implemented.ContainingType)}.{implemented.MetadataName}"
+				: symbol.MetadataName;
 
 	/// <summary>The interface member that <paramref name="symbol"/> implements explicitly, or null.</summary>
 	public static ISymbol? ExplicitlyImplemented(ISymbol symbol) => symbol switch
@@ -156,7 +155,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 	private int MethodHashCode(IMethodSymbol m)
 	{
 		var hc = new HashCode();
-		hc.Add(SimpleName(m), StringComparer.Ordinal);
+		hc.Add(NameKey(m), StringComparer.Ordinal);
 		hc.Add(m.Arity);
 		hc.Add(_typeComparer.GetHashCode(m.ContainingType));
 		AddParameters(ref hc, m.Parameters);
@@ -177,7 +176,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 	private int MemberHashCode(ISymbol s)
 	{
 		var hc = new HashCode();
-		hc.Add(SimpleName(s), StringComparer.Ordinal);
+		hc.Add(NameKey(s), StringComparer.Ordinal);
 		hc.Add(ContainerHashCode(s));
 		AddParameters(ref hc, IndexerParameters(s));
 		return hc.ToHashCode();

@@ -453,6 +453,24 @@ public class SymbolSignatureComparerTests
 		Assert.False(SymbolComparer.Equals(Method(first), Method("public class O<A> { public class C<B> { public void M(B a) { } } }")));
 	}
 
+	[Theory]
+	[InlineData("C<U> : I<U> { void I<U>.M() { } }", true)]
+	[InlineData("C<U> : I<U[]> { void I<U[]>.M() { } }", false)]
+	[InlineData("C<U> : J<U> { void J<U>.M() { } }", false)]
+	public void ExplicitImplementations_AreComparedByTheirInterface(string second, bool equal)
+	{
+		var (x, y) = (Explicit("C<T> : I<T> { void I<T>.M() { } }"), Explicit(second));
+
+		Assert.Equal(equal, SymbolComparer.Equals(x, y));
+		Assert.Equal(equal, SymbolComparer.GetHashCode(x) == SymbolComparer.GetHashCode(y));
+
+		static IMethodSymbol Explicit(string type)
+			=> CSharpCompilation.Create("Lib",
+					[CSharpSyntaxTree.ParseText($"public interface I<T> {{ void M(); }} public interface J<T> {{ void M(); }} public class {type}")],
+					[TestReferences.CoreLib], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+				.GetTypeByMetadataName("C`1")!.GetMembers().OfType<IMethodSymbol>().Single(m => m.MethodKind == MethodKind.ExplicitInterfaceImplementation);
+	}
+
 	private static IMethodSymbol Method(string source)
 		=> CSharpCompilation.Create("Lib", [CSharpSyntaxTree.ParseText(source)], [TestReferences.CoreLib],
 				new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true))
