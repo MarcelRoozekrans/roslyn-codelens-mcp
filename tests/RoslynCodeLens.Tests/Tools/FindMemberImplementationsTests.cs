@@ -599,6 +599,49 @@ public class FindMemberImplementationsTests
         Assert.Equal(expected, Names(source, symbol));
     }
 
+    /// <summary>
+    /// As the compiler has it: a method hides one of the same ref kind only, with in and ref readonly taken as one.
+    /// </summary>
+    [Theory]
+    [InlineData("ref int a", "out int a", true)]
+    [InlineData("out int a", "ref int a", true)]
+    [InlineData("ref int a", "in int a", true)]
+    [InlineData("ref int a", "int a", true)]
+    [InlineData("ref int a", "ref int a", false)]
+    [InlineData("in int a", "ref readonly int a", false)]
+    [InlineData("ref readonly int a", "in int a", false)]
+    public void InheritedMethod_IsHiddenByOneOfTheSameRefKindOnly(string inherited, string declared, bool found)
+    {
+        var source = $$"""
+            namespace Demo;
+            public abstract class Base { public abstract void Run({{inherited}}); }
+            public abstract class Middle : Base { public override void Run({{inherited}}) => throw null!; }
+            public abstract class Derived : Middle { public new abstract void Run({{declared}}); }
+            public abstract class Other : Middle { public override void Run({{inherited}}) => throw null!; }
+            """;
+
+        // Other overrides the inherited method, so it is an answer only when Derived does not hide that method.
+        var names = Names(source, "Derived.Run");
+        Assert.Equal(found, names.Any(n => n.StartsWith("Demo.Other.", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void InheritedByValueOverload_SettlesAnAmbiguityBetweenDeclaredByRefOnes()
+    {
+        const string source = """
+            namespace Demo;
+            public class Base { public virtual void Pair(int a, int b) { } }
+            public class Derived : Base
+            {
+                public virtual void Pair(ref int a, int b) { }
+                public virtual void Pair(int a, ref int b) { }
+            }
+            public class W : Derived { public override void Pair(int a, int b) { } }
+            """;
+
+        Assert.Equal(["Demo.W.Pair(int, int)"], Names(source, "Derived.Pair(int, int)"));
+    }
+
     [Fact]
     public void PrivateMemberOfACompiledBaseType_IsNotFound()
     {
@@ -612,10 +655,15 @@ public class FindMemberImplementationsTests
         Assert.True(Find(workspace, "Lib.Base.Secret").Found);
     }
 
-    [Fact]
-    public void ConstructorOfACompiledGenericType_IsFoundAndEmpty()
-        => Assert.Empty(Names(Find(
-            RenameTestWorkspace.Create(("Code.cs", Workers)), "System.Collections.Generic.List`1..ctor")));
+    /// <summary>
+    /// Names that only the metadata name of the type reaches. Without its arity, ValueTuple`2 is the name of another type.
+    /// </summary>
+    [Theory]
+    [InlineData("System.Collections.Generic.List`1..ctor")]
+    [InlineData("M:System.ValueTuple`2.ToString")]
+    [InlineData("F:System.ValueTuple`2.Item1")]
+    public void CompiledMemberByMetadataName_IsFoundAndEmpty(string symbol)
+        => Assert.Empty(Names(Find(RenameTestWorkspace.Create(("Code.cs", Workers)), symbol)));
 
     /// <summary>Adds a project App to the solution that references a compiled copy of <paramref name="lib"/>.</summary>
     private static (LoadedSolution Loaded, SymbolResolver Resolver) WithAppOnCompiled(

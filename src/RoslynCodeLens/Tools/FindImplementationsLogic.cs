@@ -12,6 +12,12 @@ public static class FindImplementationsLogic
         var targetTypes = source.FindNamedTypes(symbol);
         if (targetTypes.Count == 0)
         {
+            // A parameter list names members only, and Resolve can find it ambiguous between the declared overloads where an
+            // inherited one settles it.
+            var query = SignatureQuery.Parse(symbol);
+            if (query.HasSignature && !query.IsDocumentationId && FindMembers(source, metadata, symbol) is { Count: > 0 } overloads)
+                return ForMembers(source, overloads);
+
             // Before the members: a nested type is also a member of its outer type, and "Outer.Inner" names the type.
             var resolved = metadata.Resolve(symbol);
             if (resolved?.Symbol is INamedTypeSymbol nt)

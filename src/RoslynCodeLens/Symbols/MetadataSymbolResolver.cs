@@ -89,8 +89,12 @@ public sealed class MetadataSymbolResolver
 
         var memberName = query.Name[(lastDot + 1)..];
         var types = _source.FindNamedTypes(query, query.Name[..lastDot]);
-        if (types.Count == 0 && FindTypeByMetadataName(query.MetadataName) is { } type)
-            types = [type];
+        // A documentation id has lost its arity in Name, so another type can have been found, as ValueTuple for ValueTuple`2.
+        if ((types.Count == 0 || query.IsDocumentationId)
+            && FindTypeByMetadataName(query.MetadataName) is { } type && !types.Contains(type, _source.TypeComparer))
+        {
+            types = [.. types, type];
+        }
 
         return types
             .SelectMany(_source.GetAllInstances)
@@ -154,11 +158,16 @@ public sealed class MetadataSymbolResolver
     private static IMethodSymbol WithTypeParametersOf(IMethodSymbol method, IMethodSymbol other)
         => method.Arity == 0 ? method : method.Construct([.. other.TypeParameters]);
 
-    // Overloads cannot differ in ref, out and in alone, but by value against by reference they can.
+    // One type cannot have overloads that differ in ref, out and in alone, but a method hides an inherited one of the same
+    // ref kind only.
     private static bool HaveSameTypes(ImmutableArray<IParameterSymbol> parameters, ImmutableArray<IParameterSymbol> others)
         => parameters.Length == others.Length
-            && parameters.Zip(others).All(p => (p.First.RefKind == RefKind.None) == (p.Second.RefKind == RefKind.None)
+            && parameters.Zip(others).All(p => HidingRefKind(p.First) == HidingRefKind(p.Second)
                 && SymbolEqualityComparer.Default.Equals(p.First.Type, p.Second.Type));
+
+    // The compiler takes in and ref readonly as one here.
+    private static RefKind HidingRefKind(IParameterSymbol parameter)
+        => parameter.RefKind == RefKind.RefReadOnlyParameter ? RefKind.In : parameter.RefKind;
 
     /// <summary>
     /// The first member of <paramref name="container"/> or the types it inherits from with the name and the signature
