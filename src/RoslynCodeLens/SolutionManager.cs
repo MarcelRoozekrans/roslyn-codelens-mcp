@@ -298,6 +298,7 @@ public sealed class SolutionManager : IDisposable
 
     private void RebuildIfStale()
     {
+        _tracker?.ClassifyPendingChanges();
         if (_tracker == null || !_tracker.HasStaleProjects)
             return;
 
@@ -376,17 +377,20 @@ public sealed class SolutionManager : IDisposable
     /// preserved, the stale ids still resolve, unchanged projects reuse their carried-over
     /// compilations, and the resulting symbols stay valid against the same solution — so
     /// <c>SymbolFinder</c> works. Returns false (escalate to a full reload) if a changed file
-    /// can't be read or isn't a document in the current solution.
+    /// can't be read or isn't a document in the current solution. Recompiles nothing when every
+    /// text is already compiled in: one save raises several events, and a late one arrives after
+    /// a query, or the tool that wrote the file, applied it.
     /// </summary>
     private async Task<bool> TryRebuildIncrementalAsync(
         IReadOnlySet<ProjectId> staleIds, IReadOnlyList<string> changedDocumentPaths)
     {
         var solution = _loaded.Solution;
+        var changed = false;
 
         foreach (var path in changedDocumentPaths)
         {
-            var docIds = solution.GetDocumentIdsWithFilePath(path);
-            if (docIds.IsDefaultOrEmpty)
+            var docIds = SolutionLoader.DocumentIdsOfFile(solution, path);
+            if (docIds.Count == 0)
                 return false; // no longer a known document — reload so the graph re-evaluates
 
             var text = await TryReadSourceTextAsync(path).ConfigureAwait(false);
@@ -394,8 +398,17 @@ public sealed class SolutionManager : IDisposable
                 return false; // deleted or unreadable — reload
 
             foreach (var docId in docIds)
+            {
+                if (CompiledText(docId.ProjectId, path) is { } compiled && HoldsSameFile(compiled, text))
+                    continue;
+
                 solution = solution.WithDocumentText(docId, text);
+                changed = true;
+            }
         }
+
+        if (!changed)
+            return true;
 
         await RecompileAndSwapAsync(solution, staleIds).ConfigureAwait(false);
 
@@ -412,15 +425,15 @@ public sealed class SolutionManager : IDisposable
     /// the changed projects plus their transitive dependents (mirroring the watcher's
     /// transitive staleness), swap the snapshot, and re-map the tracker. Document ids that no
     /// longer exist (a full reload swapped in fresh ids mid-flight) are skipped — that reload
-    /// already read the committed text from disk. A document whose text version is no longer
-    /// the pre-write <see cref="WrittenDocument.OriginalVersion"/> was refreshed by the watcher
-    /// in the meantime (#764). It is committed only when its file still holds the written text,
-    /// so the refresh read the file before the write, such as an editor's line-ending
-    /// conversion; otherwise a save came after the write, and committing would put the snapshot
-    /// out of step with the disk, behind a newer save or ahead of a save back to the original
-    /// text. A skipped document is not lost: that save raises its own watcher event. A document
-    /// the write added has no original version; it surfaces through the watcher.
+    /// already read the committed text from disk. A document is committed only when its file
+    /// still holds the written text (#764): otherwise a save came after the write, and committing
+    /// would put the snapshot out of step with the disk. The version of the snapshot document
+    /// cannot tell, because a refresh leaves a document alone when the file was saved back to the
+    /// text it was compiled from. A skipped document is not lost: that save raises its own watcher
+    /// event. A document the write added is not in the snapshot; it surfaces through the watcher.
     /// </summary>
+    /// <exception cref="IOException">A written file could not be read back, so it is unknown whether it still holds
+    /// the written text. Thrown after the other documents are committed.</exception>
     public async Task CommitDocumentTextsAsync(
         IReadOnlyList<WrittenDocument> documents,
         CancellationToken ct = default)
@@ -433,36 +446,38 @@ public sealed class SolutionManager : IDisposable
         {
             var solution = _loaded.Solution;
             var changedProjects = new HashSet<ProjectId>();
+            var unreadable = new HashSet<string>(SolutionLoader.PathComparer);
             foreach (var written in documents)
             {
                 var current = solution.GetDocument(written.Id);
-                if (current == null || written.OriginalVersion is not { } originalVersion)
+                if (current?.FilePath is not { } path)
                     continue;
 
-                // A new version means the watcher refreshed the document after the tool read it
-                // (#764). The disk says whether that refresh came before the write or after it:
-                // only a file that still holds the written text has seen nothing newer.
-                var snapshotVersion = await current.GetTextVersionAsync(ct).ConfigureAwait(false);
-                if (!snapshotVersion.Equals(originalVersion)
-                    && !await DiskHoldsAsync(current.FilePath, written.Text).ConfigureAwait(false))
+                var disk = await TryReadSourceTextAsync(path).ConfigureAwait(false);
+                if (disk == null)
+                    unreadable.Add(path);
+                if (disk == null || !disk.ContentEquals(written.Text))
                     continue;
 
                 solution = solution.WithDocumentText(written.Id, written.Text);
                 changedProjects.Add(written.Id.ProjectId);
             }
 
-            if (changedProjects.Count == 0)
-                return;
+            if (changedProjects.Count > 0)
+            {
+                var staleIds = new HashSet<ProjectId>(changedProjects);
+                var graph = solution.GetProjectDependencyGraph();
+                foreach (var projectId in changedProjects)
+                    staleIds.UnionWith(graph.GetProjectsThatTransitivelyDependOnThisProject(projectId));
 
-            var staleIds = new HashSet<ProjectId>(changedProjects);
-            var graph = solution.GetProjectDependencyGraph();
-            foreach (var projectId in changedProjects)
-                staleIds.UnionWith(graph.GetProjectsThatTransitivelyDependOnThisProject(projectId));
+                await RecompileAndSwapAsync(solution, staleIds).ConfigureAwait(false);
+                await Console.Error.WriteLineAsync(
+                    $"[roslyn-codelens] Committed {documents.Count} written document(s) to the in-memory snapshot.")
+                    .ConfigureAwait(false);
+            }
 
-            await RecompileAndSwapAsync(solution, staleIds).ConfigureAwait(false);
-            await Console.Error.WriteLineAsync(
-                $"[roslyn-codelens] Committed {documents.Count} written document(s) to the in-memory snapshot.")
-                .ConfigureAwait(false);
+            if (unreadable.Count > 0)
+                throw new IOException($"only these files could not be read back: {string.Join(", ", unreadable)}");
         }
         finally
         {
@@ -599,15 +614,23 @@ public sealed class SolutionManager : IDisposable
         await Console.Error.WriteLineAsync("[roslyn-codelens] Rebuild complete.").ConfigureAwait(false);
     }
 
-    /// <summary>Whether the file at <paramref name="path"/> holds exactly <paramref name="text"/>.
-    /// False for a document without a file and for a file that cannot be read.</summary>
-    private static async Task<bool> DiskHoldsAsync(string? path, Microsoft.CodeAnalysis.Text.SourceText text)
-    {
-        if (path == null)
-            return false;
-        var disk = await TryReadSourceTextAsync(path).ConfigureAwait(false);
-        return disk != null && disk.ContentEquals(text);
-    }
+    /// <summary>
+    /// The text a file was compiled from in one project, which is what queries answer from. The document may load its
+    /// text from disk again, and would then already hold a save that is not compiled in yet. Null when it was not compiled.
+    /// </summary>
+    private Microsoft.CodeAnalysis.Text.SourceText? CompiledText(ProjectId projectId, string path) =>
+        _loaded.Compilations.GetValueOrDefault(projectId)?.SyntaxTrees
+            .FirstOrDefault(t => SolutionLoader.PathComparer.Equals(t.FilePath, path))?.GetText();
+
+    /// <summary>
+    /// Whether two texts have the same content and the same byte order mark. A write tool saves a file in the encoding
+    /// of the loaded text, so a save that only added or removed the mark counts as a change. The text from disk was read
+    /// from a stream, so it always has an encoding.
+    /// </summary>
+    private static bool HoldsSameFile(
+        Microsoft.CodeAnalysis.Text.SourceText compiled, Microsoft.CodeAnalysis.Text.SourceText disk) =>
+        compiled.ContentEquals(disk)
+        && Enumerable.SequenceEqual(compiled.Encoding?.GetPreamble() ?? [], disk.Encoding!.GetPreamble());
 
     private static async Task<Microsoft.CodeAnalysis.Text.SourceText?> TryReadSourceTextAsync(string path)
     {
@@ -732,6 +755,7 @@ public sealed class SolutionManager : IDisposable
 
         // Everything stale so far is covered by the reload below. Taken now rather than cleared after
         // the swap, so changes made while the reload runs stay stale; put back if the reload fails.
+        tracker?.ClassifyPendingChanges();
         var staleBefore = tracker?.DrainStale();
         try
         {

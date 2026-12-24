@@ -214,7 +214,7 @@ public class RenameSymbolLogicTests
             ex.Message);
     }
 
-    [NonWindowsFact]
+    [CaseSensitivePathsFact]
     public void ResolveSingleTarget_GeneratedMemberWhosePathDiffersFromAProjectDocumentOnlyInCasing_NamesEachProject()
     {
         // Same generated member as in the previous test, but both projects also link a document whose path differs from
@@ -290,14 +290,14 @@ public class RenameSymbolLogicTests
     [Fact]
     public void ResolveSingleTarget_FileLinkedWithDifferentPathCasing_IsOneTargetWhereFilePathsIgnoreCase()
     {
-        // Two projects link the same file under differently cased paths. Windows paths ignore case, so both projects
-        // compile one declaration; on a case-sensitive file system the paths name two files, and the name is ambiguous.
+        // Two projects link the same file under differently cased paths. Windows and macOS paths ignore case, so both
+        // projects compile one declaration; on a case-sensitive file system the paths name two files, and the name is ambiguous.
         const string source = "namespace Duplicate; public class Helper { public int Common() => 1; }";
         var (_, resolver) = RenameTestWorkspace.Create(
             ("Alpha", [("Shared/Helper.cs", source)]),
             ("Beta", [("shared/helper.cs", source)]));
 
-        if (OperatingSystem.IsWindows())
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
         {
             var target = RenameSymbolLogic.ResolveSingleTarget(resolver, "Duplicate.Helper.Common");
 
@@ -1092,17 +1092,6 @@ public class RenameSymbolLogicTests
         finally
         {
             Directory.Delete(dir, recursive: true);
-        }
-    }
-
-    // Paths that differ only in casing name one file on Windows, so a case-sensitive file system cannot be tested there;
-    // elsewhere the test runs, and Windows reports it as Skipped instead of a pass that checked nothing.
-    private sealed class NonWindowsFactAttribute : FactAttribute
-    {
-        public NonWindowsFactAttribute()
-        {
-            if (OperatingSystem.IsWindows())
-                Skip = "Paths that differ only in casing name one file on Windows.";
         }
     }
 }

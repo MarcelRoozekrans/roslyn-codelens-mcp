@@ -383,7 +383,7 @@ All type lookups use pre-built reverse inheritance maps, member indexes, and att
 
 ## Hot Reload
 
-The server watches `.cs`, `.csproj`, `.props`, and `.targets` files for changes. When a change is detected, affected projects are lazily re-compiled on the next tool query — only stale projects and their downstream dependents are re-compiled, not the full solution.
+The server watches `.cs`, `.csproj`, `.props`, and `.targets` files for changes. When a change is detected, affected projects are lazily re-compiled on the next tool query — only stale projects and their downstream dependents are re-compiled, not the full solution. A query sent right after a save includes that save, once the operating system has reported it to the server; that report can take a moment. A query that arrives while another one is re-compiling answers from the state before the save.
 
 Other files that analyzers read are not watched: `.editorconfig` and an analyzer's AdditionalFiles, such as `BannedSymbols.txt` and `PublicAPI.*.txt`. After editing one, call `rebuild_solution` before `get_diagnostics` or `get_code_fixes`.
 

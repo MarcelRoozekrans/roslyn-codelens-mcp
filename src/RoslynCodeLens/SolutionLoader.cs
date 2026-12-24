@@ -245,9 +245,24 @@ public class SolutionLoader
     }
 
     // File systems differ in case sensitivity: on Linux two project files whose paths differ only in case are
-    // different projects, so every path keyed map uses the comparer of the platform's file system.
+    // different projects, so every path keyed map uses the comparer of the platform's file system. That of macOS ignores case by default.
     internal static StringComparer PathComparer { get; } =
-        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    /// <summary>
+    /// The documents of one file. <see cref="Solution.GetDocumentIdsWithFilePath"/> ignores case on every platform; on
+    /// a case-sensitive one, Foo.cs and foo.cs are two files and must not receive each other's text.
+    /// </summary>
+    internal static List<DocumentId> DocumentIdsOfFile(Solution solution, string path)
+    {
+        var ids = new List<DocumentId>();
+        foreach (var id in solution.GetDocumentIdsWithFilePath(path))
+        {
+            if (PathComparer.Equals(solution.GetDocument(id)?.FilePath, path))
+                ids.Add(id);
+        }
+        return ids;
+    }
 
     // A workspace failure names a project by its full path. A plain substring test would also match a project whose
     // path merely starts with this one, as Lib.csproj does in Lib.csproj.Legacy.csproj, so the path must not be

@@ -53,4 +53,26 @@ public class SolutionManagerWatchRecoveryTests
         Assert.Null(solution.FileWatchFailure);
         Assert.Null(manager.GetFileWatchWarning(slnx));
     }
+
+    // The reload reads the file, so the change must not cause a second reload on the next query (#788).
+    [Fact]
+    public async Task RebuildSolution_CoversAChangeTheTrackerHasNotClassifiedYet()
+    {
+        var slnx = Path.Combine(FixtureDir, "TestSolutionAlt.slnx");
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(slnx);
+        var solution = manager.Resolve(slnx);
+        using var tracker = new FileChangeTracker(
+            solution.GetLoadedSolution(), slnx, _ => { }, debounce: TimeSpan.FromHours(1));
+        solution.AttachTrackerForTest(tracker);
+        tracker.OnFileChangedPath(Path.Combine(FixtureDir, "Directory.Build.props"));
+
+        var reloads = 0;
+        solution.WorkspaceReopenedForTest = _ => reloads++;
+
+        await solution.ForceReloadAsync();
+        solution.GetLoadedSolution();
+
+        Assert.Equal(1, reloads);
+    }
 }
