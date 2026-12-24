@@ -339,7 +339,7 @@ configuration. The option may be repeated; an unknown name stops the server with
 
 ## Performance
 
-All type lookups use pre-built reverse inheritance maps, member indexes, and attribute indexes for O(1) access. Benchmarked on an i9-12900HK with .NET 10.0.7:
+Type lookups use pre-built reverse inheritance maps for O(1) access. The member and attribute indexes are built the first time a tool needs them after a load or an edit. Benchmarked on an i9-12900HK with .NET 10.0.7:
 
 | Tool | Latency | Memory |
 |------|--------:|-------:|
