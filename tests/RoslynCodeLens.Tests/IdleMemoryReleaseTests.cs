@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using RoslynCodeLens.BackgroundTasks;
+using RoslynCodeLens.Models;
 using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests;
@@ -95,25 +96,6 @@ public class IdleMemoryReleaseTests(FilterableSolutionFixture fixture) : IClassF
     }
 
     [Fact]
-    public async Task WorkStartedDuringTheRelease_WaitsForItsEnd()
-    {
-        Task<IDisposable>? started = null;
-        var startedDuringRelease = false;
-        IdleMemoryRelease release = null!;
-        release = new IdleMemoryRelease(() =>
-        {
-            started = Task.Run(() => release.BeginWork());
-            startedDuringRelease = started.Wait(TimeSpan.FromMilliseconds(200));
-        }, Quiet, _time);
-
-        release.Request();
-        _time.Advance(Quiet);
-
-        Assert.False(startedDuringRelease);
-        (await started!.WaitAsync(TimeSpan.FromSeconds(30))).Dispose();
-    }
-
-    [Fact]
     public void Work_WithoutARequest_ReleasesNothing()
     {
         var release = CreateRelease();
@@ -180,6 +162,37 @@ public class IdleMemoryReleaseTests(FilterableSolutionFixture fixture) : IClassF
 
         finish.SetResult(null);
         // The scope ends just after the task reports completion, on another thread.
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            _time.Advance(Quiet);
+            return _releases == 1;
+        }, TimeSpan.FromSeconds(30)));
+    }
+
+    // A queued task already refers to the solution it was started for.
+    [Fact]
+    public void QueuedBackgroundTask_HoldsBackTheRelease()
+    {
+        var release = CreateRelease();
+        using var store = new BackgroundTaskStore { IdleRelease = release };
+        using var start = new ManualResetEventSlim();
+        // The handler runs on the worker thread when it takes over this context, so the task cannot start before Set.
+        var holdWorker = new AsyncLocal<bool>(change =>
+        {
+            if (change is { ThreadContextChanged: true, CurrentValue: true })
+                start.Wait(TimeSpan.FromSeconds(30));
+        }) { Value = true };
+        release.Request();
+
+        var task = store.Start("queued", _ => Task.FromResult<object?>(null));
+        _time.Advance(Quiet * 2);
+        var releasesWhileQueued = _releases;
+        var statusWhileQueued = store.Get(task.TaskId)!.Status;
+        holdWorker.Value = false;
+        start.Set();
+
+        Assert.Equal(0, releasesWhileQueued);
+        Assert.Equal(BackgroundTaskStatus.Running, statusWhileQueued);
         Assert.True(SpinWait.SpinUntil(() =>
         {
             _time.Advance(Quiet);

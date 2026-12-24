@@ -221,14 +221,13 @@ public sealed class MultiSolutionManager : IDisposable
                 new { solutionPath = normalised, reason = message });
         }
 
-        var dropped = false;
         lock (_lock)
         {
             // Double-check: another concurrent call may have loaded this solution while we were creating the manager.
             if (_managers.ContainsKey(normalised))
             {
                 manager.Dispose();
-                dropped = true;
+                IdleRelease.Request();
             }
             else
             {
@@ -236,10 +235,6 @@ public sealed class MultiSolutionManager : IDisposable
             }
             _activeKey = NextActiveKey(_activeKey, normalised, activate);
         }
-
-        // Outside the lock: the request waits for a collection that is running, and every query takes this lock.
-        if (dropped)
-            IdleRelease.Request();
 
         return normalised;
     }

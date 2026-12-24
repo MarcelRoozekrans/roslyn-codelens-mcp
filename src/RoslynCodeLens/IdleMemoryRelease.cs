@@ -82,11 +82,11 @@ internal sealed class IdleMemoryRelease
                 return;
             }
             _requested = false;
-
-            // Under the lock, so no work starts between the check and the collection. Work that starts now waits for
-            // the collection, which would pause it anyway.
-            _release();
         }
+
+        // Outside the lock: the collection also waits for finalizers, and a slow one would hold up every tool call.
+        // Work that starts between the check and the collection is paused like work that starts during it.
+        _release();
     }
 
     private sealed class Work(IdleMemoryRelease owner) : IDisposable
