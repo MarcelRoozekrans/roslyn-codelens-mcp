@@ -665,6 +665,32 @@ public class FindMemberImplementationsTests
     public void CompiledMemberByMetadataName_IsFoundAndEmpty(string symbol)
         => Assert.Empty(Names(Find(RenameTestWorkspace.Create(("Code.cs", Workers)), symbol)));
 
+    /// <summary>
+    /// A type can inherit a method of its own name, though it cannot declare one. The name is then the constructor's, and
+    /// the inherited method's only where no constructor matches.
+    /// </summary>
+    [Theory]
+    [InlineData("Widget.Widget(int)", new string[0])]
+    [InlineData("Widget.Widget", new string[0])]
+    [InlineData("Base.Widget(int)", new[] { "Demo.Child.Widget(int)" })]
+    [InlineData("Widget.Widget(string)", new[] { "Demo.Child.Widget(string)" })]
+    public void ConstructorName_IsNotTakenForAnInheritedMethod(string symbol, string[] expected)
+    {
+        const string source = """
+            namespace Demo;
+            public class Base { public virtual void Widget(int a) { } public virtual void Widget(string a) { } }
+            public class Widget : Base { public Widget(int a) { } }
+            public class Child : Widget
+            {
+                public Child() : base(1) { }
+                public override void Widget(int a) { }
+                public override void Widget(string a) { }
+            }
+            """;
+
+        Assert.Equal(expected, Names(source, symbol));
+    }
+
     /// <summary>Adds a project App to the solution that references a compiled copy of <paramref name="lib"/>.</summary>
     private static (LoadedSolution Loaded, SymbolResolver Resolver) WithAppOnCompiled(
         Compilation lib, Solution solution, string source, MetadataImportOptions import = MetadataImportOptions.Public)

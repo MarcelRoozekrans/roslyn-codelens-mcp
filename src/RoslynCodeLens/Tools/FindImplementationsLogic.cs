@@ -70,12 +70,12 @@ public static class FindImplementationsLogic
 
     /// <summary>
     /// The members a name refers to. "Type.Type" and "Type..ctor" name constructors, which nothing implements, but which
-    /// exist: the result is found and empty.
+    /// exist: the result is found and empty. They go first, because a type can inherit a method of its own name.
     /// </summary>
     private static IReadOnlyList<ISymbol> FindMembers(SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
     {
-        var members = metadata.FindMembers(symbol);
-        return members.Count > 0 ? members : source.FindConstructors(SignatureQuery.Parse(symbol));
+        var constructors = source.FindConstructors(SignatureQuery.Parse(symbol));
+        return constructors.Count > 0 ? constructors : metadata.FindMembers(symbol);
     }
 
     private static FindImplementationsResult ForMembers(SymbolResolver source, IReadOnlyList<ISymbol> targets)
