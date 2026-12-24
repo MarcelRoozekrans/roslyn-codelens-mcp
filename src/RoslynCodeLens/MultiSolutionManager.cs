@@ -16,6 +16,9 @@ public sealed class MultiSolutionManager : IDisposable
     // without forcing a collection.
     internal Action MemoryReleaser { get; set; } = MemoryRelease.CollectAndDecommit;
 
+    // Asked for a release after load_solution replaced a loaded solution. Replaceable for the same reason.
+    internal IdleMemoryRelease IdleRelease { get; set; } = IdleMemoryRelease.Shared;
+
     private MultiSolutionManager(ConcurrentDictionary<string, SolutionManager> managers, string? activeKey)
     {
         _managers = managers;
@@ -196,9 +199,14 @@ public sealed class MultiSolutionManager : IDisposable
 
         // Dispose the replaced manager OUTSIDE the lock to avoid blocking other callers.
         toDispose?.Dispose();
+        var replaced = toDispose is not null;
 
         // CreateAsync reports an open failure through HasLoadFailure rather than throwing.
         var manager = await SolutionManager.CreateAsync(normalised, filter).ConfigureAwait(false);
+
+        // A flag, because reading toDispose here would keep the replaced solution in memory during the load.
+        if (replaced)
+            IdleRelease.Request();
 
         if (manager.HasLoadFailure)
         {
@@ -219,6 +227,7 @@ public sealed class MultiSolutionManager : IDisposable
             if (_managers.ContainsKey(normalised))
             {
                 manager.Dispose();
+                IdleRelease.Request();
             }
             else
             {

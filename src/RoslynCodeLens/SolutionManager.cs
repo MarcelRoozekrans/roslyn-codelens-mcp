@@ -40,6 +40,9 @@ public sealed class SolutionManager : IDisposable
     // The filter the solution was loaded with. Every reload applies it again, so it stays the caller's subset (#778).
     private readonly ProjectFilter? _filter;
 
+    // Asked for a release after every full reload. Replaceable so a test can observe it without waiting.
+    internal IdleMemoryRelease IdleRelease { get; set; } = IdleMemoryRelease.Shared;
+
     private SolutionManager(LoadedSolution loaded, string? solutionPath, ProjectFilter? filter = null)
     {
         _loaded = loaded;
@@ -92,7 +95,7 @@ public sealed class SolutionManager : IDisposable
         var manager = new SolutionManager(emptyLoaded, solutionPath, filter);
         manager._analyzerLoader = analyzerLoader;
         manager._workspace = open.Workspace;
-        manager._warmupTask = manager.WarmupAsync(solutionLoader, open.Solution, open.Skipped, open.LoadDiagnostics);
+        manager._warmupTask = manager.WarmupAsync(solutionLoader.CompileAllParallelAsync, open.Solution, open.Skipped, open.LoadDiagnostics);
         return manager;
     }
 
@@ -111,12 +114,15 @@ public sealed class SolutionManager : IDisposable
     /// Compiles the opened solution and installs the result, unless the manager was disposed meanwhile. Internal so a
     /// test can run it on a manager that already is.
     /// </summary>
-    internal async Task WarmupAsync(SolutionLoader loader, Solution solution, IReadOnlyList<SkippedProject> skipped, IReadOnlyList<string> loadDiagnostics)
+    internal async Task WarmupAsync(
+        Func<Solution, Task<ConcurrentDictionary<ProjectId, Compilation>>> compile,
+        Solution solution, IReadOnlyList<SkippedProject> skipped, IReadOnlyList<string> loadDiagnostics)
     {
+        using var work = IdleRelease.BeginWork();
         try
         {
             await Console.Error.WriteLineAsync("[roslyn-codelens] Background compilation starting...").ConfigureAwait(false);
-            var compilations = await loader.CompileAllParallelAsync(solution).ConfigureAwait(false);
+            var compilations = await compile(solution).ConfigureAwait(false);
 
             var newLoaded = new LoadedSolution
             {
@@ -127,6 +133,8 @@ public sealed class SolutionManager : IDisposable
             };
             if (!TryInstallWarmupResult(newLoaded))
             {
+                // The compilation kept the solution in memory after the unload released what it could.
+                IdleRelease.Request();
                 await Console.Error.WriteLineAsync("[roslyn-codelens] Solution unloaded during background compilation; result dropped.").ConfigureAwait(false);
                 return;
             }
@@ -142,6 +150,7 @@ public sealed class SolutionManager : IDisposable
         catch (Exception ex)
         {
             _warmupException = ex;
+            IdleRelease.Request();
             await Console.Error.WriteLineAsync($"[roslyn-codelens] Background compilation failed: {ex}").ConfigureAwait(false);
         }
     }
@@ -367,7 +376,15 @@ public sealed class SolutionManager : IDisposable
             return;
         }
 
-        await RebuildViaFullReloadAsync().ConfigureAwait(false);
+        try
+        {
+            await RebuildViaFullReloadAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            // Also after a failure, which leaves the solution it opened behind.
+            IdleRelease.Request();
+        }
     }
 
     /// <summary>
@@ -770,6 +787,10 @@ public sealed class SolutionManager : IDisposable
             tracker?.RequireFullReload();
             RecordReloadFailure(DescribeReloadFailure(ex));
             throw;
+        }
+        finally
+        {
+            IdleRelease.Request();
         }
     }
 

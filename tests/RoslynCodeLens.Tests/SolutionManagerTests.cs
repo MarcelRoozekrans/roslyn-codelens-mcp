@@ -57,7 +57,7 @@ public class SolutionManagerTests : IAsyncLifetime
         if (unloaded)
             manager.Dispose();
 
-        await manager.WarmupAsync(new SolutionLoader(), project.Solution, [], []);
+        await manager.WarmupAsync(new SolutionLoader().CompileAllParallelAsync, project.Solution, [], []);
 
         Assert.Equal(unloaded, manager.GetLoadedSolution().IsEmpty);
     }

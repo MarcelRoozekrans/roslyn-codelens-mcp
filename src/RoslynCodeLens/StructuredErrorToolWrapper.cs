@@ -5,7 +5,8 @@ namespace RoslynCodeLens;
 
 /// <summary>
 /// Wraps every tool: a thrown exception becomes a <see cref="CallToolResult"/> with <c>IsError</c> and structured
-/// JSON, and an argument name the tool does not define fails the call (<see cref="ToolArguments"/>).
+/// JSON, and an argument name the tool does not define fails the call (<see cref="ToolArguments"/>). A call that runs
+/// holds back the memory release, which would pause it.
 /// </summary>
 internal sealed class StructuredErrorToolWrapper : DelegatingMcpServerTool
 {
@@ -19,12 +20,15 @@ internal sealed class StructuredErrorToolWrapper : DelegatingMcpServerTool
         _parameterNames = ToolArguments.ParameterNames(inner.ProtocolTool.InputSchema);
     }
 
+    internal IdleMemoryRelease IdleRelease { get; init; } = IdleMemoryRelease.Shared;
+
     public override Tool ProtocolTool => _protocolTool;
 
     public override async ValueTask<CallToolResult> InvokeAsync(
         RequestContext<CallToolRequestParams> request,
         CancellationToken cancellationToken)
     {
+        using var work = IdleRelease.BeginWork();
         try
         {
             ToolArguments.Validate(_parameterNames, request.Params?.Arguments);

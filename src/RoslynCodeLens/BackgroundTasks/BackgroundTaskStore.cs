@@ -23,6 +23,9 @@ public sealed class BackgroundTaskStore : IDisposable
     private readonly ConcurrentDictionary<string, BackgroundTask> _tasks = new(StringComparer.Ordinal);
     private readonly Timer _evictionTimer;
 
+    // A running task holds back the memory release, which would pause it.
+    internal IdleMemoryRelease IdleRelease { get; init; } = IdleMemoryRelease.Shared;
+
     public BackgroundTaskStore()
     {
         _evictionTimer = new Timer(_ => Evict(), state: null,
@@ -35,8 +38,11 @@ public sealed class BackgroundTaskStore : IDisposable
         var task = new BackgroundTask(taskId, toolName);
         _tasks[taskId] = task;
 
+        // Counted from here: a queued task already holds on to the solution it is for.
+        var queued = IdleRelease.BeginWork();
         _ = Task.Run(async () =>
         {
+            using var running = queued;
             try
             {
                 var result = await work(task.Cts.Token).ConfigureAwait(false);
