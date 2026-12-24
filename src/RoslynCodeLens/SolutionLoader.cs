@@ -255,7 +255,9 @@ public class SolutionLoader
             return properties;
 
         var fullPath = Path.GetFullPath(solutionPath);
-        properties["SolutionDir"] = Path.GetDirectoryName(fullPath)! + Path.DirectorySeparatorChar;
+        // The directory of a solution in a file system root ends in the separator already.
+        var directory = Path.GetDirectoryName(fullPath)!;
+        properties["SolutionDir"] = Path.EndsInDirectorySeparator(directory) ? directory : directory + Path.DirectorySeparatorChar;
         properties["SolutionPath"] = fullPath;
         properties["SolutionFileName"] = Path.GetFileName(fullPath);
         properties["SolutionName"] = Path.GetFileNameWithoutExtension(fullPath);

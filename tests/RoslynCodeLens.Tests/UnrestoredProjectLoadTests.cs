@@ -13,7 +13,33 @@ public sealed class UnrestoredProjectLoadTests : IDisposable
 
     private string SolutionPath => Path.Combine(_directory, "Demo.slnx");
 
-    public void Dispose() => Directory.Delete(_directory, recursive: true);
+    public void Dispose()
+    {
+        Directory.Delete(_directory, recursive: true);
+        File.Delete(FixtureRestore.LockPath(SolutionPath));
+    }
+
+    [Theory]
+    [InlineData("Demo.sln")]
+    [InlineData("work/Demo.slnx")]
+    public void SolutionProperties_AreThoseMSBuildSets(string relativePath)
+    {
+        var root = Path.GetPathRoot(_directory)!;
+        var path = Path.GetFullPath(Path.Combine(root, relativePath));
+
+        var properties = SolutionLoader.SolutionProperties(path);
+
+        var subdirectory = Path.GetDirectoryName(relativePath)!;
+        Assert.Equal(subdirectory.Length == 0 ? root : root + subdirectory + Path.DirectorySeparatorChar, properties["SolutionDir"]);
+        Assert.Equal(path, properties["SolutionPath"]);
+        Assert.Equal(Path.GetFileName(relativePath), properties["SolutionFileName"]);
+        Assert.Equal("Demo", properties["SolutionName"]);
+        Assert.Equal(Path.GetExtension(relativePath), properties["SolutionExt"]);
+        Assert.Equal(5, properties.Count);
+    }
+
+    [Fact]
+    public void SolutionProperties_WithoutASolution_AreEmpty() => Assert.Empty(SolutionLoader.SolutionProperties(null));
 
     [Theory]
     [InlineData(true, false)]
