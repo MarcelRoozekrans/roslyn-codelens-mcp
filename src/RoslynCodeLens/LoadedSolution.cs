@@ -13,7 +13,7 @@ public class LoadedSolution
     /// <summary>
     /// Reference-resolution failures reported by MSBuildWorkspace while loading (as
     /// opposed to <see cref="SkippedProjects"/>, which are projects never opened).
-    /// Non-empty means the load is degraded — some projects opened with dropped
+    /// Non-empty means the load is degraded — some projects opened without all their
     /// references, so results from those projects may be incomplete. Surfaced so
     /// callers can warn instead of silently returning empty/partial results.
     /// A failed reload is one too, see <see cref="WithReloadFailure"/>.

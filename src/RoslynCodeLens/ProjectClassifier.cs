@@ -80,6 +80,9 @@ internal static class ProjectClassifier
         }
     }
 
+    /// <summary>Whether the project file on disk is SDK-style. A missing or unreadable file is not.</summary>
+    public static bool IsSdkStyle(string projectPath) => ClassifyCsproj(projectPath).Kind == ProjectKind.SdkStyle;
+
     private static ClassifiedProject ClassifyCsproj(string absolutePath)
     {
         var name = System.IO.Path.GetFileNameWithoutExtension(absolutePath);
@@ -96,13 +99,31 @@ internal static class ProjectClassifier
             if (root.Attribute("Sdk") != null)
                 return new ClassifiedProject(absolutePath, name, ProjectKind.SdkStyle, null);
 
+            // MSBuild also takes the SDK from an <Sdk Name="..."/> element or from explicit <Import Sdk="..."/> elements.
+            var sdks = root.Descendants()
+                .Where(e => e.Name.LocalName is "Import" || e.Parent == root)
+                .Select(e => e.Name.LocalName switch
+                {
+                    "Sdk" => (string?)e.Attribute("Name"),
+                    "Import" => (string?)e.Attribute("Sdk"),
+                    _ => null,
+                })
+                .Where(sdk => !string.IsNullOrWhiteSpace(sdk))
+                .ToList();
+
+            // A legacy project can use these elements to add an SDK of its own, so in the legacy namespace only the
+            // .NET SDK itself makes the project SDK-style.
             var ns = root.Name.NamespaceName;
-            if (string.Equals(ns, "http://schemas.microsoft.com/developer/msbuild/2003", StringComparison.OrdinalIgnoreCase))
+            var legacyNamespace = string.Equals(ns, "http://schemas.microsoft.com/developer/msbuild/2003", StringComparison.OrdinalIgnoreCase);
+            if (sdks.Exists(sdk => !legacyNamespace || sdk!.StartsWith("Microsoft.NET.Sdk", StringComparison.OrdinalIgnoreCase)))
+                return new ClassifiedProject(absolutePath, name, ProjectKind.SdkStyle, null);
+
+            if (legacyNamespace)
                 return new ClassifiedProject(absolutePath, name, ProjectKind.Legacy,
                     "Legacy (non-SDK-style) projects require an unfiltered solution load on Windows with Visual Studio MSBuild.");
 
             return new ClassifiedProject(absolutePath, name, ProjectKind.Unknown,
-                "Unrecognised project format (no Sdk attribute and no legacy MSBuild namespace).");
+                "Unrecognised project format (no Sdk reference and no legacy MSBuild namespace).");
         }
         catch (Exception ex)
         {
