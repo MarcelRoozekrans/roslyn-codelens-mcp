@@ -129,7 +129,7 @@ internal static class MemberImplementations
             .Where(m => OverriddenMembers(m).Any(o => members.Contains(o.OriginalDefinition)));
 
     /// <summary>The members that <paramref name="member"/> overrides, the nearest first.</summary>
-    private static IEnumerable<ISymbol> OverriddenMembers(ISymbol member)
+    internal static IEnumerable<ISymbol> OverriddenMembers(ISymbol member)
     {
         for (var current = Overridden(member); current is not null; current = Overridden(current))
             yield return current;

@@ -370,6 +370,8 @@ public class FindMemberImplementationsTests
     // C.Run is B.Run(int), so the override in Sibling is none of it, and A.Run(string).
     [InlineData("C.Run", "Demo.D.Run(int)", "Demo.D.Run(string)")]
     [InlineData("Demo.C.Run(string)", "Demo.D.Run(string)")]
+    // B declares Run(int) and inherits Run(string).
+    [InlineData("B.Run", "Demo.D.Run(int)", "Demo.D.Run(string)")]
     // B declares another overload, and inherits this one.
     [InlineData("B.Run(string)", "Demo.D.Run(string)")]
     // A.Run(int) is hidden.
@@ -377,6 +379,86 @@ public class FindMemberImplementationsTests
     [InlineData("Closed.Get(long)", "Demo.Closer.Get(long)")]
     public void InheritedMember_IsFoundThroughTheTypeThatInheritsIt(string symbol, params string[] expected)
         => Assert.Equal(expected, Names(Inherited, symbol));
+
+    /// <summary>
+    /// The override in Middle spells the signature in another way, and is still the member that Leaf inherits, so Other,
+    /// which overrides only the one in Top, is no answer.
+    /// </summary>
+    [Theory]
+    [InlineData("Leaf.Generic", "Demo.Last.Generic<T>(Demo.Box<T>)")]
+    [InlineData("Leaf.Array", "Demo.Last.Array<T>(T[])")]
+    [InlineData("Leaf.Tuple", "Demo.Last.Tuple((int a, int b))")]
+    [InlineData("Leaf.Dynamic", "Demo.Last.Dynamic(object)")]
+    [InlineData("Leaf.Renewed", "Demo.Last.Renewed<T>(Demo.Box<T>)")]
+    public void InheritedMember_RespelledByANearerType_IsNotTakenFromTheFartherOne(string symbol, string expected)
+    {
+        const string source = """
+            namespace Demo;
+            public class Box<T> { }
+            public class Top
+            {
+                public virtual void Generic<T>(Box<T> x) { }
+                public virtual void Array<T>(T[] x) { }
+                public virtual void Tuple((int a, int b) x) { }
+                public virtual void Dynamic(object x) { }
+                public virtual void Renewed<T>(Box<T> x) { }
+            }
+            public class Middle : Top
+            {
+                public override void Generic<U>(Box<U> x) { }
+                public override void Array<U>(U[] x) { }
+                public override void Tuple((int a, int b) x) { }
+                public override void Dynamic(dynamic x) { }
+                public new virtual void Renewed<U>(Box<U> x) { }
+            }
+            public class Leaf : Middle { }
+            public class Last : Leaf
+            {
+                public override void Generic<T>(Box<T> x) { }
+                public override void Array<T>(T[] x) { }
+                public override void Tuple((int a, int b) x) { }
+                public override void Dynamic(object x) { }
+                public override void Renewed<T>(Box<T> x) { }
+            }
+            public class Other : Top
+            {
+                public override void Generic<T>(Box<T> x) { }
+                public override void Array<T>(T[] x) { }
+                public override void Tuple((int a, int b) x) { }
+                public override void Dynamic(object x) { }
+                public override void Renewed<T>(Box<T> x) { }
+            }
+            """;
+
+        Assert.Equal([expected], Names(source, symbol));
+    }
+
+    [Fact]
+    public void MemberDeclaredOnOneTargetFramework_IsInheritedOnTheOther()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Lib", [("net9.0", ["NET9"]), ("net10.0", ["NET10"])], ("Code.cs", """
+                namespace Demo;
+                public class Base { public virtual void Run() { } }
+                public class Der : Base
+                {
+                #if NET9
+                    public new virtual void Run() { }
+                #endif
+                }
+                public class Sub : Der
+                {
+                #if NET9
+                    public override void Run() { }
+                #else
+                    public override void Run() { }
+                #endif
+                }
+                """));
+
+        // Line 12 overrides Der.Run, line 14 the inherited Base.Run.
+        Assert.Equal([12, 14], Find(workspace, "Der.Run").Implementations.Select(i => i.Line).Order());
+    }
 
     [Theory]
     [InlineData("C.Hidden")]

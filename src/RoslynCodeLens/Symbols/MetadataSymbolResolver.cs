@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Models;
 
@@ -76,15 +77,11 @@ public sealed class MetadataSymbolResolver
     }
 
     /// <summary>
-    /// Every member "Type.Member" names: those the type declares, else those it inherits. <see cref="Resolve"/> gives one
-    /// symbol, so one overload.
+    /// Every member "Type.Member" names, whether the type declares or inherits it. <see cref="Resolve"/> gives one symbol, so
+    /// one overload.
     /// </summary>
     internal IReadOnlyList<ISymbol> FindMembers(string name)
     {
-        var declared = _source.FindMembers(name);
-        if (declared.Count > 0)
-            return declared;
-
         var query = SignatureQuery.Parse(name);
         var lastDot = query.Name.LastIndexOf('.');
         if (lastDot <= 0)
@@ -138,28 +135,30 @@ public sealed class MetadataSymbolResolver
         if (!derives)
             return false;
 
+        // Also when the override spells a type in another way, such as dynamic for object.
+        if (MemberImplementations.OverriddenMembers(member).Contains(inherited, SymbolEqualityComparer.Default))
+            return true;
+
         // Methods and indexers hide by signature; every other member hides by name.
-        var (parameters, inheritedParameters) = (ParametersOf(member), ParametersOf(inherited));
-        return parameters is null || inheritedParameters is null
-            || ((member as IMethodSymbol)?.Arity ?? 0) == ((inherited as IMethodSymbol)?.Arity ?? 0)
-                && parameters.SequenceEqual(inheritedParameters, StringComparer.Ordinal);
+        return (member, inherited) switch
+        {
+            (IMethodSymbol method, IMethodSymbol other) => method.Arity == other.Arity
+                && HaveSameTypes(method.Parameters, WithTypeParametersOf(other, method).Parameters),
+            (IPropertySymbol { IsIndexer: true } indexer, IPropertySymbol { IsIndexer: true } other)
+                => HaveSameTypes(indexer.Parameters, other.Parameters),
+            _ => true,
+        };
     }
 
-    private static IReadOnlyList<string>? ParametersOf(ISymbol member) => member switch
-    {
-        IMethodSymbol method => method.Parameters.Select(ParameterKey).ToList(),
-        IPropertySymbol { IsIndexer: true } indexer => indexer.Parameters.Select(ParameterKey).ToList(),
-        _ => null,
-    };
+    // Each declaration has its own type parameters, so M<T>(T[]) and M<U>(U[]) compare equal only with the same ones.
+    private static IMethodSymbol WithTypeParametersOf(IMethodSymbol method, IMethodSymbol other)
+        => method.Arity == 0 ? method : method.Construct([.. other.TypeParameters]);
 
-    // A method's own type parameters can have another name in each declaration, so the position stands for them. Overloads
-    // cannot differ in ref, out and in alone, but by value against by reference they can.
-    private static string ParameterKey(IParameterSymbol parameter)
-        => (parameter.RefKind == RefKind.None ? "" : "ref ")
-            + (parameter.Type is ITypeParameterSymbol { TypeParameterKind: TypeParameterKind.Method } t
-                ? "!!" + t.Ordinal
-                : parameter.Type.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat
-                    .RemoveMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier)));
+    // Overloads cannot differ in ref, out and in alone, but by value against by reference they can.
+    private static bool HaveSameTypes(ImmutableArray<IParameterSymbol> parameters, ImmutableArray<IParameterSymbol> others)
+        => parameters.Length == others.Length
+            && parameters.Zip(others).All(p => (p.First.RefKind == RefKind.None) == (p.Second.RefKind == RefKind.None)
+                && SymbolEqualityComparer.Default.Equals(p.First.Type, p.Second.Type));
 
     /// <summary>
     /// The first member of <paramref name="container"/> or the types it inherits from with the name and the signature
