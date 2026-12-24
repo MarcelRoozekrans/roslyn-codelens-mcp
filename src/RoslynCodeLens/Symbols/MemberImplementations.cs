@@ -10,24 +10,23 @@ internal static class MemberImplementations
     /// <summary>
     /// The definitions that implement or override one of <paramref name="targets"/>, each declaration once: for an interface member
     /// the implementations, implicit and explicit, with their overrides; for a class member the overrides at every level.
-    /// A default interface member that a type leaves as it is does not count as its own implementation.
+    /// A default interface member that a type leaves as it is does not count as its own implementation. For a member of a
+    /// constructed type, those of the other constructions are left out.
     /// </summary>
     public static IReadOnlyList<ISymbol> Find(SymbolResolver resolver, IReadOnlyList<ISymbol> targets)
     {
         var found = new List<ISymbol>();
         foreach (var group in targets
                      .Where(t => t is IMethodSymbol or IPropertySymbol or IEventSymbol && t.ContainingType is not null)
-                     .Select(t => t.OriginalDefinition)
-                     .GroupBy(t => t.ContainingType, resolver.TypeComparer))
+                     .GroupBy(t => t.ContainingType.OriginalDefinition, resolver.TypeComparer))
         {
-            var members = group.ToHashSet(resolver.SymbolComparer);
-            var names = members.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+            var members = new RequestedMembers(resolver, group);
             var isInterface = group.Key.TypeKind == TypeKind.Interface;
             foreach (var type in CandidateTypes(resolver, group.Key))
             {
                 found.AddRange(isInterface
-                    ? InterfaceImplementations(resolver, type, group.Key, members, names)
-                    : Overrides(type, members, names));
+                    ? InterfaceImplementations(resolver, type, group.Key, members)
+                    : Overrides(type, members));
             }
         }
 
@@ -42,16 +41,16 @@ internal static class MemberImplementations
     }
 
     /// <summary>
-    /// The types to look in. A type of a multi-targeted project can have the interface or base type on one target
-    /// framework only, and the index holds one instance per type, so the instances of the other frameworks are added.
+    /// The types to look in. The index holds one instance per type. A type can have the interface, the base type or the
+    /// override on another target framework or in another referenced build only, so those instances are added.
     /// </summary>
     private static IEnumerable<INamedTypeSymbol> CandidateTypes(SymbolResolver resolver, INamedTypeSymbol type)
         => type switch
         {
-            { TypeKind: TypeKind.Interface } => resolver.GetInterfaceImplementors(type).Concat(resolver.GetCounterpartsBelow(type)),
+            { TypeKind: TypeKind.Interface } => resolver.GetInterfaceImplementors(type).Concat(resolver.GetOtherInstancesBelow(type)),
             // The index leaves out System.Object, the base of every class.
-            { SpecialType: SpecialType.System_Object } => resolver.AllTypes.Concat(resolver.TargetFrameworkCounterparts),
-            _ => resolver.GetDerivedTypes(type).Concat(resolver.GetCounterpartsBelow(type)),
+            { SpecialType: SpecialType.System_Object } => resolver.AllTypes.Concat(resolver.OtherInstances),
+            _ => resolver.GetDerivedTypes(type).Concat(resolver.GetOtherInstancesBelow(type)),
         };
 
     /// <summary>
@@ -60,14 +59,14 @@ internal static class MemberImplementations
     /// have the interface are then no implementations.
     /// </summary>
     private static IEnumerable<ISymbol> InterfaceImplementations(
-        SymbolResolver resolver, INamedTypeSymbol type, INamedTypeSymbol @interface, HashSet<ISymbol> members, HashSet<string> names)
+        SymbolResolver resolver, INamedTypeSymbol type, INamedTypeSymbol @interface, RequestedMembers members)
     {
         // The interface as this type binds to it: Roslyn does not recognize the instance of another compilation.
         foreach (var construction in type.AllInterfaces.Where(i => resolver.TypeComparer.Equals(i, @interface)))
         {
-            foreach (var member in names.SelectMany(n => construction.GetMembers(n)))
+            foreach (var member in members.Names.SelectMany(n => construction.GetMembers(n)))
             {
-                if (!members.Contains(member.OriginalDefinition))
+                if (!members.Contains(member))
                     continue;
 
                 // An interface that makes a default implementation abstract again has a member for it, but no implementation.
@@ -79,7 +78,7 @@ internal static class MemberImplementations
 
                 if (type.FindImplementationForInterfaceMember(member) is not { } implementation
                     // A default implementation that the type leaves as it is.
-                    || members.Contains(implementation.OriginalDefinition))
+                    || members.Contains(implementation))
                 {
                     continue;
                 }
@@ -123,10 +122,32 @@ internal static class MemberImplementations
         return null;
     }
 
-    private static IEnumerable<ISymbol> Overrides(INamedTypeSymbol type, HashSet<ISymbol> members, HashSet<string> names)
-        => names
+    private static IEnumerable<ISymbol> Overrides(INamedTypeSymbol type, RequestedMembers members)
+        => members.Names
             .SelectMany(n => type.GetMembers(n))
-            .Where(m => OverriddenMembers(m).Any(o => members.Contains(o.OriginalDefinition)));
+            .Where(m => OverriddenMembers(m).Any(members.Contains));
+
+    /// <summary>The members asked for, all of one type, each with the constructions of that type it is asked for in.</summary>
+    private sealed class RequestedMembers
+    {
+        private readonly NamedTypeSignatureComparer _typeComparer;
+        private readonly Dictionary<ISymbol, List<INamedTypeSymbol>> _constructions;
+
+        public RequestedMembers(SymbolResolver resolver, IEnumerable<ISymbol> members)
+        {
+            _typeComparer = resolver.TypeComparer;
+            _constructions = members
+                .GroupBy(m => m.OriginalDefinition, resolver.SymbolComparer)
+                .ToDictionary(g => g.Key, g => g.Select(m => m.ContainingType).ToList(), resolver.SymbolComparer);
+            Names = _constructions.Keys.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        }
+
+        public IReadOnlySet<string> Names { get; }
+
+        public bool Contains(ISymbol member)
+            => _constructions.TryGetValue(member.OriginalDefinition, out var constructions)
+                && constructions.Exists(c => TypeConstructions.MayBeSame(c, member.ContainingType, _typeComparer));
+    }
 
     /// <summary>The members that <paramref name="member"/> overrides, the nearest first.</summary>
     internal static IEnumerable<ISymbol> OverriddenMembers(ISymbol member)

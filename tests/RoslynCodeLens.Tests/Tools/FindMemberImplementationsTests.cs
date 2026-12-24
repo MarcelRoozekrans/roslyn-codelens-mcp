@@ -691,6 +691,191 @@ public class FindMemberImplementationsTests
         Assert.Equal(expected, Names(source, symbol));
     }
 
+    /// <summary>Lib is loaded as a project, and App was built against a compiled copy of an earlier version of it.</summary>
+    private static string[] NamesAgainstEarlierLib(string earlier, string current, string app, string symbol)
+    {
+        var compiled = RenameTestWorkspace.Create(("Lib", [("Lib.cs", earlier)])).Item1.Compilations.Values.Single();
+        var solution = RenameTestWorkspace.Create(("Lib", [("Lib.cs", current)])).Item1.Solution;
+        var result = Find(WithAppOnCompiled(compiled, solution, app), symbol);
+        Assert.True(result.Found);
+        return result.Implementations.Select(i => $"{i.FullName} {i.File}").Order(StringComparer.Ordinal).ToArray();
+    }
+
+    [Theory]
+    [InlineData("public interface IW { void Run<T>(T a); }", "public interface IW { void Run<U>(U a); }", "Run<T>(T a)")]
+    [InlineData("public interface IW { void Run<T>(System.Collections.Generic.List<T[]> a); }",
+        "public interface IW { void Run<U>(System.Collections.Generic.List<U[]> a); }", "Run<T>(System.Collections.Generic.List<T[]> a)")]
+    public void RenamedTypeParameter_IsStillTheSameMember(string earlier, string current, string method)
+        => Assert.Single(NamesAgainstEarlierLib(
+            "namespace Lib; " + earlier, "namespace Lib; " + current,
+            $"namespace App; public class W : Lib.IW {{ public void {method} {{ }} }}", "Lib.IW.Run"));
+
+    /// <summary>A declaration stands for a compiled member only while it has the same type.</summary>
+    [Theory]
+    [InlineData("int Count { get; }", "public int Count => 0;", "public int Count => 1;", "Lib.Plain.Count Lib.cs")]
+    [InlineData("int Count { get; }", "public int Count => 0;", "public string Count => null;", "Lib.Plain.Count ")]
+    [InlineData("int Count();", "public int Count() => 0;", "public string Count() => null;", "Lib.Plain.Count() ")]
+    [InlineData("event System.Action Count;", "public event System.Action Count;", "public event System.EventHandler Count;", "Lib.Plain.Count ")]
+    public void CompiledMember_IsReportedAtADeclarationOfTheSameTypeOnly(string member, string earlier, string current, string expected)
+    {
+        var contract = $"namespace Lib; public interface IW {{ {member} }} public class Plain ";
+        Assert.Equal([expected], NamesAgainstEarlierLib(
+            contract + $": IW {{ {earlier} }}", contract + $"{{ {current} }}",
+            "namespace App; public class R : Lib.Plain, Lib.IW { }", "Lib.IW.Count"));
+    }
+
+    [Theory]
+    [InlineData("M:Demo.Slow.Demo#IW#Run(System.Int32)")]
+    [InlineData("P:Demo.Slow.Demo#IW#Size")]
+    [InlineData("P:Demo.Slow.Demo#IW#Item(System.Int32)")]
+    [InlineData("E:Demo.Slow.Demo#IW#Done")]
+    [InlineData("M:Demo.Slow.Demo#IRepo{System#String}#Get")]
+    public void ExplicitImplementationByDocumentationId_IsFoundAndEmpty(string symbol)
+    {
+        const string source = """
+            namespace Demo;
+            public interface IRepo<T> { T Get(); }
+            public interface IW { int Run(int a); int Size { get; } int this[int i] { get; } event System.Action Done; }
+            public class Slow : IW, IRepo<string>
+            {
+                int IW.Run(int a) => 0;
+                int IW.Size => 0;
+                int IW.this[int i] => 0;
+                event System.Action IW.Done { add { } remove { } }
+                string IRepo<string>.Get() => "";
+            }
+            """;
+
+        Assert.Empty(Names(source, symbol));
+    }
+
+    [Fact]
+    public void IndexerByDocumentationId_ReturnsItsImplementations()
+    {
+        const string source = """
+            namespace Demo;
+            public interface IW { int this[int i] { get; } }
+            public class W : IW { public int this[int i] => 0; }
+            """;
+
+        Assert.Equal(["Demo.W.this[int]"], Names(source, "P:Demo.IW.Item(System.Int32)"));
+    }
+
+    /// <summary>
+    /// A member inherited from a constructed type is the member of that construction. One that a generic type overrides
+    /// for its own type parameter can be too.
+    /// </summary>
+    [Theory]
+    [InlineData("Closed.Get(long)", "Demo.Closer.Get(long)", "Demo.Generic<T>.Get(T)")]
+    [InlineData("Closed.Get", "Demo.Closer.Get(long)", "Demo.Generic<T>.Get(T)")]
+    [InlineData("Closed.Clear", "Demo.Generic<T>.Clear()")]
+    [InlineData("Demo.Open<T>.Get", "Demo.Closer.Get(long)", "Demo.Generic<T>.Get(T)", "Demo.Text.Get(string)")]
+    [InlineData("ILongRepo.Load", "Demo.LongRepo.Load()")]
+    [InlineData("Demo.IRepo<T>.Load", "Demo.LongRepo.Load()", "Demo.TextRepo.Load()")]
+    // Only the containing type is constructed.
+    [InlineData("LongInner.Go", "Demo.LongInnermost.Go()")]
+    // Both types are named Shared, and each inherits another construction.
+    [InlineData("Shared.Clear", "Demo.Generic<T>.Clear()", "Demo.Text.Clear()")]
+    public void MemberOfAConstruction_LeavesOutTheOtherConstructions(string symbol, params string[] expected)
+    {
+        const string source = """
+            namespace Demo
+            {
+                public class Open<T> { public virtual void Get(T key) { } public virtual void Clear() { } }
+                public class Closed : Open<long> { }
+                public class Closer : Closed { public override void Get(long key) { } }
+                public class Text : Open<string> { public override void Get(string key) { } public override void Clear() { } }
+                public class Generic<T> : Open<T> { public override void Get(T key) { } public override void Clear() { } }
+                public interface IRepo<T> { T Load(); }
+                public interface ILongRepo : IRepo<long> { }
+                public class LongRepo : ILongRepo { public long Load() => 0; }
+                public class TextRepo : IRepo<string> { public string Load() => ""; }
+                public class Outer<T> { public class Inner { public virtual void Go() { } } }
+                public class LongInner : Outer<long>.Inner { }
+                public class LongInnermost : LongInner { public override void Go() { } }
+                public class TextInner : Outer<string>.Inner { public override void Go() { } }
+            }
+            namespace One { public class Shared : Demo.Open<long> { } }
+            namespace Two { public class Shared : Demo.Open<string> { } }
+            """;
+
+        Assert.Equal(expected, Names(source, symbol));
+    }
+
+    [Theory]
+    [InlineData("Lib.Widget`1.Widget(int)")]
+    [InlineData("Widget`1.Widget(int)")]
+    [InlineData("Lib.Widget`1.Widget")]
+    [InlineData("Lib.Widget`1..ctor")]
+    [InlineData("Lib.Outer`1.Inner`1.Inner(int)")]
+    [InlineData("Lib.Outer`1+Inner`1.Inner(int)")]
+    public void ConstructorByMetadataName_IsNotTakenForAnInheritedMethod(string symbol)
+    {
+        const string source = """
+            namespace Lib;
+            public class Base { public virtual void Widget(int a) { } public virtual void Inner(int a) { } }
+            public class Widget { }
+            public class Widget<T> : Base { public Widget(int a) { } }
+            public class Outer<T> { public class Inner<U> : Base { public Inner(int a) { } } }
+            public class Child : Widget<int> { public Child() : base(1) { } public override void Widget(int a) { } }
+            public class Other : Outer<int>.Inner<int> { public Other() : base(1) { } public override void Inner(int a) { } }
+            """;
+        var compiled = RenameTestWorkspace.Create(("Lib", [("Lib.cs", source)])).Item1.Compilations.Values.Single();
+
+        Assert.Empty(Names(source, symbol));
+        Assert.Empty(Names(Find(WithAppOnCompiled(compiled, new AdhocWorkspace().CurrentSolution, "class A { }"), symbol)));
+    }
+
+    /// <summary>Two projects reference different builds of an assembly. The type index holds the types of one of them.</summary>
+    [Theory]
+    [InlineData("Ext.Base.Run", "Ext.Derived.Run()")]
+    [InlineData("Ext.IW.Go", "Ext.Late.Go()")]
+    [InlineData("Ext.Base.Added", "Ext.Derived.Added()")]
+    [InlineData("Ext.Base.Both", "Ext.Derived.Both()")]
+    public void EveryReferencedBuildOfAnAssembly_IsSearched(string symbol, string expected)
+    {
+        var first = Build("""
+            namespace Ext;
+            public interface IW { void Go(); }
+            public class Base { public virtual void Run() { } public virtual void Both() { } }
+            public class Derived : Base { public override void Both() { } }
+            public class Late { public void Go() { } }
+            """);
+        var second = Build("""
+            namespace Ext;
+            public interface IW { void Go(); }
+            public class Base { public virtual void Run() { } public virtual void Both() { } public virtual void Added() { } }
+            public class Derived : Base { public override void Run() { } public override void Both() { } public override void Added() { } }
+            public class Late : IW { public void Go() { } }
+            """);
+
+        foreach (var (one, other) in new[] { (first, second), (second, first) })
+        {
+            var loaded = WithAppOnCompiled(one, new AdhocWorkspace().CurrentSolution, "class A { }").Loaded;
+            Assert.Equal([expected], Names(Find(WithAppOnCompiled(other, loaded.Solution, "class B { }"), symbol)));
+        }
+
+        static Compilation Build(string source)
+            => RenameTestWorkspace.Create(("Ext", [("Ext.cs", source)])).Item1.Compilations.Values.Single();
+    }
+
+    /// <summary>The declarations of a loaded project are the current ones, so earlier builds of it add nothing.</summary>
+    [Fact]
+    public void EarlierBuildsOfALoadedProject_AreNotSearched()
+    {
+        const string lib = "namespace Lib; public class Base { public virtual void Run() { } } public class Derived : Base ";
+        var solution = RenameTestWorkspace.Create(("Lib", [("Lib.cs", lib + "{ }")])).Item1.Solution;
+        foreach (var earlier in new[] { "{ public override void Run() { } }", "{ public override void Run() { } public void More() { } }" })
+        {
+            var compiled = RenameTestWorkspace.Create(("Lib", [("Lib.cs", lib + earlier)])).Item1.Compilations.Values.Single();
+            solution = WithAppOnCompiled(compiled, solution, "namespace App; public class A { }").Loaded.Solution;
+        }
+
+        Assert.Empty(Names(Find(WithAppOnCompiled(
+            RenameTestWorkspace.Create(("Third", [("Third.cs", "class T { }")])).Item1.Compilations.Values.Single(),
+            solution, "namespace App; public class B { }"), "Lib.Base.Run")));
+    }
+
     /// <summary>Adds a project App to the solution that references a compiled copy of <paramref name="lib"/>.</summary>
     private static (LoadedSolution Loaded, SymbolResolver Resolver) WithAppOnCompiled(
         Compilation lib, Solution solution, string source, MetadataImportOptions import = MetadataImportOptions.Public)

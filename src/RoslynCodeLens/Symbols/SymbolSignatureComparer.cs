@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Globalization;
+using System.Text;
 using Microsoft.CodeAnalysis;
 
 namespace RoslynCodeLens.Symbols;
@@ -12,7 +14,8 @@ namespace RoslynCodeLens.Symbols;
 // indexers, plus the generic arity of methods and the return type of conversion operators, which C#
 // may overload on.
 // Assembly version and type-parameter names are ignored, and containing types are compared through the
-// solution's NamedTypeSignatureComparer — see there.
+// solution's NamedTypeSignatureComparer — see there. A type parameter in a signature is compared by its position:
+// Run<T>(T) and Run<U>(U) are one signature, which a source declaration and an earlier build of it can spell differently.
 // Parameter types and the conversion return type are compared by display string, which leaves out the
 // assembly on purpose: a framework type lives in a different assembly per target framework (System.String
 // is in mscorlib for net48 and in System.Runtime for net8.0, reached through type forwarding), so comparing
@@ -61,6 +64,61 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 		};
 	}
 
+	/// <summary>
+	/// Whether two members have the same return, property, event or field type. C# does not overload on it, so
+	/// <see cref="Equals(ISymbol, ISymbol)"/> leaves it out.
+	/// </summary>
+	public static bool HaveSameType(ISymbol x, ISymbol y) => (x, y) switch
+	{
+		(IMethodSymbol a, IMethodSymbol b) => a.RefKind == b.RefKind && TypesEqual(a.ReturnType, b.ReturnType),
+		(IPropertySymbol a, IPropertySymbol b) => a.RefKind == b.RefKind && TypesEqual(a.Type, b.Type),
+		(IEventSymbol a, IEventSymbol b) => TypesEqual(a.Type, b.Type),
+		(IFieldSymbol a, IFieldSymbol b) => a.RefKind == b.RefKind && TypesEqual(a.Type, b.Type),
+		_ => true,
+	};
+
+	private static bool TypesEqual(ITypeSymbol x, ITypeSymbol y)
+		=> string.Equals(TypeKey(x), TypeKey(y), StringComparison.Ordinal);
+
+	// The display string, with each type parameter replaced by its position. Display strings leave out the assembly on
+	// purpose, see the header comment.
+	private static string TypeKey(ITypeSymbol type)
+	{
+		if (!ContainsTypeParameter(type))
+			return type.ToDisplayString(TypeFormat);
+
+		var key = new StringBuilder();
+		foreach (var part in type.ToDisplayParts(TypeFormat))
+		{
+			if (part.Symbol is ITypeParameterSymbol parameter)
+				AppendPosition(key, parameter);
+			else
+				key.Append(part.ToString());
+		}
+		return key.ToString();
+	}
+
+	// As a documentation id has it: ``0 for a method's type parameter, `0 for one of the type, which counts on from the
+	// type parameters of the types around it.
+	private static void AppendPosition(StringBuilder key, ITypeParameterSymbol parameter)
+	{
+		var position = parameter.Ordinal;
+		for (var outer = parameter.DeclaringType?.ContainingType; outer is not null; outer = outer.ContainingType)
+			position += outer.Arity;
+		key.Append(parameter.TypeParameterKind == TypeParameterKind.Method ? "``" : "`").Append(position.ToString(CultureInfo.InvariantCulture));
+	}
+
+	private static bool ContainsTypeParameter(ITypeSymbol? type) => type switch
+	{
+		ITypeParameterSymbol => true,
+		IArrayTypeSymbol array => ContainsTypeParameter(array.ElementType),
+		IPointerTypeSymbol pointer => ContainsTypeParameter(pointer.PointedAtType),
+		IFunctionPointerTypeSymbol function => ContainsTypeParameter(function.Signature.ReturnType)
+			|| function.Signature.Parameters.Any(p => ContainsTypeParameter(p.Type)),
+		INamedTypeSymbol named => named.TypeArguments.Any(ContainsTypeParameter) || ContainsTypeParameter(named.ContainingType),
+		_ => false,
+	};
+
 	private bool MethodEquals(IMethodSymbol? x, IMethodSymbol? y)
 	{
 		if (x is null || y is null) return false;
@@ -70,7 +128,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 		if (!ParametersEqual(x.Parameters, y.Parameters)) return false;
 
 		return x.MethodKind != MethodKind.Conversion
-			|| string.Equals(x.ReturnType.ToDisplayString(TypeFormat), y.ReturnType.ToDisplayString(TypeFormat), StringComparison.Ordinal);
+			|| TypesEqual(x.ReturnType, y.ReturnType);
 	}
 
 	private int MethodHashCode(IMethodSymbol m)
@@ -81,7 +139,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 		hc.Add(_typeComparer.GetHashCode(m.ContainingType));
 		AddParameters(ref hc, m.Parameters);
 		if (m.MethodKind == MethodKind.Conversion)
-			hc.Add(m.ReturnType.ToDisplayString(TypeFormat), StringComparer.Ordinal);
+			hc.Add(TypeKey(m.ReturnType), StringComparer.Ordinal);
 		return hc.ToHashCode();
 	}
 
@@ -127,7 +185,6 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 		return symbol is IPropertySymbol property ? property.Parameters : [];
 	}
 
-	// Display strings leave out the assembly on purpose, see the header comment.
 	private static bool ParametersEqual(ImmutableArray<IParameterSymbol> x, ImmutableArray<IParameterSymbol> y)
 	{
 		if (x.Length != y.Length) return false;
@@ -136,7 +193,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 		{
 			if (x[i].RefKind != y[i].RefKind)
 				return false;
-			if (!string.Equals(x[i].Type.ToDisplayString(TypeFormat), y[i].Type.ToDisplayString(TypeFormat), StringComparison.Ordinal))
+			if (!TypesEqual(x[i].Type, y[i].Type))
 				return false;
 		}
 
@@ -149,7 +206,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 		foreach (var p in parameters)
 		{
 			hc.Add(p.RefKind);
-			hc.Add(p.Type.ToDisplayString(TypeFormat), StringComparer.Ordinal);
+			hc.Add(TypeKey(p.Type), StringComparer.Ordinal);
 		}
 	}
 }

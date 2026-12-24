@@ -425,4 +425,36 @@ public class SymbolSignatureComparerTests
 
 		Assert.Null(ex);
 	}
+
+	/// <summary>One type in two versions, in which type parameters have other names.</summary>
+	[Theory]
+	[InlineData("public class C { public void M<T, U>(T a, U b) { } }", "public class C { public void M<A, B>(A x, B y) { } }", true)]
+	[InlineData("public class C { public void M<T, U>(T a, U b) { } }", "public class C { public void M<A, B>(B x, A y) { } }", false)]
+	[InlineData("public class C<T> { public void M<U>(T a) { } }", "public class C<A> { public void M<B>(A x) { } }", true)]
+	[InlineData("public class C<T> { public void M<U>(T a) { } }", "public class C<A> { public void M<B>(B x) { } }", false)]
+	[InlineData("public unsafe class C { public void M<T>(delegate*<T[], void> a) { } }", "public unsafe class C { public void M<U>(delegate*<U[], void> a) { } }", true)]
+	[InlineData("public class C { public void M<T>(T[] a) { } }", "public class C { public void M<U>(U[,] a) { } }", false)]
+	[InlineData("public class C { public void M<T>(ref T a) { } }", "public class C { public void M<U>(U a) { } }", false)]
+	public void TypeParameters_AreComparedByPosition(string first, string second, bool equal)
+	{
+		var (x, y) = (Method(first), Method(second));
+
+		Assert.Equal(equal, SymbolComparer.Equals(x, y));
+		if (equal)
+			Assert.Equal(SymbolComparer.GetHashCode(x), SymbolComparer.GetHashCode(y));
+	}
+
+	[Fact]
+	public void TypeParametersOfNestedTypes_AreCountedFromTheOutermostType()
+	{
+		const string first = "public class O<T> { public class C<U> { public void M(T a) { } } }";
+
+		Assert.True(SymbolComparer.Equals(Method(first), Method("public class O<A> { public class C<B> { public void M(A a) { } } }")));
+		Assert.False(SymbolComparer.Equals(Method(first), Method("public class O<A> { public class C<B> { public void M(B a) { } } }")));
+	}
+
+	private static IMethodSymbol Method(string source)
+		=> CSharpCompilation.Create("Lib", [CSharpSyntaxTree.ParseText(source)], [TestReferences.CoreLib],
+				new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true))
+			.GetSymbolsWithName("M").OfType<IMethodSymbol>().Single();
 }

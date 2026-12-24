@@ -77,8 +77,9 @@ public sealed class MetadataSymbolResolver
     }
 
     /// <summary>
-    /// Every member "Type.Member" names, whether the type declares or inherits it. <see cref="Resolve"/> gives one symbol, so
-    /// one overload.
+    /// Every member "Type.Member" names, whether the type declares or inherits it, in each instance of the type.
+    /// <see cref="Resolve"/> gives one symbol, so one overload. A member that is inherited from a constructed type is the
+    /// member of that construction.
     /// </summary>
     internal IReadOnlyList<ISymbol> FindMembers(string name)
     {
@@ -97,10 +98,12 @@ public sealed class MetadataSymbolResolver
         }
 
         return types
-            .SelectMany(_source.GetAllInstances)
-            .SelectMany(t => query.Select(MembersIn(t, memberName), ofOneType: true))
-            .Select(m => m.OriginalDefinition)
-            .Distinct<ISymbol>(_source.SymbolComparer)
+            .SelectMany(t => _source.GetAllInstances(t).Concat(_source.GetOtherBuilds(t)))
+            // A documentation id names the declaring type, and spells the member in its own way: Item for an indexer,
+            // Demo#IWorker#Run for an explicit implementation.
+            .SelectMany(t => query.Select(
+                query.IsDocumentationId ? t.GetMembers().Where(m => m is not INamedTypeSymbol) : MembersIn(t, memberName),
+                ofOneType: true))
             .ToList();
     }
 
