@@ -364,15 +364,10 @@ public class SolutionLoader
 
     private const string DroppedReferencesCause = "design-time build dropped references";
 
+    private const int MaxNamedUnrestoredProjects = 10;
+
     /// <summary>A project that loaded without all its references: it is not restored, or it has none at all.</summary>
-    internal sealed record DegradedProject(string Name, bool NotRestored)
-    {
-        /// <summary>The load diagnostic: the cause, and what clears it.</summary>
-        public string Message => NotRestored
-            ? $"{Name}: the project is not restored (no project.assets.json), so any package references are missing. " +
-              "Run 'dotnet restore', then rebuild_solution."
-            : $"{Name}: no metadata references resolved ({DroppedReferencesCause})";
-    }
+    internal sealed record DegradedProject(string Name, bool NotRestored);
 
     /// <summary>
     /// Whether to load again after an attempt that left <paramref name="dropped"/> projects degraded, and the line to
@@ -390,8 +385,29 @@ public class SolutionLoader
             : (false, $"Solution remained degraded after {maxAttempts} attempt(s); {bestDroppedCount} project(s) have unresolved references and will be reported.");
     }
 
-    private static string[] MessagesOf(IReadOnlyList<DegradedProject> dropped)
-        => dropped.Select(d => d.Message).ToArray();
+    /// <summary>
+    /// The load diagnostics: the cause, and what clears it. The projects that are not restored share one, because every
+    /// lookup repeats the load diagnostics, a fresh clone has no restored project at all, and one restore clears them.
+    /// </summary>
+    internal static string[] MessagesOf(IReadOnlyList<DegradedProject> degraded)
+    {
+        var messages = new List<string>();
+        var notRestored = degraded.Where(d => d.NotRestored).Select(d => d.Name).ToList();
+        if (notRestored.Count > 0)
+        {
+            var more = notRestored.Count > MaxNamedUnrestoredProjects
+                ? $" and {notRestored.Count - MaxNamedUnrestoredProjects} more"
+                : "";
+            messages.Add(
+                $"{notRestored.Count} project(s) not restored (no project.assets.json), so any package references are missing: " +
+                $"{string.Join(", ", notRestored.Take(MaxNamedUnrestoredProjects))}{more}. " +
+                "Run 'dotnet restore', then rebuild_solution");
+        }
+
+        messages.AddRange(degraded.Where(d => !d.NotRestored)
+            .Select(d => $"{d.Name}: no metadata references resolved ({DroppedReferencesCause})"));
+        return messages.ToArray();
+    }
 
     /// <summary>
     /// Whether a load diagnostic describes a reference drop that loading again may clear: one the design-time build
@@ -412,21 +428,34 @@ public class SolutionLoader
     internal static IReadOnlyList<DegradedProject> FindDegradedProjects(Solution solution)
     {
         List<DegradedProject>? degraded = null;
+        var restoreOutput = new RestoreOutputLocator();
+        var unrestoredPaths = new HashSet<string>(PathComparer);
         foreach (var project in solution.Projects)
         {
             // RemoveUnloadedProjects reports a placeholder as skipped.
             if (IsPlaceholder(project))
                 continue;
 
-            var notRestored = !HasRestoreOutput(project) && ProjectClassifier.IsSdkStyle(project.FilePath!);
-            if (notRestored || (project.DocumentIds.Count > 0 && project.MetadataReferences.Count == 0))
-                (degraded ??= new List<DegradedProject>()).Add(new(project.Name, notRestored));
+            // Evaluating the project is the slow, exact answer, so it runs only when the usual places have no file.
+            var notRestored = !HasRestoreOutput(project)
+                && ProjectClassifier.IsSdkStyle(project.FilePath!)
+                && !restoreOutput.HasAssetsFile(project.FilePath!);
+            if (notRestored)
+            {
+                // A multi-targeted project is one Roslyn project per target framework, and one to restore.
+                if (unrestoredPaths.Add(project.FilePath!))
+                    (degraded ??= new List<DegradedProject>()).Add(new(Path.GetFileNameWithoutExtension(project.FilePath!), true));
+            }
+            else if (project.DocumentIds.Count > 0 && project.MetadataReferences.Count == 0)
+            {
+                (degraded ??= new List<DegradedProject>()).Add(new(project.Name, false));
+            }
         }
         return (IReadOnlyList<DegradedProject>?)degraded ?? Array.Empty<DegradedProject>();
     }
 
     /// <summary>
-    /// Whether the project's <c>project.assets.json</c> exists. It is looked for in <c>obj</c> next to the project file
+    /// Whether the project's <c>project.assets.json</c> exists in one of the usual places. It is looked for in <c>obj</c> next to the project file
     /// and in the directories above the intermediate assembly, which also covers a custom
     /// <c>BaseIntermediateOutputPath</c> such as the artifacts layout. A project without a file path counts as
     /// restored: nothing proves otherwise.

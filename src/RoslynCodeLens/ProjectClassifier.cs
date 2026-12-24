@@ -99,16 +99,27 @@ internal static class ProjectClassifier
             if (root.Attribute("Sdk") != null)
                 return new ClassifiedProject(absolutePath, name, ProjectKind.SdkStyle, null);
 
+            // MSBuild also takes the SDK from an <Sdk Name="..."/> element or from explicit <Import Sdk="..."/> elements.
+            var sdks = root.Descendants()
+                .Select(e => e.Name.LocalName switch
+                {
+                    "Sdk" => (string?)e.Attribute("Name"),
+                    "Import" => (string?)e.Attribute("Sdk"),
+                    _ => null,
+                })
+                .Where(sdk => !string.IsNullOrWhiteSpace(sdk))
+                .ToList();
+
+            // A legacy project can use these elements to add an SDK of its own, so in the legacy namespace only the
+            // .NET SDK itself makes the project SDK-style.
             var ns = root.Name.NamespaceName;
-            if (string.Equals(ns, "http://schemas.microsoft.com/developer/msbuild/2003", StringComparison.OrdinalIgnoreCase))
+            var legacyNamespace = string.Equals(ns, "http://schemas.microsoft.com/developer/msbuild/2003", StringComparison.OrdinalIgnoreCase);
+            if (sdks.Exists(sdk => !legacyNamespace || sdk!.StartsWith("Microsoft.NET.Sdk", StringComparison.OrdinalIgnoreCase)))
+                return new ClassifiedProject(absolutePath, name, ProjectKind.SdkStyle, null);
+
+            if (legacyNamespace)
                 return new ClassifiedProject(absolutePath, name, ProjectKind.Legacy,
                     "Legacy (non-SDK-style) projects require an unfiltered solution load on Windows with Visual Studio MSBuild.");
-
-            // MSBuild also takes the SDK from an <Sdk Name="..."/> element or from explicit <Import Sdk="..."/> elements.
-            // A project in the legacy namespace can use these for an additional SDK only, so it stays legacy above.
-            if (root.Descendants().Any(e => (e.Name.LocalName is "Sdk" && e.Attribute("Name") != null)
-                    || (e.Name.LocalName is "Import" && e.Attribute("Sdk") != null)))
-                return new ClassifiedProject(absolutePath, name, ProjectKind.SdkStyle, null);
 
             return new ClassifiedProject(absolutePath, name, ProjectKind.Unknown,
                 "Unrecognised project format (no Sdk reference and no legacy MSBuild namespace).");

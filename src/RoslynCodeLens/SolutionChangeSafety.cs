@@ -13,7 +13,7 @@ public static class SolutionChangeSafety
 {
     /// <summary>
     /// Apply-mode refusal message for a degraded load, or null when there is nothing to refuse.
-    /// A load with dropped references can make Roslyn miss references entirely, silently producing
+    /// A load with missing references can make Roslyn miss references entirely, silently producing
     /// an incomplete rewrite; writing in that state is refused unless the caller forces it.
     /// <paramref name="operation"/> names the edit in prose ("rename", "signature change").
     /// </summary>

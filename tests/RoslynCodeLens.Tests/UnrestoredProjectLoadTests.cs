@@ -28,9 +28,21 @@ public sealed class UnrestoredProjectLoadTests : IDisposable
 
         Assert.Single(open.Solution.Projects);
         var diagnostic = Assert.Single(open.LoadDiagnostics);
-        Assert.StartsWith("Demo: ", diagnostic, StringComparison.Ordinal);
-        Assert.Contains("not restored", diagnostic, StringComparison.Ordinal);
+        Assert.Contains(": Demo. ", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("1 project(s) not restored", diagnostic, StringComparison.Ordinal);
         Assert.Contains("dotnet restore", diagnostic, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task OpenAsync_UnrestoredMultiTargetedProject_IsCountedOnce()
+    {
+        WriteProject(withPackageReference: true, "<TargetFrameworks>net10.0;netstandard2.0</TargetFrameworks>");
+
+        var open = await new SolutionLoader().OpenAsync(SolutionPath);
+        using var workspace = open.Workspace;
+
+        Assert.Equal(2, open.Solution.ProjectIds.Count);
+        Assert.StartsWith("1 project(s) not restored", Assert.Single(open.LoadDiagnostics), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -45,7 +57,8 @@ public sealed class UnrestoredProjectLoadTests : IDisposable
         Assert.DoesNotContain("re-attempt the load", LoadSolutionTool.DegradedNote(loaded.LoadDiagnostics), StringComparison.Ordinal);
     }
 
-    private void WriteProject(bool withPackageReference)
+    private void WriteProject(
+        bool withPackageReference, string targetFramework = "<TargetFramework>net10.0</TargetFramework>")
     {
         var directory = Directory.CreateDirectory(Path.Combine(_directory, "Demo")).FullName;
         var package = withPackageReference
@@ -53,7 +66,7 @@ public sealed class UnrestoredProjectLoadTests : IDisposable
             : "";
         File.WriteAllText(Path.Combine(directory, "Demo.csproj"), $"""
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <PropertyGroup>{targetFramework}</PropertyGroup>
               {package}
             </Project>
             """);

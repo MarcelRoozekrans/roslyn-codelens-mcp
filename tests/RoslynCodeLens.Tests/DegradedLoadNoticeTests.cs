@@ -25,6 +25,8 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     private const string SdkAttribute = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
     private const string SdkElement = "<Project><Sdk Name=\"Microsoft.NET.Sdk\" /></Project>";
     private const string SdkImport = "<Project><Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" /></Project>";
+    private const string SdkImportInLegacyNamespace =
+        "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\"><Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" /></Project>";
     private const string Legacy = "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\" />";
     private const string LegacyWithExtraSdk =
         "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\"><Sdk Name=\"Extra.Sdk\" /></Project>";
@@ -59,11 +61,13 @@ public sealed class DegradedLoadNoticeTests : IDisposable
         var dropped = Assert.Single(SolutionLoader.FindDegradedProjects(solution));
 
         Assert.True(dropped.NotRestored);
-        Assert.Contains("not restored", dropped.Message, StringComparison.Ordinal);
-        Assert.Contains("dotnet restore", dropped.Message, StringComparison.Ordinal);
-        Assert.Contains("rebuild_solution", dropped.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("design-time build dropped", dropped.Message, StringComparison.Ordinal);
-        Assert.False(SolutionLoader.IsRetryable(dropped.Message));
+        var message = MessageOf(dropped);
+        Assert.Contains("not restored", message, StringComparison.Ordinal);
+        Assert.Contains("Demo", message, StringComparison.Ordinal);
+        Assert.Contains("dotnet restore", message, StringComparison.Ordinal);
+        Assert.Contains("rebuild_solution", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("design-time build dropped", message, StringComparison.Ordinal);
+        Assert.False(SolutionLoader.IsRetryable(message));
     }
 
     [Fact]
@@ -76,8 +80,8 @@ public sealed class DegradedLoadNoticeTests : IDisposable
         var dropped = Assert.Single(SolutionLoader.FindDegradedProjects(solution));
 
         Assert.False(dropped.NotRestored);
-        Assert.Contains("design-time build dropped references", dropped.Message, StringComparison.Ordinal);
-        Assert.True(SolutionLoader.IsRetryable(dropped.Message));
+        Assert.Contains("design-time build dropped references", MessageOf(dropped), StringComparison.Ordinal);
+        Assert.True(SolutionLoader.IsRetryable(MessageOf(dropped)));
     }
 
     [Fact]
@@ -103,6 +107,7 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     [InlineData(SdkAttribute)]
     [InlineData(SdkElement)]
     [InlineData(SdkImport)]
+    [InlineData(SdkImportInLegacyNamespace)]
     public void FrameworkReferences_WithoutRestoreOutput_SdkStyleProjectIsNotRestored(string projectXml)
     {
         var solution = SolutionWithProject(projectXml: projectXml, withReference: true);
@@ -139,6 +144,33 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     }
 
     [Fact]
+    public void FrameworkReferences_RestoreOutputInACustomExtensionsPath_IsClean()
+    {
+        // Restore follows MSBuildProjectExtensionsPath, which no output path of the project points at.
+        File.WriteAllText(Path.Combine(_directory, "Directory.Build.props"), """
+            <Project>
+              <PropertyGroup><MSBuildProjectExtensionsPath>$(MSBuildThisFileDirectory)ext/</MSBuildProjectExtensionsPath></PropertyGroup>
+            </Project>
+            """);
+        var solution = SolutionWithProject(withReference: true, projectXml:
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+        Assert.True(Assert.Single(SolutionLoader.FindDegradedProjects(solution)).NotRestored);
+
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(_directory, "ext")).FullName, "project.assets.json"), "{}");
+
+        Assert.Empty(SolutionLoader.FindDegradedProjects(solution));
+    }
+
+    [Fact]
+    public void FrameworkReferences_ProjectThatMSBuildCannotEvaluate_IsNotRestored()
+    {
+        var solution = SolutionWithProject(withReference: true, projectXml:
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup Condition=\"'$(\" /></Project>");
+
+        Assert.True(Assert.Single(SolutionLoader.FindDegradedProjects(solution)).NotRestored);
+    }
+
+    [Fact]
     public void Placeholder_WithoutRestoreOutput_IsLeftToTheSkippedProjects()
     {
         Assert.Empty(SolutionLoader.FindDegradedProjects(SolutionWithProject(withDocument: false)));
@@ -146,6 +178,23 @@ public sealed class DegradedLoadNoticeTests : IDisposable
 
     private static readonly SolutionLoader.DegradedProject NotRestored = new("A", NotRestored: true);
     private static readonly SolutionLoader.DegradedProject Dropped = new("B", NotRestored: false);
+
+    private static string MessageOf(SolutionLoader.DegradedProject project) => Assert.Single(SolutionLoader.MessagesOf([project]));
+
+    [Theory]
+    [InlineData(10, "P10. Run")]
+    [InlineData(11, "P10 and 1 more. Run")]
+    public void Messages_UnrestoredProjects_ShareOneDiagnosticThatNamesAtMostTen(int count, string expected)
+    {
+        var unrestored = Enumerable.Range(1, count).Select(i => new SolutionLoader.DegradedProject($"P{i}", NotRestored: true));
+
+        var messages = SolutionLoader.MessagesOf([Dropped, .. unrestored]);
+
+        Assert.Equal(2, messages.Length);
+        Assert.StartsWith($"{count} project(s) not restored", messages[0], StringComparison.Ordinal);
+        Assert.Contains(expected, messages[0], StringComparison.Ordinal);
+        Assert.StartsWith("B: ", messages[1], StringComparison.Ordinal);
+    }
 
     [Fact]
     public void AfterDegradedAttempt_OnlyUnrestoredProjects_StopsWithoutRetrying()
@@ -178,8 +227,8 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     public void LoadSolutionNote_SuggestsARetryOnlyWhenARetryCanHelp()
     {
         Assert.Equal("", LoadSolutionTool.DegradedNote([]));
-        Assert.DoesNotContain("re-attempt the load", LoadSolutionTool.DegradedNote([NotRestored.Message]), StringComparison.Ordinal);
-        Assert.Contains("re-attempt the load", LoadSolutionTool.DegradedNote([NotRestored.Message, Dropped.Message]), StringComparison.Ordinal);
+        Assert.DoesNotContain("re-attempt the load", LoadSolutionTool.DegradedNote([MessageOf(NotRestored)]), StringComparison.Ordinal);
+        Assert.Contains("re-attempt the load", LoadSolutionTool.DegradedNote([MessageOf(NotRestored), MessageOf(Dropped)]), StringComparison.Ordinal);
     }
 
     [Fact]
