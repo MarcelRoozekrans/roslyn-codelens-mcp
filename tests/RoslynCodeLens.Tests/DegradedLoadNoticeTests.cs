@@ -172,6 +172,23 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     }
 
     [Fact]
+    public void FrameworkReferences_LegacyProjectWithAnInactiveSdkImport_IsExempt()
+    {
+        var solution = SolutionWithProject(withReference: true, projectXml: SdkImportInLegacyNamespace.Replace(
+            " />", " Condition=\"false\" />", StringComparison.Ordinal));
+
+        Assert.Empty(SolutionLoader.FindDegradedProjects(solution));
+    }
+
+    [Fact]
+    public void FrameworkReferences_SdkThatCannotBeResolved_IsNotRestored()
+    {
+        var solution = SolutionWithProject(withReference: true, projectXml: "<Project Sdk=\"Codelens.No.Such.Sdk\" />");
+
+        Assert.True(Assert.Single(SolutionLoader.FindDegradedProjects(solution)).NotRestored);
+    }
+
+    [Fact]
     public void FrameworkReferences_ProjectThatMSBuildCannotEvaluate_IsNotRestored()
     {
         var solution = SolutionWithProject(withReference: true, projectXml:

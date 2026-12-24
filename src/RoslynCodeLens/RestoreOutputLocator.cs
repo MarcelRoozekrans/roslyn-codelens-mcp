@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.Build.Definition;
 using Microsoft.Build.Evaluation;
@@ -7,20 +8,36 @@ using Microsoft.Build.Execution;
 namespace RoslynCodeLens;
 
 /// <summary>
-/// Asks MSBuild where restore writes a project's <c>project.assets.json</c>. A project can move it anywhere, for
-/// example with <c>MSBuildProjectExtensionsPath</c>, so its path cannot always be derived from the output paths.
-/// Evaluations share one context, and each project file is evaluated once.
+/// Asks MSBuild whether restore should have written a <c>project.assets.json</c> for a project, and where. A project can
+/// move the file anywhere, for example with <c>MSBuildProjectExtensionsPath</c>, so its path cannot always be derived
+/// from the output paths. Evaluations share one context and one time limit, and each project file is evaluated once.
 /// </summary>
-internal sealed class RestoreOutputLocator(string? solutionPath)
+internal sealed class RestoreOutputLocator
 {
     private readonly Dictionary<string, bool> _lacksAssetsByPath = new(SolutionLoader.PathComparer);
-    private readonly Dictionary<string, string> _solutionProperties = SolutionProperties(solutionPath);
+    private readonly Dictionary<string, string> _solutionProperties;
+    private readonly Func<string, bool> _evaluate;
+    private readonly TimeSpan _timeLimit;
+    private readonly Stopwatch _evaluating = new();
     private object? _evaluationContext;
+
+    public RestoreOutputLocator(string? solutionPath)
+        : this(solutionPath, evaluate: null, TimeSpan.FromSeconds(SolutionLoader.GetOpenProjectTimeoutSec()))
+    {
+    }
+
+    internal RestoreOutputLocator(string? solutionPath, Func<string, bool>? evaluate, TimeSpan timeLimit)
+    {
+        _solutionProperties = SolutionProperties(solutionPath);
+        _evaluate = evaluate ?? EvaluateLacksAssetsFile;
+        _timeLimit = timeLimit;
+    }
 
     /// <summary>
     /// Whether restore writes an assets file for the project and that file does not exist. A project that restores
-    /// through <c>packages.config</c> never has one. When MSBuild cannot evaluate the project the answer is true: the
-    /// caller found no file in the usual places, and a project that lost its packages must not pass unnoticed.
+    /// through <c>packages.config</c>, or whose .NET SDK import is inactive, never has one. When MSBuild cannot evaluate
+    /// the project within the time limit the answer is true: the caller found no file in the usual places, and a project
+    /// that lost its packages must not pass unnoticed.
     /// </summary>
     public bool LacksAssetsFile(string projectPath)
     {
@@ -30,7 +47,7 @@ internal sealed class RestoreOutputLocator(string? solutionPath)
         bool lacks;
         try
         {
-            lacks = EvaluateLacksAssetsFile(projectPath);
+            lacks = EvaluateWithinTimeLimit(projectPath);
         }
         catch (Exception ex)
         {
@@ -41,6 +58,24 @@ internal sealed class RestoreOutputLocator(string? solutionPath)
 
         _lacksAssetsByPath[projectPath] = lacks;
         return lacks;
+    }
+
+    // An MSBuild evaluation cannot be cancelled, so one that stalls is abandoned and its thread left behind. The limit
+    // covers all projects together: once it is spent, the remaining projects are not evaluated.
+    private bool EvaluateWithinTimeLimit(string projectPath)
+    {
+        var left = _timeLimit - _evaluating.Elapsed;
+        if (left > TimeSpan.Zero)
+        {
+            _evaluating.Start();
+            var evaluation = Task.Run(() => _evaluate(projectPath));
+            var finished = Task.WaitAny([evaluation], left) == 0;
+            _evaluating.Stop();
+            if (finished)
+                return evaluation.GetAwaiter().GetResult();
+        }
+
+        throw new TimeoutException($"the evaluations exceeded {_timeLimit.TotalSeconds:0.#} s.");
     }
 
     // The properties MSBuild sets when it restores or builds a solution; a project can build its paths from them.
@@ -70,10 +105,12 @@ internal sealed class RestoreOutputLocator(string? solutionPath)
             ProjectCollection = projects,
             GlobalProperties = _solutionProperties,
             EvaluationContext = context,
+            // An SDK that cannot be resolved must fail: ignored, it would look like an inactive import.
             LoadSettings = ProjectLoadSettings.IgnoreMissingImports | ProjectLoadSettings.IgnoreInvalidImports
-                | ProjectLoadSettings.IgnoreEmptyImports,
+                | ProjectLoadSettings.IgnoreEmptyImports | ProjectLoadSettings.FailOnUnresolvedSdk,
         });
-        if (string.Equals(instance.GetPropertyValue("RestoreProjectStyle"), "PackagesConfig", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(instance.GetPropertyValue("UsingMicrosoftNETSdk"), "true", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(instance.GetPropertyValue("RestoreProjectStyle"), "PackagesConfig", StringComparison.OrdinalIgnoreCase))
             return false;
 
         var assetsFile = instance.GetPropertyValue("ProjectAssetsFile");
