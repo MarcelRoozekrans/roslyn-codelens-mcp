@@ -10,7 +10,7 @@ internal static class MemberImplementations
     /// <summary>
     /// The definitions that implement or override one of <paramref name="targets"/>, each once: for an interface member
     /// the implementations, implicit and explicit, with their overrides; for a class member the overrides at every level.
-    /// A target itself is never among them.
+    /// A default interface member that a type leaves as it is does not count as its own implementation.
     /// </summary>
     public static IReadOnlyList<ISymbol> Find(SymbolResolver resolver, IReadOnlyList<ISymbol> targets)
     {
@@ -43,16 +43,13 @@ internal static class MemberImplementations
     /// framework only, and the index holds one instance per type, so the instances of the other frameworks are added.
     /// </summary>
     private static IEnumerable<INamedTypeSymbol> CandidateTypes(SymbolResolver resolver, INamedTypeSymbol type)
-    {
-        var indexed = type switch
+        => type switch
         {
-            { TypeKind: TypeKind.Interface } => resolver.GetInterfaceImplementors(type),
+            { TypeKind: TypeKind.Interface } => resolver.GetInterfaceImplementors(type).Concat(resolver.GetCounterpartsBelow(type)),
             // The index leaves out System.Object, the base of every class.
-            { SpecialType: SpecialType.System_Object } => resolver.AllTypes,
-            _ => resolver.GetDerivedTypes(type),
+            { SpecialType: SpecialType.System_Object } => resolver.AllTypes.Concat(resolver.TargetFrameworkCounterparts),
+            _ => resolver.GetDerivedTypes(type).Concat(resolver.GetCounterpartsBelow(type)),
         };
-        return indexed.Concat(resolver.TargetFrameworkCounterparts);
-    }
 
     /// <summary>
     /// What <paramref name="type"/> runs for the interface members. Asked per implementing type and not per member,

@@ -21,6 +21,9 @@ public class SymbolResolver
     private readonly Dictionary<INamedTypeSymbol, INamedTypeSymbol[]> _targetFrameworkCounterparts;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _interfaceImplementors;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _derivedTypes;
+    // As the two above, for the types in TargetFrameworkCounterparts. Built on first use: only a member lookup reads it.
+    private readonly Lazy<(Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> Implementors,
+        Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> Derived)> _counterpartInheritance;
     // Built on first use: it reads every member and attribute of every type, those of referenced assemblies included.
     // Every edit builds a new resolver, and most tools read neither index.
     private readonly Lazy<MemberAndAttributeIndexes> _memberIndexes;
@@ -43,6 +46,7 @@ public class SymbolResolver
         (_fileToProjectName, _documentPathsByAssembly, _projectIdToName, _assemblyToProjectName) = BuildProjectLookups(loaded);
         (_interfaceImplementors, _derivedTypes) = BuildInheritanceMaps(_allTypes, _typeComparer);
 
+        _counterpartInheritance = new(() => BuildInheritanceMaps(TargetFrameworkCounterparts.ToList(), _typeComparer));
         _memberIndexes = new Lazy<MemberAndAttributeIndexes>(BuildMemberAndAttributeIndexes);
 
         _generatedFilePaths = BuildGeneratedFileIndex(loaded);
@@ -765,6 +769,16 @@ public class SymbolResolver
     public IReadOnlyList<INamedTypeSymbol> GetDerivedTypes(INamedTypeSymbol baseType)
     {
         return _derivedTypes.TryGetValue(baseType, out var list) ? list : [];
+    }
+
+    /// <summary>
+    /// The types in <see cref="TargetFrameworkCounterparts"/> that implement or derive from <paramref name="type"/>. The
+    /// listed instance of such a type need not do so.
+    /// </summary>
+    internal IReadOnlyList<INamedTypeSymbol> GetCounterpartsBelow(INamedTypeSymbol type)
+    {
+        var (implementors, derived) = _counterpartInheritance.Value;
+        return (type.TypeKind == TypeKind.Interface ? implementors : derived).TryGetValue(type, out var list) ? list : [];
     }
 
     /// <summary>

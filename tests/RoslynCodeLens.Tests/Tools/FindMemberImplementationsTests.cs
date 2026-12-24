@@ -293,9 +293,18 @@ public class FindMemberImplementationsTests
                     : IW
                 #endif
                 { public void Run() { } }
+                public class Base { public virtual void V() { } }
+                #if NET9
+                public class NineDerived : Base { public override void V() { } }
+                public class TenDerived { }
+                #else
+                public class NineDerived { }
+                public class TenDerived : Base { public override void V() { } }
+                #endif
                 """));
 
         Assert.Equal(["Demo.Always.Run()", "Demo.Nine.Run()", "Demo.Ten.Run()"], Names(Find(workspace, "IW.Run")));
+        Assert.Equal(["Demo.NineDerived.V()", "Demo.TenDerived.V()"], Names(Find(workspace, "Base.V")));
     }
 
     [Theory]
