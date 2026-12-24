@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
 
 namespace RoslynCodeLens.Tests;
@@ -21,16 +22,27 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     private static JsonElement Summary(object? summary)
         => JsonDocument.Parse(JsonSerializer.Serialize(summary)).RootElement;
 
-    private Solution SolutionWithProjectWithoutReferences(bool withFilePath = true, string? assemblyPath = null)
+    private const string SdkAttribute = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+    private const string SdkElement = "<Project><Sdk Name=\"Microsoft.NET.Sdk\" /></Project>";
+    private const string SdkImport = "<Project><Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" /></Project>";
+    private const string Legacy = "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\" />";
+    private const string LegacyWithExtraSdk =
+        "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\"><Sdk Name=\"Extra.Sdk\" /></Project>";
+
+    private Solution SolutionWithProject(
+        bool withFilePath = true, string? assemblyPath = null, string projectXml = SdkAttribute, bool withReference = false,
+        bool withDocument = true)
     {
         var projectDirectory = Directory.CreateDirectory(Path.Combine(_directory, "Demo")).FullName;
+        File.WriteAllText(Path.Combine(projectDirectory, "Demo.csproj"), projectXml);
         var workspace = new AdhocWorkspace();
         var projectId = ProjectId.CreateNewId();
         var project = ProjectInfo.Create(
                 projectId, VersionStamp.Create(), "Demo", "Demo", LanguageNames.CSharp,
                 filePath: withFilePath ? Path.Combine(projectDirectory, "Demo.csproj") : null)
             .WithCompilationOutputInfo(default(CompilationOutputInfo).WithAssemblyPath(assemblyPath))
-            .WithDocuments([
+            .WithMetadataReferences(withReference ? [TestReferences.CoreLib] : [])
+            .WithDocuments(!withDocument ? [] : [
                 DocumentInfo.Create(
                     DocumentId.CreateNewId(projectId), "Use.cs",
                     loader: TextLoader.From(TextAndVersion.Create(SourceText.From("class Use { }"), VersionStamp.Create())),
@@ -42,9 +54,9 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     [Fact]
     public void DroppedReferences_WithoutRestoreOutput_ReportsNotRestoredAndIsNotRetryable()
     {
-        var solution = SolutionWithProjectWithoutReferences();
+        var solution = SolutionWithProject();
 
-        var dropped = Assert.Single(SolutionLoader.FindProjectsWithDroppedReferences(solution));
+        var dropped = Assert.Single(SolutionLoader.FindDegradedProjects(solution));
 
         Assert.True(dropped.NotRestored);
         Assert.Contains("not restored", dropped.Message, StringComparison.Ordinal);
@@ -57,11 +69,11 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     [Fact]
     public void DroppedReferences_WithRestoreOutput_ReportsADroppedReferenceThatARetryMayClear()
     {
-        var solution = SolutionWithProjectWithoutReferences();
+        var solution = SolutionWithProject();
         var obj = Directory.CreateDirectory(Path.Combine(_directory, "Demo", "obj")).FullName;
         File.WriteAllText(Path.Combine(obj, "project.assets.json"), "{}");
 
-        var dropped = Assert.Single(SolutionLoader.FindProjectsWithDroppedReferences(solution));
+        var dropped = Assert.Single(SolutionLoader.FindDegradedProjects(solution));
 
         Assert.False(dropped.NotRestored);
         Assert.Contains("design-time build dropped references", dropped.Message, StringComparison.Ordinal);
@@ -74,21 +86,66 @@ public sealed class DegradedLoadNoticeTests : IDisposable
         // The artifacts layout puts obj outside the project directory: artifacts/obj/Demo/debug/Demo.dll.
         var intermediate = Directory.CreateDirectory(Path.Combine(_directory, "artifacts", "obj", "Demo", "debug")).FullName;
         File.WriteAllText(Path.Combine(_directory, "artifacts", "obj", "Demo", "project.assets.json"), "{}");
-        var solution = SolutionWithProjectWithoutReferences(assemblyPath: Path.Combine(intermediate, "Demo.dll"));
+        var solution = SolutionWithProject(assemblyPath: Path.Combine(intermediate, "Demo.dll"));
 
-        Assert.False(Assert.Single(SolutionLoader.FindProjectsWithDroppedReferences(solution)).NotRestored);
+        Assert.False(Assert.Single(SolutionLoader.FindDegradedProjects(solution)).NotRestored);
     }
 
     [Fact]
     public void DroppedReferences_ProjectWithoutAFilePath_CountsAsRestored()
     {
-        var solution = SolutionWithProjectWithoutReferences(withFilePath: false);
+        var solution = SolutionWithProject(withFilePath: false);
 
-        Assert.False(Assert.Single(SolutionLoader.FindProjectsWithDroppedReferences(solution)).NotRestored);
+        Assert.False(Assert.Single(SolutionLoader.FindDegradedProjects(solution)).NotRestored);
     }
 
-    private static readonly SolutionLoader.DroppedReferenceProject NotRestored = new("A", NotRestored: true);
-    private static readonly SolutionLoader.DroppedReferenceProject Dropped = new("B", NotRestored: false);
+    [Theory]
+    [InlineData(SdkAttribute)]
+    [InlineData(SdkElement)]
+    [InlineData(SdkImport)]
+    public void FrameworkReferences_WithoutRestoreOutput_SdkStyleProjectIsNotRestored(string projectXml)
+    {
+        var solution = SolutionWithProject(projectXml: projectXml, withReference: true);
+
+        Assert.True(Assert.Single(SolutionLoader.FindDegradedProjects(solution)).NotRestored);
+    }
+
+    [Theory]
+    [InlineData(Legacy)]
+    [InlineData(LegacyWithExtraSdk)]
+    public void FrameworkReferences_WithoutRestoreOutput_LegacyProjectIsExempt(string projectXml)
+    {
+        var solution = SolutionWithProject(projectXml: projectXml, withReference: true);
+
+        Assert.Empty(SolutionLoader.FindDegradedProjects(solution));
+    }
+
+    [Fact]
+    public void DroppedReferences_LegacyProject_IsNotReportedAsNotRestored()
+    {
+        var solution = SolutionWithProject(projectXml: Legacy);
+
+        Assert.False(Assert.Single(SolutionLoader.FindDegradedProjects(solution)).NotRestored);
+    }
+
+    [Fact]
+    public void FrameworkReferences_WithRestoreOutput_IsClean()
+    {
+        var solution = SolutionWithProject(withReference: true);
+        var obj = Directory.CreateDirectory(Path.Combine(_directory, "Demo", "obj")).FullName;
+        File.WriteAllText(Path.Combine(obj, "project.assets.json"), "{}");
+
+        Assert.Empty(SolutionLoader.FindDegradedProjects(solution));
+    }
+
+    [Fact]
+    public void Placeholder_WithoutRestoreOutput_IsLeftToTheSkippedProjects()
+    {
+        Assert.Empty(SolutionLoader.FindDegradedProjects(SolutionWithProject(withDocument: false)));
+    }
+
+    private static readonly SolutionLoader.DegradedProject NotRestored = new("A", NotRestored: true);
+    private static readonly SolutionLoader.DegradedProject Dropped = new("B", NotRestored: false);
 
     [Fact]
     public void AfterDegradedAttempt_OnlyUnrestoredProjects_StopsWithoutRetrying()

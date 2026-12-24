@@ -80,6 +80,9 @@ internal static class ProjectClassifier
         }
     }
 
+    /// <summary>Whether the project file on disk is SDK-style. A missing or unreadable file is not.</summary>
+    public static bool IsSdkStyle(string projectPath) => ClassifyCsproj(projectPath).Kind == ProjectKind.SdkStyle;
+
     private static ClassifiedProject ClassifyCsproj(string absolutePath)
     {
         var name = System.IO.Path.GetFileNameWithoutExtension(absolutePath);
@@ -101,8 +104,14 @@ internal static class ProjectClassifier
                 return new ClassifiedProject(absolutePath, name, ProjectKind.Legacy,
                     "Legacy (non-SDK-style) projects require an unfiltered solution load on Windows with Visual Studio MSBuild.");
 
+            // MSBuild also takes the SDK from an <Sdk Name="..."/> element or from explicit <Import Sdk="..."/> elements.
+            // A project in the legacy namespace can use these for an additional SDK only, so it stays legacy above.
+            if (root.Descendants().Any(e => (e.Name.LocalName is "Sdk" && e.Attribute("Name") != null)
+                    || (e.Name.LocalName is "Import" && e.Attribute("Sdk") != null)))
+                return new ClassifiedProject(absolutePath, name, ProjectKind.SdkStyle, null);
+
             return new ClassifiedProject(absolutePath, name, ProjectKind.Unknown,
-                "Unrecognised project format (no Sdk attribute and no legacy MSBuild namespace).");
+                "Unrecognised project format (no Sdk reference and no legacy MSBuild namespace).");
         }
         catch (Exception ex)
         {

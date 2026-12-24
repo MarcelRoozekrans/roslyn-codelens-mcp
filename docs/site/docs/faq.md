@@ -45,6 +45,10 @@ Yes, during a full solution load on Windows with Visual Studio MSBuild and the p
 
 Filtered loads, per-project fallback loads, and loads on other platforms skip legacy projects. Check `list_solutions` for the skipped projects and their reasons.
 
+## Why does the server say a project is not restored?
+
+An SDK-style project without a `project.assets.json` loads without its package references, so lookups can miss results. The load is then degraded: `list_solutions` and the lookup summaries name the project, and `rename_symbol` and `change_signature` refuse to write unless you pass `force=true`. This applies to projects without package references too. Run `dotnet restore`, then call `rebuild_solution`.
+
 ## Why is `list_solutions` showing `SkippedProjects` for my solution?
 
 Those are projects that couldn't be loaded by MSBuildWorkspace. Each entry tells you the reason — typically `Legacy` (non-SDK-style) or `Missing` (referenced from the `.sln` but the file doesn't exist on disk). All other projects in the solution loaded normally and can be queried by any tool.

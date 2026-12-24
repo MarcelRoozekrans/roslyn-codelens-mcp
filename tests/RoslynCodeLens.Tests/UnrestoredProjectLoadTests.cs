@@ -1,0 +1,63 @@
+using RoslynCodeLens.Tools;
+
+namespace RoslynCodeLens.Tests;
+
+/// <summary>
+/// An SDK-style project without restore output keeps its framework references but loses its package references, so
+/// its load is reported as degraded whatever its reference count (#774).
+/// </summary>
+public sealed class UnrestoredProjectLoadTests : IDisposable
+{
+    private readonly string _directory = Directory.CreateTempSubdirectory("codelens-774-").FullName;
+
+    private string SolutionPath => Path.Combine(_directory, "Demo.slnx");
+
+    public void Dispose() => Directory.Delete(_directory, recursive: true);
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task OpenAsync_UnrestoredProject_ReportsItOnce(bool withPackageReference, bool filtered)
+    {
+        WriteProject(withPackageReference);
+
+        var open = await new SolutionLoader().OpenAsync(
+            SolutionPath, filtered ? new ProjectFilter(["Demo"], []) : null);
+        using var workspace = open.Workspace;
+
+        Assert.Single(open.Solution.Projects);
+        var diagnostic = Assert.Single(open.LoadDiagnostics);
+        Assert.StartsWith("Demo: ", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("not restored", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("dotnet restore", diagnostic, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LoadAsync_UnrestoredProject_WarnsInLookupsAndRefusesEdits()
+    {
+        WriteProject(withPackageReference: true);
+
+        var loaded = await new SolutionLoader().LoadAsync(SolutionPath);
+        using var workspace = loaded.Solution.Workspace;
+
+        Assert.NotNull(SolutionChangeSafety.DegradedApplyRefusal(loaded, force: false, "rename"));
+        Assert.DoesNotContain("re-attempt the load", LoadSolutionTool.DegradedNote(loaded.LoadDiagnostics), StringComparison.Ordinal);
+    }
+
+    private void WriteProject(bool withPackageReference)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(_directory, "Demo")).FullName;
+        var package = withPackageReference
+            ? "<ItemGroup><PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.3\" /></ItemGroup>"
+            : "";
+        File.WriteAllText(Path.Combine(directory, "Demo.csproj"), $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              {package}
+            </Project>
+            """);
+        File.WriteAllText(Path.Combine(directory, "J.cs"), "namespace Demo; public class J { }");
+        File.WriteAllText(SolutionPath, "<Solution><Project Path=\"Demo/Demo.csproj\" /></Solution>");
+    }
+}
