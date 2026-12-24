@@ -331,6 +331,7 @@ public class FindMemberImplementationsTests
         var envelope = FindImplementationsTool.BuildResult(result, limit: 1);
         Assert.Equal(expected, Assert.Single(envelope.Items).FullName);
         Assert.True(envelope.TotalCount > 1);
+        Assert.All(result.Implementations, i => Assert.False(i.IsGenerated));
     }
 
     [Theory]

@@ -79,7 +79,9 @@ public static class FindImplementationsLogic
             var (file, line) = source.GetFileAndLine(member);
             results.Add(new SymbolLocation(
                 GoToDefinitionLogic.KindOf(member), member.ToDisplayString(), file, line,
-                source.GetProjectName(member), source.IsGenerated(file)));
+                source.GetProjectName(member),
+                // A compiled member has no file, which IsGenerated takes for generated code.
+                IsGenerated: file.Length > 0 && source.IsGenerated(file)));
         }
 
         return new FindImplementationsResult(true, results, IsMember: true);
