@@ -458,6 +458,12 @@ public class SymbolResolver
     public IReadOnlyList<INamedTypeSymbol> AllTypes => _allTypes;
 
     /// <summary>
+    /// The instances that <see cref="AllTypes"/> leaves out of the types of multi-targeted projects: one per other target
+    /// framework, which can differ from the listed one under <c>#if</c>.
+    /// </summary>
+    internal IEnumerable<INamedTypeSymbol> TargetFrameworkCounterparts => _targetFrameworkCounterparts.Values.SelectMany(c => c);
+
+    /// <summary>
     /// Compares types by signature and treats the instances of a forwarded framework type as one type.
     /// </summary>
     internal NamedTypeSignatureComparer TypeComparer => _typeComparer;

@@ -1,0 +1,125 @@
+using Microsoft.CodeAnalysis;
+
+namespace RoslynCodeLens.Symbols;
+
+/// <summary>
+/// The members that implement or override a member, in every type the solution knows, compiled ones included.
+/// </summary>
+internal static class MemberImplementations
+{
+    /// <summary>
+    /// The definitions that implement or override one of <paramref name="targets"/>, each once: for an interface member
+    /// the implementations, implicit and explicit, with their overrides; for a class member the overrides at every level.
+    /// A target itself is never among them.
+    /// </summary>
+    public static IReadOnlyList<ISymbol> Find(SymbolResolver resolver, IReadOnlyList<ISymbol> targets)
+    {
+        var found = new List<ISymbol>();
+        foreach (var group in targets
+                     .Where(t => t is IMethodSymbol or IPropertySymbol or IEventSymbol && t.ContainingType is not null)
+                     .Select(t => t.OriginalDefinition)
+                     .GroupBy(t => t.ContainingType, resolver.TypeComparer))
+        {
+            var members = group.ToHashSet(resolver.SymbolComparer);
+            var names = members.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+            var isInterface = group.Key.TypeKind == TypeKind.Interface;
+            foreach (var type in CandidateTypes(resolver, group.Key))
+            {
+                found.AddRange(isInterface
+                    ? InterfaceImplementations(resolver, type, group.Key, members, names)
+                    : Overrides(type, members, names));
+            }
+        }
+
+        // One member can be seen from several compilations: the instance of the project that declares it names that project.
+        return found
+            .Select(m => m.OriginalDefinition)
+            .OrderBy(m => resolver.GetDeclaringProjectName(m).Length == 0)
+            .Distinct<ISymbol>(resolver.SymbolComparer)
+            .ToList();
+    }
+
+    /// <summary>
+    /// The types to look in. A type of a multi-targeted project can have the interface or base type on one target
+    /// framework only, and the index holds one instance per type, so the instances of the other frameworks are added.
+    /// </summary>
+    private static IEnumerable<INamedTypeSymbol> CandidateTypes(SymbolResolver resolver, INamedTypeSymbol type)
+    {
+        var indexed = type switch
+        {
+            { TypeKind: TypeKind.Interface } => resolver.GetInterfaceImplementors(type),
+            // The index leaves out System.Object, the base of every class.
+            { SpecialType: SpecialType.System_Object } => resolver.AllTypes,
+            _ => resolver.GetDerivedTypes(type),
+        };
+        return indexed.Concat(resolver.TargetFrameworkCounterparts);
+    }
+
+    /// <summary>
+    /// What <paramref name="type"/> runs for the interface members. Asked per implementing type and not per member,
+    /// because a base class member can implement the interface for a derived type only. Its overrides in types that do not
+    /// have the interface are then no implementations.
+    /// </summary>
+    private static IEnumerable<ISymbol> InterfaceImplementations(
+        SymbolResolver resolver, INamedTypeSymbol type, INamedTypeSymbol @interface, HashSet<ISymbol> members, HashSet<string> names)
+    {
+        // The interface as this type binds to it: Roslyn does not recognize the instance of another compilation.
+        foreach (var construction in type.AllInterfaces.Where(i => resolver.TypeComparer.Equals(i, @interface)))
+        {
+            foreach (var member in names.SelectMany(n => construction.GetMembers(n)))
+            {
+                if (!members.Contains(member.OriginalDefinition)
+                    || type.FindImplementationForInterfaceMember(member) is not { } implementation
+                    // A default implementation that the type leaves as it is.
+                    || members.Contains(implementation.OriginalDefinition))
+                {
+                    continue;
+                }
+
+                yield return implementation;
+
+                // The interface maps to the member of the type that lists it; a derived type runs its override.
+                if (OverrideIn(type, implementation) is { } overriding)
+                    yield return overriding;
+            }
+        }
+    }
+
+    /// <summary>The override of <paramref name="member"/> nearest to <paramref name="type"/>, or null when it has none.</summary>
+    private static ISymbol? OverrideIn(INamedTypeSymbol type, ISymbol member)
+    {
+        if (!(member.IsVirtual || member.IsAbstract || member.IsOverride))
+            return null;
+
+        for (var current = type; current is not null; current = current.BaseType)
+        {
+            foreach (var candidate in current.GetMembers(member.Name))
+            {
+                if (OverriddenMembers(candidate).Contains(member, SymbolEqualityComparer.Default))
+                    return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<ISymbol> Overrides(INamedTypeSymbol type, HashSet<ISymbol> members, HashSet<string> names)
+        => names
+            .SelectMany(n => type.GetMembers(n))
+            .Where(m => OverriddenMembers(m).Any(o => members.Contains(o.OriginalDefinition)));
+
+    /// <summary>The members that <paramref name="member"/> overrides, the nearest first.</summary>
+    private static IEnumerable<ISymbol> OverriddenMembers(ISymbol member)
+    {
+        for (var current = Overridden(member); current is not null; current = Overridden(current))
+            yield return current;
+    }
+
+    private static ISymbol? Overridden(ISymbol member) => member switch
+    {
+        IMethodSymbol method => method.OverriddenMethod,
+        IPropertySymbol property => property.OverriddenProperty,
+        IEventSymbol @event => @event.OverriddenEvent,
+        _ => null,
+    };
+}

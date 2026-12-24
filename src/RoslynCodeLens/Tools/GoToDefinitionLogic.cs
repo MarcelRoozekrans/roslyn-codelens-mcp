@@ -64,7 +64,7 @@ public static class GoToDefinitionLogic
         return results;
     }
 
-    private static string KindOf(ISymbol s) => s switch
+    internal static string KindOf(ISymbol s) => s switch
     {
         INamedTypeSymbol t => t.TypeKind switch
         {

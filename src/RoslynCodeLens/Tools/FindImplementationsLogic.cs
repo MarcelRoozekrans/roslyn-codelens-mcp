@@ -12,9 +12,15 @@ public static class FindImplementationsLogic
         var targetTypes = source.FindNamedTypes(symbol);
         if (targetTypes.Count == 0)
         {
+            var members = FindMembers(source, symbol);
+            if (members.Count > 0)
+                return ForMembers(source, members);
+
             var resolved = metadata.Resolve(symbol);
             if (resolved?.Symbol is INamedTypeSymbol nt)
                 targetTypes = [nt];
+            else if (resolved != null)
+                return ForMembers(source, [resolved.Symbol]);
             else
                 return FindImplementationsResult.NotFound;
         }
@@ -51,5 +57,29 @@ public static class FindImplementationsLogic
         }
 
         return new FindImplementationsResult(true, results);
+    }
+
+    /// <summary>
+    /// The members a name refers to. "Type.Type" and "Type..ctor" name constructors, which nothing implements, but which
+    /// exist: the result is found and empty.
+    /// </summary>
+    private static IReadOnlyList<ISymbol> FindMembers(SymbolResolver source, string symbol)
+    {
+        var members = source.FindMembers(symbol);
+        return members.Count > 0 ? members : source.FindConstructors(SignatureQuery.Parse(symbol));
+    }
+
+    private static FindImplementationsResult ForMembers(SymbolResolver source, IReadOnlyList<ISymbol> targets)
+    {
+        var results = new List<SymbolLocation>();
+        foreach (var member in MemberImplementations.Find(source, targets))
+        {
+            var (file, line) = source.GetFileAndLine(member);
+            results.Add(new SymbolLocation(
+                GoToDefinitionLogic.KindOf(member), member.ToDisplayString(), file, line,
+                source.GetProjectName(member), source.IsGenerated(file)));
+        }
+
+        return new FindImplementationsResult(true, results, IsMember: true);
     }
 }
