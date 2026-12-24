@@ -248,26 +248,10 @@ public class FindMemberImplementationsTests
 
             public class Plain { public int Run(int count) => count; }
             """)]));
-        using var image = new MemoryStream();
-        Assert.True(lib.Compilations.Values.Single().Emit(image).Success);
+        var workspace = WithAppOnCompiled(lib.Compilations.Values.Single(), lib.Solution,
+            "namespace App; public class Refast : Demo.Fast, Demo.IWorker { } public class Relisted : Demo.Plain, Demo.IWorker { }");
 
-        var appId = ProjectId.CreateNewId();
-        var solution = lib.Solution
-            .AddProject(ProjectInfo.Create(
-                    appId, VersionStamp.Create(), "App", "App", LanguageNames.CSharp,
-                    compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
-                .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(image.ToArray())]))
-            .AddDocument(
-                DocumentId.CreateNewId(appId), "App.cs",
-                "namespace App; public class Refast : Demo.Fast, Demo.IWorker { } public class Relisted : Demo.Plain, Demo.IWorker { }", filePath: "App.cs");
-        var loaded = new LoadedSolution
-        {
-            Solution = solution,
-            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(solution.ProjectIds.Select(
-                id => KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!))),
-        };
-
-        var result = Find((loaded, new SymbolResolver(loaded)), "Demo.IWorker.Run");
+        var result = Find(workspace, "Demo.IWorker.Run");
 
         // Only App.Relisted makes Plain.Run an implementation, so no lookup in Lib itself finds it.
         Assert.Equal(
@@ -523,32 +507,17 @@ public class FindMemberImplementationsTests
             public class Shell : Base { }
             public class Box<T> { public virtual void Put(int a) { } public virtual void Put(string a) { } }
             """)]));
-        using var image = new MemoryStream();
-        Assert.True(lib.Compilations.Values.Single().Emit(image).Success);
+        var workspace = WithAppOnCompiled(lib.Compilations.Values.Single(), new AdhocWorkspace().CurrentSolution, """
+            namespace App;
+            public class Own : Lib.Shell
+            {
+                public override void Run(int a) { }
+                public override void Run(string a) { }
+                public class Inner : Lib.Box<int> { public override void Put(int a) { } public override void Put(string a) { } }
+            }
+            """);
 
-        var appId = ProjectId.CreateNewId();
-        var solution = new AdhocWorkspace().CurrentSolution
-            .AddProject(ProjectInfo.Create(
-                    appId, VersionStamp.Create(), "App", "App", LanguageNames.CSharp,
-                    compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
-                .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(image.ToArray())]))
-            .AddDocument(DocumentId.CreateNewId(appId), "App.cs", """
-                namespace App;
-                public class Own : Lib.Shell
-                {
-                    public override void Run(int a) { }
-                    public override void Run(string a) { }
-                    public class Inner : Lib.Box<int> { public override void Put(int a) { } public override void Put(string a) { } }
-                }
-                """, filePath: "App.cs");
-        var loaded = new LoadedSolution
-        {
-            Solution = solution,
-            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(
-                [KeyValuePair.Create(appId, solution.GetProject(appId)!.GetCompilationAsync().GetAwaiter().GetResult()!)]),
-        };
-
-        Assert.Equal(expected, Names(Find((loaded, new SymbolResolver(loaded)), symbol)));
+        Assert.Equal(expected, Names(Find(workspace, symbol)));
     }
 
     [Fact]
@@ -585,5 +554,89 @@ public class FindMemberImplementationsTests
         var compiled = result.Where(i => i.File.Length == 0).ToList();
         Assert.NotEmpty(compiled);
         Assert.All(compiled, i => Assert.Equal("System.Private.CoreLib", i.Origin?.AssemblyName));
+    }
+
+    [Fact]
+    public void ImplementationSeenThroughACompiledCopy_ReportsTheDeclarationOfEveryTargetFramework()
+    {
+        // Plain is no IW itself, so only the compiled copy that App.Relisted derives from leads to Plain.Run.
+        var (lib, _) = RenameTestWorkspace.CreateMultiTargeted(
+            "Lib", [("net9.0", ["NET9"]), ("net10.0", ["NET10"])], ("Lib.cs", """
+                namespace Demo;
+                public interface IW { void Run(); }
+                public class Plain
+                {
+                #if NET9
+                    public void Run() { }
+                #else
+                    public void Run() { }
+                #endif
+                }
+                """));
+        var workspace = WithAppOnCompiled(
+            lib.Compilations.Values.First(), lib.Solution, "namespace App; public class Relisted : Demo.Plain, Demo.IW { }");
+
+        Assert.Equal([6, 8], Find(workspace, "Demo.IW.Run").Implementations.Select(i => i.Line).Order());
+    }
+
+    [Theory]
+    [InlineData("Derived.Put(int)", "Demo.W.Put(int)")]
+    [InlineData("Derived.Put(ref int)", "Demo.W.Put(ref int)")]
+    [InlineData("Derived.Put", "Demo.W.Put(int)", "Demo.W.Put(ref int)")]
+    [InlineData("IDerived.Put(int)", "Demo.X.Put(int)")]
+    public void ByValueOverload_IsPreferredOverAnInheritedByRefOne(string symbol, params string[] expected)
+    {
+        const string source = """
+            namespace Demo;
+            public class Base { public virtual void Put(ref int a) { } }
+            public class Derived : Base { public virtual void Put(int a) { } }
+            public class W : Derived { public override void Put(int a) { } public override void Put(ref int a) { } }
+            public interface IBase { void Put(ref int a); }
+            public interface IDerived : IBase { void Put(int a); }
+            public class X : IDerived { public void Put(int a) { } public void Put(ref int a) { } }
+            """;
+
+        Assert.Equal(expected, Names(source, symbol));
+    }
+
+    [Fact]
+    public void PrivateMemberOfACompiledBaseType_IsNotFound()
+    {
+        var (lib, _) = RenameTestWorkspace.Create(
+            ("Lib", [("Lib.cs", "namespace Lib; public class Base { private void Secret() { } } public class Shell : Base { }")]));
+        var workspace = WithAppOnCompiled(
+            lib.Compilations.Values.Single(), new AdhocWorkspace().CurrentSolution, "namespace App; public class Own : Lib.Shell { }",
+            MetadataImportOptions.All);
+
+        Assert.False(Find(workspace, "Lib.Shell.Secret").Found);
+        Assert.True(Find(workspace, "Lib.Base.Secret").Found);
+    }
+
+    [Fact]
+    public void ConstructorOfACompiledGenericType_IsFoundAndEmpty()
+        => Assert.Empty(Names(Find(
+            RenameTestWorkspace.Create(("Code.cs", Workers)), "System.Collections.Generic.List`1..ctor")));
+
+    /// <summary>Adds a project App to the solution that references a compiled copy of <paramref name="lib"/>.</summary>
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) WithAppOnCompiled(
+        Compilation lib, Solution solution, string source, MetadataImportOptions import = MetadataImportOptions.Public)
+    {
+        using var image = new MemoryStream();
+        Assert.True(lib.Emit(image).Success);
+
+        var appId = ProjectId.CreateNewId();
+        solution = solution
+            .AddProject(ProjectInfo.Create(
+                    appId, VersionStamp.Create(), "App", "App", LanguageNames.CSharp,
+                    compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, metadataImportOptions: import))
+                .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(image.ToArray())]))
+            .AddDocument(DocumentId.CreateNewId(appId), "App.cs", source, filePath: "App.cs");
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(solution.ProjectIds.Select(
+                id => KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!))),
+        };
+        return (loaded, new SymbolResolver(loaded));
     }
 }

@@ -21,7 +21,8 @@ public static class FindImplementationsLogic
             else
             {
                 var members = FindMembers(source, metadata, symbol);
-                if (members.Count == 0 && resolved != null)
+                // The constructor of a compiled type that only its metadata name reaches, such as List`1..ctor.
+                if (members.Count == 0 && resolved?.Symbol is IMethodSymbol { MethodKind: MethodKind.Constructor })
                     members = [resolved.Symbol];
                 return members.Count > 0 ? ForMembers(source, members) : FindImplementationsResult.NotFound;
             }

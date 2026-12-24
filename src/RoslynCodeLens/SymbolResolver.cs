@@ -905,19 +905,21 @@ public class SymbolResolver
     }
 
     /// <summary>
-    /// The declaration of <paramref name="member"/> in the loaded project that its assembly is a compiled or retargeted copy
-    /// of, or the member itself when a project declares it already or no project does.
+    /// The declarations of <paramref name="member"/> in the loaded project that its assembly is a compiled or retargeted copy
+    /// of, one per target framework, or the member itself when a project declares it already or no project does.
     /// </summary>
-    internal ISymbol GetProjectDeclaration(ISymbol member)
+    internal IReadOnlyList<ISymbol> GetProjectDeclarations(ISymbol member)
     {
         if (GetDeclaringProjectName(member).Length > 0 || member.ContainingType is not { } type)
-            return member;
+            return [member];
 
         // The first assembly is the member's own.
-        return GetCompilationAssemblies(member)
+        var declarations = GetCompilationAssemblies(member)
             .Skip(1)
             .SelectMany(a => a.GetTypeByMetadataName(FullMetadataName(type.OriginalDefinition))!.GetMembers(member.Name))
-            .FirstOrDefault(m => _symbolComparer.Equals(m, member.OriginalDefinition)) ?? member;
+            .Where(m => _symbolComparer.Equals(m, member.OriginalDefinition))
+            .ToList();
+        return declarations.Count > 0 ? declarations : [member];
     }
 
     // The name IAssemblySymbol.GetTypeByMetadataName() expects: namespaces joined by '.', nested types by '+', generic

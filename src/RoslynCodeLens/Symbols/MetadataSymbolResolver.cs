@@ -92,11 +92,11 @@ public sealed class MetadataSymbolResolver
         if (types.Count == 0 && FindTypeByMetadataName(query.MetadataName) is { } type)
             types = [type];
 
-        return query.Select(types
-                .SelectMany(_source.GetAllInstances)
-                .SelectMany(t => MembersIn(t, memberName))
-                .Distinct<ISymbol>(_source.SymbolComparer))
+        return types
+            .SelectMany(_source.GetAllInstances)
+            .SelectMany(t => query.Select(MembersIn(t, memberName), ofOneType: true))
             .Select(m => m.OriginalDefinition)
+            .Distinct<ISymbol>(_source.SymbolComparer)
             .ToList();
     }
 

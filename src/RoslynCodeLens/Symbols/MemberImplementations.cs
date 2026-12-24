@@ -36,7 +36,7 @@ internal static class MemberImplementations
 
         // A type can see the member through a compiled copy of the project that declares it, without a source location.
         return found
-            .Select(m => resolver.GetProjectDeclaration(m.OriginalDefinition))
+            .SelectMany(m => resolver.GetProjectDeclarations(m.OriginalDefinition))
             .Where(m => declarations.TryAdd(m, []) | declarations[m].Add(resolver.GetFileAndLine(m)))
             .ToList();
     }
