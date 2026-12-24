@@ -185,10 +185,16 @@ public class ReferenceSearchesTests
     [Fact]
     public void Execute_SharedInterfaceIsInternal_ReportsReferencesInProjectsThatCannotSeeIt()
     {
-        // The search for A.Flag starts with internal members only, so it is limited to the friends of Core.
+        // The search for A.Flag starts with internal members only, so it is limited to the friends of Core. Another attribute
+        // with the name InternalsVisibleTo makes no friends.
         AssertReportsOtherUser(RenameTestWorkspace.Create(
             ("Core", [("ISetting.cs", """
                 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Lib")]
+                [assembly: Custom.InternalsVisibleTo("OtherUsers")]
+                namespace Custom
+                {
+                    internal class InternalsVisibleToAttribute : System.Attribute { public InternalsVisibleToAttribute(string name) { } }
+                }
                 internal interface ISetting { int Values { get; } }
                 namespace A { internal class Flag : ISetting { public int Values => 1; } }
                 """)]),

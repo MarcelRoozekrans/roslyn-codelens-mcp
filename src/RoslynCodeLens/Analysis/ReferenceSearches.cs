@@ -107,7 +107,7 @@ internal sealed class ReferenceSearches(Solution solution)
 
     private static HashSet<string> FriendsOf(IAssemblySymbol assembly)
         => assembly.GetAttributes()
-            .Where(a => string.Equals(a.AttributeClass?.Name, nameof(InternalsVisibleToAttribute), StringComparison.Ordinal))
+            .Where(a => string.Equals(a.AttributeClass?.ToDisplayString(), typeof(InternalsVisibleToAttribute).FullName, StringComparison.Ordinal))
             .Select(a => a.ConstructorArguments is [{ Value: string name }, ..] ? name.Split(',')[0].Trim() : "")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
