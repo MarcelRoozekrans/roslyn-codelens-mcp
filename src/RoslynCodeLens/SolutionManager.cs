@@ -40,6 +40,9 @@ public sealed class SolutionManager : IDisposable
     // The filter the solution was loaded with. Every reload applies it again, so it stays the caller's subset (#778).
     private readonly ProjectFilter? _filter;
 
+    // Asked for a release after every full reload. Replaceable so a test can observe it without waiting.
+    internal IdleMemoryRelease IdleRelease { get; set; } = IdleMemoryRelease.Shared;
+
     private SolutionManager(LoadedSolution loaded, string? solutionPath, ProjectFilter? filter = null)
     {
         _loaded = loaded;
@@ -367,7 +370,15 @@ public sealed class SolutionManager : IDisposable
             return;
         }
 
-        await RebuildViaFullReloadAsync().ConfigureAwait(false);
+        try
+        {
+            await RebuildViaFullReloadAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            // Also after a failure, which leaves the solution it opened behind.
+            IdleRelease.Request();
+        }
     }
 
     /// <summary>
@@ -770,6 +781,10 @@ public sealed class SolutionManager : IDisposable
             tracker?.RequireFullReload();
             RecordReloadFailure(DescribeReloadFailure(ex));
             throw;
+        }
+        finally
+        {
+            IdleRelease.Request();
         }
     }
 
