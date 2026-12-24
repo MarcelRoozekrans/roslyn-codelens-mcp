@@ -95,6 +95,25 @@ public class IdleMemoryReleaseTests(FilterableSolutionFixture fixture) : IClassF
     }
 
     [Fact]
+    public async Task WorkStartedDuringTheRelease_WaitsForItsEnd()
+    {
+        Task<IDisposable>? started = null;
+        var startedDuringRelease = false;
+        IdleMemoryRelease release = null!;
+        release = new IdleMemoryRelease(() =>
+        {
+            started = Task.Run(() => release.BeginWork());
+            startedDuringRelease = started.Wait(TimeSpan.FromMilliseconds(200));
+        }, Quiet, _time);
+
+        release.Request();
+        _time.Advance(Quiet);
+
+        Assert.False(startedDuringRelease);
+        (await started!.WaitAsync(TimeSpan.FromSeconds(30))).Dispose();
+    }
+
+    [Fact]
     public void Work_WithoutARequest_ReleasesNothing()
     {
         var release = CreateRelease();
@@ -258,6 +277,51 @@ public class IdleMemoryReleaseTests(FilterableSolutionFixture fixture) : IClassF
         MemoryRelease.CollectAndDecommit();
         Assert.False(replaced.IsAlive);
     }
+
+    [Fact]
+    public async Task Warmup_HoldsBackTheRelease()
+    {
+        using var manager = await LoadAsync();
+        var finish = new TaskCompletionSource();
+        var warmup = WarmUpAgainAsync(manager, finish.Task);
+
+        manager.IdleRelease.Request();
+        _time.Advance(Quiet * 2);
+        Assert.Equal(0, _releases);
+
+        finish.SetResult();
+        await warmup;
+        _time.Advance(Quiet);
+        Assert.Equal(1, _releases);
+    }
+
+    // A solution unloaded or replaced while it still compiles stays in memory until the compilation ends.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WarmupOfADisposedManager_ReleasesWhatItCompiled(bool fails)
+    {
+        var manager = await LoadAsync();
+        var finish = new TaskCompletionSource();
+        var warmup = WarmUpAgainAsync(manager, finish.Task);
+        manager.Dispose();
+
+        if (fails)
+            finish.SetException(new InvalidOperationException("compilation failed"));
+        else
+            finish.SetResult();
+        await warmup;
+        _time.Advance(Quiet);
+
+        Assert.Equal(1, _releases);
+    }
+
+    private static Task WarmUpAgainAsync(SolutionManager manager, Task compileEnds) =>
+        manager.WarmupAsync(async _ =>
+        {
+            await compileEnds;
+            return [];
+        }, manager.GetLoadedSolution().Solution, [], []);
 
     [Fact]
     public async Task LoadSolution_TwiceAtOnce_ReleasesTheOneThatIsDropped()

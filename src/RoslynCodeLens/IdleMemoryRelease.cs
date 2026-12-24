@@ -5,8 +5,8 @@ namespace RoslynCodeLens;
 /// reload replaces the whole solution, and an idle server runs no full collection by itself, so the old one would
 /// stay committed. Only a blocking, compacting collection returns that memory, and it pauses every query for up to
 /// seconds on a large solution. So it does not run right after the reload, when the query that caused it still has to
-/// be answered, but once no tool call or background task has run for the quiet period. By then no call that started
-/// before the reload still holds the old solution.
+/// be answered, but once no tool call, background task or warm-up has run for the quiet period. By then none that
+/// started before the reload still holds the old solution.
 /// </summary>
 internal sealed class IdleMemoryRelease
 {
@@ -82,10 +82,11 @@ internal sealed class IdleMemoryRelease
                 return;
             }
             _requested = false;
-        }
 
-        // Outside the lock, so a call that starts now does not wait for more than the collection's own pause.
-        _release();
+            // Under the lock, so no work starts between the check and the collection. Work that starts now waits for
+            // the collection, which would pause it anyway.
+            _release();
+        }
     }
 
     private sealed class Work(IdleMemoryRelease owner) : IDisposable
