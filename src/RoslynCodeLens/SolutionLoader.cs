@@ -428,7 +428,7 @@ public class SolutionLoader
     internal static IReadOnlyList<DegradedProject> FindDegradedProjects(Solution solution)
     {
         List<DegradedProject>? degraded = null;
-        var restoreOutput = new RestoreOutputLocator();
+        var restoreOutput = new RestoreOutputLocator(solution.FilePath);
         var unrestoredPaths = new HashSet<string>(PathComparer);
         foreach (var project in solution.Projects)
         {
@@ -439,7 +439,7 @@ public class SolutionLoader
             // Evaluating the project is the slow, exact answer, so it runs only when the usual places have no file.
             var notRestored = !HasRestoreOutput(project)
                 && ProjectClassifier.IsSdkStyle(project.FilePath!)
-                && !restoreOutput.HasAssetsFile(project.FilePath!);
+                && restoreOutput.LacksAssetsFile(project.FilePath!);
             if (notRestored)
             {
                 // A multi-targeted project is one Roslyn project per target framework, and one to restore.

@@ -25,7 +25,7 @@ public static class RenameSymbolLogic
         var target = ResolveSingleTarget(resolver, symbol);
         ValidateRenameTarget(target, symbol);
 
-        // Degraded guard (finding 3): a load with dropped references can make Renamer miss
+        // Degraded guard (finding 3): a load with missing references can make Renamer miss
         // references entirely, silently producing an incomplete rename. Refuse to write in
         // that state unless the user explicitly forces it; previews warn instead (below).
         var degradedRefusal = preview

@@ -24,8 +24,8 @@ public static class SolutionChangeSafety
 
         return $"Refused to apply: the solution loaded degraded or its last reload failed " +
             $"({loaded.LoadDiagnostics.Count} load diagnostic(s), see list_solutions), so the " + operation +
-            " may be incomplete and silently miss references. Run rebuild_solution and retry, " +
-            "or re-run with force=true to apply anyway.";
+            " may be incomplete and silently miss references. Fix the cause and retry, " +
+            $"or re-run with force=true to apply anyway. First load diagnostic: {loaded.LoadDiagnostics[0]}";
     }
 
     /// <summary>
@@ -39,7 +39,7 @@ public static class SolutionChangeSafety
 
         return $"WARNING: the solution loaded degraded or its last reload failed " +
             $"({loaded.LoadDiagnostics.Count} load diagnostic(s), see list_solutions), so this " + operation +
-            " may be incomplete and miss references. " + message;
+            $" may be incomplete and miss references. First load diagnostic: {loaded.LoadDiagnostics[0]}. " + message;
     }
 
     /// <summary>

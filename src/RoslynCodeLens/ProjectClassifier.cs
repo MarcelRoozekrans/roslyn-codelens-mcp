@@ -101,6 +101,7 @@ internal static class ProjectClassifier
 
             // MSBuild also takes the SDK from an <Sdk Name="..."/> element or from explicit <Import Sdk="..."/> elements.
             var sdks = root.Descendants()
+                .Where(e => e.Name.LocalName is "Import" || e.Parent == root)
                 .Select(e => e.Name.LocalName switch
                 {
                     "Sdk" => (string?)e.Attribute("Name"),

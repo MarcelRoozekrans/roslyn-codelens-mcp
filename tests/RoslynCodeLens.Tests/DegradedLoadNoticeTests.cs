@@ -162,6 +162,16 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     }
 
     [Fact]
+    public void FrameworkReferences_SdkStyleProjectWithPackagesConfig_IsExempt()
+    {
+        var solution = SolutionWithProject(withReference: true, projectXml:
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net48</TargetFramework>" +
+            "<RestoreProjectStyle>PackagesConfig</RestoreProjectStyle></PropertyGroup></Project>");
+
+        Assert.Empty(SolutionLoader.FindDegradedProjects(solution));
+    }
+
+    [Fact]
     public void FrameworkReferences_ProjectThatMSBuildCannotEvaluate_IsNotRestored()
     {
         var solution = SolutionWithProject(withReference: true, projectXml:

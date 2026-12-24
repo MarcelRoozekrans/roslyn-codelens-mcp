@@ -45,6 +45,26 @@ public sealed class UnrestoredProjectLoadTests : IDisposable
         Assert.StartsWith("1 project(s) not restored", Assert.Single(open.LoadDiagnostics), StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OpenAsync_RestoreOutputBelowTheSolutionDirectory_IsClean(bool filtered)
+    {
+        WriteProject(withPackageReference: false);
+        File.WriteAllText(Path.Combine(_directory, "Directory.Build.props"), """
+            <Project>
+              <PropertyGroup><MSBuildProjectExtensionsPath>$(SolutionDir)ext/$(MSBuildProjectName)/</MSBuildProjectExtensionsPath></PropertyGroup>
+            </Project>
+            """);
+        var extensions = Directory.CreateDirectory(Path.Combine(_directory, "ext", "Demo")).FullName;
+        File.WriteAllText(Path.Combine(extensions, "project.assets.json"), "{}");
+
+        var open = await new SolutionLoader().OpenAsync(SolutionPath, filtered ? new ProjectFilter(["Demo"], []) : null);
+        using var workspace = open.Workspace;
+
+        Assert.DoesNotContain(open.LoadDiagnostics, d => d.Contains("not restored", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task LoadAsync_UnrestoredProject_WarnsInLookupsAndRefusesEdits()
     {
@@ -53,7 +73,8 @@ public sealed class UnrestoredProjectLoadTests : IDisposable
         var loaded = await new SolutionLoader().LoadAsync(SolutionPath);
         using var workspace = loaded.Solution.Workspace;
 
-        Assert.NotNull(SolutionChangeSafety.DegradedApplyRefusal(loaded, force: false, "rename"));
+        Assert.Contains("Run 'dotnet restore'", SolutionChangeSafety.DegradedApplyRefusal(loaded, force: false, "rename"), StringComparison.Ordinal);
+        Assert.Contains("Run 'dotnet restore'", SolutionChangeSafety.DegradedPreviewWarning(loaded, "rename", "Preview."), StringComparison.Ordinal);
         Assert.DoesNotContain("re-attempt the load", LoadSolutionTool.DegradedNote(loaded.LoadDiagnostics), StringComparison.Ordinal);
     }
 

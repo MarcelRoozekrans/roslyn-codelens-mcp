@@ -66,7 +66,7 @@ public static class LoadSolutionTool
                         .Take(10)
                         .Select(s => new { s.Name, s.Kind, s.Reason })
                         .ToArray(),
-                    degradedProjects = degraded.Count,
+                    loadDiagnosticCount = degraded.Count,
                     degraded = degraded.Take(10).ToArray(),
                     fileWatchWarning = manager.GetFileWatchWarning(loadedPath),
                 };
