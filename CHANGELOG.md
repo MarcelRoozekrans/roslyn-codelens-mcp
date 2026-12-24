@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.10](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.9...v2.25.10) (2026-12-24)
+
+
+### Bug Fixes
+
+* **find_references:** search a shared member hierarchy once ([#812](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/812)) ([3f4a3ad](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3f4a3ad3d093c90c78c146ae50a137362c2e6105)), refs [#789](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/789)
+
 ## [2.25.9](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.8...v2.25.9) (2026-12-24)
 
 
