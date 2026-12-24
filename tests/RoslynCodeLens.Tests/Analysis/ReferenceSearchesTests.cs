@@ -47,6 +47,11 @@ public class ReferenceSearchesTests
         namespace A { public record Flag(int Size); }
         namespace B { public record Flag(int Size); }
         """, "Flag.ToString")]
+    [InlineData("""
+        public abstract class Setting { public abstract event System.Action Changed; }
+        namespace A { public class Flag : Setting { public override event System.Action Changed; } }
+        namespace B { public class Flag : Setting { public override event System.Action Changed; } }
+        """, "Flag.Changed")]
     public void Find_TargetsOfOneHierarchy_SearchesOnce(string source, string symbol)
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(("Sample.cs", source));
@@ -100,6 +105,20 @@ public class ReferenceSearchesTests
             .Order(StringComparer.Ordinal);
 
         Assert.Equal(["One.cs", "Two.cs"], files);
+    }
+
+    [Fact]
+    public void Find_TargetsOfACompilationOutsideTheSolution_SearchesEach()
+    {
+        // An extra syntax tree makes a new compilation, whose assembly belongs to no project of the solution. Which projects
+        // a search selects is then unknown, so not even the overridden member, a start of the first search, reuses it.
+        var (loaded, resolver) = RenameTestWorkspace.WithGeneratedTree(
+            RenameTestWorkspace.Create(("Sample.cs", Setting + Plain)), "Extra.g.cs", "class Extra { }");
+        var searches = new ReferenceSearches(loaded.Solution);
+
+        var first = searches.Find(Assert.Single(resolver.FindSymbols("Flag.Values")));
+
+        Assert.NotSame(first, searches.Find(Assert.Single(resolver.FindSymbols("Setting.Values"))));
     }
 
     [Fact]
