@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.25.11](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.10...v2.25.11) (2026-12-24)
+
+
+### Bug Fixes
+
+* **load:** report every SDK-style project without restore output ([#817](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/817)) ([82f3bd9](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/82f3bd9aef35ee08e1bfebe24a1b53e1b44e68ea)), refs [#774](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/774)
+* **performance:** release the superseded solution after a full reload ([#814](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/814)) ([6162ce9](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/6162ce9a8a83e01b2c48e00316af0d4612b38903)), refs [#790](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/790)
+
 ## [2.25.10](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.9...v2.25.10) (2026-12-24)
 
 
