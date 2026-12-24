@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.25.9](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.8...v2.25.9) (2026-12-24)
+
+
+### Bug Fixes
+
+* **file watcher:** include a save made right before a query ([#807](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/807)) ([ddc6344](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/ddc63441f37f3fe11b53a00d83d8aadb5b9868a3)), refs [#788](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/788)
+* **performance:** apply an edit without re-indexing all assemblies ([#811](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/811)) ([887b0a3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/887b0a375455852534127f24586c0962ee570696)), refs [#786](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/786)
+
 ## [2.25.8](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.7...v2.25.8) (2026-12-23)
 
 
