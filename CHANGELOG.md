@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.8](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.7...v2.25.8) (2026-12-23)
+
+
+### Bug Fixes
+
+* **search_symbols:** return every match and rank by symbol name ([#806](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/806)) ([6a326d5](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/6a326d58f58b5bc8a064c764c97aeff46a37293f))
+
 ## [2.25.7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.6...v2.25.7) (2026-12-23)
 
 
