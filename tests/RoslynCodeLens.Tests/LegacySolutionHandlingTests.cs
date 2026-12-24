@@ -258,7 +258,7 @@ public class LegacySolutionHandlingTests
     {
         var sameProject = SolutionLoader.PathComparer.Equals("/src/App/App.csproj", "/src/app/app.csproj");
 
-        Assert.Equal(OperatingSystem.IsWindows(), sameProject);
+        Assert.Equal(OperatingSystem.IsWindows() || OperatingSystem.IsMacOS(), sameProject);
         Assert.True(SolutionLoader.PathComparer.Equals("/src/App/App.csproj", "/src/App/App.csproj"));
     }
 

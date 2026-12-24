@@ -97,20 +97,34 @@ public sealed class SolutionCommitRaceTests : IDisposable
     }
 
     [Fact]
-    public async Task Commit_OfARefreshedDocumentWhoseFileIsGone_IsSkipped()
+    public async Task Commit_OfAFileThatCannotBeRead_AppliesTheOthersAndReportsIt()
     {
+        var gone = Path.Combine(_dir, "Gone.cs");
         var path = Path.Combine(_dir, "A.cs");
+        await File.WriteAllTextAsync(gone, "public class Gone { }\n");
         await File.WriteAllTextAsync(path, Original);
-        var (loaded, _) = RenameTestWorkspace.CreateFromDisk(path);
+        var (loaded, _) = RenameTestWorkspace.CreateFromDisk(gone, path);
         var manager = SolutionManager.CreateFromLoaded(loaded);
+        var goneId = loaded.Solution.GetDocumentIdsWithFilePath(gone).Single();
         var id = loaded.Solution.GetDocumentIdsWithFilePath(path).Single();
-        await RefreshAsync(manager, id, path, "public class Refreshed { }\n");
+        File.Delete(gone);
+        await File.WriteAllTextAsync(path, Written);
+        var write = new SolutionWriteResult(
+            Written: true, StaleFiles: [],
+            Documents:
+            [
+                new WrittenDocument(goneId, SourceText.From("public class Renamed { }\n")),
+                new WrittenDocument(id, SourceText.From(Written)),
+            ],
+            ConflictingFiles: []);
 
-        File.Delete(path);
-        await manager.CommitDocumentTextsAsync([new WrittenDocument(id, SourceText.From(Written))]);
+        var warning = await SolutionChangeWriter.CommitAsync(manager.CommitDocumentTextsAsync, write, CancellationToken.None);
 
-        var text = await manager.GetLoadedSolution().Solution.GetDocument(id)!.GetTextAsync();
-        Assert.Equal("public class Refreshed { }\n", text.ToString());
+        Assert.Contains(gone, warning, StringComparison.Ordinal);
+        Assert.DoesNotContain(path, warning, StringComparison.Ordinal);
+        var solution = manager.GetLoadedSolution().Solution;
+        Assert.Equal("public class Gone { }\n", (await solution.GetDocument(goneId)!.GetTextAsync()).ToString());
+        Assert.Equal(Written, (await solution.GetDocument(id)!.GetTextAsync()).ToString());
     }
 
     [Fact]

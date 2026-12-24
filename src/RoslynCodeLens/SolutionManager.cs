@@ -389,8 +389,8 @@ public sealed class SolutionManager : IDisposable
 
         foreach (var path in changedDocumentPaths)
         {
-            var docIds = solution.GetDocumentIdsWithFilePath(path);
-            if (docIds.IsDefaultOrEmpty)
+            var docIds = SolutionLoader.DocumentIdsOfFile(solution, path);
+            if (docIds.Count == 0)
                 return false; // no longer a known document — reload so the graph re-evaluates
 
             var text = await TryReadSourceTextAsync(path).ConfigureAwait(false);
@@ -432,6 +432,8 @@ public sealed class SolutionManager : IDisposable
     /// text it was compiled from. A skipped document is not lost: that save raises its own watcher
     /// event. A document the write added is not in the snapshot; it surfaces through the watcher.
     /// </summary>
+    /// <exception cref="IOException">A written file could not be read back, so it is unknown whether it still holds
+    /// the written text. Thrown after the other documents are committed.</exception>
     public async Task CommitDocumentTextsAsync(
         IReadOnlyList<WrittenDocument> documents,
         CancellationToken ct = default)
@@ -444,28 +446,38 @@ public sealed class SolutionManager : IDisposable
         {
             var solution = _loaded.Solution;
             var changedProjects = new HashSet<ProjectId>();
+            var unreadable = new HashSet<string>(SolutionLoader.PathComparer);
             foreach (var written in documents)
             {
                 var current = solution.GetDocument(written.Id);
-                if (current == null || !await DiskHoldsAsync(current.FilePath, written.Text).ConfigureAwait(false))
+                if (current?.FilePath is not { } path)
+                    continue;
+
+                var disk = await TryReadSourceTextAsync(path).ConfigureAwait(false);
+                if (disk == null)
+                    unreadable.Add(path);
+                if (disk == null || !disk.ContentEquals(written.Text))
                     continue;
 
                 solution = solution.WithDocumentText(written.Id, written.Text);
                 changedProjects.Add(written.Id.ProjectId);
             }
 
-            if (changedProjects.Count == 0)
-                return;
+            if (changedProjects.Count > 0)
+            {
+                var staleIds = new HashSet<ProjectId>(changedProjects);
+                var graph = solution.GetProjectDependencyGraph();
+                foreach (var projectId in changedProjects)
+                    staleIds.UnionWith(graph.GetProjectsThatTransitivelyDependOnThisProject(projectId));
 
-            var staleIds = new HashSet<ProjectId>(changedProjects);
-            var graph = solution.GetProjectDependencyGraph();
-            foreach (var projectId in changedProjects)
-                staleIds.UnionWith(graph.GetProjectsThatTransitivelyDependOnThisProject(projectId));
+                await RecompileAndSwapAsync(solution, staleIds).ConfigureAwait(false);
+                await Console.Error.WriteLineAsync(
+                    $"[roslyn-codelens] Committed {documents.Count} written document(s) to the in-memory snapshot.")
+                    .ConfigureAwait(false);
+            }
 
-            await RecompileAndSwapAsync(solution, staleIds).ConfigureAwait(false);
-            await Console.Error.WriteLineAsync(
-                $"[roslyn-codelens] Committed {documents.Count} written document(s) to the in-memory snapshot.")
-                .ConfigureAwait(false);
+            if (unreadable.Count > 0)
+                throw new IOException($"only these files could not be read back: {string.Join(", ", unreadable)}");
         }
         finally
         {
@@ -608,7 +620,7 @@ public sealed class SolutionManager : IDisposable
     /// </summary>
     private Microsoft.CodeAnalysis.Text.SourceText? CompiledText(ProjectId projectId, string path) =>
         _loaded.Compilations.GetValueOrDefault(projectId)?.SyntaxTrees
-            .FirstOrDefault(t => string.Equals(t.FilePath, path, StringComparison.Ordinal))?.GetText();
+            .FirstOrDefault(t => SolutionLoader.PathComparer.Equals(t.FilePath, path))?.GetText();
 
     /// <summary>
     /// Whether two texts have the same content and the same byte order mark. A write tool saves a file in the encoding
@@ -619,16 +631,6 @@ public sealed class SolutionManager : IDisposable
         Microsoft.CodeAnalysis.Text.SourceText compiled, Microsoft.CodeAnalysis.Text.SourceText disk) =>
         compiled.ContentEquals(disk)
         && Enumerable.SequenceEqual(compiled.Encoding?.GetPreamble() ?? [], disk.Encoding!.GetPreamble());
-
-    /// <summary>Whether the file at <paramref name="path"/> holds exactly <paramref name="text"/>.
-    /// False for a document without a file and for a file that cannot be read.</summary>
-    private static async Task<bool> DiskHoldsAsync(string? path, Microsoft.CodeAnalysis.Text.SourceText text)
-    {
-        if (path == null)
-            return false;
-        var disk = await TryReadSourceTextAsync(path).ConfigureAwait(false);
-        return disk != null && disk.ContentEquals(text);
-    }
 
     private static async Task<Microsoft.CodeAnalysis.Text.SourceText?> TryReadSourceTextAsync(string path)
     {

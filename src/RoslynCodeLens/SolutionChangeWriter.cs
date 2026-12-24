@@ -294,19 +294,7 @@ public static class SolutionChangeWriter
             perDocument.Add((text, new List<TextChange>(changes)));
         }
 
-        // GetDocumentIdsWithFilePath ignores case on every platform; on a case-sensitive one,
-        // Foo.cs and foo.cs are two files and must not receive each other's text.
-        var documentIds = ids;
-        if (path.Length > 0)
-        {
-            var samePath = new List<DocumentId>();
-            foreach (var id in originalSolution.GetDocumentIdsWithFilePath(path))
-            {
-                if (SolutionLoader.PathComparer.Equals(originalSolution.GetDocument(id)?.FilePath, path))
-                    samePath.Add(id);
-            }
-            documentIds = samePath;
-        }
+        var documentIds = path.Length > 0 ? SolutionLoader.DocumentIdsOfFile(originalSolution, path) : ids;
 
         // Every document of the file, changed or not, must have been loaded with the same text.
         // If one differs, the file changed on disk between two projects' loads: that is a stale

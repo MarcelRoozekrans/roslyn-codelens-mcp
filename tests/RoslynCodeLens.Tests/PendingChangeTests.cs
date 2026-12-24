@@ -159,6 +159,44 @@ public sealed class PendingChangeTests : IDisposable
         Assert.All(context.Loaded.Compilations.Values, c => Assert.NotNull(c.GetTypeByMetadataName("Gadget")));
     }
 
+    // Widget.cs and widget.cs are two files, here of two projects.
+    [CaseSensitivePathsFact]
+    public void SaveOfAFile_LeavesTheFileThatDiffersOnlyInCaseAsItIsOnDisk()
+    {
+        var other = Path.Combine(_dir, "widget.cs");
+        File.WriteAllText(other, "public class Other { }");
+        var (loaded, _) = RenameTestWorkspace.Create(
+            ("Other", [(other, "public class Other { }")]), ("Lib", [(_file, Original)]));
+        using var manager = SolutionManager.CreateFromLoaded(loaded);
+        var tracker = new FileChangeTracker(
+            loaded, Path.Combine(_dir, "Demo.sln"), _ => { }, debounce: TimeSpan.FromHours(1));
+        manager.AttachTrackerForTest(tracker);
+
+        SaveFile(_file, "public class Gadget { }");
+        Assert.Equal(["Other"], TypesOf("Other"));
+        Assert.Equal(["Gadget"], TypesOf("Lib"));
+
+        // Both saves wait for the same query.
+        SaveFile(_file, "public class Gizmo { }");
+        SaveFile(other, "public class Another { }");
+        Assert.Equal(["Another"], TypesOf("Other"));
+        Assert.Equal(["Gizmo"], TypesOf("Lib"));
+
+        void SaveFile(string path, string text)
+        {
+            File.WriteAllText(path, text);
+            tracker.OnFileChangedPath(path);
+        }
+
+        IEnumerable<string> TypesOf(string name)
+        {
+            var solution = manager.EnsureLoaded().Loaded;
+            var project = Assert.Single(
+                solution.Solution.Projects, p => string.Equals(p.Name, name, StringComparison.Ordinal));
+            return solution.Compilations[project.Id].Assembly.TypeNames;
+        }
+    }
+
     [Fact]
     public void SaveInAProjectWithoutACompilation_CompilesIt()
     {

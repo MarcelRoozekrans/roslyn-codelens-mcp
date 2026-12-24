@@ -10,7 +10,7 @@ public sealed class FileChangeTracker : IDisposable
     private readonly Dictionary<string, List<ProjectId>> _fileToProjects;
     private readonly Dictionary<ProjectId, List<ProjectId>> _reverseDeps;
     private readonly HashSet<ProjectId> _staleProjects = new();
-    private readonly HashSet<string> _changedDocumentPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _changedDocumentPaths = new(SolutionLoader.PathComparer);
     private bool _requiresFullReload;
     private FileSystemWatcher[] _watchers;
     private string? _watchFailure;
@@ -20,7 +20,7 @@ public sealed class FileChangeTracker : IDisposable
     private readonly TimeSpan _debounce;
     private readonly Lock _lock = new();
     private Timer? _debounceTimer;
-    private readonly HashSet<string> _pendingChanges = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pendingChanges = new(SolutionLoader.PathComparer);
 
     private static readonly string[] WatchedExtensions = [".cs", ".csproj", ".props", ".targets", ".dll"];
 
@@ -40,7 +40,7 @@ public sealed class FileChangeTracker : IDisposable
         LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null)
     {
         _debounce = debounce ?? TimeSpan.FromMilliseconds(200);
-        _fileToProjects = new Dictionary<string, List<ProjectId>>(StringComparer.OrdinalIgnoreCase);
+        _fileToProjects = new Dictionary<string, List<ProjectId>>(SolutionLoader.PathComparer);
         _reverseDeps = new Dictionary<ProjectId, List<ProjectId>>();
         PopulateMappings(loaded);
 
@@ -431,7 +431,7 @@ public sealed class FileChangeTracker : IDisposable
         {
             if (_disposed)
                 return;
-            changes = new HashSet<string>(_pendingChanges, StringComparer.OrdinalIgnoreCase);
+            changes = new HashSet<string>(_pendingChanges, SolutionLoader.PathComparer);
             _pendingChanges.Clear();
 
             foreach (var filePath in changes)
