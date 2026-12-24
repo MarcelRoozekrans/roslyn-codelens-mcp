@@ -24,7 +24,7 @@ public static class SolutionChangeSafety
 
         return $"Refused to apply: the solution loaded degraded or its last reload failed " +
             $"({loaded.LoadDiagnostics.Count} load diagnostic(s), see list_solutions), so the " + operation +
-            " may be incomplete and silently miss references. Fix the cause and retry, " +
+            " may be incomplete and silently miss references. Fix the cause, run rebuild_solution and retry, " +
             $"or re-run with force=true to apply anyway. First load diagnostic: {loaded.LoadDiagnostics[0]}";
     }
 
