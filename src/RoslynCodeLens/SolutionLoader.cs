@@ -137,7 +137,7 @@ public class SolutionLoader
 
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            var workspace = MSBuildWorkspace.Create();
+            var workspace = MSBuildWorkspace.Create(SolutionProperties(solutionPath));
             var workspaceFailures = new ConcurrentQueue<string>();
             workspace.WorkspaceFailed += (_, e) =>
             {
@@ -242,6 +242,25 @@ public class SolutionLoader
         var cause = workspaceFailures.FirstOrDefault(
             message => NamesProject(message, projectPath));
         return cause is null ? Prefix + "." : $"{Prefix}: {cause}";
+    }
+
+    /// <summary>
+    /// The properties MSBuild sets when it restores or builds a solution. A project can build its paths from them, so
+    /// every load of a project of the solution, and the check of its restore output, must use the same ones.
+    /// </summary>
+    internal static Dictionary<string, string> SolutionProperties(string? solutionPath)
+    {
+        var properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(solutionPath))
+            return properties;
+
+        var fullPath = Path.GetFullPath(solutionPath);
+        properties["SolutionDir"] = Path.GetDirectoryName(fullPath)! + Path.DirectorySeparatorChar;
+        properties["SolutionPath"] = fullPath;
+        properties["SolutionFileName"] = Path.GetFileName(fullPath);
+        properties["SolutionName"] = Path.GetFileNameWithoutExtension(fullPath);
+        properties["SolutionExt"] = Path.GetExtension(fullPath);
+        return properties;
     }
 
     // File systems differ in case sensitivity: on Linux two project files whose paths differ only in case are
@@ -580,6 +599,7 @@ public class SolutionLoader
 
         var degree = GetLoadParallelism();
         var timeoutSec = GetOpenProjectTimeoutSec();
+        var solutionProperties = SolutionProperties(solutionPath);
         using var gate = new SemaphoreSlim(degree);
         var loadedCount = 0;
 
@@ -603,7 +623,7 @@ public class SolutionLoader
                     await Console.Error.WriteLineAsync(
                         $"[roslyn-codelens] Loading {index}/{targets.Count}: {entry.Name}").ConfigureAwait(false);
 
-                    using var ws = MSBuildWorkspace.Create();
+                    using var ws = MSBuildWorkspace.Create(solutionProperties);
                     var workerFailures = new ConcurrentQueue<string>();
                     ws.WorkspaceFailed += (_, e) =>
                     {

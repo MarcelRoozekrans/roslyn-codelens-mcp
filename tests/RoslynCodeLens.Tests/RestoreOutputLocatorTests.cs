@@ -6,11 +6,13 @@ public sealed class RestoreOutputLocatorTests
     [Fact]
     public void LacksAssetsFile_StalledEvaluation_AnswersTrueAndSkipsTheRemainingProjects()
     {
+        using var started = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         var evaluated = 0;
         var locator = new RestoreOutputLocator(solutionPath: null, _ =>
         {
             Interlocked.Increment(ref evaluated);
+            started.Set();
             release.Wait(TimeSpan.FromMinutes(1));
             return false;
         }, TimeSpan.FromSeconds(1));
@@ -18,6 +20,8 @@ public sealed class RestoreOutputLocatorTests
         Assert.True(locator.LacksAssetsFile("A.csproj"));
         Assert.True(locator.LacksAssetsFile("B.csproj"));
 
+        // The thread pool can start the evaluation after the limit has passed.
+        Assert.True(started.Wait(TimeSpan.FromSeconds(30)));
         Assert.Equal(1, Volatile.Read(ref evaluated));
         release.Set();
     }

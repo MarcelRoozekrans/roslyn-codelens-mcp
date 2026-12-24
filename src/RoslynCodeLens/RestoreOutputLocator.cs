@@ -30,7 +30,7 @@ internal sealed class RestoreOutputLocator
 
     internal RestoreOutputLocator(string? solutionPath, Func<string, bool>? evaluate, TimeSpan timeLimit)
     {
-        _solutionProperties = SolutionProperties(solutionPath);
+        _solutionProperties = SolutionLoader.SolutionProperties(solutionPath);
         _evaluate = evaluate ?? EvaluateLacksAssetsFile;
         _timeLimit = timeLimit;
     }
@@ -80,22 +80,6 @@ internal sealed class RestoreOutputLocator
         }
 
         throw new TimeoutException($"the evaluations exceeded {_timeLimit.TotalSeconds:0.#} s.");
-    }
-
-    // The properties MSBuild sets when it restores or builds a solution; a project can build its paths from them.
-    private static Dictionary<string, string> SolutionProperties(string? solutionPath)
-    {
-        var properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (string.IsNullOrEmpty(solutionPath))
-            return properties;
-
-        var fullPath = Path.GetFullPath(solutionPath);
-        properties["SolutionDir"] = Path.GetDirectoryName(fullPath)! + Path.DirectorySeparatorChar;
-        properties["SolutionPath"] = fullPath;
-        properties["SolutionFileName"] = Path.GetFileName(fullPath);
-        properties["SolutionName"] = Path.GetFileNameWithoutExtension(fullPath);
-        properties["SolutionExt"] = Path.GetExtension(fullPath);
-        return properties;
     }
 
     // Not inlined, so a failure to load the MSBuild assemblies surfaces inside the caller's try block.

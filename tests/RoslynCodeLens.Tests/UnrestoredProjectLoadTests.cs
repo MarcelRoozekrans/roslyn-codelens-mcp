@@ -1,3 +1,4 @@
+using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
 
 namespace RoslynCodeLens.Tests;
@@ -46,23 +47,29 @@ public sealed class UnrestoredProjectLoadTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task OpenAsync_RestoreOutputBelowTheSolutionDirectory_IsClean(bool filtered)
+    [InlineData("$(SolutionDir)ext/$(MSBuildProjectName)/", "ext/Demo", false)]
+    [InlineData("$(SolutionDir)ext/$(MSBuildProjectName)/", "ext/Demo", true)]
+    [InlineData("$(MSBuildThisFileDirectory)ext/$(SolutionName)Restore/", "ext/DemoRestore", false)]
+    [InlineData("$(MSBuildThisFileDirectory)ext/$(SolutionName)Restore/", "ext/DemoRestore", true)]
+    public async Task OpenAsync_RestoreOutputPathBuiltFromTheSolution_ResolvesThePackages(
+        string extensionsPath, string assetsDirectory, bool filtered)
     {
-        WriteProject(withPackageReference: false);
-        File.WriteAllText(Path.Combine(_directory, "Directory.Build.props"), """
+        WriteProject(withPackageReference: true);
+        File.WriteAllText(Path.Combine(_directory, "Directory.Build.props"), $"""
             <Project>
-              <PropertyGroup><MSBuildProjectExtensionsPath>$(SolutionDir)ext/$(MSBuildProjectName)/</MSBuildProjectExtensionsPath></PropertyGroup>
+              <PropertyGroup><MSBuildProjectExtensionsPath>{extensionsPath}</MSBuildProjectExtensionsPath></PropertyGroup>
             </Project>
             """);
-        var extensions = Directory.CreateDirectory(Path.Combine(_directory, "ext", "Demo")).FullName;
-        File.WriteAllText(Path.Combine(extensions, "project.assets.json"), "{}");
+        var assets = Path.Combine(_directory, assetsDirectory, "project.assets.json");
+        await FixtureRestore.EnsureAsync(SolutionPath, "solution with a moved restore output", () => File.Exists(assets));
+        Assert.True(File.Exists(assets));
 
         var open = await new SolutionLoader().OpenAsync(SolutionPath, filtered ? new ProjectFilter(["Demo"], []) : null);
         using var workspace = open.Workspace;
 
-        Assert.DoesNotContain(open.LoadDiagnostics, d => d.Contains("not restored", StringComparison.Ordinal));
+        Assert.Empty(open.LoadDiagnostics);
+        var compilation = await Assert.Single(open.Solution.Projects).GetCompilationAsync();
+        Assert.NotNull(compilation!.GetTypeByMetadataName("Newtonsoft.Json.JsonConvert"));
     }
 
     [Fact]
