@@ -1,6 +1,5 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
-using Microsoft.CodeAnalysis.FindSymbols;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
@@ -36,6 +35,9 @@ public static class FindReferencesLogic
         // Built on demand (see GetModel) and reused per document for the rest of the scan.
         var models = new Dictionary<DocumentId, SemanticModel>();
 
+        // Targets of one hierarchy share a search: 35 overrides of one member would otherwise repeat it 35 times (#789).
+        var searches = new ReferenceSearches(loaded.Solution);
+
         // A forwarded framework symbol is queried once per assembly instance: SymbolFinder matches a start symbol
         // only in compilations that can see its assembly (see SymbolResolver.GetInstances). Locations are merged below.
         foreach (var target in targets.SelectMany(resolver.GetInstances))
@@ -45,8 +47,7 @@ public static class FindReferencesLogic
             // A hand-rolled walk that compares with SymbolEqualityComparer.Default misses
             // references in downstream projects when the consuming compilation observes the
             // same logical symbol as a distinct ISymbol instance.
-            var references = SymbolFinder.FindReferencesAsync(target, loaded.Solution)
-                .GetAwaiter().GetResult();
+            var references = searches.Find(target);
             var filter = InterfaceConstructionFilter.Create(target, resolver.TypeComparer);
 
             foreach (var referencedSymbol in references)
@@ -61,6 +62,8 @@ public static class FindReferencesLogic
                     var file = lineSpan.Path;
                     var line = lineSpan.StartLinePosition.Line + 1;
                     var column = lineSpan.StartLinePosition.Character + 1;
+                    if (seen.Contains((file, line, column)))
+                        continue;
 
                     // getInnermostNodeForTie: a base-type entry such as `class Bar : Foo` has the
                     // same span as its type name, and the default outermost pick would hand the
@@ -76,8 +79,8 @@ public static class FindReferencesLogic
                     if (filter != null && GetModel(models, document) is { } model && filter.IsUnreachable(node, model))
                         continue;
 
-                    if (!seen.Add((file, line, column)))
-                        continue;
+                    // Only now: a site that the filter drops for this target can still be reached through another one.
+                    seen.Add((file, line, column));
 
                     var kind = ReferenceClassifier.Classify(
                         node, referencedSymbol.Definition, () => GetModel(models, document));
