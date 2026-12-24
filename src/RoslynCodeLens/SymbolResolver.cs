@@ -890,6 +890,22 @@ public class SymbolResolver
         return result;
     }
 
+    /// <summary>
+    /// The declaration of <paramref name="member"/> in the loaded project that its assembly is a compiled or retargeted copy
+    /// of, or the member itself when a project declares it already or no project does.
+    /// </summary>
+    internal ISymbol GetProjectDeclaration(ISymbol member)
+    {
+        if (GetDeclaringProjectName(member).Length > 0 || member.ContainingType is not { } type)
+            return member;
+
+        // The first assembly is the member's own.
+        return GetCompilationAssemblies(member)
+            .Skip(1)
+            .SelectMany(a => a.GetTypeByMetadataName(FullMetadataName(type.OriginalDefinition))!.GetMembers(member.Name))
+            .FirstOrDefault(m => _symbolComparer.Equals(m, member.OriginalDefinition)) ?? member;
+    }
+
     // The name IAssemblySymbol.GetTypeByMetadataName() expects: namespaces joined by '.', nested types by '+', generic
     // types with their arity suffix. Built from the metadata names, as a display string would escape keywords ('@class').
     private static string FullMetadataName(INamedTypeSymbol type)

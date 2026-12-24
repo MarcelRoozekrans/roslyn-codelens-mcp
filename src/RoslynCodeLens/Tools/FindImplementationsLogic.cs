@@ -12,17 +12,19 @@ public static class FindImplementationsLogic
         var targetTypes = source.FindNamedTypes(symbol);
         if (targetTypes.Count == 0)
         {
-            var members = FindMembers(source, symbol);
-            if (members.Count > 0)
-                return ForMembers(source, members);
-
+            // Before the members: a nested type is also a member of its outer type, and "Outer.Inner" names the type.
             var resolved = metadata.Resolve(symbol);
             if (resolved?.Symbol is INamedTypeSymbol nt)
+            {
                 targetTypes = [nt];
-            else if (resolved != null)
-                return ForMembers(source, [resolved.Symbol]);
+            }
             else
-                return FindImplementationsResult.NotFound;
+            {
+                var members = FindMembers(source, symbol);
+                if (members.Count == 0 && resolved != null)
+                    members = [resolved.Symbol];
+                return members.Count > 0 ? ForMembers(source, members) : FindImplementationsResult.NotFound;
+            }
         }
 
         var results = new List<SymbolLocation>();

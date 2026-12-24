@@ -125,6 +125,40 @@ public class FindMemberImplementationsTests
     }
 
     [Fact]
+    public void DefaultInterfaceMethod_IncludesReabstractions()
+    {
+        const string source = """
+            namespace Demo;
+            public interface IW { void Run() { } }
+            public interface IAgain : IW { abstract void IW.Run(); }
+            public interface IPlain : IW { void Other(); }
+            """;
+
+        Assert.Equal(["Demo.IAgain.Demo.IW.Run()"], Names(source, "IW.Run"));
+    }
+
+    /// <summary>A nested type is also a member of its outer type, but a name of it stays a type lookup.</summary>
+    [Theory]
+    [InlineData("Outer.Base", "Demo.D")]
+    [InlineData("Demo.Outer.Base", "Demo.D")]
+    [InlineData("T:Demo.Outer.Base", "Demo.D")]
+    [InlineData("Outer.IInner", "Demo.E")]
+    public void NestedTypeName_StaysATypeLookup(string symbol, string expected)
+    {
+        const string source = """
+            namespace Demo;
+            public class Outer { public class Base { } public interface IInner { } }
+            public class D : Outer.Base { }
+            public class E : Outer.IInner { }
+            """;
+
+        var result = Find(RenameTestWorkspace.Create(("Code.cs", source)), symbol);
+
+        Assert.Equal([expected], Names(result));
+        Assert.False(result.IsMember);
+    }
+
+    [Fact]
     public void AbstractMethod_ReturnsOverridesAtEveryLevel()
     {
         const string source = """
@@ -209,8 +243,11 @@ public class FindMemberImplementationsTests
     [Fact]
     public void ImplementationSeenThroughACompiledCopy_ReportsTheDeclaration()
     {
-        // App references a compiled Lib, and App.Relisted maps to Fast.Run of that copy, which has no source location.
-        var (lib, _) = RenameTestWorkspace.Create(("Lib", [("Lib.cs", Workers)]));
+        // App references a compiled Lib, and its types map to members of that copy, which have no source location.
+        var (lib, _) = RenameTestWorkspace.Create(("Lib", [("Lib.cs", Workers + """
+
+            public class Plain { public int Run(int count) => count; }
+            """)]));
         using var image = new MemoryStream();
         Assert.True(lib.Compilations.Values.Single().Emit(image).Success);
 
@@ -222,7 +259,7 @@ public class FindMemberImplementationsTests
                 .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(image.ToArray())]))
             .AddDocument(
                 DocumentId.CreateNewId(appId), "App.cs",
-                "namespace App; public class Relisted : Demo.Fast, Demo.IWorker { }", filePath: "App.cs");
+                "namespace App; public class Refast : Demo.Fast, Demo.IWorker { } public class Relisted : Demo.Plain, Demo.IWorker { }", filePath: "App.cs");
         var loaded = new LoadedSolution
         {
             Solution = solution,
@@ -232,8 +269,10 @@ public class FindMemberImplementationsTests
 
         var result = Find((loaded, new SymbolResolver(loaded)), "Demo.IWorker.Run");
 
-        var fast = Assert.Single(result.Implementations, i => string.Equals(i.FullName, "Demo.Fast.Run(int)", StringComparison.Ordinal));
-        Assert.Equal(("Lib.cs", "Lib"), (fast.File, fast.Project));
+        // Only App.Relisted makes Plain.Run an implementation, so no lookup in Lib itself finds it.
+        Assert.Equal(
+            [("Demo.Fast.Run(int)", "Lib.cs", "Lib"), ("Demo.Plain.Run(int)", "Lib.cs", "Lib"), ("Demo.Slow.Demo.IWorker.Run(int)", "Lib.cs", "Lib")],
+            result.Implementations.Select(i => (i.FullName, i.File, i.Project)).Order());
     }
 
     [Fact]

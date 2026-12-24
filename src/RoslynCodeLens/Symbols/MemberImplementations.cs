@@ -31,10 +31,9 @@ internal static class MemberImplementations
             }
         }
 
-        // One member can be seen from several compilations: the instance of the project that declares it names that project.
+        // A type can see the member through a compiled copy of the project that declares it, without a source location.
         return found
-            .Select(m => m.OriginalDefinition)
-            .OrderBy(m => resolver.GetDeclaringProjectName(m).Length == 0)
+            .Select(m => resolver.GetProjectDeclaration(m.OriginalDefinition))
             .Distinct<ISymbol>(resolver.SymbolComparer)
             .ToList();
     }
@@ -68,8 +67,17 @@ internal static class MemberImplementations
         {
             foreach (var member in names.SelectMany(n => construction.GetMembers(n)))
             {
-                if (!members.Contains(member.OriginalDefinition)
-                    || type.FindImplementationForInterfaceMember(member) is not { } implementation
+                if (!members.Contains(member.OriginalDefinition))
+                    continue;
+
+                // An interface that makes a default implementation abstract again has a member for it, but no implementation.
+                if (type.TypeKind == TypeKind.Interface)
+                {
+                    foreach (var reabstraction in type.GetMembers().Where(m => m.IsAbstract && Implements(m, member)))
+                        yield return reabstraction;
+                }
+
+                if (type.FindImplementationForInterfaceMember(member) is not { } implementation
                     // A default implementation that the type leaves as it is.
                     || members.Contains(implementation.OriginalDefinition))
                 {
@@ -83,6 +91,18 @@ internal static class MemberImplementations
                     yield return overriding;
             }
         }
+    }
+
+    private static bool Implements(ISymbol member, ISymbol interfaceMember)
+    {
+        IEnumerable<ISymbol> implemented = member switch
+        {
+            IMethodSymbol method => method.ExplicitInterfaceImplementations,
+            IPropertySymbol property => property.ExplicitInterfaceImplementations,
+            IEventSymbol @event => @event.ExplicitInterfaceImplementations,
+            _ => [],
+        };
+        return implemented.Contains(interfaceMember, SymbolEqualityComparer.Default);
     }
 
     /// <summary>The override of <paramref name="member"/> nearest to <paramref name="type"/>, or null when it has none.</summary>
