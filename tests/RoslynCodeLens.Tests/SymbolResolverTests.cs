@@ -339,6 +339,55 @@ public class SymbolResolverTests : IAsyncLifetime
         Assert.Equal("Beta", resolver.GetProjectName(beta.GetMembers("Run").Single()));
     }
 
+    [Fact]
+    public void Constructor_ProjectsWithTheSameReferences_ReadsAReferencedAssemblyOnce()
+    {
+        // Ten projects that share their references see the same symbols of a referenced assembly, so indexing it again for
+        // each project only repeats work (#786). Allocations show that work without depending on the machine's speed.
+        var one = CreateProjectsWithSharedReferences(1);
+        var ten = CreateProjectsWithSharedReferences(10);
+
+        var forOne = AllocatedBy(() => new SymbolResolver(one));
+        var forTen = AllocatedBy(() => new SymbolResolver(ten));
+
+        Assert.True(forTen < forOne * 1.5, $"One project allocated {forOne:N0} bytes, ten projects {forTen:N0}.");
+    }
+
+    [Fact]
+    public void Constructor_LeavesTheMemberAndAttributeIndexesToTheirFirstUse()
+    {
+        // Most tools read neither index, and every edit builds a new resolver (#786).
+        var loaded = CreateProjectsWithSharedReferences(1);
+        SymbolResolver resolver = null!;
+
+        var forConstructor = AllocatedBy(() => resolver = new SymbolResolver(loaded));
+        var forFirstUse = AllocatedBy(() => resolver.MembersBySimpleName);
+        var forLaterUse = AllocatedBy(() => (resolver.MembersBySimpleName, resolver.AttributeIndex));
+
+        Assert.True(forFirstUse > forConstructor / 10, $"The constructor allocated {forConstructor:N0} bytes, the first use {forFirstUse:N0}.");
+        Assert.True(forLaterUse < forFirstUse / 100, $"The first use allocated {forFirstUse:N0} bytes, a later one {forLaterUse:N0}.");
+    }
+
+    // The factory builds a resolver itself, so the symbols that Roslyn creates on demand exist before a test measures.
+    private static LoadedSolution CreateProjectsWithSharedReferences(int count)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateCompilations(
+            [.. Enumerable.Range(0, count).Select(i => (
+                $"Project{i}", $"Project{i}", Array.Empty<string>(),
+                new[] { ($"Project{i}/Type{i}.cs", $"public class Type{i} {{ public void Run() {{ }} }}") }))]);
+        _ = resolver.MembersBySimpleName;
+        return loaded;
+    }
+
+    private static long AllocatedBy(Func<object> action)
+    {
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var result = action();
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        GC.KeepAlive(result);
+        return allocated;
+    }
+
     private static LoadedSolution CreateMultiTargeted(out SymbolResolver resolver)
     {
         (var loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(

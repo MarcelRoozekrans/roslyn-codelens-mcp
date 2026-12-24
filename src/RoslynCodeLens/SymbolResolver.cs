@@ -21,8 +21,9 @@ public class SymbolResolver
     private readonly Dictionary<INamedTypeSymbol, INamedTypeSymbol[]> _targetFrameworkCounterparts;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _interfaceImplementors;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _derivedTypes;
-    private readonly Dictionary<string, List<ISymbol>> _membersBySimpleName;
-    private readonly Dictionary<string, List<(ISymbol Symbol, AttributeData Attribute)>> _attributeIndex;
+    // Built on first use: it reads every member and attribute of every type, those of referenced assemblies included.
+    // Every edit builds a new resolver, and most tools read neither index.
+    private readonly Lazy<MemberAndAttributeIndexes> _memberIndexes;
     private readonly HashSet<string> _generatedFilePaths;
     private readonly Dictionary<string, string> _generatedToMarkup;
 
@@ -42,9 +43,7 @@ public class SymbolResolver
         (_fileToProjectName, _documentPathsByAssembly, _projectIdToName, _assemblyToProjectName) = BuildProjectLookups(loaded);
         (_interfaceImplementors, _derivedTypes) = BuildInheritanceMaps(_allTypes, _typeComparer);
 
-        _membersBySimpleName = new Dictionary<string, List<ISymbol>>(StringComparer.OrdinalIgnoreCase);
-        _attributeIndex = new Dictionary<string, List<(ISymbol, AttributeData)>>(StringComparer.OrdinalIgnoreCase);
-        BuildMemberAndAttributeIndexes();
+        _memberIndexes = new Lazy<MemberAndAttributeIndexes>(BuildMemberAndAttributeIndexes);
 
         _generatedFilePaths = BuildGeneratedFileIndex(loaded);
         _generatedToMarkup = Analysis.MarkupDocumentMap.BuildGeneratedToMarkup(loaded);
@@ -81,10 +80,14 @@ public class SymbolResolver
         var allTypes = new List<INamedTypeSymbol>();
         var instances = new Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>>(comparer);
 
+        // Compilations that bind their references alike share the symbols of the referenced assemblies. The merged global
+        // namespace hides that, so its constituents, one per module, are read instead, each of them once. Reading them
+        // again for every project dominated the time to apply an edit (#786).
+        var visited = new HashSet<INamespaceSymbol>(SymbolEqualityComparer.Default);
         foreach (var compilation in compilations)
-            Collect(compilation.Assembly.GlobalNamespace);
+            CollectModules(compilation.Assembly.GlobalNamespace);
         foreach (var compilation in compilations)
-            Collect(compilation.GlobalNamespace);
+            CollectModules(compilation.GlobalNamespace);
 
         var typeInstances = new Dictionary<INamedTypeSymbol, INamedTypeSymbol[]>(comparer);
         foreach (var (type, list) in instances)
@@ -94,6 +97,15 @@ public class SymbolResolver
         }
 
         return (allTypes, typeInstances);
+
+        void CollectModules(INamespaceSymbol globalNamespace)
+        {
+            foreach (var module in globalNamespace.ConstituentNamespaces)
+            {
+                if (visited.Add(module))
+                    Collect(module);
+            }
+        }
 
         void Collect(INamespaceSymbol ns)
         {
@@ -306,31 +318,39 @@ public class SymbolResolver
         return (implementors, derived);
     }
 
-    private void BuildMemberAndAttributeIndexes()
+    private sealed record MemberAndAttributeIndexes(
+        Dictionary<string, List<ISymbol>> MembersBySimpleName,
+        Dictionary<string, List<(ISymbol Symbol, AttributeData Attribute)>> AttributeIndex);
+
+    private MemberAndAttributeIndexes BuildMemberAndAttributeIndexes()
     {
+        var indexes = new MemberAndAttributeIndexes(
+            new Dictionary<string, List<ISymbol>>(StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, List<(ISymbol, AttributeData)>>(StringComparer.OrdinalIgnoreCase));
+
         foreach (ref readonly var type in CollectionsMarshal.AsSpan(_allTypes))
         {
-            IndexAttributes(type);
+            IndexAttributes(type, indexes.AttributeIndex);
 
             foreach (var member in type.GetMembers())
             {
                 if (member.IsImplicitlyDeclared || string.IsNullOrEmpty(member.Name))
                     continue;
 
-                IndexAttributes(member);
+                IndexAttributes(member, indexes.AttributeIndex);
 
                 if (member is IMethodSymbol { MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove })
                     continue;
 
-                if (!_membersBySimpleName.TryGetValue(member.Name, out var memberList))
+                if (!indexes.MembersBySimpleName.TryGetValue(member.Name, out var memberList))
                 {
                     memberList = new List<ISymbol>();
-                    _membersBySimpleName[member.Name] = memberList;
+                    indexes.MembersBySimpleName[member.Name] = memberList;
                 }
                 memberList.Add(member);
             }
 
-            AddTargetFrameworkOnlyMembers(type);
+            AddTargetFrameworkOnlyMembers(type, indexes);
         }
 
         // Attributes can differ per instance of a type, e.g. String.Copy(string) is [Obsolete] in System.Runtime of
@@ -343,18 +363,20 @@ public class SymbolResolver
                 if (SymbolEqualityComparer.Default.Equals(instance, type))
                     continue;
 
-                IndexAttributes(instance);
+                IndexAttributes(instance, indexes.AttributeIndex);
                 foreach (var member in instance.GetMembers())
                 {
                     if (!member.IsImplicitlyDeclared && !string.IsNullOrEmpty(member.Name))
-                        IndexAttributes(member);
+                        IndexAttributes(member, indexes.AttributeIndex);
                 }
             }
         }
+
+        return indexes;
     }
 
     // Indexes the members that only a target-framework counterpart of the type declares, once each.
-    private void AddTargetFrameworkOnlyMembers(INamedTypeSymbol type)
+    private void AddTargetFrameworkOnlyMembers(INamedTypeSymbol type, MemberAndAttributeIndexes indexes)
     {
         if (!_targetFrameworkCounterparts.TryGetValue(type, out var counterparts))
             return;
@@ -373,11 +395,11 @@ public class SymbolResolver
                 }
 
                 known.Add(member);
-                IndexAttributes(member);
-                if (!_membersBySimpleName.TryGetValue(member.Name, out var memberList))
+                IndexAttributes(member, indexes.AttributeIndex);
+                if (!indexes.MembersBySimpleName.TryGetValue(member.Name, out var memberList))
                 {
                     memberList = new List<ISymbol>();
-                    _membersBySimpleName[member.Name] = memberList;
+                    indexes.MembersBySimpleName[member.Name] = memberList;
                 }
                 memberList.Add(member);
             }
@@ -398,7 +420,8 @@ public class SymbolResolver
         return paths;
     }
 
-    private void IndexAttributes(ISymbol symbol)
+    private static void IndexAttributes(
+        ISymbol symbol, Dictionary<string, List<(ISymbol Symbol, AttributeData Attribute)>> attributeIndex)
     {
         foreach (var attr in symbol.GetAttributes())
         {
@@ -407,10 +430,10 @@ public class SymbolResolver
                 continue;
 
             // Index by full name (e.g., "ObsoleteAttribute")
-            if (!_attributeIndex.TryGetValue(attrName, out var list))
+            if (!attributeIndex.TryGetValue(attrName, out var list))
             {
                 list = new List<(ISymbol, AttributeData)>();
-                _attributeIndex[attrName] = list;
+                attributeIndex[attrName] = list;
             }
             list.Add((symbol, attr));
 
@@ -418,10 +441,10 @@ public class SymbolResolver
             if (attrName.EndsWith("Attribute", StringComparison.Ordinal))
             {
                 var shortName = attrName[..^"Attribute".Length];
-                if (!_attributeIndex.TryGetValue(shortName, out var shortList))
+                if (!attributeIndex.TryGetValue(shortName, out var shortList))
                 {
                     shortList = new List<(ISymbol, AttributeData)>();
-                    _attributeIndex[shortName] = shortList;
+                    attributeIndex[shortName] = shortList;
                 }
                 shortList.Add((symbol, attr));
             }
@@ -719,8 +742,8 @@ public class SymbolResolver
     }
 
     public IReadOnlyDictionary<string, List<INamedTypeSymbol>> TypesBySimpleName => _typesBySimpleName;
-    public IReadOnlyDictionary<string, List<ISymbol>> MembersBySimpleName => _membersBySimpleName;
-    public IReadOnlyDictionary<string, List<(ISymbol Symbol, AttributeData Attribute)>> AttributeIndex => _attributeIndex;
+    public IReadOnlyDictionary<string, List<ISymbol>> MembersBySimpleName => _memberIndexes.Value.MembersBySimpleName;
+    public IReadOnlyDictionary<string, List<(ISymbol Symbol, AttributeData Attribute)>> AttributeIndex => _memberIndexes.Value.AttributeIndex;
 
     /// <summary>
     /// Returns all types that implement the given interface, using pre-built index.

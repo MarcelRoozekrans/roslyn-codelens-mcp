@@ -13,7 +13,7 @@ public static class FindAttributeUsagesLogic
         MetadataSymbolResolver metadata,
         string attribute)
     {
-        // Fast path: the pre-built attribute index is keyed by simple name
+        // Fast path: the attribute index is keyed by simple name
         // (e.g. "Obsolete", "ObsoleteAttribute"), so matches land here for the
         // common case of callers typing a short attribute name.
         if (resolver.AttributeIndex.TryGetValue(attribute, out var entries))

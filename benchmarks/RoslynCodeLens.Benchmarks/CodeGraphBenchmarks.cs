@@ -83,6 +83,13 @@ public class CodeGraphBenchmarks
         return await new SolutionLoader().LoadAsync(FixturePath).ConfigureAwait(false);
     }
 
+    // Every edit builds a new resolver. The symbols are warm here; after a real edit those of the recompiled projects are not.
+    [Benchmark(Description = "Index symbols: new resolver over a loaded solution")]
+    public object IndexSymbols()
+    {
+        return new SymbolResolver(_loaded);
+    }
+
     [Benchmark(Description = "find_implementations: IGreeter")]
     public object FindImplementations()
     {
