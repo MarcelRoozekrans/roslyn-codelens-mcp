@@ -10,7 +10,8 @@ namespace RoslynCodeLens;
 /// <summary>
 /// Asks MSBuild whether restore should have written a <c>project.assets.json</c> for a project, and where. A project can
 /// move the file anywhere, for example with <c>MSBuildProjectExtensionsPath</c>, so its path cannot always be derived
-/// from the output paths. Evaluations share one context and one time limit, and each project file is evaluated once.
+/// from the output paths. The evaluations of one instance share a context and a time limit, and each project file is
+/// evaluated once.
 /// </summary>
 internal sealed class RestoreOutputLocator
 {
@@ -20,6 +21,7 @@ internal sealed class RestoreOutputLocator
     private readonly TimeSpan _timeLimit;
     private readonly Stopwatch _evaluating = new();
     private object? _evaluationContext;
+    private bool _timedOut;
 
     public RestoreOutputLocator(string? solutionPath)
         : this(solutionPath, evaluate: null, TimeSpan.FromSeconds(SolutionLoader.GetOpenProjectTimeoutSec()))
@@ -61,11 +63,12 @@ internal sealed class RestoreOutputLocator
     }
 
     // An MSBuild evaluation cannot be cancelled, so one that stalls is abandoned and its thread left behind. The limit
-    // covers all projects together: once it is spent, the remaining projects are not evaluated.
+    // covers all projects together: after a timeout the remaining projects are not evaluated, so no evaluation ever runs
+    // next to an abandoned one.
     private bool EvaluateWithinTimeLimit(string projectPath)
     {
         var left = _timeLimit - _evaluating.Elapsed;
-        if (left > TimeSpan.Zero)
+        if (!_timedOut && left > TimeSpan.Zero)
         {
             _evaluating.Start();
             var evaluation = Task.Run(() => _evaluate(projectPath));
@@ -73,6 +76,7 @@ internal sealed class RestoreOutputLocator
             _evaluating.Stop();
             if (finished)
                 return evaluation.GetAwaiter().GetResult();
+            _timedOut = true;
         }
 
         throw new TimeoutException($"the evaluations exceeded {_timeLimit.TotalSeconds:0.#} s.");
