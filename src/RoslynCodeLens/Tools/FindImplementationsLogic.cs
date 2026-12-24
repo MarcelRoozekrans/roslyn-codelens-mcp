@@ -20,7 +20,7 @@ public static class FindImplementationsLogic
             }
             else
             {
-                var members = FindMembers(source, symbol);
+                var members = FindMembers(source, metadata, symbol);
                 if (members.Count == 0 && resolved != null)
                     members = [resolved.Symbol];
                 return members.Count > 0 ? ForMembers(source, members) : FindImplementationsResult.NotFound;
@@ -65,9 +65,9 @@ public static class FindImplementationsLogic
     /// The members a name refers to. "Type.Type" and "Type..ctor" name constructors, which nothing implements, but which
     /// exist: the result is found and empty.
     /// </summary>
-    private static IReadOnlyList<ISymbol> FindMembers(SymbolResolver source, string symbol)
+    private static IReadOnlyList<ISymbol> FindMembers(SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
     {
-        var members = source.FindMembers(symbol);
+        var members = metadata.FindMembers(symbol);
         return members.Count > 0 ? members : source.FindConstructors(SignatureQuery.Parse(symbol));
     }
 
@@ -81,7 +81,8 @@ public static class FindImplementationsLogic
                 GoToDefinitionLogic.KindOf(member), member.ToDisplayString(), file, line,
                 source.GetProjectName(member),
                 // A compiled member has no file, which IsGenerated takes for generated code.
-                IsGenerated: file.Length > 0 && source.IsGenerated(file)));
+                IsGenerated: file.Length > 0 && source.IsGenerated(file),
+                Origin: MetadataSymbolResolver.ToOrigin(member)));
         }
 
         return new FindImplementationsResult(true, results, IsMember: true);

@@ -532,7 +532,7 @@ public class SymbolResolver
     /// generic and the non-generic type of that name alike, "Demo.Box" to <c>Demo.Box</c> and <c>Demo.Box&lt;T&gt;</c>;
     /// the id itself tells them apart.
     /// </summary>
-    private IReadOnlyList<INamedTypeSymbol> FindNamedTypes(SignatureQuery query, string typeName)
+    internal IReadOnlyList<INamedTypeSymbol> FindNamedTypes(SignatureQuery query, string typeName)
     {
         if (!query.IsDocumentationId || !typeName.Contains('.', StringComparison.Ordinal))
             return FindNamedTypes(typeName);

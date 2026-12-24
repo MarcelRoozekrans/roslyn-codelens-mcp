@@ -76,6 +76,92 @@ public sealed class MetadataSymbolResolver
     }
 
     /// <summary>
+    /// Every member "Type.Member" names: those the type declares, else those it inherits. <see cref="Resolve"/> gives one
+    /// symbol, so one overload.
+    /// </summary>
+    internal IReadOnlyList<ISymbol> FindMembers(string name)
+    {
+        var declared = _source.FindMembers(name);
+        if (declared.Count > 0)
+            return declared;
+
+        var query = SignatureQuery.Parse(name);
+        var lastDot = query.Name.LastIndexOf('.');
+        if (lastDot <= 0)
+            return [];
+
+        var memberName = query.Name[(lastDot + 1)..];
+        var types = _source.FindNamedTypes(query, query.Name[..lastDot]);
+        if (types.Count == 0 && FindTypeByMetadataName(query.MetadataName) is { } type)
+            types = [type];
+
+        return query.Select(types
+                .SelectMany(_source.GetAllInstances)
+                .SelectMany(t => MembersIn(t, memberName))
+                .Distinct<ISymbol>(_source.SymbolComparer))
+            .Select(m => m.OriginalDefinition)
+            .ToList();
+    }
+
+    // The type part of "Type.Member" as metadata spells it, such as List`1, which the source index does not hold.
+    private INamedTypeSymbol? FindTypeByMetadataName(string name)
+    {
+        var typeName = name[..name.LastIndexOf('.')];
+        return _loaded.Compilations.Values.Select(c => c.GetTypeByMetadataName(typeName)).FirstOrDefault(t => t is not null);
+    }
+
+    /// <summary>
+    /// The members of that name which <paramref name="type"/> declares or inherits, as constructed for it. A member that a
+    /// nearer type overrides or hides is left out, and so is one that is private to a base type.
+    /// </summary>
+    private static List<ISymbol> MembersIn(INamedTypeSymbol type, string name)
+    {
+        var found = (type.TypeKind == TypeKind.Interface ? type.AllInterfaces.Prepend(type) : BaseTypesAndSelf(type))
+            .SelectMany(level => level.GetMembers(name)
+                .Where(m => m is not INamedTypeSymbol
+                    && (m.DeclaredAccessibility != Accessibility.Private || ReferenceEquals(level, type))))
+            .ToList();
+        return found.Where(m => !found.Exists(other => Hides(other, m))).ToList();
+    }
+
+    private static IEnumerable<INamedTypeSymbol> BaseTypesAndSelf(INamedTypeSymbol type)
+    {
+        for (var current = type; current is not null; current = current.BaseType)
+            yield return current;
+    }
+
+    /// <summary>Whether a member of the same name overrides or hides <paramref name="inherited"/>.</summary>
+    private static bool Hides(ISymbol member, ISymbol inherited)
+    {
+        var derives = member.ContainingType.AllInterfaces.Contains(inherited.ContainingType, SymbolEqualityComparer.Default)
+            || BaseTypesAndSelf(member.ContainingType).Skip(1).Contains(inherited.ContainingType, SymbolEqualityComparer.Default);
+        if (!derives)
+            return false;
+
+        // Methods and indexers hide by signature; every other member hides by name.
+        var (parameters, inheritedParameters) = (ParametersOf(member), ParametersOf(inherited));
+        return parameters is null || inheritedParameters is null
+            || ((member as IMethodSymbol)?.Arity ?? 0) == ((inherited as IMethodSymbol)?.Arity ?? 0)
+                && parameters.SequenceEqual(inheritedParameters, StringComparer.Ordinal);
+    }
+
+    private static IReadOnlyList<string>? ParametersOf(ISymbol member) => member switch
+    {
+        IMethodSymbol method => method.Parameters.Select(ParameterKey).ToList(),
+        IPropertySymbol { IsIndexer: true } indexer => indexer.Parameters.Select(ParameterKey).ToList(),
+        _ => null,
+    };
+
+    // A method's own type parameters can have another name in each declaration, so the position stands for them. Overloads
+    // cannot differ in ref, out and in alone, but by value against by reference they can.
+    private static string ParameterKey(IParameterSymbol parameter)
+        => (parameter.RefKind == RefKind.None ? "" : "ref ")
+            + (parameter.Type is ITypeParameterSymbol { TypeParameterKind: TypeParameterKind.Method } t
+                ? "!!" + t.Ordinal
+                : parameter.Type.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat
+                    .RemoveMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier)));
+
+    /// <summary>
     /// The first member of <paramref name="container"/> or the types it inherits from with the name and the signature
     /// <paramref name="query"/> asks for, that <paramref name="accept"/> takes.
     /// </summary>

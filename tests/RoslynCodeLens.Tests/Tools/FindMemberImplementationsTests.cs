@@ -345,4 +345,163 @@ public class FindMemberImplementationsTests
         var summary = JsonSerializer.Serialize(FindImplementationsTool.BuildResult(result, limit: 200).Summary);
         Assert.Contains("\"status\":\"ok\"", summary, StringComparison.Ordinal);
     }
+
+    private const string Inherited = """
+        namespace Demo;
+        public class A
+        {
+            public virtual void Run(int a) { }
+            public virtual void Run(string a) { }
+            private void Hidden() { }
+        }
+        public class B : A { public override void Run(int a) { } }
+        public class C : B { }
+        public class D : C { public override void Run(int a) { } public override void Run(string a) { } }
+        public class Sibling : A { public override void Run(int a) { } }
+        public class Renewed : A { public new virtual void Run(int a) { } }
+        public class Plain : Renewed { }
+        public class Last : Plain { public override void Run(int a) { } }
+        public class Open<T> { public virtual void Get(T key) { } }
+        public class Closed : Open<long> { }
+        public class Closer : Closed { public override void Get(long key) { } }
+        """;
+
+    [Theory]
+    // C.Run is B.Run(int), so the override in Sibling is none of it, and A.Run(string).
+    [InlineData("C.Run", "Demo.D.Run(int)", "Demo.D.Run(string)")]
+    [InlineData("Demo.C.Run(string)", "Demo.D.Run(string)")]
+    // B declares another overload, and inherits this one.
+    [InlineData("B.Run(string)", "Demo.D.Run(string)")]
+    // A.Run(int) is hidden.
+    [InlineData("Plain.Run(int)", "Demo.Last.Run(int)")]
+    [InlineData("Closed.Get(long)", "Demo.Closer.Get(long)")]
+    public void InheritedMember_IsFoundThroughTheTypeThatInheritsIt(string symbol, params string[] expected)
+        => Assert.Equal(expected, Names(Inherited, symbol));
+
+    [Theory]
+    [InlineData("C.Hidden")]
+    [InlineData("C.Nope")]
+    [InlineData("M:Demo.C.Run(System.Int32)")]
+    public void NameThatIsNotInherited_IsNotFound(string symbol)
+        => Assert.False(Find(RenameTestWorkspace.Create(("Code.cs", Inherited)), symbol).Found);
+
+    [Fact]
+    public void InheritedInterfaceMember_ReturnsImplementationsOfEveryOverload()
+    {
+        const string source = """
+            namespace Demo;
+            public interface IBase { void Run(int a); void Run(string a); void Other(); }
+            public interface IDerived : IBase { new void Other(); }
+            public interface ILast : IDerived { }
+            public class W : ILast
+            {
+                public void Run(int a) { }
+                public void Run(string a) { }
+                void IBase.Other() { }
+                void IDerived.Other() { }
+            }
+            """;
+
+        Assert.Equal(["Demo.W.Run(int)", "Demo.W.Run(string)"], Names(source, "ILast.Run"));
+        Assert.Equal(["Demo.W.Demo.IDerived.Other()"], Names(source, "ILast.Other"));
+    }
+
+    /// <summary>A compiled generic type is also known by its metadata name, which the type index does not hold.</summary>
+    [Fact]
+    public void CompiledTypeByMetadataName_ReturnsImplementationsOfEveryOverload()
+    {
+        const string source = """
+            namespace Demo;
+            public class E : System.Collections.Generic.EqualityComparer<int>
+            {
+                public override bool Equals(int x, int y) => true;
+                public override bool Equals(object? o) => true;
+                public override int GetHashCode(int x) => 0;
+                public override int GetHashCode() => 0;
+            }
+            """;
+        var workspace = RenameTestWorkspace.Create(RenameTestWorkspaceOptions.FrameworkReferences, ("Code.cs", source));
+
+        // The type declares the first one and inherits the second one from System.Object.
+        Assert.Contains(
+            "Demo.E.GetHashCode(int)", Names(Find(workspace, "System.Collections.Generic.EqualityComparer`1.GetHashCode")));
+        Assert.Contains(
+            "Demo.E.GetHashCode()", Names(Find(workspace, "System.Collections.Generic.EqualityComparer`1.GetHashCode()")));
+    }
+
+    [Theory]
+    [InlineData("Lib.Shell.Run", "App.Own.Run(int)", "App.Own.Run(string)")]
+    [InlineData("Lib.Shell.Run(string)", "App.Own.Run(string)")]
+    [InlineData("Lib.Box`1.Put", "App.Own.Inner.Put(int)", "App.Own.Inner.Put(string)")]
+    public void CompiledMember_ReturnsOverridesOfEveryOverload(string symbol, params string[] expected)
+    {
+        var (lib, _) = RenameTestWorkspace.Create(("Lib", [("Lib.cs", """
+            namespace Lib;
+            public class Base { public virtual void Run(int a) { } public virtual void Run(string a) { } }
+            public class Shell : Base { }
+            public class Box<T> { public virtual void Put(int a) { } public virtual void Put(string a) { } }
+            """)]));
+        using var image = new MemoryStream();
+        Assert.True(lib.Compilations.Values.Single().Emit(image).Success);
+
+        var appId = ProjectId.CreateNewId();
+        var solution = new AdhocWorkspace().CurrentSolution
+            .AddProject(ProjectInfo.Create(
+                    appId, VersionStamp.Create(), "App", "App", LanguageNames.CSharp,
+                    compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                .WithMetadataReferences([TestReferences.CoreLib, MetadataReference.CreateFromImage(image.ToArray())]))
+            .AddDocument(DocumentId.CreateNewId(appId), "App.cs", """
+                namespace App;
+                public class Own : Lib.Shell
+                {
+                    public override void Run(int a) { }
+                    public override void Run(string a) { }
+                    public class Inner : Lib.Box<int> { public override void Put(int a) { } public override void Put(string a) { } }
+                }
+                """, filePath: "App.cs");
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(
+                [KeyValuePair.Create(appId, solution.GetProject(appId)!.GetCompilationAsync().GetAwaiter().GetResult()!)]),
+        };
+
+        Assert.Equal(expected, Names(Find((loaded, new SymbolResolver(loaded)), symbol)));
+    }
+
+    [Fact]
+    public void ImplementationDeclaredPerTargetFramework_ReportsEveryDeclaration()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Lib", [("net9.0", ["NET9"]), ("net10.0", ["NET10"])], ("Code.cs", """
+                namespace Demo;
+                public interface IW { void Run(); void Same(); }
+                public class W : IW
+                {
+                    public void Same() { }
+                #if NET9
+                    public void Run() { }
+                #else
+                    public void Run() { }
+                #endif
+                }
+                """));
+
+        Assert.Equal([7, 9], Find(workspace, "IW.Run").Implementations.Select(i => i.Line).Order());
+        Assert.Equal([5], Find(workspace, "IW.Same").Implementations.Select(i => i.Line));
+    }
+
+    [Fact]
+    public void Implementation_CarriesItsOrigin()
+    {
+        var workspace = RenameTestWorkspace.Create(
+            ("Code.cs", "namespace Demo; public class Res : System.IDisposable { public void Dispose() { } }"));
+
+        var result = Find(workspace, "System.IDisposable.Dispose").Implementations;
+
+        Assert.Equal(MetadataSymbolResolver.SourceOrigin, Assert.Single(result, i => i.File.Length > 0).Origin);
+        var compiled = result.Where(i => i.File.Length == 0).ToList();
+        Assert.NotEmpty(compiled);
+        Assert.All(compiled, i => Assert.Equal("System.Private.CoreLib", i.Origin?.AssemblyName));
+    }
 }
