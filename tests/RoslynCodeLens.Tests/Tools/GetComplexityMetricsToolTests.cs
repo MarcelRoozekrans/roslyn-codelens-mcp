@@ -160,7 +160,7 @@ public class GetComplexityMetricsToolTests
     /// project-scoped discriminator is required.
     /// <para>
     /// This was decided by measurement, not reasoning: adding
-    /// <c>scopeDiscriminator: (p, _) =&gt; p</c> to the scan makes this report 2 and fails.
+    /// <c>scopeDiscriminator: (_, p, _) =&gt; p</c> to the scan makes this report 2 and fails.
     /// </para>
     /// </summary>
     [Fact]

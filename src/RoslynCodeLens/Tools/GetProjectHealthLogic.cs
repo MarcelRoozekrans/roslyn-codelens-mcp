@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.TestDiscovery;
@@ -123,7 +124,7 @@ public static class GetProjectHealthLogic
         var byProjectFile = new Dictionary<(string FilePath, string Name), List<(string Project, string TargetFramework)>>();
         foreach (var p in projects)
         {
-            if (p.FilePath is { } filePath && SplitTargetFramework(p.Name) is var (name, targetFramework))
+            if (p.FilePath is { } filePath && ProjectNames.SplitTargetFramework(p.Name) is var (name, targetFramework))
             {
                 if (!byProjectFile.TryGetValue((filePath, name), out var members))
                     byProjectFile[(filePath, name)] = members = [];
@@ -148,17 +149,6 @@ public static class GetProjectHealthLogic
         }
 
         return rows;
-    }
-
-    // "Core(net8.0)" -> ("Core", "net8.0"). Roslyn parses the same form in ProjectInfo.NameAndFlavor, which is internal.
-    // The last "(" starts the target framework, since a target framework moniker has no parentheses and a project
-    // name may: "A(b)(net8.0)" -> ("A(b)", "net8.0").
-    private static (string Name, string TargetFramework)? SplitTargetFramework(string projectName)
-    {
-        var open = projectName.LastIndexOf('(');
-        if (open <= 0 || open >= projectName.Length - 2 || projectName[^1] != ')')
-            return null;
-        return (projectName[..open], projectName[(open + 1)..^1]);
     }
 
     // The findings of every project in the row, in the row's project order, so hotspots without a sort key are stable.

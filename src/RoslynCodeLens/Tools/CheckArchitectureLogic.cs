@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
@@ -21,6 +22,9 @@ namespace RoslynCodeLens.Tools;
 /// <item><description><b>Self-references are always allowed.</b> A scope depending on itself is
 /// not a layering violation, under either rule kind.</description></item>
 /// </list>
+/// <para>A rule whose pattern names no scope still runs, and the result lists the pattern. A
+/// misspelled or case-mismatched pattern would otherwise read exactly like a boundary that holds,
+/// while a rule for a namespace that does not exist yet is legitimate and must stay usable.</para>
 /// </remarks>
 public static class CheckArchitectureLogic
 {
@@ -29,6 +33,88 @@ public static class CheckArchitectureLogic
     public const string ForbidKind = "forbid";
     public const string AllowOnlyKind = "allowOnly";
 
+    /// <summary>
+    /// Which rule patterns have matched a scope so far. A <c>from</c> pattern is matched by a scope
+    /// that can be a source; a <c>to</c> pattern by a scope that can be a target.
+    /// </summary>
+    private sealed class PatternCoverage
+    {
+        private readonly IReadOnlyList<ArchitectureRule> _rules;
+        private readonly Func<string, string, bool> _matches;
+        private readonly bool[] _from;
+        private readonly bool[][] _to;
+        private readonly HashSet<string> _observedTargets = new(StringComparer.Ordinal);
+        private int _remainingFrom;
+        private int _remainingTo;
+
+        public PatternCoverage(IReadOnlyList<ArchitectureRule> rules, Func<string, string, bool> matches)
+        {
+            _rules = rules;
+            _matches = matches;
+            _from = new bool[rules.Count];
+            _to = rules.Select(r => new bool[r.To.Count]).ToArray();
+            _remainingFrom = rules.Count;
+            _remainingTo = rules.Sum(r => r.To.Count);
+        }
+
+        public bool AllToMatched => _remainingTo == 0;
+
+        public void ObserveSource(string scope)
+        {
+            for (var i = 0; _remainingFrom > 0 && i < _rules.Count; i++)
+            {
+                if (!_from[i] && _matches(_rules[i].From, scope))
+                {
+                    _from[i] = true;
+                    _remainingFrom--;
+                }
+            }
+        }
+
+        public void ObserveTarget(string scope)
+        {
+            // The scan reports a target scope once per reference, and while a pattern stays
+            // unmatched every one of them would test it again.
+            if (_remainingTo == 0 || !_observedTargets.Add(scope))
+                return;
+
+            for (var i = 0; _remainingTo > 0 && i < _rules.Count; i++)
+            {
+                var to = _rules[i].To;
+                for (var j = 0; j < to.Count; j++)
+                {
+                    if (!_to[i][j] && _matches(to[j], scope))
+                    {
+                        _to[i][j] = true;
+                        _remainingTo--;
+                    }
+                }
+            }
+        }
+
+        public IReadOnlyList<UnmatchedRulePatterns> Unmatched()
+        {
+            var unmatched = new List<UnmatchedRulePatterns>();
+            for (var i = 0; i < _rules.Count; i++)
+            {
+                var rule = _rules[i];
+                var to = new List<string>();
+                for (var j = 0; j < rule.To.Count; j++)
+                {
+                    if (!_to[i][j])
+                        to.Add(rule.To[j]);
+                }
+
+                if (_from[i] && to.Count == 0)
+                    continue;
+
+                unmatched.Add(new UnmatchedRulePatterns(i, _from[i] ? [] : [rule.From], to));
+            }
+
+            return unmatched;
+        }
+    }
+
     private sealed class Accumulator
     {
         public int Count;
@@ -36,7 +122,7 @@ public static class CheckArchitectureLogic
         public string ToPattern = string.Empty;
     }
 
-    public static IReadOnlyList<ArchitectureViolation> Execute(
+    public static ArchitectureCheckResult Execute(
         LoadedSolution loaded,
         SymbolResolver resolver,
         IReadOnlyList<ArchitectureRule> rules,
@@ -53,7 +139,7 @@ public static class CheckArchitectureLogic
     /// below is this tool's central performance claim, and the only evidence that it is still doing
     /// anything is how many models a scan builds — a number nothing else exposes.
     /// </param>
-    internal static IReadOnlyList<ArchitectureViolation> ExecuteCore(
+    internal static ArchitectureCheckResult ExecuteCore(
         LoadedSolution loaded,
         SymbolResolver resolver,
         IReadOnlyList<ArchitectureRule> rules,
@@ -65,7 +151,12 @@ public static class CheckArchitectureLogic
         Validate(rules, scope, maxSitesPerViolation);
 
         var byNamespace = string.Equals(scope, NamespaceScope, StringComparison.Ordinal);
+        Func<string, string, bool> matches = byNamespace
+            ? ScopePattern.Matches
+            : ProjectPatternMatcher(loaded.Solution);
+        var coverage = new PatternCoverage(rules, matches);
         var groups = new Dictionary<(int RuleIndex, string Source, string Target), Accumulator>();
+        var countedSites = new HashSet<(int RuleIndex, string Source, string Target, string File, int Position)>();
 
         var generatedTargets = new Dictionary<string, bool>(StringComparer.Ordinal);
         var solutionScopeNames = SolutionScopeNames(loaded.Solution);
@@ -83,17 +174,38 @@ public static class CheckArchitectureLogic
         // compilation, so walking it twice would double-count one written reference — dedupe by
         // identity alone. Under project scope its source scope DIFFERS per compilation, so an
         // undiscriminated key would credit the file to whichever project was enumerated first and
-        // silently drop the other project's violations entirely. Discriminating by project name
-        // still collapses multi-targeting, where the several compilations share one project name.
+        // silently drop the other project's violations entirely. Each target framework of a
+        // multi-targeted project is a project of its own, named Demo(net10.0), so it is walked too.
+        // The key is the project's id, not its name: two projects in different folders can share a
+        // name, and a file they share would otherwise be walked in only one of them.
+        //
+        // A file with `#if` is the exception under namespace scope: each compilation parses it with
+        // its own preprocessor symbols, so its copies differ, and walking only the first would miss
+        // every reference, and every namespace, inside another target framework's branch. Such a
+        // file is walked per compilation, and `countedSites` keeps the code its copies share from
+        // being counted twice. A shared file without `#if` is still walked once under namespace
+        // scope, even where the projects bind a name in it differently, say through their own
+        // global using aliases: that takes a per-project alias over the same text, which is rare
+        // enough that the cost of walking every shared file per project is not worth paying.
         var scans = SolutionScanner.EnumerateTrees(
             loaded,
             resolver,
             projectFilter: byNamespace
                 ? null
-                : (_, projectName) => rules.Any(r => ScopePattern.Matches(r.From, projectName)),
-            scopeDiscriminator: byNamespace ? null : (projectName, _) => projectName,
+                : (_, projectName) => rules.Any(r => matches(r.From, projectName)),
+            scopeDiscriminator: byNamespace
+                ? (projectId, _, tree) => HasConditionalDirectives(tree, cancellationToken) ? ProjectKey(projectId) : string.Empty
+                : (projectId, _, _) => ProjectKey(projectId),
             modelFactory: modelFactory,
             cancellationToken: cancellationToken);
+
+        // Under project scope every project is a source scope, including those the filter above
+        // keeps out of the scan.
+        if (!byNamespace)
+        {
+            foreach (var projectId in loaded.Compilations.Keys)
+                coverage.ObserveSource(resolver.GetProjectName(projectId));
+        }
 
         foreach (var scan in scans)
         {
@@ -103,10 +215,18 @@ public static class CheckArchitectureLogic
             // any rule's From, the tree cannot produce a violation — skip it BEFORE creating a
             // semantic model. This is what keeps cost proportional to the rules written rather
             // than to solution size, and is why ScanTree hands over a model FACTORY.
-            if (byNamespace && !DeclaredScopes(scan.Root).Any(s => rules.Any(r => ScopePattern.Matches(r.From, s))))
-                continue;
+            if (byNamespace)
+            {
+                var declared = DeclaredScopes(scan.Root);
+                foreach (var sourceScope in SourceScopes(scan.Root))
+                    coverage.ObserveSource(sourceScope);
+
+                if (!declared.Any(s => rules.Any(r => matches(r.From, s))))
+                    continue;
+            }
 
             var model = scan.SemanticModel();
+            var treeIdentity = SolutionScanner.TreeIdentity(scan.Tree, cancellationToken);
 
             // `using` directives are deliberately NOT walked. A using is not itself a
             // dependency — it is a name-resolution convenience — and counting it breaks the
@@ -135,6 +255,11 @@ public static class CheckArchitectureLogic
                     ? NamespaceOf(target)
                     : TargetProject(target, resolver);
 
+                // Before the self-reference check: a scope a tree depends on exists, whoever
+                // depends on it. Once every `to` pattern has matched, this costs one comparison.
+                if (!coverage.AllToMatched)
+                    coverage.ObserveTarget(targetScope);
+
                 // Self-reference: never a violation, under either rule kind.
                 if (string.Equals(sourceScope, targetScope, StringComparison.Ordinal))
                     continue;
@@ -149,23 +274,27 @@ public static class CheckArchitectureLogic
                 for (var i = 0; i < rules.Count; i++)
                 {
                     var rule = rules[i];
-                    if (!ScopePattern.Matches(rule.From, sourceScope))
+                    if (!matches(rule.From, sourceScope))
                         continue;
 
                     string? toPattern;
                     if (string.Equals(rule.Kind, ForbidKind, StringComparison.Ordinal))
                     {
-                        toPattern = rule.To.FirstOrDefault(p => ScopePattern.Matches(p, targetScope));
+                        toPattern = rule.To.FirstOrDefault(p => matches(p, targetScope));
                         if (toPattern is null)
                             continue;
                     }
                     else
                     {
                         // allowOnly ignores everything outside the solution.
-                        if (!eligibleForAllowOnly || rule.To.Any(p => ScopePattern.Matches(p, targetScope)))
+                        if (!eligibleForAllowOnly || rule.To.Any(p => matches(p, targetScope)))
                             continue;
                         toPattern = string.Join(", ", rule.To);
                     }
+
+                    // One written reference is one site, however many compilations walked its file.
+                    if (!countedSites.Add((i, sourceScope, targetScope, treeIdentity, name.SpanStart)))
+                        continue;
 
                     var key = (i, sourceScope, targetScope);
                     if (!groups.TryGetValue(key, out var accumulator))
@@ -189,7 +318,7 @@ public static class CheckArchitectureLogic
             }
         }
 
-        return groups
+        var violations = groups
             .OrderBy(g => g.Key.RuleIndex)
             .ThenByDescending(g => g.Value.Count)
             .ThenBy(g => g.Key.Source, StringComparer.Ordinal)
@@ -205,6 +334,134 @@ public static class CheckArchitectureLogic
                 ReferenceCount: g.Value.Count,
                 Sites: g.Value.Sites))
             .ToList();
+
+        // The references the scan walked cover the `to` patterns of a typical rule set. Only a
+        // pattern still unmatched pays for a look at every scope the solution can reach.
+        if (!coverage.AllToMatched)
+        {
+            if (byNamespace)
+                ObserveNamespaceTargets(loaded, resolver, coverage, cancellationToken);
+            else
+                ObserveProjectTargets(loaded, resolver, coverage);
+        }
+
+        return new ArchitectureCheckResult(violations, coverage.Unmatched());
+    }
+
+    /// <summary>
+    /// A multi-targeted project is loaded once per target framework, as <c>Demo(net10.0)</c>, so
+    /// the plain project name <c>Demo</c> names each of them. The full name still selects one
+    /// target framework.
+    /// </summary>
+    /// <remarks>
+    /// The plain name is taken only from a name MSBuildWorkspace built that way: the file name of
+    /// the project plus a target framework. A project file literally named <c>A(b).csproj</c>, or a
+    /// project without a file, keeps its name whole, so the pattern <c>A</c> does not reach it. The plain names are worked out
+    /// once here, since the scan matches patterns against project names for every reference.
+    /// </remarks>
+    private static Func<string, string, bool> ProjectPatternMatcher(Solution solution)
+    {
+        var plainNames = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var project in solution.Projects)
+        {
+            if (ProjectNames.SplitTargetFramework(project.Name) is var (name, _)
+                && project.FilePath is { } filePath
+                && string.Equals(Path.GetFileNameWithoutExtension(filePath), name, StringComparison.Ordinal))
+            {
+                plainNames.TryAdd(project.Name, name);
+            }
+        }
+
+        return (pattern, scope) => ScopePattern.Matches(pattern, scope)
+            || (plainNames.TryGetValue(scope, out var plain) && ScopePattern.Matches(pattern, plain));
+    }
+
+    /// <summary>
+    /// Every namespace that holds a type, in the solution's own assemblies (generated code
+    /// included, since <c>forbid</c> evaluates generated targets) and in every assembly they
+    /// reference, whether or not anything uses it. A namespace that holds only other namespaces is
+    /// left out: no type has it as its namespace, so an exact pattern for it never matches.
+    /// </summary>
+    private static void ObserveNamespaceTargets(
+        LoadedSolution loaded, SymbolResolver resolver, PatternCoverage coverage, CancellationToken cancellationToken)
+    {
+        // Each project's own assembly is walked: the compilations of a multi-targeted project share
+        // a name and version but not their content, since each target framework compiles its own
+        // `#if` branches. A referenced project, seen through another compilation, is one of those.
+        //
+        // A metadata assembly is walked once per build, keyed by its module version id: neither
+        // its identity, which two builds for different target frameworks can share, nor its
+        // symbol, which Roslyn shares between compilations only when they bind their references
+        // the same way, so a symbol key could walk the whole framework once per project.
+        var walkedMetadata = new HashSet<(AssemblyIdentity Identity, Guid ModuleVersionId)>();
+        var walkedOther = new HashSet<IAssemblySymbol>(SymbolEqualityComparer.Default);
+        var pending = new Stack<INamespaceSymbol>();
+
+        foreach (var compilation in loaded.Compilations.Values)
+        {
+            foreach (var assembly in compilation.SourceModule.ReferencedAssemblySymbols.Prepend(compilation.Assembly))
+            {
+                if (!ShouldWalk(assembly, compilation, resolver, walkedMetadata, walkedOther))
+                    continue;
+
+                pending.Push(assembly.GlobalNamespace);
+                while (pending.Count > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var ns = pending.Pop();
+                    if (!ns.GetTypeMembers().IsEmpty)
+                    {
+                        coverage.ObserveTarget(ns.IsGlobalNamespace ? string.Empty : ns.ToDisplayString());
+                        if (coverage.AllToMatched)
+                            return;
+                    }
+
+                    foreach (var child in ns.GetNamespaceMembers())
+                        pending.Push(child);
+                }
+            }
+        }
+    }
+
+    private static bool ShouldWalk(
+        IAssemblySymbol assembly,
+        Compilation compilation,
+        SymbolResolver resolver,
+        HashSet<(AssemblyIdentity, Guid)> walkedMetadata,
+        HashSet<IAssemblySymbol> walkedOther)
+    {
+        if (SymbolEqualityComparer.Default.Equals(assembly, compilation.Assembly))
+            return true;
+
+        if (assembly.GetMetadata()?.GetModules() is [var module, ..])
+            return walkedMetadata.Add((assembly.Identity, module.GetModuleVersionId()));
+
+        // A project reference whose project is loaded is walked as that project's own assembly.
+        return resolver.GetDeclaringProjectName(assembly.GlobalNamespace).Length == 0
+            && walkedOther.Add(assembly);
+    }
+
+    /// <summary>
+    /// Every project, and every assembly a project references, named as <see cref="TargetProject"/>
+    /// names a target: by its project when a loaded project declares it, otherwise by the
+    /// assembly. A project whose assembly name differs from its project name is therefore not a
+    /// scope under its assembly name, which no rule could ever match.
+    /// </summary>
+    private static void ObserveProjectTargets(LoadedSolution loaded, SymbolResolver resolver, PatternCoverage coverage)
+    {
+        foreach (var (projectId, compilation) in loaded.Compilations)
+        {
+            coverage.ObserveTarget(resolver.GetProjectName(projectId));
+            foreach (var assembly in compilation.SourceModule.ReferencedAssemblySymbols)
+            {
+                var project = resolver.GetDeclaringProjectName(assembly.GlobalNamespace);
+                coverage.ObserveTarget(project.Length > 0 ? project : assembly.Name);
+            }
+
+            if (coverage.AllToMatched)
+                return;
+        }
     }
 
     private static void Validate(IReadOnlyList<ArchitectureRule> rules, string scope, int maxSitesPerViolation)
@@ -270,6 +527,20 @@ public static class CheckArchitectureLogic
         }
     }
 
+    private static string ProjectKey(ProjectId projectId) => projectId.Id.ToString("N");
+
+    /// <summary>
+    /// Whether the tree holds an <c>#if</c> (every <c>#elif</c> follows one), so compilations with
+    /// different preprocessor symbols see different code in it. A <c>#region</c>, <c>#pragma</c> or
+    /// <c>#nullable</c> leaves the code the same.
+    /// </summary>
+    private static bool HasConditionalDirectives(SyntaxTree tree, CancellationToken cancellationToken)
+    {
+        var root = tree.GetRoot(cancellationToken);
+        return root is CSharpSyntaxNode { ContainsDirectives: true } csharp
+            && csharp.GetFirstDirective(d => d is IfDirectiveTriviaSyntax) is not null;
+    }
+
     /// <summary>
     /// Every scope a tree could count as a source for. All namespace declarations (block and
     /// file-scoped, nested ones flattened), plus the global namespace when any member sits outside
@@ -295,6 +566,34 @@ public static class CheckArchitectureLogic
         }
 
         return scopes;
+    }
+
+    /// <summary>
+    /// The scopes a tree's references can be attributed to: each namespace declaration that holds
+    /// a type directly, plus the global namespace when the file holds a type or an attribute outside
+    /// any namespace. Unlike <see cref="DeclaredScopes"/> this leaves
+    /// out a namespace that only wraps other namespaces, such as <c>A</c> in
+    /// <c>namespace A { namespace B { class C { } } }</c>: no reference is ever made from it, so
+    /// a <c>from</c> pattern naming it can never fire.
+    /// </summary>
+    private static IEnumerable<string> SourceScopes(SyntaxNode root)
+    {
+        foreach (var declaration in root
+                     .DescendantNodes(descendIntoChildren: n =>
+                         n is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax)
+                     .OfType<BaseNamespaceDeclarationSyntax>())
+        {
+            if (declaration.Members.Any(m => m is not BaseNamespaceDeclarationSyntax))
+                yield return FullNamespaceName(declaration);
+        }
+
+        // `[assembly: ...]` attributes are not members, but the names in them are references made
+        // from the global namespace.
+        if (root is CompilationUnitSyntax unit
+            && (unit.AttributeLists.Count > 0 || unit.Members.Any(m => m is not BaseNamespaceDeclarationSyntax)))
+        {
+            yield return string.Empty;
+        }
     }
 
     private static string FullNamespaceName(BaseNamespaceDeclarationSyntax declaration)

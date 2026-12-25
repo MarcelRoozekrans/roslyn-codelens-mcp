@@ -50,14 +50,22 @@ public static class CheckArchitectureTool
                  "edge, each with a full `referenceCount` and the first `maxSitesPerViolation` " +
                  "sites. Sorted by rule order, then by descending reference count. Generated code " +
                  "is never reported as the SOURCE of a violation under either kind. Envelope adds " +
-                 "a `byRule` / `totalReferences` / `rulesEvaluated` " +
-                 "summary.")]
+                 "a `byRule` / `totalReferences` / `rulesEvaluated` / `unmatchedPatterns` " +
+                 "summary. `unmatchedPatterns` lists, per rule, the `from` patterns that match no " +
+                 "source scope (a namespace holding hand-written types, or a project) and the `to` " +
+                 "patterns that match no scope in the solution or its references: such a rule " +
+                 "still runs, but " +
+                 "its empty result proves nothing, so check it for a typo (matching is " +
+                 "case-sensitive). With `scope: \"project\"` a multi-targeted project is named " +
+                 "per target framework, such as `Demo(net10.0)`; the plain name `Demo` matches " +
+                 "every one of them.")]
     public static ToolListResult<ArchitectureViolation> Execute(
         MultiSolutionManager manager,
         [Description("Layering rules to evaluate, in priority order. Each is `kind` (`forbid` or " +
                      "`allowOnly`), `from`, `to` (array of patterns), and an optional `description`.")]
             ArchitectureRuleInput[] rules,
-        [Description("Scope compared by the rules: `namespace` (default) or `project`.")]
+        [Description("Scope compared by the rules: `namespace` (default) or `project`. Under " +
+                     "`project`, a target outside the solution is named by its assembly.")]
             string scope = "namespace",
         [Description("Maximum example sites recorded per violated edge (default: 5). The full " +
                      "reference count is reported regardless.")]
@@ -71,10 +79,10 @@ public static class CheckArchitectureTool
         var context = sm.EnsureLoaded();
 
         var parsed = ToModel(rules);
-        var raw = CheckArchitectureLogic.Execute(
+        var result = CheckArchitectureLogic.Execute(
             context.Loaded, context.Resolver, parsed, scope, maxSitesPerViolation);
 
-        return BuildResult(raw, parsed, limit ?? DefaultLimit);
+        return BuildResult(result, parsed, limit ?? DefaultLimit);
     }
 
     internal static IReadOnlyList<ArchitectureRule> ToModel(ArchitectureRuleInput[]? rules)
@@ -89,12 +97,13 @@ public static class CheckArchitectureTool
     /// rather than the page the caller happened to receive.
     /// </summary>
     internal static ToolListResult<ArchitectureViolation> BuildResult(
-        IReadOnlyList<ArchitectureViolation> raw, IReadOnlyList<ArchitectureRule> rules, int limit)
-        => ToolListResult.Create(raw, limit, BuildSummary(raw, rules));
+        ArchitectureCheckResult result, IReadOnlyList<ArchitectureRule> rules, int limit)
+        => ToolListResult.Create(result.Violations, limit, BuildSummary(result, rules));
 
-    internal static object BuildSummary(
-        IReadOnlyList<ArchitectureViolation> items, IReadOnlyList<ArchitectureRule> rules)
+    internal static object BuildSummary(ArchitectureCheckResult result, IReadOnlyList<ArchitectureRule> rules)
     {
+        var items = result.Violations;
+
         // Keyed by the RULE AS WRITTEN, so one rule is always one bucket. Keying on the matched
         // `to` pattern instead split a `forbid` with several `to` patterns across several
         // buckets while `rulesEvaluated` reported one — a summary that contradicted itself.
@@ -104,11 +113,19 @@ public static class CheckArchitectureTool
             .GroupBy(v => RuleKey(v.RuleIndex, rules[v.RuleIndex]), StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Sum(v => v.ReferenceCount), StringComparer.Ordinal);
 
+        // Same key as byRule. Always present, so an empty object is a positive statement that
+        // every pattern named a scope rather than a field the caller has to know might be missing.
+        var unmatchedPatterns = result.UnmatchedPatterns.ToDictionary(
+            u => RuleKey(u.RuleIndex, rules[u.RuleIndex]),
+            u => new { from = u.From, to = u.To },
+            StringComparer.Ordinal);
+
         return new
         {
             byRule,
             totalReferences = items.Sum(v => v.ReferenceCount),
             rulesEvaluated = rules.Count,
+            unmatchedPatterns,
         };
     }
 

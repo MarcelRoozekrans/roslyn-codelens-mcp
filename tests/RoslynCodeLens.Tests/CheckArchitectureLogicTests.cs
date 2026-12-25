@@ -36,6 +36,13 @@ public class CheckArchitectureLogicTests
         IReadOnlyList<ArchitectureRule> rules,
         string scope = "namespace",
         int maxSitesPerViolation = 5)
+        => Check(workspace, rules, scope, maxSitesPerViolation).Violations;
+
+    private static ArchitectureCheckResult Check(
+        (LoadedSolution Loaded, SymbolResolver Resolver) workspace,
+        IReadOnlyList<ArchitectureRule> rules,
+        string scope = "namespace",
+        int maxSitesPerViolation = 5)
         => CheckArchitectureLogic.Execute(
             workspace.Loaded, workspace.Resolver, rules, scope, maxSitesPerViolation);
 
@@ -439,6 +446,73 @@ public class CheckArchitectureLogicTests
             ("App.B", new[] { ("Shared.cs", Linked) }));
     }
 
+    // A linked file with `#if` is walked in each project that compiles it, and its references still count once.
+    [Fact]
+    public void LinkedFileWithConditionalDirectives_UnderNamespaceScope_IsStillCountedOnce()
+    {
+        const string Linked = """
+            namespace Demo.Infrastructure;
+            public class Repo { public Demo.Domain.Order? A; }
+            #if NEVER_DEFINED
+            public class Unused { }
+            #endif
+            """;
+        var workspace = RenameTestWorkspace.Create(
+            ("Domain", new[] { ("Order.cs", "namespace Demo.Domain; public class Order { }") }),
+            ("App.A", new[] { ("Shared.cs", Linked) }),
+            ("App.B", new[] { ("Shared.cs", Linked) }));
+
+        var created = 0;
+        var violation = Assert.Single(CheckArchitectureLogic.ExecuteCore(
+            workspace.Loaded, workspace.Resolver, [Forbid("Demo.Infrastructure.*", "Demo.Domain.*")], "namespace", 5,
+            modelFactory: (compilation, tree) =>
+            {
+                created++;
+                return compilation.GetSemanticModel(tree);
+            }).Violations);
+
+        Assert.Equal(2, created);
+        Assert.Equal(1, violation.ReferenceCount);
+        Assert.Single(violation.Sites);
+    }
+
+    // Two projects in different folders can share a name. Each binds `Target` to its own type through a global
+    // alias, so the file they share depends on Demo.A in one and on Demo.B in the other.
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) SameNamedProjectsSharingAFile(string shared)
+        => RenameTestWorkspace.Create(
+            ("LibA", new[] { ("A.cs", "namespace Demo.A; public class Thing { }") }),
+            ("LibB", new[] { ("B.cs", "namespace Demo.B; public class Thing { }") }),
+            ("Common", new[] { ("one/Alias.cs", "global using Target = Demo.A.Thing;"), ("Shared.cs", shared) }),
+            ("Common", new[] { ("two/Alias.cs", "global using Target = Demo.B.Thing;"), ("Shared.cs", shared) }));
+
+    [Fact]
+    public void SameNamedProjectsSharingAConditionalFile_UnderNamespaceScope_AreEachWalked()
+    {
+        var workspace = SameNamedProjectsSharingAFile("""
+            namespace Demo.Shared;
+            public class S { public Target? X; }
+            #if NEVER_DEFINED
+            #endif
+            """);
+
+        var result = Check(workspace, [Forbid("Demo.Shared", "Demo.A"), Forbid("Demo.Shared", "Demo.B")]);
+
+        Assert.Equal([0, 1], result.Violations.Select(v => v.RuleIndex).Order());
+    }
+
+    [Fact]
+    public void SameNamedProjectsSharingAFile_UnderProjectScope_AreEachWalked()
+    {
+        var workspace = SameNamedProjectsSharingAFile("""
+            namespace Demo.Shared;
+            public class S { public Target? X; }
+            """);
+
+        var result = Check(workspace, [Forbid("Common", "LibA"), Forbid("Common", "LibB")], scope: "project");
+
+        Assert.Equal([0, 1], result.Violations.Select(v => v.RuleIndex).Order());
+    }
+
     // 11
     [Fact]
     public void GeneratedCode_IsSkipped()
@@ -762,11 +836,12 @@ public class CheckArchitectureLogicTests
             new ArchitectureRule("forbid", "Demo.Infrastructure.*", ["Demo.Domain.*", "Demo.Shared.*"]),
         };
 
-        var raw = Run(workspace, rules);
+        var check = Check(workspace, rules);
+        var raw = check.Violations;
         Assert.Equal(2, raw.Count);                     // two edges...
         Assert.All(raw, v => Assert.Equal(0, v.RuleIndex));
 
-        var byRule = ByRule(CheckArchitectureTool.BuildSummary(raw, rules));
+        var byRule = ByRule(CheckArchitectureTool.BuildSummary(check, rules));
 
         var bucket = Assert.Single(byRule);             // ...but one rule, so one bucket
         Assert.Equal(2, bucket.Value);
@@ -791,7 +866,7 @@ public class CheckArchitectureLogicTests
             new ArchitectureRule("allowOnly", "Demo.Infrastructure.*", ["Demo.Shared.*"]),
         };
 
-        Assert.Equal(2, ByRule(CheckArchitectureTool.BuildSummary(Run(workspace, rules), rules)).Count);
+        Assert.Equal(2, ByRule(CheckArchitectureTool.BuildSummary(Check(workspace, rules), rules)).Count);
     }
 
     /// <summary>Reads the summary's `byRule` map off the wire shape it is actually serialized as.</summary>
@@ -920,7 +995,7 @@ public class CheckArchitectureLogicTests
             {
                 created++;
                 return compilation.GetSemanticModel(tree);
-            });
+            }).Violations;
 
         // The control: the one tree that IS bound still produces its violation, so a count of 1
         // cannot come from the scan having quietly done nothing.
@@ -944,5 +1019,432 @@ public class CheckArchitectureLogicTests
         var violation = Assert.Single(Run(workspace, [Forbid("*", "Demo.Domain.*")]));
         Assert.Equal("", violation.SourceScope);
         Assert.Equal("Demo.Domain", violation.TargetScope);
+    }
+
+    // #753 — the issue's reproduction: a class library targeting net48 and net10.0.
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) IssueWorkspace() => RenameTestWorkspace.CreateMultiTargeted(
+        "Demo",
+        [("net48", []), ("net10.0", [])],
+        ("Demo/IWorker.cs", """
+            namespace Demo;
+            public interface IWorker { int Run(int count); }
+            """),
+        ("Demo/Ui.cs", """
+            namespace Demo.Ui;
+            public static class Screen { public static int Show(Demo.IWorker worker) => worker.Run(1); }
+            """));
+
+    // Multi-targeted like the issue's project, with a reference to a CoreLib type written as a name: `int` is a
+    // predefined type, not a name node, so the issue's own files reference no other project or assembly.
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) MultiTargetedWithCoreLibReference()
+        => RenameTestWorkspace.CreateMultiTargeted(
+            "Demo",
+            [("net48", []), ("net10.0", [])],
+            ("Demo/Text.cs", """
+                namespace Demo;
+                public static class Text { public static System.Text.StringBuilder Create() => new(); }
+                """));
+
+    private static UnmatchedRulePatterns? UnmatchedOf(ArchitectureCheckResult result, int ruleIndex)
+        => result.UnmatchedPatterns.SingleOrDefault(u => u.RuleIndex == ruleIndex);
+
+    [Fact]
+    public void Unmatched_None_WhenEveryPatternMatchesAScope()
+    {
+        var result = Check(IssueWorkspace(), [Forbid("Demo.Ui", "Demo")]);
+
+        Assert.NotEmpty(result.Violations);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    [Fact]
+    public void Unmatched_FromPattern_IsReported_MatchingStaysCaseSensitive()
+    {
+        var result = Check(IssueWorkspace(), [Forbid("Demo.UI", "Demo")]);
+
+        Assert.Empty(result.Violations);
+        var unmatched = Assert.Single(result.UnmatchedPatterns);
+        Assert.Equal(0, unmatched.RuleIndex);
+        Assert.Equal(["Demo.UI"], unmatched.From);
+        Assert.Empty(unmatched.To);
+    }
+
+    [Fact]
+    public void Unmatched_ToPattern_IsReported()
+    {
+        var result = Check(IssueWorkspace(), [new ArchitectureRule("forbid", "Demo.Ui", ["Demo", "Demoo"])]);
+
+        // The matching `to` pattern still produces its violation.
+        Assert.NotEmpty(result.Violations);
+        var unmatched = Assert.Single(result.UnmatchedPatterns);
+        Assert.Empty(unmatched.From);
+        Assert.Equal(["Demoo"], unmatched.To);
+    }
+
+    [Fact]
+    public void Unmatched_WildcardPattern_MatchesWhenTheScopeOrADescendantExists()
+    {
+        var result = Check(IssueWorkspace(), [
+            Forbid("Demo.*", "Demo.Ui.*"),
+            Forbid("Demo.Ui.Screens.*", "Demo.Data.*"),
+        ]);
+
+        Assert.Null(UnmatchedOf(result, 0));
+        var unmatched = UnmatchedOf(result, 1);
+        Assert.NotNull(unmatched);
+        Assert.Equal(["Demo.Ui.Screens.*"], unmatched.From);
+        Assert.Equal(["Demo.Data.*"], unmatched.To);
+    }
+
+    // A rule over an unknown scope must not hide the results of the other rules.
+    [Fact]
+    public void Unmatched_OtherRulesStillReturnTheirViolations()
+    {
+        var result = Check(IssueWorkspace(), [Forbid("Demo.UI", "Demo"), Forbid("Demo.Ui", "Demo")]);
+
+        var violation = Assert.Single(result.Violations);
+        Assert.Equal(1, violation.RuleIndex);
+        Assert.Equal(0, Assert.Single(result.UnmatchedPatterns).RuleIndex);
+    }
+
+    // A `to` pattern names a scope when the solution can reach it, even when nothing references it: the
+    // namespace of a referenced assembly exists, so the rule is a boundary that holds, not a typo.
+    [Fact]
+    public void Unmatched_ToPattern_ReferencedButUnusedNamespace_IsMatched()
+    {
+        var result = Check(IssueWorkspace(), [Forbid("Demo.Ui", "System.Collections.Generic")]);
+
+        Assert.Empty(result.Violations);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    // A namespace that holds only other namespaces is never a scope: no type has it as its namespace, so an
+    // exact pattern for it can never match.
+    [Fact]
+    public void Unmatched_ToPattern_NamespaceWithoutTypes_IsReported()
+    {
+        var workspace = RenameTestWorkspace.Create(
+            ("Order.cs", """
+             namespace Demo.Domain;
+             public class Order { public int Id; }
+             """),
+            ("Repo.cs", """
+             namespace Demo.Infrastructure;
+             public class Repo { public Demo.Domain.Order? Load() => null; }
+             """));
+
+        var result = Check(workspace, [Forbid("Demo.Infrastructure", "Demo")]);
+
+        Assert.Equal(["Demo"], Assert.Single(result.UnmatchedPatterns).To);
+    }
+
+    // Generated code is never a source, so a namespace declared only in generated code is not a `from` scope.
+    // It is a `to` scope: `forbid` evaluates generated targets.
+    [Fact]
+    public void Unmatched_GeneratedOnlyNamespace_IsAToScopeButNotAFromScope()
+    {
+        var workspace = RenameTestWorkspace.WithGeneratedTree(
+            RenameTestWorkspace.Create(("Repo.cs", """
+                namespace Demo.Infrastructure;
+                public class Repo { }
+                """)),
+            "Gen.g.cs",
+            """
+            // <auto-generated/>
+            namespace Demo.Generated;
+            public class Registry { }
+            """);
+
+        var result = Check(workspace, [Forbid("Demo.Generated", "Demo.Generated"), Forbid("Demo.Infrastructure", "Demo.Generated")]);
+
+        var unmatched = Assert.Single(result.UnmatchedPatterns);
+        Assert.Equal(0, unmatched.RuleIndex);
+        Assert.Equal(["Demo.Generated"], unmatched.From);
+        Assert.Empty(unmatched.To);
+    }
+
+    [Fact]
+    public void Unmatched_AllowOnlyList_ReportsTheEntryThatMatchesNothing()
+    {
+        var result = Check(IssueWorkspace(), [AllowOnly("Demo.Ui", "Demo", "Demo.Shared")]);
+
+        Assert.Empty(result.Violations);
+        Assert.Equal(["Demo.Shared"], Assert.Single(result.UnmatchedPatterns).To);
+    }
+
+    // The issue's fourth case: with scope "project" a multi-targeted project is loaded once per target framework,
+    // as Demo(net48) and Demo(net10.0). The plain project name names all of them.
+    [Fact]
+    public void ProjectScope_PlainProjectName_MatchesEachTargetFramework()
+    {
+        var result = Check(IssueWorkspace(), [Forbid("Demo", "Demo")], scope: "project");
+
+        Assert.Empty(result.Violations);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    [Fact]
+    public void ProjectScope_PlainProjectName_FindsTheViolationsOfEachTargetFramework()
+    {
+        var coreLib = typeof(object).Assembly.GetName().Name!;
+
+        var result = Check(MultiTargetedWithCoreLibReference(), [Forbid("Demo", coreLib)], scope: "project");
+
+        Assert.Equal(
+            ["Demo(net10.0)", "Demo(net48)"],
+            result.Violations.Select(v => v.SourceScope).Order(StringComparer.Ordinal));
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    [Fact]
+    public void ProjectScope_WildcardPattern_MatchesATargetFrameworkName()
+    {
+        var result = Check(IssueWorkspace(), [Forbid("Demo.*", "Demo.*")], scope: "project");
+
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    [Fact]
+    public void ProjectScope_TargetFrameworkQualifiedName_StillMatchesOnlyThatFramework()
+    {
+        var coreLib = typeof(object).Assembly.GetName().Name!;
+
+        var result = Check(MultiTargetedWithCoreLibReference(), [Forbid("Demo(net48)", coreLib)], scope: "project");
+
+        Assert.Equal("Demo(net48)", Assert.Single(result.Violations).SourceScope);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    [Fact]
+    public void ProjectScope_UnknownProjectAndAssembly_AreReported()
+    {
+        var result = Check(IssueWorkspace(), [Forbid("Demoo", "Some.Assembly")], scope: "project");
+
+        var unmatched = Assert.Single(result.UnmatchedPatterns);
+        Assert.Equal(["Demoo"], unmatched.From);
+        Assert.Equal(["Some.Assembly"], unmatched.To);
+    }
+
+    // A referenced assembly is a target scope under project scope, used or not.
+    [Fact]
+    public void ProjectScope_ReferencedButUnusedAssembly_IsMatched()
+    {
+        var workspace = RenameTestWorkspace.Create(
+            ("Domain", new[] { ("Order.cs", "namespace Demo.Domain; public class Order { }") }),
+            ("Infra", new[] { ("Repo.cs", "namespace Demo.Infrastructure; public class Repo { }") }));
+
+        var result = Check(workspace, [Forbid("Infra", "Domain")], scope: "project");
+
+        Assert.Empty(result.Violations);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    // The issue's files name no CoreLib type (`int` is a predefined type, not a name node), so only the
+    // project's reference list can show that the assembly is a scope.
+    [Fact]
+    public void ProjectScope_ReferencedButUnusedMetadataAssembly_IsMatched()
+    {
+        var coreLib = typeof(object).Assembly.GetName().Name!;
+
+        var result = Check(IssueWorkspace(), [Forbid("Demo", coreLib)], scope: "project");
+
+        Assert.Empty(result.Violations);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    // Each target framework compiles its own `#if` branches, so the compilations of one multi-targeted project
+    // share an assembly name and version but not their namespaces. Both directions, because which of the two is
+    // walked first is not fixed.
+    [Fact]
+    public void Unmatched_NamespaceOfOneTargetFrameworkOnly_IsMatched()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo",
+            [("net48", ["LEGACY"]), ("net10.0", ["MODERN"])],
+            ("Demo/Variants.cs", """
+                namespace Demo { public class Root { } }
+                #if LEGACY
+                namespace Demo.Legacy { public class Old { } }
+                #endif
+                #if MODERN
+                namespace Demo.Modern { public class New { } }
+                #endif
+                """));
+
+        var result = Check(workspace, [Forbid("Demo", "Demo.Legacy"), Forbid("Demo", "Demo.Modern")]);
+
+        Assert.Empty(result.Violations);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    // A file with `#if` is parsed per target framework. The references and namespaces inside the branch of each
+    // framework count, whichever framework the scan meets first; the code outside the branches counts once.
+    [Fact]
+    public void ConditionalFile_EachTargetFrameworkBranchIsWalked_SharedCodeCountsOnce()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo",
+            [("net48", ["LEGACY"]), ("net10.0", ["MODERN"])],
+            ("Demo/Variants.cs", """
+                namespace Demo { public class Root { } }
+                namespace Demo.Shared { public class Both { public Demo.Root? R; } }
+                #if LEGACY
+                namespace Demo.Legacy { public class Old { public Demo.Root? R; } }
+                #endif
+                #if MODERN
+                namespace Demo.Modern { public class New { public Demo.Root? R; } }
+                #endif
+                """));
+
+        var result = Check(workspace, [Forbid("Demo.Legacy", "Demo"), Forbid("Demo.Modern", "Demo"), Forbid("Demo.Shared", "Demo")]);
+
+        Assert.Equal([1, 1, 1], result.Violations.OrderBy(v => v.RuleIndex).Select(v => v.ReferenceCount));
+        Assert.All(result.Violations, v => Assert.Single(v.Sites));
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    // Without `#if` the copies are identical, so a multi-targeted file is walked once.
+    [Fact]
+    public void FileWithoutConditionalDirectives_IsWalkedOnce()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo",
+            [("net48", []), ("net10.0", [])],
+            ("Demo/Plain.cs", """
+                #region Types
+                namespace Demo { public class Root { } }
+                namespace Demo.Ui { public class Screen { public Demo.Root? R; } }
+                #endregion
+                """));
+
+        var created = 0;
+        var result = CheckArchitectureLogic.ExecuteCore(
+            workspace.Loaded, workspace.Resolver, [Forbid("Demo.Ui", "Demo")], "namespace", 5,
+            modelFactory: (compilation, tree) =>
+            {
+                created++;
+                return compilation.GetSemanticModel(tree);
+            });
+
+        Assert.Equal(1, Assert.Single(result.Violations).ReferenceCount);
+        Assert.Equal(1, created);
+    }
+
+    // A namespace that only wraps other namespaces is never a source: no reference is made from it.
+    [Fact]
+    public void Unmatched_FromPattern_NamespaceWithoutTypes_IsReported()
+    {
+        var workspace = RenameTestWorkspace.Create(
+            ("Order.cs", """
+             namespace Demo.Domain { public class Order { } }
+             namespace Demo { namespace Infrastructure { public class Repo { public Demo.Domain.Order? Load() => null; } } }
+             """));
+
+        var result = Check(workspace, [Forbid("Demo", "Demo.Domain"), Forbid("Demo.Infrastructure", "Demo.Domain")]);
+
+        Assert.Equal(1, Assert.Single(result.Violations).RuleIndex);
+        var unmatched = Assert.Single(result.UnmatchedPatterns);
+        Assert.Equal(0, unmatched.RuleIndex);
+        Assert.Equal(["Demo"], unmatched.From);
+    }
+
+    // The names in an `[assembly: ...]` attribute are references from the global namespace.
+    [Fact]
+    public void Unmatched_AssemblyAttributeOnlyFile_IsAGlobalSource()
+    {
+        var workspace = RenameTestWorkspace.Create(
+            ("AssemblyInfo.cs", """[assembly: System.Reflection.AssemblyTitle("Demo")]"""));
+
+        var result = Check(workspace, [Forbid("*", "System.Reflection")]);
+
+        Assert.Equal("", Assert.Single(result.Violations).SourceScope);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    // A project file literally named with parentheses is not a target framework of another project, and neither
+    // is a project without a file.
+    [Fact]
+    public void ProjectScope_ParenthesizedProjectName_IsNotSplit()
+    {
+        var withFile = RenameTestWorkspace.CreateCompilations(
+            ("Domain(Tests)", "Domain(Tests)", [], [("Domain(Tests)/A.cs", "namespace Demo; public class A { }")]));
+        var withoutFile = RenameTestWorkspace.Create(
+            ("Domain(Tests)", new[] { ("A.cs", "namespace Demo; public class A { }") }));
+
+        Assert.Equal(["Domain"], Assert.Single(Check(withFile, [Forbid("Domain", "Domain")], scope: "project").UnmatchedPatterns).From);
+        Assert.Equal(["Domain"], Assert.Single(Check(withoutFile, [Forbid("Domain", "Domain")], scope: "project").UnmatchedPatterns).From);
+        Assert.Empty(Check(withFile, [Forbid("Domain(Tests)", "Domain(Tests)")], scope: "project").UnmatchedPatterns);
+    }
+
+    // MSBuildWorkspace names a target framework of Demo.Core.csproj Demo.Core(net10.0): the plain name is the
+    // whole file name, dots included, so the pattern Demo does not reach it.
+    [Fact]
+    public void ProjectScope_DottedProjectFileName_SplitsToTheWholeFileName()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo.Core",
+            [("net48", []), ("net10.0", [])],
+            ("Demo.Core/A.cs", "namespace Demo; public class A { }"));
+
+        Assert.Empty(Check(workspace, [Forbid("Demo.Core", "Demo.Core")], scope: "project").UnmatchedPatterns);
+        Assert.Equal(["Demo"], Assert.Single(Check(workspace, [Forbid("Demo", "Demo.Core")], scope: "project").UnmatchedPatterns).From);
+    }
+
+    // Under project scope a solution type is named by its project, never by its assembly, so the assembly name of
+    // a project is not a scope a rule could match.
+    [Fact]
+    public void ProjectScope_AssemblyNameOfAProject_IsReported()
+    {
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var coreId = ProjectId.CreateNewId();
+        var appId = ProjectId.CreateNewId();
+        solution = solution
+            .AddProject(ProjectInfo.Create(coreId, VersionStamp.Create(), "Demo.Core", "Core", LanguageNames.CSharp,
+                    compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                .WithMetadataReferences([TestReferences.CoreLib]))
+            .AddProject(ProjectInfo.Create(appId, VersionStamp.Create(), "App", "App", LanguageNames.CSharp,
+                    compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                .WithMetadataReferences([TestReferences.CoreLib])
+                .WithProjectReferences([new ProjectReference(coreId)]))
+            .AddDocument(DocumentId.CreateNewId(coreId), "Order.cs", "namespace Demo.Core; public class Order { }", filePath: "Order.cs")
+            .AddDocument(DocumentId.CreateNewId(appId), "App.cs", "namespace Demo.App; public class Shell { }", filePath: "App.cs");
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(new[] { coreId, appId }.Select(
+                id => KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!))),
+        };
+
+        var result = Check((loaded, new SymbolResolver(loaded)), [Forbid("App", "Core"), Forbid("App", "Demo.Core")], scope: "project");
+
+        var unmatched = Assert.Single(result.UnmatchedPatterns);
+        Assert.Equal(0, unmatched.RuleIndex);
+        Assert.Equal(["Core"], unmatched.To);
+    }
+
+    [Fact]
+    public void Summary_ListsUnmatchedPatternsPerRule()
+    {
+        var rules = new[] { Forbid("Demo.Ui", "Demo"), new ArchitectureRule("forbid", "Demo.UI", ["Demo", "Demoo"]) };
+        var result = Check(IssueWorkspace(), rules);
+
+        using var summary = JsonDocument.Parse(JsonSerializer.Serialize(
+            CheckArchitectureTool.BuildResult(result, rules, limit: 100).Summary));
+
+        var unmatched = Assert.Single(summary.RootElement.GetProperty("unmatchedPatterns").EnumerateObject());
+        Assert.Equal("[1] forbid Demo.UI -> Demo, Demoo", unmatched.Name);
+        Assert.Equal(["Demo.UI"], unmatched.Value.GetProperty("from").EnumerateArray().Select(e => e.GetString()));
+        Assert.Equal(["Demoo"], unmatched.Value.GetProperty("to").EnumerateArray().Select(e => e.GetString()));
+    }
+
+    [Fact]
+    public void Summary_UnmatchedPatterns_IsEmptyWhenEverythingMatched()
+    {
+        var rules = new[] { Forbid("Demo.Ui", "Demo") };
+
+        using var summary = JsonDocument.Parse(JsonSerializer.Serialize(
+            CheckArchitectureTool.BuildResult(Check(IssueWorkspace(), rules), rules, limit: 100).Summary));
+
+        Assert.Empty(summary.RootElement.GetProperty("unmatchedPatterns").EnumerateObject());
     }
 }

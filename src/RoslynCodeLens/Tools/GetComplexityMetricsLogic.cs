@@ -31,7 +31,7 @@ public static class GetComplexityMetricsLogic
         // No scopeDiscriminator: complexity is a per-FILE fact, so a file linked into two projects
         // is the same code and must be reported ONCE. (Contrast DiRegistrationScanner, where a
         // registration is a per-project fact and the discriminator is required.) Measured, not
-        // reasoned: with `scopeDiscriminator: (p, _) => p` added,
+        // reasoned: with `scopeDiscriminator: (_, p, _) => p` added,
         // Two_projects_sharing_a_file_path_are_reported_once reports 2 rows instead of 1.
         //
         // Generated code stays excluded (the scanner default): nobody refactors a generated file.

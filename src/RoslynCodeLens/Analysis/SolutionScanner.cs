@@ -54,13 +54,18 @@ public static class SolutionScanner
     /// </para>
     /// </param>
     /// <param name="scopeDiscriminator">
-    /// An extra dimension on the dedupe key, computed from the project name and the tree alone —
+    /// An extra dimension on the dedupe key, computed from the project's id and name and the tree alone —
     /// deliberately NOT from a <see cref="ScanTree"/>, because the key is decided before a
     /// <see cref="ScanTree"/> exists (see the dedupe-before-parse note below). "Walk once" means
     /// different things per caller: a linked file has one namespace across compilations but a
     /// DIFFERENT project per compilation, so a caller working in project terms must see it once per
     /// project or it silently loses every project after the first. Null — the common case — dedupes
     /// on tree identity alone.
+    /// <para>
+    /// The id is there for the same reason as in <paramref name="projectFilter"/>: two projects in
+    /// different folders can share a name, and a key built from the name alone walks a file they
+    /// share in only one of them.
+    /// </para>
     /// </param>
     /// <param name="modelFactory">
     /// Test observability seam ONLY; production callers leave it null and get
@@ -87,7 +92,7 @@ public static class SolutionScanner
         LoadedSolution loaded,
         SymbolResolver resolver,
         Func<ProjectId, string, bool>? projectFilter = null,
-        Func<string, SyntaxTree, string>? scopeDiscriminator = null,
+        Func<ProjectId, string, SyntaxTree, string>? scopeDiscriminator = null,
         Func<Compilation, SyntaxTree, SemanticModel>? modelFactory = null,
         Func<SyntaxTree, CancellationToken, SyntaxNode>? rootFactory = null,
         bool includeGenerated = false,
@@ -126,12 +131,13 @@ public static class SolutionScanner
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                // Dedupe BEFORE parsing. Every input the key needs — project name and tree identity
-                // — is available without a root, and realising a root is the expensive part: a
+                // Dedupe BEFORE parsing. Every input the key needs — project id and name and tree
+                // identity — is available without a root (a discriminator that reads the tree pays
+                // for that itself), and realising a root is the expensive part: a
                 // project multi-targeted across four frameworks presents the same file in four
                 // compilations, and deciding the duplicate after building a ScanTree would parse it
                 // four times to throw three away.
-                var scope = scopeDiscriminator?.Invoke(projectName, tree) ?? string.Empty;
+                var scope = scopeDiscriminator?.Invoke(projectId, projectName, tree) ?? string.Empty;
                 if (!walked.Add((scope, TreeIdentity(tree, cancellationToken))))
                     continue;
 

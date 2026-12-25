@@ -67,7 +67,7 @@ public static class DiRegistrationScanner
         // discriminator dropped, Two_projects_sharing_a_file_path... reports 1 instead of 2.
         foreach (var scanTree in SolutionScanner.EnumerateTrees(
                      loaded, resolver,
-                     scopeDiscriminator: static (projectName, _) => projectName,
+                     scopeDiscriminator: static (_, projectName, _) => projectName,
                      includeGenerated: true,
                      cancellationToken: cancellationToken))
         {

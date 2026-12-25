@@ -16,7 +16,7 @@ public class CheckArchitectureFixtureTests
     public CheckArchitectureFixtureTests(TestSolutionFixture fixture) => _fixture = fixture;
 
     private IReadOnlyList<ArchitectureViolation> Run(IReadOnlyList<ArchitectureRule> rules, string scope = "namespace")
-        => CheckArchitectureLogic.Execute(_fixture.Loaded, _fixture.Resolver, rules, scope, maxSitesPerViolation: 5);
+        => CheckArchitectureLogic.Execute(_fixture.Loaded, _fixture.Resolver, rules, scope, maxSitesPerViolation: 5).Violations;
 
     /// <summary>
     /// XUnitFixture does not touch TestLib2. The control assertion is what makes this a test:
@@ -61,9 +61,10 @@ public class CheckArchitectureFixtureTests
     public void ToolWrapper_ProducesSummaryAndEnvelope()
     {
         var rules = new[] { new ArchitectureRule("forbid", "XUnitFixture", ["TestLib"]) };
-        var raw = Run(rules);
+        var check = CheckArchitectureLogic.Execute(_fixture.Loaded, _fixture.Resolver, rules, maxSitesPerViolation: 5);
+        var raw = check.Violations;
 
-        var result = CheckArchitectureTool.BuildResult(raw, rules, limit: 100);
+        var result = CheckArchitectureTool.BuildResult(check, rules, limit: 100);
 
         Assert.NotEmpty(raw);
         Assert.Equal(raw.Count, result.TotalCount);
@@ -77,5 +78,6 @@ public class CheckArchitectureFixtureTests
             raw.Sum(v => v.ReferenceCount),
             summary.RootElement.GetProperty("totalReferences").GetInt32());
         Assert.Single(summary.RootElement.GetProperty("byRule").EnumerateObject());
+        Assert.Empty(summary.RootElement.GetProperty("unmatchedPatterns").EnumerateObject());
     }
 }
