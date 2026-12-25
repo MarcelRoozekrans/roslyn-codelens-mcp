@@ -231,6 +231,68 @@ public sealed class ProjectFilterTests : IDisposable
         ProjectId ProjectNamed(string name) => solution.Projects.Single(p => string.Equals(p.Name, name, StringComparison.Ordinal)).Id;
     }
 
+    // Two project files in different folders can have one name, so a project is followed by its id.
+    [Fact]
+    public void GetProjectDependencies_ReferencedProjectsWithTheSameName_AreBothFollowed()
+    {
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var ids = new Dictionary<string, ProjectId>(StringComparer.Ordinal);
+        foreach (var file in new[] { "App/App", "a/Common", "b/Common", "LeafA/LeafA", "LeafB/LeafB" })
+        {
+            var id = ids[file] = ProjectId.CreateNewId();
+            solution = solution.AddProject(ProjectInfo.Create(
+                id, VersionStamp.Create(), Path.GetFileName(file), file.Replace('/', '.'), LanguageNames.CSharp, filePath: $"/{file}.csproj"));
+        }
+
+        foreach (var (from, to) in new[]
+        {
+            ("App/App", "a/Common"), ("App/App", "b/Common"), ("a/Common", "LeafA/LeafA"), ("b/Common", "LeafB/LeafB"),
+        })
+        {
+            solution = solution.AddProjectReference(ids[from], new ProjectReference(ids[to]));
+        }
+
+        var graph = GetProjectDependenciesLogic.Execute(
+            new LoadedSolution { Solution = solution, Compilations = new ConcurrentDictionary<ProjectId, Compilation>() }, "App");
+
+        Assert.Equal(["/a/Common.csproj", "/b/Common.csproj"], graph.Direct.Select(d => d.Path), StringComparer.Ordinal);
+        Assert.Equal(["LeafA", "LeafB"], graph.Transitive.Select(d => d.Name), StringComparer.Ordinal);
+    }
+
+    // Only netstandard2.1 makes C implement IRun, and the call binds to IRun.Run, so nothing references C.Run itself.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Demo")]
+    [InlineData($"Demo({NetStandard})")]
+    public void FindUnusedSymbols_InterfaceAddedByOneFramework_MakesItsImplementationUsed(string? filter)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [(Net8, ["NET8_0"]), (NetStandard, ["NETSTANDARD2_1"])],
+            ("Demo/C.cs", """
+                namespace Demo;
+
+                public interface IRun { void Run(); }
+
+                public class C
+                #if NETSTANDARD2_1
+                    : IRun
+                #endif
+                {
+                    public void Run() { }
+                    public void Dead() { }
+                }
+
+                public class Entry
+                {
+                    public void Go(IRun run) { run.Run(); _ = new C(); }
+                }
+                """));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, filter, includeInternal: false);
+
+        Assert.Equal(["Demo.C.Dead"], items.Select(i => i.SymbolName).Where(n => n.StartsWith("Demo.C", StringComparison.Ordinal)));
+    }
+
     private static void AssertListsProjects(McpToolException error)
     {
         Assert.Equal(ToolErrorCode.InvalidArgument, error.Code);

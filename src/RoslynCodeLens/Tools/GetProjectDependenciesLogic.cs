@@ -1,6 +1,7 @@
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using Project = Microsoft.CodeAnalysis.Project;
+using ProjectId = Microsoft.CodeAnalysis.ProjectId;
 using Solution = Microsoft.CodeAnalysis.Solution;
 
 namespace RoslynCodeLens.Tools;
@@ -13,50 +14,27 @@ public static class GetProjectDependenciesLogic
     /// </summary>
     public static ProjectDependencyGraph Execute(LoadedSolution loaded, string project)
     {
-        var targets = FindProjects(loaded.Solution, project);
+        // Followed by id: two project files in different folders can have the same name.
+        var visited = new HashSet<ProjectId>();
+        var direct = References(FindProjects(loaded.Solution, project));
 
-        var direct = new List<ProjectRef>();
-        var directNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var projRef in targets.SelectMany(t => t.ProjectReferences))
-        {
-            var refProject = loaded.Solution.GetProject(projRef.ProjectId);
-            if (refProject != null && directNames.Add(refProject.Name))
-            {
-                direct.Add(new ProjectRef(refProject.Name, refProject.FilePath ?? ""));
-            }
-        }
+        var transitive = new List<Project>();
+        for (var next = References(direct); next.Count > 0; next = References(next))
+            transitive.AddRange(next);
 
-        var projectsByName = new Dictionary<string, Project>(StringComparer.OrdinalIgnoreCase);
-        foreach (var p in loaded.Solution.Projects)
-            projectsByName[p.Name] = p;
+        return new ProjectDependencyGraph(ToRefs(direct), ToRefs(transitive));
 
-        var transitive = new List<ProjectRef>();
-        var visited = new HashSet<string>(direct.Select(d => d.Name), StringComparer.OrdinalIgnoreCase);
-        var queue = new Queue<ProjectRef>(direct);
-
-        while (queue.Count > 0)
-        {
-            var current = queue.Dequeue();
-            projectsByName.TryGetValue(current.Name, out var currentProject);
-
-            if (currentProject == null)
-                continue;
-
-            foreach (var projRef in currentProject.ProjectReferences)
-            {
-                var refProject = loaded.Solution.GetProject(projRef.ProjectId);
-                if (refProject != null && !visited.Contains(refProject.Name))
-                {
-                    visited.Add(refProject.Name);
-                    var pr = new ProjectRef(refProject.Name, refProject.FilePath ?? "");
-                    transitive.Add(pr);
-                    queue.Enqueue(pr);
-                }
-            }
-        }
-
-        return new ProjectDependencyGraph(direct, transitive);
+        // The projects these reference that were not returned before.
+        List<Project> References(List<Project> projects) => projects
+            .SelectMany(p => p.ProjectReferences)
+            .Select(r => loaded.Solution.GetProject(r.ProjectId))
+            .OfType<Project>()
+            .Where(p => visited.Add(p.Id))
+            .ToList();
     }
+
+    private static List<ProjectRef> ToRefs(List<Project> projects)
+        => projects.ConvertAll(p => new ProjectRef(p.Name, p.FilePath ?? ""));
 
     // This tool also takes a project file, by name or full path. Anything else follows the rule of every project filter.
     private static List<Project> FindProjects(Solution solution, string project)

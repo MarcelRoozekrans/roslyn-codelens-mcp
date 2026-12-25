@@ -504,7 +504,9 @@ public static class FindUnusedSymbolsLogic
     {
         var implementations = new HashSet<ISymbol>(resolver.SymbolComparer);
 
-        foreach (var type in resolver.AllTypes)
+        // Every instance: a target framework can add an interface to a type under #if, and AllTypes lists the type as
+        // another framework compiles it.
+        foreach (var type in resolver.AllTypes.SelectMany(resolver.GetAllInstances))
         {
             // AllTypes includes referenced assemblies; their implementations are never reported.
             if (type.DeclaringSyntaxReferences.IsEmpty)
