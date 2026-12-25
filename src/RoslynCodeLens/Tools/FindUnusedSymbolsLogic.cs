@@ -217,7 +217,7 @@ public static class FindUnusedSymbolsLogic
     /// </summary>
     private static HashSet<ISymbol> CollectReferencedSymbols(LoadedSolution loaded, SymbolResolver resolver)
     {
-        var referencedSymbols = new HashSet<ISymbol>(resolver.SymbolComparer);
+        var referencedSymbols = new HashSet<ISymbol>(new StaticAwareComparer(resolver.SymbolComparer));
         var implicitSymbols = new List<ISymbol>();
 
         // Shared by every compilation, so a base type they share is read once.
@@ -264,7 +264,7 @@ public static class FindUnusedSymbolsLogic
 
                 // A construct over a generic type binds the constructed member, such as
                 // Resource<int>.DisposeAsync(int). SymbolComparer ignores the containing type's
-                // type arguments and IsStatic, so that member would also match an unrelated static
+                // type arguments, so that member would also match an unrelated overload
                 // Resource<T>.DisposeAsync(int). The members checked are declarations, so the
                 // original definition alone is recorded.
                 foreach (var implicitSymbol in implicitSymbols)
@@ -297,8 +297,7 @@ public static class FindUnusedSymbolsLogic
             // The chain is walked from definitions: Roslyn gives a constructed generic method, such as Create<int>(),
             // no overridden method, and the set may hold only that one. An overridden member can still be constructed,
             // such as Rule<string>.Pick(string) for a class that closes Rule<T>. Only its definition is added, as for
-            // the members bound implicitly above: SymbolComparer ignores the containing type's type arguments and
-            // IsStatic.
+            // the members bound implicitly above: SymbolComparer ignores the containing type's type arguments.
             for (var overridden = OverriddenMember(symbol.OriginalDefinition);
                  overridden != null;
                  overridden = OverriddenMember(overridden.OriginalDefinition))
@@ -526,8 +525,8 @@ public static class FindUnusedSymbolsLogic
 
                     // A base type's member seen through Derived : Base<int> is the constructed member. Only its
                     // definition is added: the members checked are declarations, and SymbolComparer ignores the
-                    // containing type's type arguments and IsStatic, so the constructed Base<int>.Run(int) would
-                    // also match an unrelated static Base<T>.Run(int).
+                    // containing type's type arguments, so the constructed Base<int>.Run(int) would also match an
+                    // unrelated overload Base<T>.Run(int).
                     implementations.Add(impl.OriginalDefinition);
                 }
             }

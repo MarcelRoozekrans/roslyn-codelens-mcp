@@ -320,6 +320,82 @@ public sealed class ProjectFilterTests : IDisposable
         Assert.Equal(["Demo.C.Run"], items.Select(i => i.SymbolName).Where(n => n.StartsWith("Demo.C", StringComparison.Ordinal)));
     }
 
+    // Only netstandard2.1 calls its Run. The Run of net8.0 is another method, though the two have the same signature.
+    [Theory]
+    [InlineData(null, "public static void Run() { }", "C.Run();", "public void Run() { }")]
+    [InlineData($"Demo({Net8})", "public static void Run() { }", "C.Run();", "public void Run() { }")]
+    [InlineData(null, "public void Run() { }", "new C().Run();", "public static void Run() { }")]
+    [InlineData($"Demo({Net8})", "public void Run() { }", "new C().Run();", "public static void Run() { }")]
+    public void FindUnusedSymbols_MethodWithTheSignatureOfAnotherFrameworksCalledMethod_IsReported(
+        string? filter, string called, string call, string uncalled)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [(Net8, ["NET8_0"]), (NetStandard, ["NETSTANDARD2_1"])],
+            ("Demo/C.cs", $$"""
+                namespace Demo;
+
+                public class C
+                {
+                #if NETSTANDARD2_1
+                    {{called}}
+                #else
+                    {{uncalled}}
+                #endif
+                }
+
+                public class Entry
+                {
+                    public void Go()
+                    {
+                        _ = new C();
+                #if NETSTANDARD2_1
+                        {{call}}
+                #endif
+                    }
+                }
+                """));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, filter, includeInternal: false);
+
+        Assert.Equal(["Demo.C.Run"], items.Select(i => i.SymbolName).Where(n => n.StartsWith("Demo.C", StringComparison.Ordinal)));
+    }
+
+    // One declaration, static in netstandard2.1 only, which is also the only framework that calls it.
+    [Theory]
+    [InlineData(null, "public\n#if NETSTANDARD2_1\nstatic\n#endif")]
+    [InlineData($"Demo({Net8})", "public\n#if NETSTANDARD2_1\nstatic\n#endif")]
+    [InlineData(null, "#if NETSTANDARD2_1\npublic static\n#else\npublic\n#endif")]
+    [InlineData($"Demo({Net8})", "#if NETSTANDARD2_1\npublic static\n#else\npublic\n#endif")]
+    public void FindUnusedSymbols_DeclarationCalledInTheFrameworkWhereItIsStatic_IsUsedInBoth(string? filter, string modifiers)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [(Net8, ["NET8_0"]), (NetStandard, ["NETSTANDARD2_1"])],
+            ("Demo/C.cs", $$"""
+                namespace Demo;
+
+                public class C
+                {
+                {{modifiers}}
+                        void Run() { }
+                }
+
+                public class Entry
+                {
+                    public void Go()
+                    {
+                        _ = new C();
+                #if NETSTANDARD2_1
+                        C.Run();
+                #endif
+                    }
+                }
+                """));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, filter, includeInternal: false);
+
+        Assert.DoesNotContain(items, i => i.SymbolName.StartsWith("Demo.C", StringComparison.Ordinal));
+    }
+
     // One declaration that is static in one framework only: deleting it would break the framework that uses it.
     // With every modifier under #if, the declaration starts at another position in each framework.
     [Theory]
