@@ -15,7 +15,7 @@ public static class FindLargeClassesTool
                  "Returns an envelope with items sorted worst-first (highest size first), totalCount, truncated, and limit (default 100).")]
     public static ToolListResult<LargeClassInfo> Execute(
         MultiSolutionManager manager,
-        [Description("Optional project name filter")] string? project = null,
+        [Description(ProjectArgument.CheckedOnceDescription)] string? project = null,
         [Description("Maximum members before flagging (default: 20)")] int maxMembers = 20,
         [Description("Maximum lines before flagging (default: 500)")] int maxLines = 500,
         [Description("Maximum number of items to return (default: 100). Items are sorted by size desc (worst first).")]

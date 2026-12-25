@@ -11,7 +11,7 @@ public static class GetNugetDependenciesTool
      Description("List NuGet package references for projects in the solution")]
     public static NugetDependencyGraph? Execute(
         MultiSolutionManager manager,
-        [Description("Optional project name filter (omit to list all)")] string? project = null,
+        [Description(ProjectArgument.Description)] string? project = null,
         [Description(SolutionArgument.Description)] string? solution = null)
     {
         var sm = manager.Resolve(solution);

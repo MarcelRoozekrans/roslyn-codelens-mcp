@@ -128,6 +128,8 @@ For `find_references`, `find_callers` and `find_implementations`, `status` is `n
 
 A call with an argument name the tool does not define fails with `InvalidArgument` naming that argument (and suggesting the defined name when only the case differs), and every input schema sets `"additionalProperties": false`.
 
+Every tool with a `project` filter reads it the same way: the full project name, ignoring case. The name of a multi-targeted project, `Lib`, covers all its target frameworks, and `Lib(net8.0)` selects one of them; `get_project_health` reports the whole project for either. For `Lib`, or without a filter, `find_unused_symbols`, `find_large_classes`, `find_god_objects`, `find_naming_violations` and `get_complexity_metrics` check code that several frameworks share once, so they can miss what only some frameworks compile, such as an `#if` block. Use `Lib(net8.0)` to check one framework in full. Part of a name matches nothing. A filter that names no project fails with `InvalidArgument`, with the project names in `details.availableProjects`. A tool that skips test projects returns no items for one, and `get_test_summary` returns none for a production project. `get_project_dependencies` also accepts a `.csproj` file name or full path.
+
 Single-object tools (`get_type_overview`, `get_symbol_context`, `apply_code_action`, etc.) return their bespoke shape directly — the envelope only wraps list-returning tools.
 
 ## Error responses
@@ -146,7 +148,7 @@ Error codes (switch on `code` to handle each):
 
 - `SymbolNotFound` — type / method / property could not be resolved.
 - `SolutionNotTrusted` — `get_diagnostics` or `get_code_fixes` requested analyzers but the solution hasn't been authorized via `trust_solution`.
-- `AmbiguousMatch` — `set_active_solution`, `unload_solution` or a tool's `solution` argument matched multiple solutions; `details.matches` lists them.
+- `AmbiguousMatch` — `set_active_solution`, `unload_solution` or a tool's `solution` argument matched multiple solutions, or the `project` of `get_project_dependencies` matched multiple project files; `details.matches` lists them.
 - `FileNotFound` — file path or baseline doesn't exist (or isn't in any loaded project).
 - `ProjectNotFound` — the name given to `set_active_solution`, `unload_solution` or a tool's `solution` argument didn't match any loaded solution.
 - `InvalidArgument` — caller-supplied input was malformed, unsupported, or out of range.

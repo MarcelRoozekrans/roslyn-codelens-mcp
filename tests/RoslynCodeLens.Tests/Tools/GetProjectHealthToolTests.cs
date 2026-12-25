@@ -221,14 +221,6 @@ public class GetProjectHealthToolTests
     }
 
     [Fact]
-    public void UnknownProject_ReturnsEmptyList()
-    {
-        var result = GetProjectHealthLogic.Execute(_loaded, _resolver, project: "DoesNotExist", hotspotsPerDimension: 5);
-
-        Assert.Empty(result.Projects);
-    }
-
-    [Fact]
     public void ProjectsSorted_AscendingByName()
     {
         var result = GetProjectHealthLogic.Execute(_loaded, _resolver, project: null, hotspotsPerDimension: 5);

@@ -492,6 +492,23 @@ public partial class SymbolResolver
     public IReadOnlyList<INamedTypeSymbol> AllTypes => _allTypes;
 
     /// <summary>
+    /// <see cref="AllTypes"/> of the projects that pass <paramref name="filter"/>, each as the instance that such a project
+    /// declares. <see cref="AllTypes"/> holds a multi-targeted project's type for one target framework only, so a filter
+    /// that names another one gets the counterpart that framework compiles.
+    /// </summary>
+    internal IEnumerable<INamedTypeSymbol> TypesIn(Analysis.ProjectSelector filter)
+    {
+        foreach (var type in _allTypes)
+        {
+            if (filter.Matches(GetProjectName(type)))
+                yield return type;
+            else if (_targetFrameworkCounterparts.TryGetValue(type, out var counterparts)
+                && counterparts.FirstOrDefault(c => filter.Matches(GetProjectName(c))) is { } counterpart)
+                yield return counterpart;
+        }
+    }
+
+    /// <summary>
     /// The instances of types that <see cref="AllTypes"/> leaves out and that can differ from the listed one: those of a
     /// multi-targeted project's other target frameworks, under <c>#if</c>, and those of other referenced builds.
     /// </summary>

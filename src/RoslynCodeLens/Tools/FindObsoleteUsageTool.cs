@@ -21,7 +21,7 @@ public static class FindObsoleteUsageTool
         "Test projects skipped. Project filter is case-insensitive.")]
     public static FindObsoleteUsageResult Execute(
         MultiSolutionManager manager,
-        [Description("Optional: restrict to a single project by name (case-insensitive).")]
+        [Description(ProjectArgument.Description)]
         string? project = null,
         [Description("If true, only [Obsolete(..., true)] error-level deprecations are returned. Default false.")]
         bool errorOnly = false,

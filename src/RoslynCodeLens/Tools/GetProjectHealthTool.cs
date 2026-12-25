@@ -27,7 +27,7 @@ public static class GetProjectHealthTool
         "line count desc, errors before warnings for async/disposable).")]
     public static GetProjectHealthResult Execute(
         MultiSolutionManager manager,
-        [Description("Optional: restrict to a single project by name. For a multi-targeted project, its name or the name of one of its target frameworks, e.g. Core or Core(net8.0), selects the whole project. Default: whole solution, grouped per project.")]
+        [Description("Optional: restrict to a single project by name. For a multi-targeted project, its name or the name of one of its target frameworks, e.g. Core or Core(net8.0), selects the whole project. A value that names no project fails with InvalidArgument and lists the project names; a test project gives no row. Default: whole solution, grouped per project.")]
         string? project = null,
         [Description("How many hotspots to include per dimension. Default: 5. Pass 0 for counts-only output.")]
         int hotspotsPerDimension = 5,

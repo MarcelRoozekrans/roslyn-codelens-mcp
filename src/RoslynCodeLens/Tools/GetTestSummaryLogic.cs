@@ -14,6 +14,7 @@ public static class GetTestSummaryLogic
     public static GetTestSummaryResult Execute(
         LoadedSolution loaded, SymbolResolver resolver, string? project)
     {
+        var filter = ProjectSelector.Create(loaded.Solution, project);
         var testProjectIds = TestProjectDetector.GetTestProjectIds(loaded.Solution);
         var entries = new List<ProjectTestSummary>();
 
@@ -22,7 +23,7 @@ public static class GetTestSummaryLogic
             if (!testProjectIds.Contains(projectId)) continue;
 
             var projectName = resolver.GetProjectName(projectId);
-            if (project is not null && !string.Equals(projectName, project, StringComparison.OrdinalIgnoreCase))
+            if (!filter.Matches(projectName))
                 continue;
 
             var tests = new List<TestMethodSummary>();

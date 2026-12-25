@@ -410,6 +410,12 @@ internal static class LogicalMemberGroups
             }
         }
 
+        /// <summary>
+        /// Whether the two are declared at the same place, by the position of the name: the declaration itself starts
+        /// elsewhere in each target framework when its modifiers are under <c>#if</c>.
+        /// </summary>
+        public bool ShareADeclaration(ISymbol x, ISymbol y) => KeysOf(x).Intersect(KeysOf(y)).Any();
+
         private Dictionary<DeclarationKey, List<ISymbol>> CandidatesByKey(ISymbol symbol)
         {
             var bucket = (symbol is INamedTypeSymbol, symbol.Kind, symbol.Name);

@@ -16,7 +16,7 @@ public static class FindUnusedSymbolsTool
                  "Returns an envelope with items, totalCount, truncated, limit (default 500), and a summary including byKind + filteredOut counts.")]
     public static ToolListResult<UnusedSymbolInfo> Execute(
         MultiSolutionManager manager,
-        [Description("Optional project name filter")] string? project = null,
+        [Description(ProjectArgument.CheckedOnceDescription)] string? project = null,
         [Description("Include internal symbols (default: false)")] bool includeInternal = false,
         [Description("Maximum number of items to return (default: 500). Items are sorted by project, then file.")]
             int? limit = null,

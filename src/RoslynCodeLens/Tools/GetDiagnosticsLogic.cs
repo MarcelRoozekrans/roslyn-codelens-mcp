@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 
 namespace RoslynCodeLens.Tools;
@@ -38,6 +39,7 @@ public static class GetDiagnosticsLogic
         }
 
         var minSeverity = ParseMinSeverity(severity);
+        var filter = ProjectSelector.Create(loaded.Solution, project);
 
         foreach (var (projectId, compilation) in loaded.Compilations)
         {
@@ -45,8 +47,7 @@ public static class GetDiagnosticsLogic
 
             var projectName = resolver.GetProjectName(projectId);
 
-            if (project != null &&
-                !projectName.Contains(project, StringComparison.OrdinalIgnoreCase))
+            if (!filter.Matches(projectName))
                 continue;
 
             var roslynProject = loaded.Solution.GetProject(projectId);
@@ -95,6 +96,7 @@ public static class GetDiagnosticsLogic
         string? project,
         string? severity)
     {
+        var filter = ProjectSelector.Create(loaded.Solution, project);
         var minSeverity = ParseMinSeverity(severity);
         var results = new List<DiagnosticInfo>();
 
@@ -102,8 +104,7 @@ public static class GetDiagnosticsLogic
         {
             var projectName = resolver.GetProjectName(projectId);
 
-            if (project != null &&
-                !projectName.Contains(project, StringComparison.OrdinalIgnoreCase))
+            if (!filter.Matches(projectName))
                 continue;
 
             foreach (var diagnostic in compilation.GetDiagnostics())

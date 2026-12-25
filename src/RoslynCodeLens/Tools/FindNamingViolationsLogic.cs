@@ -24,14 +24,15 @@ public static class FindNamingViolationsLogic
 
     public static IReadOnlyList<NamingViolation> Execute(LoadedSolution loaded, SymbolResolver resolver, string? project)
     {
-        var configuredByProject = FindConfiguredFiles(loaded, resolver, project);
+        var filter = ProjectSelector.Create(loaded.Solution, project);
+        var configuredByProject = FindConfiguredFiles(loaded, resolver, filter);
         var configuredByAssembly = ByAssemblyName(loaded, configuredByProject);
         var results = new List<NamingViolation>();
 
         if (configuredByProject.Count > 0)
             AddEditorConfigViolations(loaded, resolver, configuredByProject, results);
 
-        foreach (var type in resolver.AllTypes)
+        foreach (var type in resolver.TypesIn(filter))
         {
             if (type.IsImplicitlyDeclared)
                 continue;
@@ -43,10 +44,6 @@ public static class FindNamingViolationsLogic
                 && configuredByAssembly.TryGetValue(assembly.Name, out var files)
                     ? files
                     : NoFiles;
-
-            if (project != null &&
-                !projectName.Contains(project, StringComparison.OrdinalIgnoreCase))
-                continue;
 
             // A C# 14 extension block is a type without a name of its own; its members are still checked below.
             if (type.CanBeReferencedByName && !IsConfigured(type, configuredFiles))
@@ -64,18 +61,17 @@ public static class FindNamingViolationsLogic
     // ---- .editorconfig: Roslyn's IDE1006 ---------------------------------------------------------------------------
 
     /// <summary>
-    /// Per project that passes the <paramref name="projectFilter"/>, the paths of the source files whose analyzer config
+    /// Per project that passes the <paramref name="filter"/>, the paths of the source files whose analyzer config
     /// in that project sets at least one naming rule. Per project, because a global config belongs to one project and a
     /// linked file is in several: a file configured only by a filtered-out project gets the built-in rules.
     /// </summary>
     private static Dictionary<Project, HashSet<string>> FindConfiguredFiles(
-        LoadedSolution loaded, SymbolResolver resolver, string? projectFilter)
+        LoadedSolution loaded, SymbolResolver resolver, ProjectSelector filter)
     {
         var configured = new Dictionary<Project, HashSet<string>>();
         foreach (var (project, compilation) in CompilationsInStableOrder(loaded))
         {
-            if (projectFilter != null &&
-                !resolver.GetProjectName(project.Id).Contains(projectFilter, StringComparison.OrdinalIgnoreCase))
+            if (!filter.Matches(resolver.GetProjectName(project.Id)))
                 continue;
 
             var provider = project.AnalyzerOptions.AnalyzerConfigOptionsProvider;

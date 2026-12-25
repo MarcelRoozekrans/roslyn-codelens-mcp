@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 
@@ -10,29 +11,27 @@ public static class FindUnusedSymbolsLogic
     public static (IReadOnlyList<UnusedSymbolInfo> Items, IReadOnlyDictionary<string, int> FilteredCounts) Execute(
         LoadedSolution loaded, SymbolResolver resolver, string? project, bool includeInternal)
     {
+        var filter = ProjectSelector.Create(loaded.Solution, project);
         var referencedSymbols = CollectReferencedSymbols(loaded, resolver);
         var (items, counts) = FindUnusedTypesWithFilterCounts(
-            resolver, referencedSymbols, new SharedDeclarations(FilesOfSeveralCompilations(loaded), resolver), project, includeInternal);
+            resolver, referencedSymbols, new SharedDeclarations(FilesOfSeveralCompilations(loaded), resolver), filter, includeInternal);
         return (items, counts);
     }
 
     private static (List<UnusedSymbolInfo> items, Dictionary<string, int> counts)
         FindUnusedTypesWithFilterCounts(
-            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, SharedDeclarations shared, string? project,
+            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, SharedDeclarations shared, ProjectSelector filter,
             bool includeInternal)
     {
         var results = new List<UnusedSymbolInfo>();
         var counts = NewCounts();
         var interfaceImplementations = CollectInterfaceImplementations(resolver);
 
-        foreach (var type in resolver.AllTypes)
+        foreach (var type in resolver.TypesIn(filter))
         {
             if (!type.Locations.Any(l => l.IsInSource)) continue;
 
             var projectName = resolver.GetProjectName(type);
-            if (project != null && !projectName.Equals(project, StringComparison.OrdinalIgnoreCase))
-                continue;
-
             if (ShouldSkipType(type, includeInternal)) continue;
 
             var (typeFile, typeLine) = resolver.GetFileAndLine(type);
@@ -164,10 +163,14 @@ public static class FindUnusedSymbolsLogic
     {
         private readonly LogicalMemberGroups.LinkedInstanceIndex _instances = new(resolver);
 
-        /// <summary>The instances of <paramref name="symbol"/>'s declaration, none for a symbol outside the shared files.</summary>
-        public IReadOnlyList<ISymbol> InstancesOf(ISymbol symbol)
+        /// <summary>
+        /// The instances of <paramref name="symbol"/>'s declaration, none for a symbol outside the shared files. The index
+        /// also matches members of two target frameworks by signature, which leaves out IsStatic: a static and an instance
+        /// member are the same one only when they are one declaration, with <c>static</c> itself under <c>#if</c>.
+        /// </summary>
+        public IEnumerable<ISymbol> InstancesOf(ISymbol symbol)
             => symbol.DeclaringSyntaxReferences.Any(r => files.Contains(r.SyntaxTree.FilePath))
-                ? _instances.Instances(symbol)
+                ? _instances.Instances(symbol).Where(i => i.IsStatic == symbol.IsStatic || _instances.ShareADeclaration(i, symbol))
                 : [];
     }
 
@@ -214,7 +217,7 @@ public static class FindUnusedSymbolsLogic
     /// </summary>
     private static HashSet<ISymbol> CollectReferencedSymbols(LoadedSolution loaded, SymbolResolver resolver)
     {
-        var referencedSymbols = new HashSet<ISymbol>(resolver.SymbolComparer);
+        var referencedSymbols = new HashSet<ISymbol>(new StaticAwareComparer(resolver.SymbolComparer));
         var implicitSymbols = new List<ISymbol>();
 
         // Shared by every compilation, so a base type they share is read once.
@@ -261,7 +264,7 @@ public static class FindUnusedSymbolsLogic
 
                 // A construct over a generic type binds the constructed member, such as
                 // Resource<int>.DisposeAsync(int). SymbolComparer ignores the containing type's
-                // type arguments and IsStatic, so that member would also match an unrelated static
+                // type arguments, so that member would also match an unrelated overload
                 // Resource<T>.DisposeAsync(int). The members checked are declarations, so the
                 // original definition alone is recorded.
                 foreach (var implicitSymbol in implicitSymbols)
@@ -294,8 +297,7 @@ public static class FindUnusedSymbolsLogic
             // The chain is walked from definitions: Roslyn gives a constructed generic method, such as Create<int>(),
             // no overridden method, and the set may hold only that one. An overridden member can still be constructed,
             // such as Rule<string>.Pick(string) for a class that closes Rule<T>. Only its definition is added, as for
-            // the members bound implicitly above: SymbolComparer ignores the containing type's type arguments and
-            // IsStatic.
+            // the members bound implicitly above: SymbolComparer ignores the containing type's type arguments.
             for (var overridden = OverriddenMember(symbol.OriginalDefinition);
                  overridden != null;
                  overridden = OverriddenMember(overridden.OriginalDefinition))
@@ -503,9 +505,11 @@ public static class FindUnusedSymbolsLogic
     /// </summary>
     private static HashSet<ISymbol> CollectInterfaceImplementations(SymbolResolver resolver)
     {
-        var implementations = new HashSet<ISymbol>(resolver.SymbolComparer);
+        var implementations = new HashSet<ISymbol>(new StaticAwareComparer(resolver.SymbolComparer));
 
-        foreach (var type in resolver.AllTypes)
+        // Every instance: a target framework can add an interface to a type under #if, and AllTypes lists the type as
+        // another framework compiles it.
+        foreach (var type in resolver.AllTypes.SelectMany(resolver.GetAllInstances))
         {
             // AllTypes includes referenced assemblies; their implementations are never reported.
             if (type.DeclaringSyntaxReferences.IsEmpty)
@@ -521,13 +525,24 @@ public static class FindUnusedSymbolsLogic
 
                     // A base type's member seen through Derived : Base<int> is the constructed member. Only its
                     // definition is added: the members checked are declarations, and SymbolComparer ignores the
-                    // containing type's type arguments and IsStatic, so the constructed Base<int>.Run(int) would
-                    // also match an unrelated static Base<T>.Run(int).
+                    // containing type's type arguments, so the constructed Base<int>.Run(int) would also match an
+                    // unrelated overload Base<T>.Run(int).
                     implementations.Add(impl.OriginalDefinition);
                 }
             }
         }
 
         return implementations;
+    }
+
+    /// <summary>
+    /// <paramref name="inner"/>, which ignores IsStatic, with a static member kept apart from an instance one. One type
+    /// cannot declare both with the same signature, but two target frameworks can declare one each under <c>#if</c>.
+    /// </summary>
+    private sealed class StaticAwareComparer(IEqualityComparer<ISymbol> inner) : IEqualityComparer<ISymbol>
+    {
+        public bool Equals(ISymbol? x, ISymbol? y) => x?.IsStatic == y?.IsStatic && inner.Equals(x, y);
+
+        public int GetHashCode(ISymbol obj) => inner.GetHashCode(obj);
     }
 }

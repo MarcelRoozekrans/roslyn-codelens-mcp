@@ -21,6 +21,7 @@ public static class GetComplexityMetricsLogic
         int threshold,
         ComplexityMetricKind metric = ComplexityMetricKind.Cyclomatic)
     {
+        var filter = ProjectSelector.Create(loaded.Solution, project);
         var results = new List<ComplexityMetric>();
 
         // The project filter belongs HERE, not as a `continue` in the loop body. The scanner's
@@ -37,9 +38,7 @@ public static class GetComplexityMetricsLogic
         // Generated code stays excluded (the scanner default): nobody refactors a generated file.
         foreach (var scanTree in SolutionScanner.EnumerateTrees(
                      loaded, resolver,
-                     projectFilter: project is null
-                         ? null
-                         : (_, name) => name.Contains(project, StringComparison.OrdinalIgnoreCase)))
+                     projectFilter: (_, name) => filter.Matches(name)))
         {
             foreach (var member in scanTree.Root.DescendantNodes().OfType<MemberDeclarationSyntax>())
             {
