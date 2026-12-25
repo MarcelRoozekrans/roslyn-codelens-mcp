@@ -446,6 +446,36 @@ public class CheckArchitectureLogicTests
             ("App.B", new[] { ("Shared.cs", Linked) }));
     }
 
+    // A linked file with `#if` is walked in each project that compiles it, and its references still count once.
+    [Fact]
+    public void LinkedFileWithConditionalDirectives_UnderNamespaceScope_IsStillCountedOnce()
+    {
+        const string Linked = """
+            namespace Demo.Infrastructure;
+            public class Repo { public Demo.Domain.Order? A; }
+            #if NEVER_DEFINED
+            public class Unused { }
+            #endif
+            """;
+        var workspace = RenameTestWorkspace.Create(
+            ("Domain", new[] { ("Order.cs", "namespace Demo.Domain; public class Order { }") }),
+            ("App.A", new[] { ("Shared.cs", Linked) }),
+            ("App.B", new[] { ("Shared.cs", Linked) }));
+
+        var created = 0;
+        var violation = Assert.Single(CheckArchitectureLogic.ExecuteCore(
+            workspace.Loaded, workspace.Resolver, [Forbid("Demo.Infrastructure.*", "Demo.Domain.*")], "namespace", 5,
+            modelFactory: (compilation, tree) =>
+            {
+                created++;
+                return compilation.GetSemanticModel(tree);
+            }).Violations);
+
+        Assert.Equal(2, created);
+        Assert.Equal(1, violation.ReferenceCount);
+        Assert.Single(violation.Sites);
+    }
+
     // 11
     [Fact]
     public void GeneratedCode_IsSkipped()
@@ -1208,6 +1238,59 @@ public class CheckArchitectureLogicTests
 
         Assert.Empty(result.Violations);
         Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    // A file with `#if` is parsed per target framework. The references and namespaces inside the branch of each
+    // framework count, whichever framework the scan meets first; the code outside the branches counts once.
+    [Fact]
+    public void ConditionalFile_EachTargetFrameworkBranchIsWalked_SharedCodeCountsOnce()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo",
+            [("net48", ["LEGACY"]), ("net10.0", ["MODERN"])],
+            ("Demo/Variants.cs", """
+                namespace Demo { public class Root { } }
+                namespace Demo.Shared { public class Both { public Demo.Root? R; } }
+                #if LEGACY
+                namespace Demo.Legacy { public class Old { public Demo.Root? R; } }
+                #endif
+                #if MODERN
+                namespace Demo.Modern { public class New { public Demo.Root? R; } }
+                #endif
+                """));
+
+        var result = Check(workspace, [Forbid("Demo.Legacy", "Demo"), Forbid("Demo.Modern", "Demo"), Forbid("Demo.Shared", "Demo")]);
+
+        Assert.Equal([1, 1, 1], result.Violations.OrderBy(v => v.RuleIndex).Select(v => v.ReferenceCount));
+        Assert.All(result.Violations, v => Assert.Single(v.Sites));
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    // Without `#if` the copies are identical, so a multi-targeted file is walked once.
+    [Fact]
+    public void FileWithoutConditionalDirectives_IsWalkedOnce()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo",
+            [("net48", []), ("net10.0", [])],
+            ("Demo/Plain.cs", """
+                #region Types
+                namespace Demo { public class Root { } }
+                namespace Demo.Ui { public class Screen { public Demo.Root? R; } }
+                #endregion
+                """));
+
+        var created = 0;
+        var result = CheckArchitectureLogic.ExecuteCore(
+            workspace.Loaded, workspace.Resolver, [Forbid("Demo.Ui", "Demo")], "namespace", 5,
+            modelFactory: (compilation, tree) =>
+            {
+                created++;
+                return compilation.GetSemanticModel(tree);
+            });
+
+        Assert.Equal(1, Assert.Single(result.Violations).ReferenceCount);
+        Assert.Equal(1, created);
     }
 
     // A namespace that only wraps other namespaces is never a source: no reference is made from it.

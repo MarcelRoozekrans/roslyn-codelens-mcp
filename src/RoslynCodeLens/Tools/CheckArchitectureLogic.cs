@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
@@ -155,6 +156,7 @@ public static class CheckArchitectureLogic
             : ProjectPatternMatcher(loaded.Solution);
         var coverage = new PatternCoverage(rules, matches);
         var groups = new Dictionary<(int RuleIndex, string Source, string Target), Accumulator>();
+        var countedSites = new HashSet<(int RuleIndex, string Source, string Target, string File, int Position)>();
 
         var generatedTargets = new Dictionary<string, bool>(StringComparer.Ordinal);
         var solutionScopeNames = SolutionScopeNames(loaded.Solution);
@@ -172,15 +174,23 @@ public static class CheckArchitectureLogic
         // compilation, so walking it twice would double-count one written reference — dedupe by
         // identity alone. Under project scope its source scope DIFFERS per compilation, so an
         // undiscriminated key would credit the file to whichever project was enumerated first and
-        // silently drop the other project's violations entirely. Discriminating by project name
-        // still collapses multi-targeting, where the several compilations share one project name.
+        // silently drop the other project's violations entirely. Each target framework of a
+        // multi-targeted project is a project of its own, named Demo(net10.0), so it is walked too.
+        //
+        // A file with `#if` is the exception under namespace scope: each compilation parses it with
+        // its own preprocessor symbols, so its copies differ, and walking only the first would miss
+        // every reference, and every namespace, inside another target framework's branch. Such a
+        // file is walked per compilation, and `countedSites` keeps the code its copies share from
+        // being counted twice.
         var scans = SolutionScanner.EnumerateTrees(
             loaded,
             resolver,
             projectFilter: byNamespace
                 ? null
                 : (_, projectName) => rules.Any(r => matches(r.From, projectName)),
-            scopeDiscriminator: byNamespace ? null : (projectName, _) => projectName,
+            scopeDiscriminator: byNamespace
+                ? (projectName, tree) => HasConditionalDirectives(tree, cancellationToken) ? projectName : string.Empty
+                : (projectName, _) => projectName,
             modelFactory: modelFactory,
             cancellationToken: cancellationToken);
 
@@ -211,6 +221,7 @@ public static class CheckArchitectureLogic
             }
 
             var model = scan.SemanticModel();
+            var treeIdentity = SolutionScanner.TreeIdentity(scan.Tree, cancellationToken);
 
             // `using` directives are deliberately NOT walked. A using is not itself a
             // dependency — it is a name-resolution convenience — and counting it breaks the
@@ -275,6 +286,10 @@ public static class CheckArchitectureLogic
                             continue;
                         toPattern = string.Join(", ", rule.To);
                     }
+
+                    // One written reference is one site, however many compilations walked its file.
+                    if (!countedSites.Add((i, sourceScope, targetScope, treeIdentity, name.SpanStart)))
+                        continue;
 
                     var key = (i, sourceScope, targetScope);
                     if (!groups.TryGetValue(key, out var accumulator))
@@ -505,6 +520,18 @@ public static class CheckArchitectureLogic
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Whether the tree holds an <c>#if</c> (every <c>#elif</c> follows one), so compilations with
+    /// different preprocessor symbols see different code in it. A <c>#region</c>, <c>#pragma</c> or
+    /// <c>#nullable</c> leaves the code the same.
+    /// </summary>
+    private static bool HasConditionalDirectives(SyntaxTree tree, CancellationToken cancellationToken)
+    {
+        var root = tree.GetRoot(cancellationToken);
+        return root is CSharpSyntaxNode { ContainsDirectives: true } csharp
+            && csharp.GetFirstDirective(d => d is IfDirectiveTriviaSyntax) is not null;
     }
 
     /// <summary>
