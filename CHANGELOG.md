@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.14](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.13...v2.25.14) (2026-12-25)
+
+
+### Bug Fixes
+
+* **tools:** apply one project filter rule in every tool ([a737246](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/a73724690bbb9073064bef83c0ca57c6b7b0dd33)), refs [#748](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/748)
+
 ## [2.25.13](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.12...v2.25.13) (2026-12-25)
 
 
