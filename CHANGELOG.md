@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.13](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.12...v2.25.13) (2026-12-25)
+
+
+### Bug Fixes
+
+* **check_architecture:** report rule patterns that match no scope ([e236fd2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e236fd2c00c974dc54d34c430d0a9b851cfa7a72)), refs [#753](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/753)
+
 ## [2.25.12](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.11...v2.25.12) (2026-12-25)
 
 
