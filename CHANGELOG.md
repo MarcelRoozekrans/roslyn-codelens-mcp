@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.12](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.11...v2.25.12) (2026-12-25)
+
+
+### Bug Fixes
+
+* **find_implementations:** return the implementations of a member ([#819](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/819)) ([a616f10](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/a616f10d3f346cfa3ed297502546fced484ab25c)), refs [#754](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/754)
+
 ## [2.25.11](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.10...v2.25.11) (2026-12-24)
 
 
