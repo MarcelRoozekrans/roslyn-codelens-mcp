@@ -7,15 +7,27 @@ namespace RoslynCodeLens.Symbols;
 /// </summary>
 /// <remarks>
 /// A type parameter matches any argument that a construction can supply for it, and the same one wherever it occurs:
-/// <c>Base&lt;T, T&gt;</c> can be <c>Base&lt;int, int&gt;</c> and not <c>Base&lt;int, string&gt;</c>.
+/// <c>Base&lt;T, T&gt;</c> can be <c>Base&lt;int, int&gt;</c> and not <c>Base&lt;int, string&gt;</c>. The two constructions
+/// are supplied apart. Inside <c>Box&lt;T&gt;</c> both can hold the same T, and <c>IBox&lt;T&gt;</c> of one <c>Box</c> can
+/// still be the <c>IBox&lt;Box&lt;T&gt;&gt;</c> of another.
 /// </remarks>
 internal sealed class TypeConstructions
 {
     private readonly NamedTypeSignatureComparer _comparer;
-    // What each type parameter stands for so far, which can be another type parameter.
-    private readonly Dictionary<ITypeParameterSymbol, ITypeSymbol> _arguments = new(SymbolEqualityComparer.Default);
+    // What each type parameter of a side stands for so far, which can be a type parameter of the other side.
+    private readonly Dictionary<ITypeParameterSymbol, Operand> _left = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<ITypeParameterSymbol, Operand> _right = new(SymbolEqualityComparer.Default);
 
     private TypeConstructions(NamedTypeSignatureComparer comparer) => _comparer = comparer;
+
+    /// <summary>A type and the construction it comes from, whose type parameters it holds.</summary>
+    private readonly record struct Operand(ITypeSymbol Type, bool IsLeft)
+    {
+        public Operand With(ITypeSymbol type) => new(type, IsLeft);
+
+        public bool IsSameParameterAs(Operand other)
+            => IsLeft == other.IsLeft && Type is ITypeParameterSymbol && SymbolEqualityComparer.Default.Equals(Type, other.Type);
+    }
 
     /// <summary>
     /// Whether two constructions of one type can be the same. Two reference types under a variant type parameter are kept
@@ -35,7 +47,7 @@ internal sealed class TypeConstructions
             var b = y.TypeArguments[i];
             // A type parameter without a constraint can be a reference type. Variance leaves open which one.
             var mayConvert = parameters[i].Variance != VarianceKind.None && !a.IsValueType && !b.IsValueType;
-            if (!mayConvert && !MayBeIdentical(a, b))
+            if (!mayConvert && !MayBeIdentical(new Operand(a, IsLeft: true), new Operand(b, IsLeft: false)))
                 return false;
         }
 
@@ -43,74 +55,80 @@ internal sealed class TypeConstructions
         return x.ContainingType is null || y.ContainingType is null || MayBeSame(x.ContainingType, y.ContainingType);
     }
 
-    private bool MayBeIdentical(ITypeSymbol a, ITypeSymbol b)
+    private bool MayBeIdentical(Operand a, Operand b)
     {
         a = Resolve(a);
         b = Resolve(b);
-        if (SymbolEqualityComparer.Default.Equals(a, b) || a.TypeKind == TypeKind.Error || b.TypeKind == TypeKind.Error)
+        if (a.IsSameParameterAs(b) || a.Type.TypeKind == TypeKind.Error || b.Type.TypeKind == TypeKind.Error)
             return true;
 
-        if (a is ITypeParameterSymbol parameter)
-            return TryBind(parameter, b);
-        if (b is ITypeParameterSymbol other)
-            return TryBind(other, a);
+        if (a.Type is ITypeParameterSymbol)
+            return TryBind(a, b);
+        if (b.Type is ITypeParameterSymbol)
+            return TryBind(b, a);
 
-        if (IsObjectOrDynamic(a) && IsObjectOrDynamic(b))
+        if (IsObjectOrDynamic(a.Type) && IsObjectOrDynamic(b.Type))
             return true;
 
-        switch (a, b)
+        switch (a.Type, b.Type)
         {
             case (IArrayTypeSymbol x, IArrayTypeSymbol y):
-                return x.Rank == y.Rank && MayBeIdentical(x.ElementType, y.ElementType);
+                return x.Rank == y.Rank && MayBeIdentical(a.With(x.ElementType), b.With(y.ElementType));
             case (INamedTypeSymbol x, INamedTypeSymbol y):
-                return MayBeIdenticalNamed(x.TupleUnderlyingType ?? x, y.TupleUnderlyingType ?? y);
+                return MayBeIdenticalNamed(a, x.TupleUnderlyingType ?? x, b, y.TupleUnderlyingType ?? y);
             default:
                 return false;
         }
     }
 
-    private bool MayBeIdenticalNamed(INamedTypeSymbol a, INamedTypeSymbol b)
+    private bool MayBeIdenticalNamed(Operand a, INamedTypeSymbol x, Operand b, INamedTypeSymbol y)
     {
-        if (!_comparer.Equals(a.OriginalDefinition, b.OriginalDefinition))
+        if (!_comparer.Equals(x.OriginalDefinition, y.OriginalDefinition))
             return false;
 
-        for (var i = 0; i < a.TypeArguments.Length; i++)
+        for (var i = 0; i < x.TypeArguments.Length; i++)
         {
-            if (!MayBeIdentical(a.TypeArguments[i], b.TypeArguments[i]))
+            if (!MayBeIdentical(a.With(x.TypeArguments[i]), b.With(y.TypeArguments[i])))
                 return false;
         }
 
-        return a.ContainingType is null || b.ContainingType is null || MayBeIdenticalNamed(a.ContainingType, b.ContainingType);
+        return x.ContainingType is null || y.ContainingType is null || MayBeIdenticalNamed(a, x.ContainingType, b, y.ContainingType);
     }
 
-    private ITypeSymbol Resolve(ITypeSymbol type)
+    private Dictionary<ITypeParameterSymbol, Operand> ArgumentsOf(Operand operand) => operand.IsLeft ? _left : _right;
+
+    private Operand Resolve(Operand operand)
     {
-        while (type is ITypeParameterSymbol parameter && _arguments.TryGetValue(parameter, out var argument))
-            type = argument;
-        return type;
+        while (operand.Type is ITypeParameterSymbol parameter && ArgumentsOf(operand).TryGetValue(parameter, out var argument))
+            operand = argument;
+        return operand;
     }
 
-    private bool TryBind(ITypeParameterSymbol parameter, ITypeSymbol argument)
+    private bool TryBind(Operand parameter, Operand argument)
     {
-        if ((parameter.IsReferenceType && argument.IsValueType) || (parameter.IsValueType && argument.IsReferenceType))
+        if ((parameter.Type.IsReferenceType && argument.Type.IsValueType) || (parameter.Type.IsValueType && argument.Type.IsReferenceType))
             return false;
 
         // No type is a construction over itself, as T = List<T> would be. Binding it would also never end.
         if (Contains(argument, parameter))
             return false;
 
-        _arguments[parameter] = argument;
+        ArgumentsOf(parameter)[(ITypeParameterSymbol)parameter.Type] = argument;
         return true;
     }
 
-    private bool Contains(ITypeSymbol? type, ITypeParameterSymbol parameter)
-        => (type is null ? null : Resolve(type)) switch
+    private bool Contains(Operand operand, Operand parameter)
+    {
+        operand = Resolve(operand);
+        return operand.Type switch
         {
-            ITypeParameterSymbol other => SymbolEqualityComparer.Default.Equals(other, parameter),
-            IArrayTypeSymbol array => Contains(array.ElementType, parameter),
-            INamedTypeSymbol named => named.TypeArguments.Any(a => Contains(a, parameter)) || Contains(named.ContainingType, parameter),
+            ITypeParameterSymbol => operand.IsSameParameterAs(parameter),
+            IArrayTypeSymbol array => Contains(operand.With(array.ElementType), parameter),
+            INamedTypeSymbol named => named.TypeArguments.Any(a => Contains(operand.With(a), parameter))
+                || (named.ContainingType is { } outer && Contains(operand.With(outer), parameter)),
             _ => false,
         };
+    }
 
     private static bool IsObjectOrDynamic(ITypeSymbol type)
         => type.TypeKind == TypeKind.Dynamic || type.SpecialType == SpecialType.System_Object;

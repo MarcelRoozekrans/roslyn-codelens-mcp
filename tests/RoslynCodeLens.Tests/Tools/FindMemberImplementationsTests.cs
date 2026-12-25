@@ -843,6 +843,23 @@ public class FindMemberImplementationsTests
         Assert.Equal(expected, Names(source, symbol));
     }
 
+    /// <summary>The T of Node in the base type of Inner is an argument, not the T that the request leaves open.</summary>
+    [Fact]
+    public void OverrideInsideTheGenericType_IsAnAnswerForEveryConstruction()
+    {
+        const string source = """
+            namespace Demo;
+            public class Base<T> { public virtual void Get(T x) { } }
+            public class Node<T> : Base<T>
+            {
+                public class Inner : Node<Node<T>> { public override void Get(Node<T> x) { } }
+                public class Same : Node<T> { public override void Get(T x) { } }
+            }
+            """;
+
+        Assert.Equal(["Demo.Node<T>.Inner.Get(Demo.Node<T>)", "Demo.Node<T>.Same.Get(T)"], Names(source, "Demo.Node.Get"));
+    }
+
     [Theory]
     [InlineData("Lib.Widget`1.Widget(int)")]
     [InlineData("Widget`1.Widget(int)")]

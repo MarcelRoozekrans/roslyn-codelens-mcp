@@ -45,7 +45,13 @@ public static class FindImplementationsTool
         // Compiled implementations have no file, so they sort first, and hundreds of them implement a framework member
         // such as IDisposable.Dispose: they would push the source ones past the limit.
         if (result.IsMember)
-            sorted = sorted.OrderBy(s => s.File.Length == 0).ToList();
+        {
+            sorted = sorted.OrderBy(s => s.File.Length == 0)
+                .ThenBy(s => s.File, StringComparer.Ordinal).ThenBy(s => s.Line)
+                .ThenBy(s => s.FullName, StringComparer.Ordinal).ThenBy(s => s.Origin?.AssemblyVersion, StringComparer.Ordinal)
+                .ToList();
+        }
+
         return ToolListResult.Create(sorted, limit, summary);
     }
 

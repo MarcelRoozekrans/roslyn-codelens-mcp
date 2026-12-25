@@ -2,6 +2,8 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Symbols;
+using RoslynCodeLens.Tools;
+using RoslynCodeLens.Tests.Tools;
 using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Symbols;
@@ -115,6 +117,38 @@ public class InterfaceConstructionFilterTests
 
         Assert.NotNull(filter);
         Assert.Equal(expected, filter.IsUnreachable(loop, model));
+    }
+
+    /// <summary>
+    /// A call inside the generic type uses its T too. Box&lt;Box&lt;T&gt;&gt; can be behind IBox&lt;Box&lt;T&gt;&gt;, and no
+    /// Twin behind IBox&lt;string&gt;.
+    /// </summary>
+    [Theory]
+    [InlineData("Demo.Box.Put", 6, 7, 8, 13)]
+    [InlineData("Demo.Twin.Put", 7, 13)]
+    public void CallInsideTheGenericType_IsKeptWhenAConstructionCanBeBehindIt(string symbol, params int[] lines)
+    {
+        const string source = """
+            using System.Collections.Generic; namespace Demo;
+            public interface IBox<T> { void Put(T x); }
+            public class Box<T> : IBox<T>
+            {
+                public void Put(T x) { }
+                public static void Use(IBox<Box<T>> b, Box<T> v) { b.Put(v); }
+                public static void Open(IBox<T> b, T v) { b.Put(v); }
+                public static void Other(IBox<string> b) { b.Put("x"); }
+            }
+            public class Twin<A> : IBox<List<A>>
+            {
+                public void Put(List<A> x) { }
+                public static void Use(IBox<List<List<A>>> b) { b.Put(null!); }
+            }
+            """;
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Code.cs", source));
+
+        var result = FindCallersLogic.Execute(loaded, resolver, new MetadataSymbolResolver(loaded, resolver), symbol);
+
+        Assert.Equal(lines, result.Callers.Select(c => c.Line).Order());
     }
 
     [Fact]
