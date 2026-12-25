@@ -61,7 +61,7 @@ public class SolutionScannerTests
             ("ProjB", [("Shared.cs", Linked)]));
 
         var scans = SolutionScanner
-            .EnumerateTrees(loaded, resolver, scopeDiscriminator: (projectName, _) => projectName)
+            .EnumerateTrees(loaded, resolver, scopeDiscriminator: (_, projectName, _) => projectName)
             .ToList();
 
         Assert.Equal(["ProjA", "ProjB"], scans.Select(s => s.ProjectName).ToArray());

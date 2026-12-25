@@ -476,6 +476,43 @@ public class CheckArchitectureLogicTests
         Assert.Single(violation.Sites);
     }
 
+    // Two projects in different folders can share a name. Each binds `Target` to its own type through a global
+    // alias, so the file they share depends on Demo.A in one and on Demo.B in the other.
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) SameNamedProjectsSharingAFile(string shared)
+        => RenameTestWorkspace.Create(
+            ("LibA", new[] { ("A.cs", "namespace Demo.A; public class Thing { }") }),
+            ("LibB", new[] { ("B.cs", "namespace Demo.B; public class Thing { }") }),
+            ("Common", new[] { ("one/Alias.cs", "global using Target = Demo.A.Thing;"), ("Shared.cs", shared) }),
+            ("Common", new[] { ("two/Alias.cs", "global using Target = Demo.B.Thing;"), ("Shared.cs", shared) }));
+
+    [Fact]
+    public void SameNamedProjectsSharingAConditionalFile_UnderNamespaceScope_AreEachWalked()
+    {
+        var workspace = SameNamedProjectsSharingAFile("""
+            namespace Demo.Shared;
+            public class S { public Target? X; }
+            #if NEVER_DEFINED
+            #endif
+            """);
+
+        var result = Check(workspace, [Forbid("Demo.Shared", "Demo.A"), Forbid("Demo.Shared", "Demo.B")]);
+
+        Assert.Equal([0, 1], result.Violations.Select(v => v.RuleIndex).Order());
+    }
+
+    [Fact]
+    public void SameNamedProjectsSharingAFile_UnderProjectScope_AreEachWalked()
+    {
+        var workspace = SameNamedProjectsSharingAFile("""
+            namespace Demo.Shared;
+            public class S { public Target? X; }
+            """);
+
+        var result = Check(workspace, [Forbid("Common", "LibA"), Forbid("Common", "LibB")], scope: "project");
+
+        Assert.Equal([0, 1], result.Violations.Select(v => v.RuleIndex).Order());
+    }
+
     // 11
     [Fact]
     public void GeneratedCode_IsSkipped()

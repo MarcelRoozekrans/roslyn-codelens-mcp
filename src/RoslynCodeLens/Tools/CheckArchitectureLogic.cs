@@ -176,12 +176,17 @@ public static class CheckArchitectureLogic
         // undiscriminated key would credit the file to whichever project was enumerated first and
         // silently drop the other project's violations entirely. Each target framework of a
         // multi-targeted project is a project of its own, named Demo(net10.0), so it is walked too.
+        // The key is the project's id, not its name: two projects in different folders can share a
+        // name, and a file they share would otherwise be walked in only one of them.
         //
         // A file with `#if` is the exception under namespace scope: each compilation parses it with
         // its own preprocessor symbols, so its copies differ, and walking only the first would miss
         // every reference, and every namespace, inside another target framework's branch. Such a
         // file is walked per compilation, and `countedSites` keeps the code its copies share from
-        // being counted twice.
+        // being counted twice. A shared file without `#if` is still walked once under namespace
+        // scope, even where the projects bind a name in it differently, say through their own
+        // global using aliases: that takes a per-project alias over the same text, which is rare
+        // enough that the cost of walking every shared file per project is not worth paying.
         var scans = SolutionScanner.EnumerateTrees(
             loaded,
             resolver,
@@ -189,8 +194,8 @@ public static class CheckArchitectureLogic
                 ? null
                 : (_, projectName) => rules.Any(r => matches(r.From, projectName)),
             scopeDiscriminator: byNamespace
-                ? (projectName, tree) => HasConditionalDirectives(tree, cancellationToken) ? projectName : string.Empty
-                : (projectName, _) => projectName,
+                ? (projectId, _, tree) => HasConditionalDirectives(tree, cancellationToken) ? ProjectKey(projectId) : string.Empty
+                : (projectId, _, _) => ProjectKey(projectId),
             modelFactory: modelFactory,
             cancellationToken: cancellationToken);
 
@@ -521,6 +526,8 @@ public static class CheckArchitectureLogic
             }
         }
     }
+
+    private static string ProjectKey(ProjectId projectId) => projectId.Id.ToString("N");
 
     /// <summary>
     /// Whether the tree holds an <c>#if</c> (every <c>#elif</c> follows one), so compilations with
