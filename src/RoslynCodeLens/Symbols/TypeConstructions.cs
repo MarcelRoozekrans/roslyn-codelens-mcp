@@ -62,7 +62,8 @@ internal sealed class TypeConstructions
         if (a.IsSameParameterAs(b) || a.Type.TypeKind == TypeKind.Error || b.Type.TypeKind == TypeKind.Error)
             return true;
 
-        if (a.Type is ITypeParameterSymbol)
+        // Of two type parameters the unconstrained one is bound, so that a constraint applies to what the other stands for.
+        if (a.Type is ITypeParameterSymbol && !(b.Type is ITypeParameterSymbol && IsConstrained(a.Type) && !IsConstrained(b.Type)))
             return TryBind(a, b);
         if (b.Type is ITypeParameterSymbol)
             return TryBind(b, a);
@@ -129,6 +130,8 @@ internal sealed class TypeConstructions
             _ => false,
         };
     }
+
+    private static bool IsConstrained(ITypeSymbol parameter) => parameter.IsReferenceType || parameter.IsValueType;
 
     private static bool IsObjectOrDynamic(ITypeSymbol type)
         => type.TypeKind == TypeKind.Dynamic || type.SpecialType == SpecialType.System_Object;

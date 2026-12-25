@@ -843,6 +843,48 @@ public class FindMemberImplementationsTests
         Assert.Equal(expected, Names(source, symbol));
     }
 
+    /// <summary>A constraint holds for every type parameter that has to stand for the same argument.</summary>
+    [Theory]
+    [InlineData("OfClass.Swap", "Demo.Any<U>.Swap()", "Demo.ToText<U>.Swap()")]
+    [InlineData("OfStruct.Swap", "Demo.Any<U>.Swap()", "Demo.ToLong<U>.Swap()")]
+    [InlineData("OfAny.Swap", "Demo.Any<U>.Swap()", "Demo.ToLong<U>.Swap()", "Demo.ToText<U>.Swap()")]
+    // The constrained type parameter is on the side of the override.
+    [InlineData("AnyToLong.Swap", "Demo.OverStruct<U>.Swap()")]
+    [InlineData("AnyToText.Swap", "Demo.OverClass<U>.Swap()")]
+    public void ConstraintOfATypeParameter_HoldsForTheOnesItIsMatchedTo(string symbol, params string[] expected)
+    {
+        const string source = """
+            namespace Demo;
+            public class Two<A, B> { public virtual void Swap() { } }
+            public class OfClass<T> : Two<T, T> where T : class { }
+            public class OfStruct<T> : Two<T, T> where T : struct { }
+            public class OfAny<T> : Two<T, T> { }
+            public class Any<U> : Two<U, U> { public override void Swap() { } }
+            public class ToLong<U> : Two<U, long> { public override void Swap() { } }
+            public class ToText<U> : Two<U, string> { public override void Swap() { } }
+            """;
+        const string inverse = """
+            namespace Demo;
+            public class Two<A, B> { public virtual void Swap() { } }
+            public class AnyToLong<T> : Two<T, long> { }
+            public class AnyToText<T> : Two<T, string> { }
+            public class OverClass<U> : Two<U, U> where U : class { public override void Swap() { } }
+            public class OverStruct<U> : Two<U, U> where U : struct { public override void Swap() { } }
+            """;
+
+        Assert.Equal(expected, Names(symbol.StartsWith("Any", StringComparison.Ordinal) ? inverse : source, symbol));
+    }
+
+    /// <summary>The solution has no source for a type that its project deleted, so the older build that has it stands for it.</summary>
+    [Fact]
+    public void TypeThatALoadedProjectDeleted_IsFoundInTheOlderBuild()
+    {
+        const string lib = "namespace Lib; public class Base { public virtual void Run() { } }";
+
+        Assert.Equal(["Lib.Gone.Run() "], NamesAgainstEarlierLib(
+            lib + " public class Gone : Base { public override void Run() { } }", lib, "namespace App; public class A { }", "Lib.Base.Run"));
+    }
+
     /// <summary>The T of Node in the base type of Inner is an argument, not the T that the request leaves open.</summary>
     [Fact]
     public void OverrideInsideTheGenericType_IsAnAnswerForEveryConstruction()
