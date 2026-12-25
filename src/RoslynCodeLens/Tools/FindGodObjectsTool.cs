@@ -25,7 +25,7 @@ public static class FindGodObjectsTool
         "Sort: total axes exceeded DESC, then line count DESC.")]
     public static GodObjectsResult Execute(
         MultiSolutionManager manager,
-        [Description(ProjectArgument.Description)]
+        [Description(ProjectArgument.CheckedOnceDescription)]
         string? project = null,
         [Description("Min lines for size axis. Default 300.")]
         int minLines = 300,
