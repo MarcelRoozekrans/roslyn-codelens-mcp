@@ -1,3 +1,5 @@
+using Microsoft.CodeAnalysis;
+
 namespace RoslynCodeLens.Analysis;
 
 /// <summary>
@@ -18,4 +20,15 @@ public static class ProjectNames
             return null;
         return (projectName[..open], projectName[(open + 1)..^1]);
     }
+
+    /// <summary>
+    /// The name of <paramref name="project"/> without the target framework MSBuildWorkspace added to it, <c>Core</c> for
+    /// <c>Core(net8.0)</c>. The framework is dropped only when the project file confirms the split: a project file
+    /// literally named <c>A(b).csproj</c>, or a project without a file, keeps its name whole.
+    /// </summary>
+    public static string WithoutTargetFramework(Project project)
+        => SplitTargetFramework(project.Name) is var (name, _)
+            && string.Equals(Path.GetFileNameWithoutExtension(project.FilePath), name, StringComparison.Ordinal)
+                ? name
+                : project.Name;
 }

@@ -21,11 +21,12 @@ public static class GetSourceGeneratorsLogic
     public static async Task<IReadOnlyList<SourceGeneratorInfo>> ExecuteAsync(
         LoadedSolution loaded, string? project, CancellationToken ct = default)
     {
+        var filter = ProjectSelector.Create(loaded.Solution, project);
         var results = new List<SourceGeneratorInfo>();
 
         foreach (var proj in loaded.Solution.Projects)
         {
-            if (project != null && !proj.Name.Equals(project, StringComparison.OrdinalIgnoreCase))
+            if (!filter.Matches(proj.Name))
                 continue;
 
             var generated = await proj.GetSourceGeneratedDocumentsAsync(ct).ConfigureAwait(false);

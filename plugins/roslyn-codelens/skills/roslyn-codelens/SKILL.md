@@ -48,7 +48,7 @@ When a tool can't proceed, the response is `isError: true` with content carrying
 | `AmbiguousMatch` | name matched multiple solutions; `details.matches` lists candidates | `set_active_solution`, `unload_solution`, any tool's `solution` argument |
 | `FileNotFound` | file path / baseline doesn't exist or isn't in solution | `get_file_overview`, `find_breaking_changes` |
 | `ProjectNotFound` | solution name didn't match | `set_active_solution`, `unload_solution`, any tool's `solution` argument |
-| `InvalidArgument` | malformed / unsupported caller input | various |
+| `InvalidArgument` | malformed / unsupported caller input, such as a `project` filter that names no project (`details.availableProjects` lists the names) | various |
 | `Internal` | unexpected; `message` carries exception text | fallback |
 
 If `code: SolutionNotTrusted`, the right next step is calling `trust_solution` after asking the user. Don't catch and retry blindly — the user has to authorize analyzer execution.

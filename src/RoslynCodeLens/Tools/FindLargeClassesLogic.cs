@@ -10,7 +10,7 @@ public static class FindLargeClassesLogic
     {
         var results = new List<LargeClassInfo>();
 
-        foreach (var type in resolver.AllTypes)
+        foreach (var type in resolver.TypesIn(ProjectSelector.Create(loaded.Solution, project)))
         {
             if (type.TypeKind != TypeKind.Class && type.TypeKind != TypeKind.Struct)
                 continue;
@@ -19,11 +19,6 @@ public static class FindLargeClassesLogic
                 continue;
 
             var projectName = resolver.GetProjectName(type);
-
-            if (project != null &&
-                !projectName.Equals(project, StringComparison.OrdinalIgnoreCase))
-                continue;
-
             var memberCount = TypeSizeMetrics.CountMembers(type);
             var lineCount = TypeSizeMetrics.CountLines(type);
 

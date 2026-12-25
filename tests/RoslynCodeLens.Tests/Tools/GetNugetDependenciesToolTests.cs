@@ -42,13 +42,4 @@ public class GetNugetDependenciesToolTests
         var diPkg = result!.Packages.First(p => string.Equals(p.PackageName, "Microsoft.Extensions.DependencyInjection", StringComparison.Ordinal));
         Assert.False(string.IsNullOrEmpty(diPkg.Version));
     }
-
-    [Fact]
-    public void GetNugetDependencies_UnknownProject_ReturnsEmpty()
-    {
-        var result = GetNugetDependenciesLogic.Execute(_loaded, "NonExistentProject");
-
-        Assert.NotNull(result);
-        Assert.Empty(result!.Packages);
-    }
 }

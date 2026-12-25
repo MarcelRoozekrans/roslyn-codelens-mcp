@@ -26,6 +26,7 @@ public static class FindGodObjectsLogic
         int minIncomingNamespaces,
         int minOutgoingNamespaces)
     {
+        var filter = ProjectSelector.Create(loaded.Solution, project);
         var testProjectIds = TestProjectDetector.GetTestProjectIds(loaded.Solution);
 
         // Cache project name → project id once. Avoids O(P) project enumeration per candidate
@@ -36,9 +37,9 @@ public static class FindGodObjectsLogic
 
         // Pass 1 — collect size-suspects (cheap).
         var suspects = new List<SizeSuspect>();
-        foreach (var type in resolver.AllTypes)
+        foreach (var type in resolver.TypesIn(filter))
         {
-            if (!IsCandidate(type, testProjectIds, projectIdsByName, resolver, project))
+            if (!IsCandidate(type, testProjectIds, projectIdsByName, resolver))
                 continue;
 
             var lineCount = TypeSizeMetrics.CountLines(type);
@@ -114,8 +115,7 @@ public static class FindGodObjectsLogic
         INamedTypeSymbol type,
         ImmutableHashSet<ProjectId> testProjectIds,
         IReadOnlyDictionary<string, ProjectId> projectIdsByName,
-        SymbolResolver resolver,
-        string? project)
+        SymbolResolver resolver)
     {
         // Records report as Class/Struct in Roslyn, so this filter covers class/struct/record-class/record-struct.
         if (type.TypeKind != TypeKind.Class && type.TypeKind != TypeKind.Struct) return false;
@@ -129,9 +129,6 @@ public static class FindGodObjectsLogic
 
         var projectName = resolver.GetProjectName(type);
         if (projectIdsByName.TryGetValue(projectName, out var projectId) && testProjectIds.Contains(projectId))
-            return false;
-
-        if (project is not null && !string.Equals(projectName, project, StringComparison.OrdinalIgnoreCase))
             return false;
 
         return true;

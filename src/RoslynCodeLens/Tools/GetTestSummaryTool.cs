@@ -21,7 +21,7 @@ public static class GetTestSummaryTool
         "Sort: tests by (file, line); projects by name ASC.")]
     public static GetTestSummaryResult Execute(
         MultiSolutionManager manager,
-        [Description("Optional: restrict to a single test project by name (case-insensitive).")]
+        [Description(ProjectArgument.Description)]
         string? project = null,
         [Description(SolutionArgument.Description)] string? solution = null)
     {

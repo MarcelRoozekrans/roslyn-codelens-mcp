@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 
@@ -10,29 +11,27 @@ public static class FindUnusedSymbolsLogic
     public static (IReadOnlyList<UnusedSymbolInfo> Items, IReadOnlyDictionary<string, int> FilteredCounts) Execute(
         LoadedSolution loaded, SymbolResolver resolver, string? project, bool includeInternal)
     {
+        var filter = ProjectSelector.Create(loaded.Solution, project);
         var referencedSymbols = CollectReferencedSymbols(loaded, resolver);
         var (items, counts) = FindUnusedTypesWithFilterCounts(
-            resolver, referencedSymbols, new SharedDeclarations(FilesOfSeveralCompilations(loaded), resolver), project, includeInternal);
+            resolver, referencedSymbols, new SharedDeclarations(FilesOfSeveralCompilations(loaded), resolver), filter, includeInternal);
         return (items, counts);
     }
 
     private static (List<UnusedSymbolInfo> items, Dictionary<string, int> counts)
         FindUnusedTypesWithFilterCounts(
-            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, SharedDeclarations shared, string? project,
+            SymbolResolver resolver, HashSet<ISymbol> referencedSymbols, SharedDeclarations shared, ProjectSelector filter,
             bool includeInternal)
     {
         var results = new List<UnusedSymbolInfo>();
         var counts = NewCounts();
         var interfaceImplementations = CollectInterfaceImplementations(resolver);
 
-        foreach (var type in resolver.AllTypes)
+        foreach (var type in resolver.TypesIn(filter))
         {
             if (!type.Locations.Any(l => l.IsInSource)) continue;
 
             var projectName = resolver.GetProjectName(type);
-            if (project != null && !projectName.Equals(project, StringComparison.OrdinalIgnoreCase))
-                continue;
-
             if (ShouldSkipType(type, includeInternal)) continue;
 
             var (typeFile, typeLine) = resolver.GetFileAndLine(type);

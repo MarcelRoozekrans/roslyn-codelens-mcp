@@ -364,12 +364,9 @@ public static class CheckArchitectureLogic
         var plainNames = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var project in solution.Projects)
         {
-            if (ProjectNames.SplitTargetFramework(project.Name) is var (name, _)
-                && project.FilePath is { } filePath
-                && string.Equals(Path.GetFileNameWithoutExtension(filePath), name, StringComparison.Ordinal))
-            {
-                plainNames.TryAdd(project.Name, name);
-            }
+            var plainName = ProjectNames.WithoutTargetFramework(project);
+            if (!string.Equals(plainName, project.Name, StringComparison.Ordinal))
+                plainNames.TryAdd(project.Name, plainName);
         }
 
         return (pattern, scope) => ScopePattern.Matches(pattern, scope)

@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.TestDiscovery;
@@ -15,6 +16,7 @@ public static class FindObsoleteUsageLogic
         string? project,
         bool errorOnly)
     {
+        var filter = ProjectSelector.Create(loaded.Solution, project);
         var testProjectIds = TestProjectDetector.GetTestProjectIds(loaded.Solution);
 
         // Step 1: collect all [Obsolete]-marked symbols across the entire solution (including
@@ -60,7 +62,7 @@ public static class FindObsoleteUsageLogic
             if (testProjectIds.Contains(projectId)) continue;
 
             var projectName = resolver.GetProjectName(projectId);
-            if (project is not null && !string.Equals(projectName, project, StringComparison.OrdinalIgnoreCase))
+            if (!filter.Matches(projectName))
                 continue;
 
             foreach (var tree in compilation.SyntaxTrees)

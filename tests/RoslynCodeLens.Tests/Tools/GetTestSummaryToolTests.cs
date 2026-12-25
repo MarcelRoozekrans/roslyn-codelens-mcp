@@ -176,14 +176,6 @@ public class GetTestSummaryToolTests
     }
 
     [Fact]
-    public void UnknownProject_ReturnsEmptyList()
-    {
-        var result = GetTestSummaryLogic.Execute(_loaded, _resolver, project: "DoesNotExist");
-
-        Assert.Empty(result.Projects);
-    }
-
-    [Fact]
     public void Tests_PopulatedWithMethodNameAndLocation()
     {
         var result = GetTestSummaryLogic.Execute(_loaded, _resolver, project: null);

@@ -18,7 +18,7 @@ public static class FindNamingViolationsTool
                  "Returns an envelope with items, totalCount, truncated, limit (default 500), and byRule and bySource summaries.")]
     public static ToolListResult<NamingViolation> Execute(
         MultiSolutionManager manager,
-        [Description("Optional project name filter")] string? project = null,
+        [Description(ProjectArgument.Description)] string? project = null,
         [Description("Maximum number of items to return (default: 500). Items are sorted by rule, then file.")]
             int? limit = null,
         [Description(SolutionArgument.Description)] string? solution = null)

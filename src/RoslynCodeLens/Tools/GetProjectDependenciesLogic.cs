@@ -1,30 +1,32 @@
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
+using Project = Microsoft.CodeAnalysis.Project;
+using Solution = Microsoft.CodeAnalysis.Solution;
 
 namespace RoslynCodeLens.Tools;
 
 public static class GetProjectDependenciesLogic
 {
-    public static ProjectDependencyGraph? Execute(LoadedSolution loaded, string project)
+    /// <summary>
+    /// The projects that <paramref name="project"/> references. A multi-targeted project's target frameworks can
+    /// reference different projects; its plain name gives those of all of them.
+    /// </summary>
+    public static ProjectDependencyGraph Execute(LoadedSolution loaded, string project)
     {
-        var target = loaded.Solution.Projects
-            .FirstOrDefault(p =>
-                p.Name.Equals(project, StringComparison.OrdinalIgnoreCase) ||
-                (p.FilePath != null && p.FilePath.Contains(project, StringComparison.OrdinalIgnoreCase)));
-
-        if (target == null)
-            return null;
+        var targets = FindProjects(loaded.Solution, project);
 
         var direct = new List<ProjectRef>();
-        foreach (var projRef in target.ProjectReferences)
+        var directNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var projRef in targets.SelectMany(t => t.ProjectReferences))
         {
             var refProject = loaded.Solution.GetProject(projRef.ProjectId);
-            if (refProject != null)
+            if (refProject != null && directNames.Add(refProject.Name))
             {
                 direct.Add(new ProjectRef(refProject.Name, refProject.FilePath ?? ""));
             }
         }
 
-        var projectsByName = new Dictionary<string, Microsoft.CodeAnalysis.Project>(StringComparer.OrdinalIgnoreCase);
+        var projectsByName = new Dictionary<string, Project>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in loaded.Solution.Projects)
             projectsByName[p.Name] = p;
 
@@ -54,5 +56,20 @@ public static class GetProjectDependenciesLogic
         }
 
         return new ProjectDependencyGraph(direct, transitive);
+    }
+
+    // This tool also takes a project file, by name or full path. Anything else follows the rule of every project filter.
+    private static List<Project> FindProjects(Solution solution, string project)
+    {
+        var byFile = solution.Projects
+            .Where(p => p.FilePath is { } path
+                && (string.Equals(path, project, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(Path.GetFileName(path), project, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        if (byFile.Count > 0)
+            return byFile;
+
+        var filter = ProjectSelector.Create(solution, project);
+        return solution.Projects.Where(p => filter.Matches(p.Name)).ToList();
     }
 }

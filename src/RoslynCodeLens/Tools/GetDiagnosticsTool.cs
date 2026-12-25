@@ -17,7 +17,7 @@ public static class GetDiagnosticsTool
         MultiSolutionManager manager,
         Security.TrustStore trustStore,
         Security.AnalyzerAllowlist allowlist,
-        [Description("Optional project name filter")] string? project = null,
+        [Description(ProjectArgument.Description)] string? project = null,
         [Description("Minimum severity: 'error' or 'warning' (default: warning)")] string? severity = null,
         [Description("Include analyzer diagnostics (default: false — requires trust_solution to be called first)")]
             bool includeAnalyzers = false,

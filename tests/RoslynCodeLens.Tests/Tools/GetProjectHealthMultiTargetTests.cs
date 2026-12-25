@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tools;
 using RoslynCodeLens.Tests.Fixtures;
@@ -150,11 +151,14 @@ public class GetProjectHealthMultiTargetTests
     [InlineData("Cor")]
     [InlineData("Core(net9.0)")]
     [InlineData("net8.0")]
-    public void ProjectFilter_NoProjectOrTargetFrameworkOfThatName_ReturnsNothing(string filter)
+    public void ProjectFilter_NoProjectOrTargetFrameworkOfThatName_IsInvalidArgument(string filter)
     {
         var (loaded, resolver) = CreateCore();
 
-        Assert.Empty(GetProjectHealthLogic.Execute(loaded, resolver, project: filter, hotspotsPerDimension: 5).Projects);
+        var error = Assert.Throws<McpToolException>(
+            () => GetProjectHealthLogic.Execute(loaded, resolver, project: filter, hotspotsPerDimension: 5));
+
+        Assert.Equal(ToolErrorCode.InvalidArgument, error.Code);
     }
 
     [Fact]

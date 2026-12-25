@@ -18,7 +18,7 @@ public static class GetComplexityMetricsTool
                  "and a summary with max/avg/overThreshold plus maxCognitive.")]
     public static ToolListResult<ComplexityMetric> Execute(
         MultiSolutionManager manager,
-        [Description("Optional project name filter")] string? project = null,
+        [Description(ProjectArgument.Description)] string? project = null,
         [Description("Minimum complexity threshold, applied to the selected metric (default: 10)")] int threshold = 10,
         [Description("Which metric drives the threshold and the sort: 'cyclomatic' (default) or 'cognitive'. Both are always reported.")]
             string metric = "cyclomatic",

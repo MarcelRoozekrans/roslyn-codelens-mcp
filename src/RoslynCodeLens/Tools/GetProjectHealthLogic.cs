@@ -14,23 +14,25 @@ public static class GetProjectHealthLogic
         string? project,
         int hotspotsPerDimension)
     {
+        var filter = ProjectSelector.Create(loaded.Solution, project);
+
         // Outer filter is load-bearing: 5 of the 7 underlying tools (complexity, large classes,
         // naming, unused, reflection) don't filter test projects internally — only async-violations
         // and disposable-misuse do. Removing this would leak test projects into the result.
         var testProjectIds = TestProjectDetector.GetTestProjectIds(loaded.Solution);
         var rows = BuildRows(loaded.Solution.Projects.Where(p => !testProjectIds.Contains(p.Id)));
-        if (project is not null)
+        if (!filter.IsEmpty)
         {
-            rows = rows.Where(r => r.Matches(project)).ToList();
+            // A target framework's name selects the whole row. Only a test project's name selects none.
+            rows = rows.Where(r => r.ProjectNames.Any(filter.Matches)).ToList();
             if (rows.Count == 0)
                 return new GetProjectHealthResult([]);
         }
 
-        // A filter that names one project with one target framework narrows the underlying tools too. The findings
-        // of a multi-targeted project carry the name of a target framework's project, "Core(net8.0)", and some
-        // tools match their filter by equality, so they run unfiltered for it. The row is then the same as in an
-        // unfiltered call, including which project a file linked into several of them is attributed to.
-        var toolFilter = project is not null && rows is [{ ProjectNames: [var only] }] ? only : null;
+        // A filter that names one project with one target framework narrows the underlying tools too. For a
+        // multi-targeted project they run unfiltered, so the row is the same as in an unfiltered call, including
+        // which project a file linked into several of them is attributed to.
+        var toolFilter = !filter.IsEmpty && rows is [{ ProjectNames: [var only] }] ? only : null;
 
         var complexity = GetComplexityMetricsLogic.Execute(loaded, resolver, toolFilter, threshold: 10);
         var largeClasses = FindLargeClassesLogic.Execute(loaded, resolver, toolFilter, maxMembers: 20, maxLines: 500);
@@ -163,13 +165,7 @@ public static class GetProjectHealthLogic
         return findings;
     }
 
-    private sealed record Row(string Name, IReadOnlyList<string> ProjectNames, IReadOnlyList<string>? TargetFrameworks)
-    {
-        // Case-insensitive like the underlying tools' filters; a target framework's project name selects the whole row.
-        public bool Matches(string project)
-            => string.Equals(Name, project, StringComparison.OrdinalIgnoreCase)
-               || ProjectNames.Any(n => string.Equals(n, project, StringComparison.OrdinalIgnoreCase));
-    }
+    private sealed record Row(string Name, IReadOnlyList<string> ProjectNames, IReadOnlyList<string>? TargetFrameworks);
 
     private static Dictionary<string, string> BuildFileToProjectMap(LoadedSolution loaded)
     {

@@ -14,7 +14,7 @@ public static class GetSourceGeneratorsTool
                  "Returns an envelope with items sorted by project then generator name, totalCount, truncated, and limit (default 100).")]
     public static async Task<ToolListResult<SourceGeneratorInfo>> Execute(
         MultiSolutionManager manager,
-        [Description("Optional project name filter")] string? project = null,
+        [Description(ProjectArgument.Description)] string? project = null,
         [Description("Maximum number of items to return (default: 100). Items are sorted by project, then generator name.")]
             int? limit = null,
         [Description(SolutionArgument.Description)] string? solution = null,
