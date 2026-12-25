@@ -51,8 +51,10 @@ public static class CheckArchitectureTool
                  "sites. Sorted by rule order, then by descending reference count. Generated code " +
                  "is never reported as the SOURCE of a violation under either kind. Envelope adds " +
                  "a `byRule` / `totalReferences` / `rulesEvaluated` / `unmatchedPatterns` " +
-                 "summary. `unmatchedPatterns` lists, per rule, the `from` and `to` patterns that " +
-                 "match no scope in the solution or its references: such a rule still runs, but " +
+                 "summary. `unmatchedPatterns` lists, per rule, the `from` patterns that match no " +
+                 "source scope (a namespace holding hand-written types, or a project) and the `to` " +
+                 "patterns that match no scope in the solution or its references: such a rule " +
+                 "still runs, but " +
                  "its empty result proves nothing, so check it for a typo (matching is " +
                  "case-sensitive). With `scope: \"project\"` a multi-targeted project is named " +
                  "per target framework, such as `Demo(net10.0)`; the plain name `Demo` matches " +

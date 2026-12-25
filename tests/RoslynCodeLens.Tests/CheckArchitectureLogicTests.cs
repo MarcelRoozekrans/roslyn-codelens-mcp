@@ -1185,6 +1185,96 @@ public class CheckArchitectureLogicTests
         Assert.Empty(result.UnmatchedPatterns);
     }
 
+    // Each target framework compiles its own `#if` branches, so the compilations of one multi-targeted project
+    // share an assembly name and version but not their namespaces. Both directions, because which of the two is
+    // walked first is not fixed.
+    [Fact]
+    public void Unmatched_NamespaceOfOneTargetFrameworkOnly_IsMatched()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo",
+            [("net48", ["LEGACY"]), ("net10.0", ["MODERN"])],
+            ("Demo/Variants.cs", """
+                namespace Demo { public class Root { } }
+                #if LEGACY
+                namespace Demo.Legacy { public class Old { } }
+                #endif
+                #if MODERN
+                namespace Demo.Modern { public class New { } }
+                #endif
+                """));
+
+        var result = Check(workspace, [Forbid("Demo", "Demo.Legacy"), Forbid("Demo", "Demo.Modern")]);
+
+        Assert.Empty(result.Violations);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
+    // A namespace that only wraps other namespaces is never a source: no reference is made from it.
+    [Fact]
+    public void Unmatched_FromPattern_NamespaceWithoutTypes_IsReported()
+    {
+        var workspace = RenameTestWorkspace.Create(
+            ("Order.cs", """
+             namespace Demo.Domain { public class Order { } }
+             namespace Demo { namespace Infrastructure { public class Repo { public Demo.Domain.Order? Load() => null; } } }
+             """));
+
+        var result = Check(workspace, [Forbid("Demo", "Demo.Domain"), Forbid("Demo.Infrastructure", "Demo.Domain")]);
+
+        Assert.Equal(1, Assert.Single(result.Violations).RuleIndex);
+        var unmatched = Assert.Single(result.UnmatchedPatterns);
+        Assert.Equal(0, unmatched.RuleIndex);
+        Assert.Equal(["Demo"], unmatched.From);
+    }
+
+    // A project file literally named with parentheses is not a target framework of another project, and neither
+    // is a project without a file.
+    [Fact]
+    public void ProjectScope_ParenthesizedProjectName_IsNotSplit()
+    {
+        var withFile = RenameTestWorkspace.CreateCompilations(
+            ("Domain(Tests)", "Domain(Tests)", [], [("Domain(Tests)/A.cs", "namespace Demo; public class A { }")]));
+        var withoutFile = RenameTestWorkspace.Create(
+            ("Domain(Tests)", new[] { ("A.cs", "namespace Demo; public class A { }") }));
+
+        Assert.Equal(["Domain"], Assert.Single(Check(withFile, [Forbid("Domain", "Domain")], scope: "project").UnmatchedPatterns).From);
+        Assert.Equal(["Domain"], Assert.Single(Check(withoutFile, [Forbid("Domain", "Domain")], scope: "project").UnmatchedPatterns).From);
+        Assert.Empty(Check(withFile, [Forbid("Domain(Tests)", "Domain(Tests)")], scope: "project").UnmatchedPatterns);
+    }
+
+    // Under project scope a solution type is named by its project, never by its assembly, so the assembly name of
+    // a project is not a scope a rule could match.
+    [Fact]
+    public void ProjectScope_AssemblyNameOfAProject_IsReported()
+    {
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var coreId = ProjectId.CreateNewId();
+        var appId = ProjectId.CreateNewId();
+        solution = solution
+            .AddProject(ProjectInfo.Create(coreId, VersionStamp.Create(), "Demo.Core", "Core", LanguageNames.CSharp,
+                    compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                .WithMetadataReferences([TestReferences.CoreLib]))
+            .AddProject(ProjectInfo.Create(appId, VersionStamp.Create(), "App", "App", LanguageNames.CSharp,
+                    compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                .WithMetadataReferences([TestReferences.CoreLib])
+                .WithProjectReferences([new ProjectReference(coreId)]))
+            .AddDocument(DocumentId.CreateNewId(coreId), "Order.cs", "namespace Demo.Core; public class Order { }", filePath: "Order.cs")
+            .AddDocument(DocumentId.CreateNewId(appId), "App.cs", "namespace Demo.App; public class Shell { }", filePath: "App.cs");
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(new[] { coreId, appId }.Select(
+                id => KeyValuePair.Create(id, solution.GetProject(id)!.GetCompilationAsync().GetAwaiter().GetResult()!))),
+        };
+
+        var result = Check((loaded, new SymbolResolver(loaded)), [Forbid("App", "Core"), Forbid("App", "Demo.Core")], scope: "project");
+
+        var unmatched = Assert.Single(result.UnmatchedPatterns);
+        Assert.Equal(0, unmatched.RuleIndex);
+        Assert.Equal(["Core"], unmatched.To);
+    }
+
     [Fact]
     public void Summary_ListsUnmatchedPatternsPerRule()
     {
