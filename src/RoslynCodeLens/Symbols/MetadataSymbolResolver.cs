@@ -91,11 +91,8 @@ public sealed class MetadataSymbolResolver
         var memberName = query.Name[(lastDot + 1)..];
         var types = _source.FindNamedTypes(query, query.Name[..lastDot]);
         // A documentation id has lost its arity in Name, so another type can have been found, as ValueTuple for ValueTuple`2.
-        if ((types.Count == 0 || query.IsDocumentationId)
-            && FindTypeByMetadataName(query.MetadataName) is { } type && !types.Contains(type, _source.TypeComparer))
-        {
-            types = [.. types, type];
-        }
+        if (types.Count == 0 || query.IsDocumentationId)
+            types = types.Union(FindTypesByMetadataName(query.MetadataName), _source.TypeComparer).ToList();
 
         return types
             .SelectMany(type => _source.GetAllInstances(type).Concat(_source.GetOtherBuilds(type)))
@@ -110,10 +107,12 @@ public sealed class MetadataSymbolResolver
     }
 
     // The type part of "Type.Member" as metadata spells it, such as List`1, which the source index does not hold.
-    private INamedTypeSymbol? FindTypeByMetadataName(string name)
+    // A compilation can reference another version of the type than the index holds, whose instances the callers ask for.
+    private IEnumerable<INamedTypeSymbol> FindTypesByMetadataName(string name)
     {
         var typeName = name[..name.LastIndexOf('.')];
-        return _loaded.Compilations.Values.Select(c => c.GetTypeByMetadataName(typeName)).FirstOrDefault(t => t is not null);
+        return _loaded.Compilations.Values.Select(c => c.GetTypeByMetadataName(typeName)).OfType<INamedTypeSymbol>()
+            .Select(_source.GetIndexed);
     }
 
     /// <summary>

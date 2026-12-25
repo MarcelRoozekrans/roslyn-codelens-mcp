@@ -37,14 +37,21 @@ internal static class MemberImplementations
             }
         }
 
-        // A multi-targeted project can declare one member separately for each target framework: each declaration counts.
-        var declarations = new Dictionary<ISymbol, HashSet<(string File, int Line)>>(resolver.SymbolComparer);
+        // A multi-targeted project can declare one member separately for each target framework, and several versions of an
+        // assembly can have it: each declaration counts. A compiled one has no location, so its assembly tells it apart.
+        var declarations = new Dictionary<ISymbol, HashSet<(string File, int Line, AssemblyIdentity? Assembly)>>(resolver.SymbolComparer);
 
         // A type can see the member through a compiled copy of the project that declares it, without a source location.
         return found
             .SelectMany(m => resolver.GetProjectDeclarations(m.OriginalDefinition))
-            .Where(m => declarations.TryAdd(m, []) | declarations[m].Add(resolver.GetFileAndLine(m)))
+            .Where(m => declarations.TryAdd(m, []) | declarations[m].Add(DeclarationOf(m)))
             .ToList();
+
+        (string, int, AssemblyIdentity?) DeclarationOf(ISymbol member)
+        {
+            var (file, line) = resolver.GetFileAndLine(member);
+            return (file, line, file.Length > 0 ? null : member.ContainingAssembly?.Identity);
+        }
     }
 
     /// <summary>

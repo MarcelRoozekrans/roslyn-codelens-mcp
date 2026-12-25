@@ -498,6 +498,10 @@ public partial class SymbolResolver
     internal IEnumerable<INamedTypeSymbol> OtherInstances
         => _targetFrameworkCounterparts.Values.SelectMany(c => c).Concat(_otherBuildTypes);
 
+    /// <summary>The instance in <see cref="AllTypes"/> of the logical type that <paramref name="type"/> is an instance of.</summary>
+    internal INamedTypeSymbol GetIndexed(INamedTypeSymbol type)
+        => FindNamedTypes(type.Name).FirstOrDefault(t => _typeComparer.Equals(t, type)) ?? type;
+
     /// <summary>
     /// The instances of <paramref name="type"/> in the builds of its assembly that the index leaves out, as when projects
     /// reference different versions of it.

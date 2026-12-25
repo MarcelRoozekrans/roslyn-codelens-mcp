@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -787,6 +788,14 @@ public class FindMemberImplementationsTests
     [InlineData("Demo.IRepo<T>.Load", "Demo.LongRepo.Load()", "Demo.TextRepo.Load()")]
     // Variance converts the string source to an object one, and cannot convert a value type.
     [InlineData("IObjectSource.Next", "Demo.TextSource.Next()")]
+    // One T cannot be both long and string.
+    [InlineData("LongText.Swap", "Demo.Mixed<T>.Swap()", "Demo.Pair<A, B>.Swap()")]
+    [InlineData("LongLong.Swap", "Demo.Pair<A, B>.Swap()", "Demo.Same<T>.Swap()")]
+    [InlineData("ListLong.Swap", "Demo.Nested<T>.Swap()", "Demo.Pair<A, B>.Swap()")]
+    // Nothing is a list of itself.
+    [InlineData("Demo.Double<U>.Swap", "Demo.Pair<A, B>.Swap()", "Demo.Same<T>.Swap()")]
+    // With T as string, variance converts the first argument.
+    [InlineData("IObjectText.Both", "Demo.TwoSource<T>.Both()")]
     // Only the containing type is constructed.
     [InlineData("LongInner.Go", "Demo.LongInnermost.Go()")]
     // Both types are named Shared, and each inherits another construction.
@@ -809,6 +818,19 @@ public class FindMemberImplementationsTests
                 public interface IObjectSource : ISource<object> { }
                 public class TextSource : ISource<string> { public string Next() => ""; }
                 public class LongSource : ISource<long> { public long Next() => 0; }
+                public class Two<A, B> { public virtual void Swap() { } }
+                public class LongText : Two<long, string> { }
+                public class LongLong : Two<long, long> { }
+                public class ListLong : Two<System.Collections.Generic.List<long>, long> { }
+                public class Double<U> : Two<U, U> { }
+                public class Deep<T> : Two<T, System.Collections.Generic.List<T>> { public override void Swap() { } }
+                public class Same<T> : Two<T, T> { public override void Swap() { } }
+                public class Nested<T> : Two<System.Collections.Generic.List<T>, T> { public override void Swap() { } }
+                public class Mixed<T> : Two<long, T> where T : class { public override void Swap() { } }
+                public class Pair<A, B> : Two<A, B> { public override void Swap() { } }
+                public interface ITwoSource<out A, out B> { void Both(); }
+                public interface IObjectText : ITwoSource<object, string> { }
+                public class TwoSource<T> : ITwoSource<T, T> { public void Both() { } }
                 public class Outer<T> { public class Inner { public virtual void Go() { } } }
                 public class LongInner : Outer<long>.Inner { }
                 public class LongInnermost : LongInner { public override void Go() { } }
@@ -876,6 +898,48 @@ public class FindMemberImplementationsTests
 
         static Compilation Build(string source)
             => RenameTestWorkspace.Create(("Ext", [("Ext.cs", source)])).Item1.Compilations.Values.Single();
+    }
+
+    /// <summary>One row for each version that has the implementation, as the origin of a row names one version.</summary>
+    [Fact]
+    public void ImplementationInSeveralVersions_IsReportedForEach()
+    {
+        var workspace = WithVersions(
+            "public interface IW { void Go(); } public class W : IW { public void Go() { } }",
+            "public interface IW { void Go(); } public class W : IW { public void Go() { } public void More() { } }");
+
+        var result = Find(workspace, "Ext.IW.Go");
+
+        Assert.Equal(["1.0.0.0", "2.0.0.0"], result.Implementations.Select(i => i.Origin!.AssemblyVersion).Order(StringComparer.Ordinal));
+        Assert.All(result.Implementations, i => Assert.Equal("Ext.W.Go()", i.FullName));
+    }
+
+    /// <summary>The metadata spelling finds a type in any of the versions, and then the member in each of them.</summary>
+    [Theory]
+    [InlineData("Ext.Box`1.First", "Ext.Top<T>.First()")]
+    [InlineData("Ext.Box`1.Second", "Ext.Top<T>.Second()")]
+    [InlineData("M:Ext.Box`1.First", "Ext.Top<T>.First()")]
+    [InlineData("M:Ext.Box`1.Second", "Ext.Top<T>.Second()")]
+    [InlineData("Ext.Box.First", "Ext.Top<T>.First()")]
+    [InlineData("Ext.Box.Second", "Ext.Top<T>.Second()")]
+    public void MetadataSpelling_FindsAMemberThatOnlyOneVersionDeclares(string symbol, string expected)
+    {
+        const string type = "public class Box<T> {{ public virtual void {0}() {{ }} }} public class Top<T> : Box<T> {{ public override void {0}() {{ }} }}";
+        var (first, second) = (string.Format(CultureInfo.InvariantCulture, type, "First"), string.Format(CultureInfo.InvariantCulture, type, "Second"));
+
+        Assert.Equal([expected], Names(Find(WithVersions(first, second), symbol)));
+        Assert.Equal([expected], Names(Find(WithVersions(second, first), symbol)));
+    }
+
+    /// <summary>Two projects, the first with version 1 of the assembly Ext and the second with version 2.</summary>
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) WithVersions(string first, string second)
+    {
+        var loaded = WithAppOnCompiled(Build("1.0.0.0", first), new AdhocWorkspace().CurrentSolution, "class A { }").Loaded;
+        return WithAppOnCompiled(Build("2.0.0.0", second), loaded.Solution, "class B { }");
+
+        static Compilation Build(string version, string source)
+            => RenameTestWorkspace.Create(("Ext", [("Ext.cs",
+                $"[assembly: System.Reflection.AssemblyVersion(\"{version}\")] namespace Ext {{ {source} }}")])).Item1.Compilations.Values.Single();
     }
 
     /// <summary>Derived inherits Run in one build and overrides it in the other, and is what the request names in both.</summary>
