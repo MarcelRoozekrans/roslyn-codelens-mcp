@@ -127,6 +127,55 @@ public sealed class ProjectFilterTests : IDisposable
         }
     }
 
+    // The two frameworks compile different versions of one type, and each has a type the other lacks.
+    [Theory]
+    [InlineData("Demo", new[] { "Demo.OnlyNet8", "Demo.OnlyNetStandard", "Demo.Shared" })]
+    [InlineData($"Demo({Net8})", new[] { "Demo.OnlyNet8", "Demo.Shared" })]
+    [InlineData($"Demo({NetStandard})", new[] { "Demo.OnlyNetStandard", "Demo.Shared" })]
+    public void TypesOfTheSelectedFrameworks_AreListedOnce(string filter, string[] expected)
+    {
+        var (loaded, resolver) = CreateDemo();
+
+        var types = FindLargeClassesLogic.Execute(loaded, resolver, filter, maxMembers: 0, maxLines: 0);
+
+        Assert.Equal(expected, types.Select(t => t.TypeName).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(Net8, "Demo.Shared.InNet8")]
+    [InlineData(NetStandard, "Demo.Shared.InNetStandard")]
+    public void TargetFrameworkName_ChecksTheTypeAsThatFrameworkCompilesIt(string framework, string expected)
+    {
+        var (loaded, resolver) = CreateDemo();
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, $"Demo({framework})", includeInternal: false);
+
+        // Shared itself is used, so its members are checked one by one.
+        Assert.Equal([expected], items.Select(i => i.SymbolName).Where(n => n.StartsWith("Demo.Shared", StringComparison.Ordinal)));
+    }
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) CreateDemo()
+        => RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [(Net8, ["NET8_0"]), (NetStandard, ["NETSTANDARD2_1"])],
+            ("Demo/Shared.cs", """
+                namespace Demo;
+
+                public class Shared
+                {
+                #if NET8_0
+                    public void InNet8() { }
+                #else
+                    public void InNetStandard() { }
+                #endif
+                }
+
+                #if NET8_0
+                public class OnlyNet8 { public Shared Make() => new(); }
+                #else
+                public class OnlyNetStandard { public Shared Make() => new(); }
+                #endif
+                """));
+
     [Theory]
     [MemberData(nameof(FilteredTools))]
     public async Task NameOfNoProject_IsInvalidArgumentListingTheProjects(string tool)
