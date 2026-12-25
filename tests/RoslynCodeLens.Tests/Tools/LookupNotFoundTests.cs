@@ -77,8 +77,8 @@ public class LookupNotFoundTests
     [Theory]
     [InlineData("Demo.Nope")]
     [InlineData("IWorker.Nope")]
-    [InlineData("IWorker.Run")]
-    public void FindImplementations_NameOfNoType_IsNotFound(string symbol)
+    [InlineData("IWorker.Run(string)")]
+    public void FindImplementations_UnknownName_IsNotFound(string symbol)
     {
         var (loaded, resolver, metadata) = Create();
 

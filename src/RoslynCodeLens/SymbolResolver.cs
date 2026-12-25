@@ -1,10 +1,11 @@
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Symbols;
 
 namespace RoslynCodeLens;
 
-public class SymbolResolver
+public partial class SymbolResolver
 {
     private readonly NamedTypeSignatureComparer _typeComparer;
     private readonly SymbolSignatureComparer _symbolComparer;
@@ -21,6 +22,13 @@ public class SymbolResolver
     private readonly Dictionary<INamedTypeSymbol, INamedTypeSymbol[]> _targetFrameworkCounterparts;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _interfaceImplementors;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _derivedTypes;
+    // The types of the referenced builds that the index leaves out: a second version of an assembly has a type under the
+    // same identity, but not always the same members or base types.
+    private readonly List<INamedTypeSymbol> _otherBuildTypes;
+    private readonly Lazy<ILookup<INamedTypeSymbol, INamedTypeSymbol>> _otherBuilds;
+    // As the two above, for the types in OtherInstances. Built on first use: only a member lookup reads it.
+    private readonly Lazy<(Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> Implementors,
+        Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> Derived)> _otherInstanceInheritance;
     // Built on first use: it reads every member and attribute of every type, those of referenced assemblies included.
     // Every edit builds a new resolver, and most tools read neither index.
     private readonly Lazy<MemberAndAttributeIndexes> _memberIndexes;
@@ -33,7 +41,7 @@ public class SymbolResolver
         _typeComparer = new NamedTypeSignatureComparer(TypeForwardingMap.Build(compilations));
         _symbolComparer = new SymbolSignatureComparer(_typeComparer);
 
-        (_allTypes, _typeInstances) = CollectAllTypes(compilations, _typeComparer);
+        (_allTypes, _typeInstances, _otherBuildTypes) = CollectAllTypes(compilations, _typeComparer);
         _compilationAssembliesByName = compilations
             .Select(c => c.Assembly)
             .GroupBy(a => a.Identity.Name, StringComparer.Ordinal)
@@ -43,6 +51,8 @@ public class SymbolResolver
         (_fileToProjectName, _documentPathsByAssembly, _projectIdToName, _assemblyToProjectName) = BuildProjectLookups(loaded);
         (_interfaceImplementors, _derivedTypes) = BuildInheritanceMaps(_allTypes, _typeComparer);
 
+        _otherBuilds = new(() => _otherBuildTypes.ToLookup(t => t, _typeComparer));
+        _otherInstanceInheritance = new(() => BuildInheritanceMaps(OtherInstances.ToList(), _typeComparer));
         _memberIndexes = new Lazy<MemberAndAttributeIndexes>(BuildMemberAndAttributeIndexes);
 
         _generatedFilePaths = BuildGeneratedFileIndex(loaded);
@@ -74,7 +84,9 @@ public class SymbolResolver
     // copy has no source location, so as the representative it would hide the declaration.
     // Per logical type the index also keeps one instance per distinct assembly — a forwarded framework type has
     // one per target framework family — for the tools that must query each of them (see GetInstances).
-    private static (List<INamedTypeSymbol>, Dictionary<INamedTypeSymbol, INamedTypeSymbol[]>) CollectAllTypes(
+    // The types of a second build of an assembly are listed apart. A build of a loaded project is not: the project's own
+    // declarations are the current ones.
+    private static (List<INamedTypeSymbol>, Dictionary<INamedTypeSymbol, INamedTypeSymbol[]>, List<INamedTypeSymbol>) CollectAllTypes(
         List<Compilation> compilations, NamedTypeSignatureComparer comparer)
     {
         var allTypes = new List<INamedTypeSymbol>();
@@ -84,6 +96,11 @@ public class SymbolResolver
         // namespace hides that, so its constituents, one per module, are read instead, each of them once. Reading them
         // again for every project dominated the time to apply an edit (#786).
         var visited = new HashSet<INamespaceSymbol>(SymbolEqualityComparer.Default);
+        var otherBuildTypes = new List<INamedTypeSymbol>();
+        var projectAssemblies = compilations.Select(c => c.Assembly.Identity.Name).ToHashSet(StringComparer.Ordinal);
+        // The first build of each assembly, and every other one once: projects that bind their references differently have
+        // a symbol each for the same file.
+        var builds = new Dictionary<string, HashSet<Guid>>(StringComparer.Ordinal);
         foreach (var compilation in compilations)
             CollectModules(compilation.Assembly.GlobalNamespace);
         foreach (var compilation in compilations)
@@ -96,18 +113,31 @@ public class SymbolResolver
                 typeInstances[type] = list.ToArray();
         }
 
-        return (allTypes, typeInstances);
+        return (allTypes, typeInstances, otherBuildTypes);
 
         void CollectModules(INamespaceSymbol globalNamespace)
         {
             foreach (var module in globalNamespace.ConstituentNamespaces)
             {
                 if (visited.Add(module))
-                    Collect(module);
+                    Collect(module, IsOtherBuild(module.ContainingAssembly));
             }
         }
 
-        void Collect(INamespaceSymbol ns)
+        bool IsOtherBuild(IAssemblySymbol? assembly)
+        {
+            if (assembly?.GetMetadata() is not { } metadata || projectAssemblies.Contains(assembly.Identity.Name))
+                return false;
+
+            var id = metadata.GetModules()[0].GetModuleVersionId();
+            if (builds.TryGetValue(assembly.Identity.Name, out var known))
+                return known.Add(id);
+
+            builds[assembly.Identity.Name] = [id];
+            return false;
+        }
+
+        void Collect(INamespaceSymbol ns, bool isOtherBuild)
         {
             foreach (var type in GetAllTypes(ns))
             {
@@ -119,6 +149,10 @@ public class SymbolResolver
                 else if (!ContainsAssembly(list, type.ContainingAssembly?.Identity.Name))
                 {
                     list.Add(type);
+                }
+                else if (isOtherBuild)
+                {
+                    otherBuildTypes.Add(type);
                 }
             }
         }
@@ -458,6 +492,23 @@ public class SymbolResolver
     public IReadOnlyList<INamedTypeSymbol> AllTypes => _allTypes;
 
     /// <summary>
+    /// The instances of types that <see cref="AllTypes"/> leaves out and that can differ from the listed one: those of a
+    /// multi-targeted project's other target frameworks, under <c>#if</c>, and those of other referenced builds.
+    /// </summary>
+    internal IEnumerable<INamedTypeSymbol> OtherInstances
+        => _targetFrameworkCounterparts.Values.SelectMany(c => c).Concat(_otherBuildTypes);
+
+    /// <summary>The instance in <see cref="AllTypes"/> of the logical type that <paramref name="type"/> is an instance of.</summary>
+    internal INamedTypeSymbol GetIndexed(INamedTypeSymbol type)
+        => FindNamedTypes(type.Name).FirstOrDefault(t => _typeComparer.Equals(t, type)) ?? type;
+
+    /// <summary>
+    /// The instances of <paramref name="type"/> in the builds of its assembly that the index leaves out, as when projects
+    /// reference different versions of it.
+    /// </summary>
+    internal IEnumerable<INamedTypeSymbol> GetOtherBuilds(INamedTypeSymbol type) => _otherBuilds.Value[type];
+
+    /// <summary>
     /// Compares types by signature and treats the instances of a forwarded framework type as one type.
     /// </summary>
     internal NamedTypeSignatureComparer TypeComparer => _typeComparer;
@@ -522,9 +573,14 @@ public class SymbolResolver
     /// generic and the non-generic type of that name alike, "Demo.Box" to <c>Demo.Box</c> and <c>Demo.Box&lt;T&gt;</c>;
     /// the id itself tells them apart.
     /// </summary>
-    private IReadOnlyList<INamedTypeSymbol> FindNamedTypes(SignatureQuery query, string typeName)
+    internal IReadOnlyList<INamedTypeSymbol> FindNamedTypes(SignatureQuery query, string typeName)
     {
-        if (!query.IsDocumentationId || !typeName.Contains('.', StringComparison.Ordinal))
+        return query.IsDocumentationId ? FindTypesOfAnyArity(typeName) : FindNamedTypes(typeName);
+    }
+
+    private IReadOnlyList<INamedTypeSymbol> FindTypesOfAnyArity(string typeName)
+    {
+        if (!typeName.Contains('.', StringComparison.Ordinal))
             return FindNamedTypes(typeName);
 
         var exact = _typesByFullName.TryGetValue(typeName, out var types) ? types : [];
@@ -538,6 +594,17 @@ public class SymbolResolver
     /// </summary>
     private IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(string typeName)
     {
+        // As metadata spells it: "Ns.Outer`1+Box`1".
+        if (typeName.AsSpan().ContainsAny('`', '+'))
+        {
+            var name = typeName.Replace('+', '.');
+            return FindTypesOfAnyArity(StripArity(name))
+                .Where(t => string.Equals(
+                    name.Contains('.', StringComparison.Ordinal) ? FullMetadataName(t).Replace('+', '.') : t.MetadataName,
+                    name, StringComparison.Ordinal))
+                .ToList();
+        }
+
         var types = FindNamedTypes(typeName);
         var stripped = TypeArgumentLists.Strip(typeName);
         if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal) || stripped.Contains('.'))
@@ -549,7 +616,7 @@ public class SymbolResolver
 
     /// <summary>
     /// The type part of a constructor request ("Ns.Type.Type" or "Ns.Type..ctor"), or null for any other name. A
-    /// generic type may be named with its type parameters: "Ns.Box&lt;T&gt;.Box".
+    /// generic type may be named with its type parameters, "Ns.Box&lt;T&gt;.Box", or its arity, "Ns.Box`1.Box".
     /// </summary>
     internal static string? GetConstructorTypeName(string symbol)
     {
@@ -565,7 +632,7 @@ public class SymbolResolver
 
         var typePart = symbol[..lastDot];
         var memberPart = symbol[(lastDot + 1)..];
-        var typeSimpleName = TypeArgumentLists.Strip(typePart).Split('.')[^1];
+        var typeSimpleName = StripArity(TypeArgumentLists.Strip(typePart).Split('.', '+')[^1]);
         return string.Equals(typeSimpleName, memberPart, StringComparison.Ordinal) ? typePart : null;
     }
 
@@ -762,6 +829,16 @@ public class SymbolResolver
     }
 
     /// <summary>
+    /// The types in <see cref="OtherInstances"/> that implement or derive from <paramref name="type"/>. The
+    /// listed instance of such a type need not do so.
+    /// </summary>
+    internal IReadOnlyList<INamedTypeSymbol> GetOtherInstancesBelow(INamedTypeSymbol type)
+    {
+        var (implementors, derived) = _otherInstanceInheritance.Value;
+        return (type.TypeKind == TypeKind.Interface ? implementors : derived).TryGetValue(type, out var list) ? list : [];
+    }
+
+    /// <summary>
     /// <paramref name="symbol"/> followed by its instances in the other assemblies of its logical type. A framework
     /// type that type forwarding unites across target frameworks has one instance per assembly (System.IDisposable
     /// in mscorlib, netstandard and System.Runtime); members are mapped to their counterparts by signature. Every
@@ -877,12 +954,42 @@ public class SymbolResolver
             if (counterpart is null)
                 continue;
 
-            if (symbol is INamedTypeSymbol || counterpart.GetMembers(symbol.Name).Any(m => _symbolComparer.Equals(m, definition)))
+            if (symbol is INamedTypeSymbol || CounterpartCandidates(counterpart, symbol).Any(m => _symbolComparer.Equals(m, definition)))
                 result.Add(candidate);
         }
 
         return result;
     }
+
+    /// <summary>
+    /// The declarations of <paramref name="member"/> in the loaded project that its assembly is a compiled or retargeted copy
+    /// of, one per target framework, or the member itself when a project declares it already or no project does. A declaration
+    /// that now has another type is another member: it need not implement what the compiled one does.
+    /// </summary>
+    internal IReadOnlyList<ISymbol> GetProjectDeclarations(ISymbol member)
+    {
+        if (GetDeclaringProjectName(member).Length > 0 || member.ContainingType is not { } type)
+            return [member];
+
+        // The first assembly is the member's own.
+        var declarations = GetCompilationAssemblies(member)
+            .Skip(1)
+            .SelectMany(a => CounterpartCandidates(a.GetTypeByMetadataName(FullMetadataName(type.OriginalDefinition))!, member))
+            .Where(m => _symbolComparer.Equals(m, member.OriginalDefinition)
+                && SymbolSignatureComparer.HaveSameType(m, member.OriginalDefinition))
+            .ToList();
+        return declarations.Count > 0 ? declarations : [member];
+    }
+
+    // The members of a type among which the counterpart of a member is. An explicit implementation can have another name
+    // there, see SymbolSignatureComparer.
+    private static IEnumerable<ISymbol> CounterpartCandidates(INamedTypeSymbol type, ISymbol member)
+        => SymbolSignatureComparer.ExplicitlyImplemented(member) is null ? type.GetMembers(member.Name) : type.GetMembers();
+
+    private static string StripArity(string typeName) => ArityPattern().Replace(typeName, "");
+
+    [GeneratedRegex(@"`\d+", RegexOptions.CultureInvariant)]
+    private static partial Regex ArityPattern();
 
     // The name IAssemblySymbol.GetTypeByMetadataName() expects: namespaces joined by '.', nested types by '+', generic
     // types with their arity suffix. Built from the metadata names, as a display string would escape keywords ('@class').

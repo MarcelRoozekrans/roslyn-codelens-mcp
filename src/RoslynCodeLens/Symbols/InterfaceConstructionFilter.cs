@@ -14,10 +14,7 @@ namespace RoslynCodeLens.Symbols;
 /// interface the target's type implements, and none of the target's constructions of it can be that interface.
 /// </para>
 /// <para>
-/// Type arguments are compared by signature, as symbols of different compilations. A type parameter matches anything,
-/// since a construction of a generic target type can supply that argument. Two reference types under a variant type
-/// parameter are kept as a possible match: variance can convert one to the other, and deciding that needs the
-/// conversion rules of a single compilation.
+/// <see cref="TypeConstructions"/> compares the type arguments.
 /// </para>
 /// </summary>
 internal sealed class InterfaceConstructionFilter
@@ -107,60 +104,6 @@ internal sealed class InterfaceConstructionFilter
 
         // An interface the target's type does not implement at all says nothing about the target: a foreach over a
         // collection of Bag enumerators calls IEnumerable<T>.GetEnumerator, which a Bag enumerator does not implement.
-        return sameInterface.Count > 0 && !sameInterface.Any(i => MayBeSameConstruction(i, calledInterface));
+        return sameInterface.Count > 0 && !sameInterface.Any(i => TypeConstructions.MayBeSame(i, calledInterface, _comparer));
     }
-
-    private bool MayBeSameConstruction(INamedTypeSymbol implemented, INamedTypeSymbol called)
-    {
-        var parameters = implemented.OriginalDefinition.TypeParameters;
-        for (var i = 0; i < parameters.Length; i++)
-        {
-            var a = implemented.TypeArguments[i];
-            var b = called.TypeArguments[i];
-            var variantReferences = parameters[i].Variance != VarianceKind.None && a.IsReferenceType && b.IsReferenceType;
-            if (!variantReferences && !MayBeIdentical(a, b))
-                return false;
-        }
-
-        return true;
-    }
-
-    private bool MayBeIdentical(ITypeSymbol a, ITypeSymbol b)
-    {
-        if (a is ITypeParameterSymbol || b is ITypeParameterSymbol
-            || a.TypeKind == TypeKind.Error || b.TypeKind == TypeKind.Error)
-            return true;
-
-        if (IsObjectOrDynamic(a) && IsObjectOrDynamic(b))
-            return true;
-
-        switch (a, b)
-        {
-            case (IArrayTypeSymbol x, IArrayTypeSymbol y):
-                return x.Rank == y.Rank && MayBeIdentical(x.ElementType, y.ElementType);
-            case (INamedTypeSymbol x, INamedTypeSymbol y):
-                return MayBeIdenticalNamed(x.TupleUnderlyingType ?? x, y.TupleUnderlyingType ?? y);
-            default:
-                return false;
-        }
-    }
-
-    private bool MayBeIdenticalNamed(INamedTypeSymbol a, INamedTypeSymbol b)
-    {
-        if (!_comparer.Equals(a.OriginalDefinition, b.OriginalDefinition))
-            return false;
-
-        for (var i = 0; i < a.TypeArguments.Length; i++)
-        {
-            if (!MayBeIdentical(a.TypeArguments[i], b.TypeArguments[i]))
-                return false;
-        }
-
-        // Outer<int>.Inner and Outer<string>.Inner share a definition and differ only in the containing type.
-        return a.ContainingType is null || b.ContainingType is null
-            || MayBeIdenticalNamed(a.ContainingType, b.ContainingType);
-    }
-
-    private static bool IsObjectOrDynamic(ITypeSymbol type)
-        => type.TypeKind == TypeKind.Dynamic || type.SpecialType == SpecialType.System_Object;
 }

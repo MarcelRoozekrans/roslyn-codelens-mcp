@@ -12,11 +12,26 @@ public static class FindImplementationsLogic
         var targetTypes = source.FindNamedTypes(symbol);
         if (targetTypes.Count == 0)
         {
+            // A parameter list names members only, and Resolve can find it ambiguous between the declared overloads where an
+            // inherited one settles it.
+            var query = SignatureQuery.Parse(symbol);
+            if (query.HasSignature && !query.IsDocumentationId && FindMembers(source, metadata, symbol) is { Count: > 0 } overloads)
+                return ForMembers(source, overloads);
+
+            // Before the members: a nested type is also a member of its outer type, and "Outer.Inner" names the type.
             var resolved = metadata.Resolve(symbol);
             if (resolved?.Symbol is INamedTypeSymbol nt)
+            {
                 targetTypes = [nt];
+            }
             else
-                return FindImplementationsResult.NotFound;
+            {
+                var members = FindMembers(source, metadata, symbol);
+                // The constructor of a compiled type that only its metadata name reaches, such as List`1..ctor.
+                if (members.Count == 0 && resolved?.Symbol is IMethodSymbol { MethodKind: MethodKind.Constructor })
+                    members = [new RequestedMember(resolved.Symbol.ContainingType, resolved.Symbol)];
+                return members.Count > 0 ? ForMembers(source, members) : FindImplementationsResult.NotFound;
+            }
         }
 
         var results = new List<SymbolLocation>();
@@ -51,5 +66,34 @@ public static class FindImplementationsLogic
         }
 
         return new FindImplementationsResult(true, results);
+    }
+
+    /// <summary>
+    /// The members a name refers to. "Type.Type" and "Type..ctor" name constructors, which nothing implements, but which
+    /// exist: the result is found and empty. They go first, because a type can inherit a method of its own name.
+    /// </summary>
+    private static IReadOnlyList<RequestedMember> FindMembers(SymbolResolver source, MetadataSymbolResolver metadata, string symbol)
+    {
+        var constructors = source.FindConstructors(SignatureQuery.Parse(symbol));
+        return constructors.Count > 0
+            ? constructors.Select(c => new RequestedMember(c.ContainingType, c)).ToList()
+            : metadata.FindMembers(symbol);
+    }
+
+    private static FindImplementationsResult ForMembers(SymbolResolver source, IReadOnlyList<RequestedMember> targets)
+    {
+        var results = new List<SymbolLocation>();
+        foreach (var member in MemberImplementations.Find(source, targets))
+        {
+            var (file, line) = source.GetFileAndLine(member);
+            results.Add(new SymbolLocation(
+                GoToDefinitionLogic.KindOf(member), member.ToDisplayString(), file, line,
+                source.GetProjectName(member),
+                // A compiled member has no file, which IsGenerated takes for generated code.
+                IsGenerated: file.Length > 0 && source.IsGenerated(file),
+                Origin: MetadataSymbolResolver.ToOrigin(member)));
+        }
+
+        return new FindImplementationsResult(true, results, IsMember: true);
     }
 }

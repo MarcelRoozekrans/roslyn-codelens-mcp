@@ -26,7 +26,7 @@ Tools that include a `summary` aggregate:
 - `get_diagnostics` — `{ error, warning, info, hidden }` counts
 - `find_references` — `{ status, byProject: { name: count }, byKind: { kind: count } }`; `status` is `notFound` when the name resolves to no symbol, `ok` otherwise
 - `find_callers` — `{ status, byProject: { name: count } }`; `status` is `notFound` when the name resolves to no method, `ok` otherwise
-- `find_implementations` — `{ status }`; `status` is `notFound` when the name resolves to no type, `ok` otherwise
+- `find_implementations` — `{ status }`; `status` is `notFound` when the name resolves to no type or member, `ok` otherwise
 - `find_references`, `find_callers` and `find_implementations` add `unreliable: { reason, loadDiagnostics }` when the solution loaded degraded (for example a project that is not restored) or its last reload failed: results may be incomplete or out of date, so read `loadDiagnostics` for the cause and the fix (often `dotnet restore`) before trusting an empty or small result
 - `find_attribute_usages` — `{ byProject: { name: count } }`
 - `search_symbols`, `find_reflection_usage` — `{ byKind: {...} }`
@@ -194,9 +194,9 @@ Inspect an arbitrary DLL           → add a <ProjectReference> to a throwaway
 
 ### Finding Dependencies and Usage
 - `find_callers` — every call site for a method, or for a constructor via `Type.Type` (creation sites of every overload, target-typed `new(...)` included).
-- To ask about one overload, pass `find_references` / `find_callers` a parameter list, as `get_overloads` and `go_to_definition` print it: `Printer.Print(int)`, `Demo.Printer.Print(System.Int32)`, `Widget.Widget(int)`, or a documentation id (`M:Demo.Printer.Print(System.Int32)`). Without one, all overloads are merged. A qualified parameter type (`A.Item`) selects only the overload whose type ends in it, and `Put(int)` means the by-value overload when `Put(ref int)` also exists; `Pair(int, int)` against `Pair(ref int, int)` and `Pair(int, ref int)` is `AmbiguousMatch`, so write the modifiers.
+- To ask about one overload, pass `find_references` / `find_callers` / `find_implementations` a parameter list, as `get_overloads` and `go_to_definition` print it: `Printer.Print(int)`, `Demo.Printer.Print(System.Int32)`, `Widget.Widget(int)`, or a documentation id (`M:Demo.Printer.Print(System.Int32)`). Without one, all overloads are merged. A qualified parameter type (`A.Item`) selects only the overload whose type ends in it, a simple name (`Item`) selects every overload with a parameter type of that name, and `Put(int)` means the by-value overload when `Put(ref int)` also exists; `Pair(int, int)` against `Pair(ref int, int)` and `Pair(int, ref int)` is `AmbiguousMatch`, so write the modifiers.
 - `find_event_subscribers` — every += / -= site for an event symbol, with resolved handler name and subscribe/unsubscribe tag. Use for UI-event audits or memory-leak hunts (compare subscribe/unsubscribe pairs).
-- `find_implementations` — all implementors of an interface / extenders of a class.
+- `find_implementations` — all implementors of an interface / extenders of a class. Given a member (`IWorker.Run`, `Base.Run`), the members that implement or override it, explicit implementations included, one row per declaration when target frameworks declare it separately, and one per version of a referenced assembly (see `origin`). The types in older compiled builds of the solution's own projects are not searched; a member that a source type inherits from one is still reported, at its current source declaration when there is one, and then `origin` has no version. A type that the source no longer declares is still found in such a build. Check it before you change an interface or abstract member.
 - `find_tests_for_symbol` — xUnit/NUnit/MSTest methods that exercise a production symbol; opt-in transitive walk through helpers. A test that reaches the symbol only through an interface member the symbol implements or a base member the symbol overrides has `viaDispatch: true`: it runs the symbol only when the runtime type matches. The flag covers every route the walk finds: `viaDispatch: false` means at least one route binds directly at every call. In transitive mode that route can go through a helper, even for a test listed as direct, and a transitive test's `callChain` shows that route.
 - `get_test_summary` — Per-project inventory of test methods with framework, attribute kind, [InlineData]/[TestCase]/[DataRow] row count, location, and production symbols referenced. Project → tests direction; complements `find_tests_for_symbol` (test → production).
 - `find_uncovered_symbols` — Public methods and properties no test transitively reaches (≤ 3 helper hops); sorted by cyclomatic complexity for prioritization. Strict reference-based: an override is not marked covered just because its base or interface declaration is reached — a test calling `IFoo.Bar` does not cover `Foo.Bar`.
@@ -342,7 +342,7 @@ Reference concrete types, interfaces, and call sites in your analysis. Not *"the
 
 | Tool | When to Use |
 |------|-------------|
-| `find_implementations` | "What implements this interface?" / "What extends this class?" |
+| `find_implementations` | "What implements this interface?" / "What extends this class?" / "What implements or overrides this member?" |
 | `find_callers` | "Who calls this method?" / "What depends on this?" |
 | `find_event_subscribers` | "Who subscribes to this event?" |
 | `find_references` | "Where is this symbol used?" / "Show all references" / "Who writes to it?" (`kinds` filter) |
@@ -434,7 +434,7 @@ State the reason when you take the exception. If you're about to type a Grep/Glo
 | `search_symbols` | Yes — includes metadata types (budget heuristic: BCL skipped when source hits exist) | May miss BCL types if source has matches | Use fully-qualified name with `go_to_definition` |
 | `find_references` | Yes — finds source usages/references of external symbols | | |
 | `find_callers` | Yes — finds source invocations of external methods | | |
-| `find_implementations` | Yes — finds source implementors of external interfaces/classes | | |
+| `find_implementations` | Yes — finds source implementors of external interfaces/classes, and of their members | | |
 | `inspect_external_assembly` | Metadata only — this is its purpose | Assembly must be referenced by a project in the solution | `get_nuget_dependencies` to discover assembly names |
 | `peek_il` | Metadata only — this is its purpose | Abstract methods and interface members without a default implementation not supported | Use `go_to_definition` to confirm the method exists first |
 | `get_diagnostics` | No — source only | | |

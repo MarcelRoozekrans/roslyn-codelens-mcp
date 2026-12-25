@@ -120,19 +120,24 @@ public sealed partial class SignatureQuery
     /// overload is the one meant; the modifier may be left out only where no by-value overload exists. Overloads that
     /// also differ in a parameter type, as a simple type name can match, are kept apart and all selected.
     /// </summary>
+    /// <param name="candidates">The members or types to select from.</param>
+    /// <param name="ofOneType">
+    /// Whether the candidates are the members of one type, inherited ones included. Overloads are then compared whatever
+    /// type declares them; otherwise only those of the same declaring type are.
+    /// </param>
     /// <exception cref="McpToolException">
     /// <see cref="ToolErrorCode.AmbiguousMatch"/>: overloads that differ only in ref kinds take the unmarked parameters
     /// in different ref kinds and none takes them all by value, as <c>M(int, int)</c> against <c>M(ref int, int)</c>
     /// and <c>M(int, ref int)</c>.
     /// </exception>
-    public IReadOnlyList<T> Select<T>(IEnumerable<T> candidates) where T : ISymbol
+    public IReadOnlyList<T> Select<T>(IEnumerable<T> candidates, bool ofOneType = false) where T : ISymbol
     {
         var matches = candidates.Where(c => Matches(c)).ToList();
         if (_parameters == null || matches.Count < 2)
             return matches;
 
         var dropped = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
-        foreach (var overloads in matches.OfType<IMethodSymbol>().GroupBy(m => m, new OverloadComparer(this)))
+        foreach (var overloads in matches.OfType<IMethodSymbol>().GroupBy(m => m, new OverloadComparer(this, ofOneType)))
         {
             var group = overloads.ToList();
             var byValue = group.Where(TakesUnmarkedParametersByValue).ToList();
@@ -158,11 +163,11 @@ public sealed partial class SignatureQuery
 
     /// <summary>
     /// Whether two methods are one overload but for the ref kinds of the parameters written without a modifier: the same
-    /// containing type, name and arity, and parameter types that are the same symbols. Symbols, not their names, so
+    /// containing type unless they are members of one type, name and arity, and parameter types that are the same symbols. Symbols, not their names, so
     /// same-named types from different assemblies stay apart wherever they occur in a type. A method's own type
     /// parameters are lined up by position.
     /// </summary>
-    private sealed class OverloadComparer(SignatureQuery query) : IEqualityComparer<IMethodSymbol>
+    private sealed class OverloadComparer(SignatureQuery query, bool ofOneType) : IEqualityComparer<IMethodSymbol>
     {
         public bool Equals(IMethodSymbol? x, IMethodSymbol? y)
         {
@@ -172,7 +177,7 @@ public sealed partial class SignatureQuery
                 || !string.Equals(x.Name, y.Name, StringComparison.Ordinal)
                 || x.Arity != y.Arity
                 || x.Parameters.Length != y.Parameters.Length
-                || !SymbolEqualityComparer.Default.Equals(x.ContainingType, y.ContainingType))
+                || (!ofOneType && !SymbolEqualityComparer.Default.Equals(x.ContainingType, y.ContainingType)))
             {
                 return false;
             }
@@ -192,7 +197,7 @@ public sealed partial class SignatureQuery
         }
 
         public int GetHashCode(IMethodSymbol obj) => HashCode.Combine(
-            SymbolEqualityComparer.Default.GetHashCode(obj.ContainingType),
+            ofOneType ? 0 : SymbolEqualityComparer.Default.GetHashCode(obj.ContainingType),
             StringComparer.Ordinal.GetHashCode(obj.Name),
             obj.Arity,
             obj.Parameters.Length);
