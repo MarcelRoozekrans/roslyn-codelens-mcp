@@ -163,10 +163,14 @@ public static class FindUnusedSymbolsLogic
     {
         private readonly LogicalMemberGroups.LinkedInstanceIndex _instances = new(resolver);
 
-        /// <summary>The instances of <paramref name="symbol"/>'s declaration, none for a symbol outside the shared files.</summary>
-        public IReadOnlyList<ISymbol> InstancesOf(ISymbol symbol)
+        /// <summary>
+        /// The instances of <paramref name="symbol"/>'s declaration, none for a symbol outside the shared files. The index
+        /// also matches members of two target frameworks by signature, which leaves out IsStatic: a static and an instance
+        /// member are the same one only when they are one declaration, with <c>static</c> itself under <c>#if</c>.
+        /// </summary>
+        public IEnumerable<ISymbol> InstancesOf(ISymbol symbol)
             => symbol.DeclaringSyntaxReferences.Any(r => files.Contains(r.SyntaxTree.FilePath))
-                ? _instances.Instances(symbol)
+                ? _instances.Instances(symbol).Where(i => i.IsStatic == symbol.IsStatic || _instances.ShareADeclaration(i, symbol))
                 : [];
     }
 
@@ -502,7 +506,7 @@ public static class FindUnusedSymbolsLogic
     /// </summary>
     private static HashSet<ISymbol> CollectInterfaceImplementations(SymbolResolver resolver)
     {
-        var implementations = new HashSet<ISymbol>(resolver.SymbolComparer);
+        var implementations = new HashSet<ISymbol>(new StaticAwareComparer(resolver.SymbolComparer));
 
         // Every instance: a target framework can add an interface to a type under #if, and AllTypes lists the type as
         // another framework compiles it.
@@ -530,5 +534,16 @@ public static class FindUnusedSymbolsLogic
         }
 
         return implementations;
+    }
+
+    /// <summary>
+    /// <paramref name="inner"/>, which ignores IsStatic, with a static member kept apart from an instance one. One type
+    /// cannot declare both with the same signature, but two target frameworks can declare one each under <c>#if</c>.
+    /// </summary>
+    private sealed class StaticAwareComparer(IEqualityComparer<ISymbol> inner) : IEqualityComparer<ISymbol>
+    {
+        public bool Equals(ISymbol? x, ISymbol? y) => x?.IsStatic == y?.IsStatic && inner.Equals(x, y);
+
+        public int GetHashCode(ISymbol obj) => inner.GetHashCode(obj);
     }
 }

@@ -148,7 +148,7 @@ Error codes (switch on `code` to handle each):
 
 - `SymbolNotFound` — type / method / property could not be resolved.
 - `SolutionNotTrusted` — `get_diagnostics` or `get_code_fixes` requested analyzers but the solution hasn't been authorized via `trust_solution`.
-- `AmbiguousMatch` — `set_active_solution`, `unload_solution` or a tool's `solution` argument matched multiple solutions; `details.matches` lists them.
+- `AmbiguousMatch` — `set_active_solution`, `unload_solution` or a tool's `solution` argument matched multiple solutions, or the `project` of `get_project_dependencies` matched multiple project files; `details.matches` lists them.
 - `FileNotFound` — file path or baseline doesn't exist (or isn't in any loaded project).
 - `ProjectNotFound` — the name given to `set_active_solution`, `unload_solution` or a tool's `solution` argument didn't match any loaded solution.
 - `InvalidArgument` — caller-supplied input was malformed, unsupported, or out of range.

@@ -45,7 +45,7 @@ When a tool can't proceed, the response is `isError: true` with content carrying
 |---|---|---|
 | `SymbolNotFound` | type/method/property not resolved | `analyze_method`, `get_symbol_context`, `get_type_overview`, `get_type_hierarchy`, `generate_test_skeleton` |
 | `SolutionNotTrusted` | analyzers blocked until `trust_solution` is called | `get_diagnostics` (`includeAnalyzers: true`), `get_code_fixes` |
-| `AmbiguousMatch` | name matched multiple solutions; `details.matches` lists candidates | `set_active_solution`, `unload_solution`, any tool's `solution` argument |
+| `AmbiguousMatch` | name matched multiple solutions or project files; `details.matches` lists candidates | `set_active_solution`, `unload_solution`, any tool's `solution` argument, `get_project_dependencies` |
 | `FileNotFound` | file path / baseline doesn't exist or isn't in solution | `get_file_overview`, `find_breaking_changes` |
 | `ProjectNotFound` | solution name didn't match | `set_active_solution`, `unload_solution`, any tool's `solution` argument |
 | `InvalidArgument` | malformed / unsupported caller input, such as a `project` filter that names no project (`details.availableProjects` lists the names) | various |

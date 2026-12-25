@@ -235,6 +235,34 @@ public sealed class ProjectFilterTests : IDisposable
     [Fact]
     public void GetProjectDependencies_ReferencedProjectsWithTheSameName_AreBothFollowed()
     {
+        var graph = GetProjectDependenciesLogic.Execute(CreateTwoCommons(), "App");
+
+        Assert.Equal(["/a/Common.csproj", "/b/Common.csproj"], graph.Direct.Select(d => d.Path), StringComparer.Ordinal);
+        Assert.Equal(["LeafA", "LeafB"], graph.Transitive.Select(d => d.Name), StringComparer.Ordinal);
+    }
+
+    // One graph for both could not say which project a reference belongs to. A path names one of them.
+    [Theory]
+    [InlineData("Common")]
+    [InlineData("common.csproj")]
+    public void GetProjectDependencies_NameOfSeveralProjectFiles_IsAmbiguousAndListsTheirPaths(string project)
+    {
+        var loaded = CreateTwoCommons();
+
+        var error = Assert.Throws<McpToolException>(() => GetProjectDependenciesLogic.Execute(loaded, project));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        var matches = JsonSerializer.SerializeToElement(error.Details).GetProperty("matches").EnumerateArray().Select(m => m.GetString()!).ToList();
+        Assert.Equal(["/a/Common.csproj", "/b/Common.csproj"], matches, StringComparer.Ordinal);
+        Assert.Equal(
+            ["LeafA", "LeafB"],
+            matches.SelectMany(path => GetProjectDependenciesLogic.Execute(loaded, path).Direct).Select(d => d.Name),
+            StringComparer.Ordinal);
+    }
+
+    /// <summary>App references two projects named Common, in folders a and b, and each references a leaf of its own.</summary>
+    private static LoadedSolution CreateTwoCommons()
+    {
         var solution = new AdhocWorkspace().CurrentSolution;
         var ids = new Dictionary<string, ProjectId>(StringComparer.Ordinal);
         foreach (var file in new[] { "App/App", "a/Common", "b/Common", "LeafA/LeafA", "LeafB/LeafB" })
@@ -252,11 +280,80 @@ public sealed class ProjectFilterTests : IDisposable
             solution = solution.AddProjectReference(ids[from], new ProjectReference(ids[to]));
         }
 
-        var graph = GetProjectDependenciesLogic.Execute(
-            new LoadedSolution { Solution = solution, Compilations = new ConcurrentDictionary<ProjectId, Compilation>() }, "App");
+        return new LoadedSolution { Solution = solution, Compilations = new ConcurrentDictionary<ProjectId, Compilation>() };
+    }
 
-        Assert.Equal(["/a/Common.csproj", "/b/Common.csproj"], graph.Direct.Select(d => d.Path), StringComparer.Ordinal);
-        Assert.Equal(["LeafA", "LeafB"], graph.Transitive.Select(d => d.Name), StringComparer.Ordinal);
+    // The static method is another one than the implementation, though the two have the same signature.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Demo")]
+    [InlineData($"Demo({Net8})")]
+    public void FindUnusedSymbols_StaticMethodWithTheSignatureOfAnotherFrameworksImplementation_IsReported(string? filter)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [(Net8, ["NET8_0"]), (NetStandard, ["NETSTANDARD2_1"])],
+            ("Demo/C.cs", """
+                namespace Demo;
+
+                public interface IRun { void Run(); }
+
+                #if NETSTANDARD2_1
+                public class C : IRun
+                {
+                    public void Run() { }
+                }
+                #else
+                public class C
+                {
+                    public static void Run() { }
+                }
+                #endif
+
+                public class Entry
+                {
+                    public void Go(IRun run) { run.Run(); _ = new C(); }
+                }
+                """));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, filter, includeInternal: false);
+
+        Assert.Equal(["Demo.C.Run"], items.Select(i => i.SymbolName).Where(n => n.StartsWith("Demo.C", StringComparison.Ordinal)));
+    }
+
+    // One declaration that is static in one framework only: deleting it would break the framework that uses it.
+    // With every modifier under #if, the declaration starts at another position in each framework.
+    [Theory]
+    [InlineData(null, "public\n#if NET8_0\nstatic\n#endif")]
+    [InlineData($"Demo({Net8})", "public\n#if NET8_0\nstatic\n#endif")]
+    [InlineData(null, "#if NET8_0\npublic static\n#else\npublic\n#endif")]
+    [InlineData($"Demo({Net8})", "#if NET8_0\npublic static\n#else\npublic\n#endif")]
+    public void FindUnusedSymbols_DeclarationThatIsStaticInOneFrameworkOnly_IsUsedInBoth(string? filter, string modifiers)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [(Net8, ["NET8_0"]), (NetStandard, ["NETSTANDARD2_1"])],
+            ("Demo/C.cs", $$"""
+                namespace Demo;
+
+                public interface IRun { void Run(); }
+
+                public class C
+                #if NETSTANDARD2_1
+                    : IRun
+                #endif
+                {
+                {{modifiers}}
+                        void Run() { }
+                }
+
+                public class Entry
+                {
+                    public void Go(IRun run) { run.Run(); _ = new C(); }
+                }
+                """));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, filter, includeInternal: false);
+
+        Assert.DoesNotContain(items, i => i.SymbolName.StartsWith("Demo.C", StringComparison.Ordinal));
     }
 
     // Only netstandard2.1 makes C implement IRun, and the call binds to IRun.Run, so nothing references C.Run itself.
