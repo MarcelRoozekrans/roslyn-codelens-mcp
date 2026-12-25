@@ -1228,6 +1228,19 @@ public class CheckArchitectureLogicTests
         Assert.Equal(["Demo"], unmatched.From);
     }
 
+    // The names in an `[assembly: ...]` attribute are references from the global namespace.
+    [Fact]
+    public void Unmatched_AssemblyAttributeOnlyFile_IsAGlobalSource()
+    {
+        var workspace = RenameTestWorkspace.Create(
+            ("AssemblyInfo.cs", """[assembly: System.Reflection.AssemblyTitle("Demo")]"""));
+
+        var result = Check(workspace, [Forbid("*", "System.Reflection")]);
+
+        Assert.Equal("", Assert.Single(result.Violations).SourceScope);
+        Assert.Empty(result.UnmatchedPatterns);
+    }
+
     // A project file literally named with parentheses is not a target framework of another project, and neither
     // is a project without a file.
     [Fact]
@@ -1241,6 +1254,20 @@ public class CheckArchitectureLogicTests
         Assert.Equal(["Domain"], Assert.Single(Check(withFile, [Forbid("Domain", "Domain")], scope: "project").UnmatchedPatterns).From);
         Assert.Equal(["Domain"], Assert.Single(Check(withoutFile, [Forbid("Domain", "Domain")], scope: "project").UnmatchedPatterns).From);
         Assert.Empty(Check(withFile, [Forbid("Domain(Tests)", "Domain(Tests)")], scope: "project").UnmatchedPatterns);
+    }
+
+    // MSBuildWorkspace names a target framework of Demo.Core.csproj Demo.Core(net10.0): the plain name is the
+    // whole file name, dots included, so the pattern Demo does not reach it.
+    [Fact]
+    public void ProjectScope_DottedProjectFileName_SplitsToTheWholeFileName()
+    {
+        var workspace = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo.Core",
+            [("net48", []), ("net10.0", [])],
+            ("Demo.Core/A.cs", "namespace Demo; public class A { }"));
+
+        Assert.Empty(Check(workspace, [Forbid("Demo.Core", "Demo.Core")], scope: "project").UnmatchedPatterns);
+        Assert.Equal(["Demo"], Assert.Single(Check(workspace, [Forbid("Demo", "Demo.Core")], scope: "project").UnmatchedPatterns).From);
     }
 
     // Under project scope a solution type is named by its project, never by its assembly, so the assembly name of

@@ -320,7 +320,7 @@ public static class CheckArchitectureLogic
         if (!coverage.AllToMatched)
         {
             if (byNamespace)
-                ObserveNamespaceTargets(loaded, coverage, cancellationToken);
+                ObserveNamespaceTargets(loaded, resolver, coverage, cancellationToken);
             else
                 ObserveProjectTargets(loaded, resolver, coverage);
         }
@@ -363,20 +363,25 @@ public static class CheckArchitectureLogic
     /// left out: no type has it as its namespace, so an exact pattern for it never matches.
     /// </summary>
     private static void ObserveNamespaceTargets(
-        LoadedSolution loaded, PatternCoverage coverage, CancellationToken cancellationToken)
+        LoadedSolution loaded, SymbolResolver resolver, PatternCoverage coverage, CancellationToken cancellationToken)
     {
-        // By symbol, not by identity: the compilations of a multi-targeted project share a name and
-        // version but not their content, since each target framework compiles its own `#if`
-        // branches. Compilations that share a metadata reference share its symbol, so this still
-        // walks each referenced assembly once.
-        var walked = new HashSet<IAssemblySymbol>(SymbolEqualityComparer.Default);
+        // Each project's own assembly is walked: the compilations of a multi-targeted project share
+        // a name and version but not their content, since each target framework compiles its own
+        // `#if` branches. A referenced project, seen through another compilation, is one of those.
+        //
+        // A metadata assembly is walked once per build, keyed by its module version id: neither
+        // its identity, which two builds for different target frameworks can share, nor its
+        // symbol, which Roslyn shares between compilations only when they bind their references
+        // the same way, so a symbol key could walk the whole framework once per project.
+        var walkedMetadata = new HashSet<(AssemblyIdentity Identity, Guid ModuleVersionId)>();
+        var walkedOther = new HashSet<IAssemblySymbol>(SymbolEqualityComparer.Default);
         var pending = new Stack<INamespaceSymbol>();
 
         foreach (var compilation in loaded.Compilations.Values)
         {
             foreach (var assembly in compilation.SourceModule.ReferencedAssemblySymbols.Prepend(compilation.Assembly))
             {
-                if (!walked.Add(assembly))
+                if (!ShouldWalk(assembly, compilation, resolver, walkedMetadata, walkedOther))
                     continue;
 
                 pending.Push(assembly.GlobalNamespace);
@@ -397,6 +402,24 @@ public static class CheckArchitectureLogic
                 }
             }
         }
+    }
+
+    private static bool ShouldWalk(
+        IAssemblySymbol assembly,
+        Compilation compilation,
+        SymbolResolver resolver,
+        HashSet<(AssemblyIdentity, Guid)> walkedMetadata,
+        HashSet<IAssemblySymbol> walkedOther)
+    {
+        if (SymbolEqualityComparer.Default.Equals(assembly, compilation.Assembly))
+            return true;
+
+        if (assembly.GetMetadata()?.GetModules() is [var module, ..])
+            return walkedMetadata.Add((assembly.Identity, module.GetModuleVersionId()));
+
+        // A project reference whose project is loaded is walked as that project's own assembly.
+        return resolver.GetDeclaringProjectName(assembly.GlobalNamespace).Length == 0
+            && walkedOther.Add(assembly);
     }
 
     /// <summary>
@@ -513,7 +536,8 @@ public static class CheckArchitectureLogic
 
     /// <summary>
     /// The scopes a tree's references can be attributed to: each namespace declaration that holds
-    /// a type directly, plus the global namespace. Unlike <see cref="DeclaredScopes"/> this leaves
+    /// a type directly, plus the global namespace when the file holds a type or an attribute outside
+    /// any namespace. Unlike <see cref="DeclaredScopes"/> this leaves
     /// out a namespace that only wraps other namespaces, such as <c>A</c> in
     /// <c>namespace A { namespace B { class C { } } }</c>: no reference is ever made from it, so
     /// a <c>from</c> pattern naming it can never fire.
@@ -529,8 +553,13 @@ public static class CheckArchitectureLogic
                 yield return FullNamespaceName(declaration);
         }
 
-        if (root is CompilationUnitSyntax unit && unit.Members.Any(m => m is not BaseNamespaceDeclarationSyntax))
+        // `[assembly: ...]` attributes are not members, but the names in them are references made
+        // from the global namespace.
+        if (root is CompilationUnitSyntax unit
+            && (unit.AttributeLists.Count > 0 || unit.Members.Any(m => m is not BaseNamespaceDeclarationSyntax)))
+        {
             yield return string.Empty;
+        }
     }
 
     private static string FullNamespaceName(BaseNamespaceDeclarationSyntax declaration)
