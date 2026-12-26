@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class ApplyCodeActionTool
 {
-    [McpServerTool(Name = "apply_code_action"),
+    [McpServerTool(Name = "apply_code_action", ReadOnly = false),
      Description("Apply a code action (refactoring or fix) by its title. " +
                  "Use get_code_actions first to discover available actions. " +
                  "Defaults to preview mode (returns diff without writing files). " +

@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetSymbolContextTool
 {
-    [McpServerTool(Name = "get_symbol_context"),
+    [McpServerTool(Name = "get_symbol_context", ReadOnly = true),
      Description("One-shot context dump for a type: namespace, base class, interfaces, injected dependencies, public members")]
     public static SymbolContext Execute(
         MultiSolutionManager manager,

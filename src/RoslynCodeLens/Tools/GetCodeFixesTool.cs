@@ -9,7 +9,7 @@ public static class GetCodeFixesTool
 {
     private const int DefaultLimit = 100;
 
-    [McpServerTool(Name = "get_code_fixes"),
+    [McpServerTool(Name = "get_code_fixes", ReadOnly = true),
      Description("Get available code fixes for a specific diagnostic at a file location. Returns structured text edits that can be reviewed and applied. " +
                  "Returns an envelope with items sorted by title, totalCount, truncated, and limit (default 100).")]
     public static async Task<ToolListResult<CodeFixSuggestion>> Execute(

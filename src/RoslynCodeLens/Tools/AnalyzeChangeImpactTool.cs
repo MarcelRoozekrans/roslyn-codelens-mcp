@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class AnalyzeChangeImpactTool
 {
-    [McpServerTool(Name = "analyze_change_impact"),
+    [McpServerTool(Name = "analyze_change_impact", ReadOnly = true),
      Description("Analyze the blast radius of changing a symbol — shows every file, project, and call site affected. " +
                  "Combines find_references and find_callers into a single impact summary. " +
                  "Use before renaming, changing signatures, or removing a type/method.")]

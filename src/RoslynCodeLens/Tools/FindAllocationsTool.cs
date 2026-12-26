@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class FindAllocationsTool
 {
-    [McpServerTool(Name = "find_allocations")]
+    [McpServerTool(Name = "find_allocations", ReadOnly = true)]
     [Description(
         "Allocation audit for a hot path: lists the source sites that allocate on the managed heap in a method and, " +
         "transitively, in the source methods it calls, by kind: object, array, boxing, closure, string, linq, " +

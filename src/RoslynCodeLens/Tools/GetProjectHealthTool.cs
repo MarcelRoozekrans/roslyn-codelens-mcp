@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetProjectHealthTool
 {
-    [McpServerTool(Name = "get_project_health")]
+    [McpServerTool(Name = "get_project_health", ReadOnly = true)]
     [Description(
         "Aggregate 7 health dimensions per project in one call: complexity hotspots, " +
         "large classes, naming violations, unused symbols, reflection usage, async " +

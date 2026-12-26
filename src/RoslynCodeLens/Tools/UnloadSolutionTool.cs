@@ -6,7 +6,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class UnloadSolutionTool
 {
-    [McpServerTool(Name = "unload_solution"),
+    [McpServerTool(Name = "unload_solution", ReadOnly = true),
      Description("Unload a previously loaded solution to free memory. " +
                  "Use a partial, case-insensitive name (e.g. 'DcpCore' matches the full path). " +
                  "If the unloaded solution was active, another loaded solution becomes active. " +

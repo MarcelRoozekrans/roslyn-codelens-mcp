@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class FindDisposableMisuseTool
 {
-    [McpServerTool(Name = "find_disposable_misuse")]
+    [McpServerTool(Name = "find_disposable_misuse", ReadOnly = true)]
     [Description(
         "Detect IDisposable / IAsyncDisposable instances at risk of leaking. " +
         "Patterns: local variables holding a disposable the method created (by new or a " +

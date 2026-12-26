@@ -9,7 +9,7 @@ public static class GetDiRegistrationsTool
 {
     private const int DefaultLimit = 200;
 
-    [McpServerTool(Name = "get_di_registrations"),
+    [McpServerTool(Name = "get_di_registrations", ReadOnly = true),
      Description("Scan IServiceCollection extension methods for DI registrations of a type. " +
                  "Returns an envelope with items sorted by service name, totalCount, truncated, and limit (default 200).")]
     public static ToolListResult<DiRegistration> Execute(

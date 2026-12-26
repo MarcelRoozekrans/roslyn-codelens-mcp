@@ -9,7 +9,7 @@ public static class FindEventSubscribersTool
 {
     private const int DefaultLimit = 500;
 
-    [McpServerTool(Name = "find_event_subscribers")]
+    [McpServerTool(Name = "find_event_subscribers", ReadOnly = true)]
     [Description(
         "Find every += and -= site for an event symbol across the solution. " +
         "Accepts source events (e.g. 'MyClass.Clicked') or metadata events " +

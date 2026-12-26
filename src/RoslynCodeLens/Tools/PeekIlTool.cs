@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class PeekIlTool
 {
-    [McpServerTool(Name = "peek_il"),
+    [McpServerTool(Name = "peek_il", ReadOnly = true),
      Description("Return ilasm-style IL for a single method in a referenced closed-source assembly. Input must be a fully-qualified method name with parameter types, or a documentation id.")]
     public static IlPeekResult Execute(
         MultiSolutionManager manager,

@@ -9,7 +9,7 @@ public static class FindCircularDependenciesTool
 {
     private const int DefaultLimit = 100;
 
-    [McpServerTool(Name = "find_circular_dependencies"),
+    [McpServerTool(Name = "find_circular_dependencies", ReadOnly = true),
      Description("Detect circular dependencies in the project reference graph or namespace dependency graph. " +
                  "Returns an envelope with items sorted by cycle length desc, totalCount, truncated, and limit (default 100).")]
     public static ToolListResult<CircularDependency> Execute(

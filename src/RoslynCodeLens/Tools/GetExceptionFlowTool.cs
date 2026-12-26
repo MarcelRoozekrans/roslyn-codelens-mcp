@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetExceptionFlowTool
 {
-    [McpServerTool(Name = "get_exception_flow")]
+    [McpServerTool(Name = "get_exception_flow", ReadOnly = true)]
     [Description(
         "Which exceptions can escape a method — the 'is calling this safe?' question. Walks the " +
         "method's callees depth-first (cycle-safe, depth- and node-bounded) collecting every " +
