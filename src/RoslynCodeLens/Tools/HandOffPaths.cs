@@ -46,17 +46,17 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                 // pass runs it again. Any other mark at the origin's own operation, as in
                 // `Use(s = Make())`, cannot be ordered against it, so the search would have to
                 // drop it.
-                if (mark.Kind is not (PathMarkKind.Set or PathMarkKind.Clear) || mark.Node != start)
+                if (mark.Kind is not (PathMarkKind.Set or PathMarkKind.Clear or PathMarkKind.Refer) || mark.Node != start)
                     return null;
-                refills.Add(new Located(at.Index, mark.Kind, mark.Place, mark.From, mark.Requires, mark.Wrapped, Nulls: false, mark.Joins));
+                refills.Add(new Located(at.Index, mark.Kind, mark.Place, mark.From, mark.Requires, mark.Wrapped, Nulls: false, mark.Joins, mark.Through, mark.References));
                 continue;
             }
 
             // Within one operation a write takes effect where it ends, after its right-hand side
             // and arguments: `s = Keep(s)` reads `s` before it replaces it.
-            var position = mark.Kind is PathMarkKind.Set or PathMarkKind.Clear ? mark.Node.Span.End : mark.Node.SpanStart;
+            var position = mark.Kind is PathMarkKind.Set or PathMarkKind.Clear or PathMarkKind.Refer ? mark.Node.Span.End : mark.Node.SpanStart;
             var nulls = mark.Kind == PathMarkKind.Clear && IsNullWrite(mark.Node);
-            located.Add((at.Block, position, new Located(at.Index, mark.Kind, mark.Place, mark.From, mark.Requires, mark.Wrapped, nulls, mark.Joins)));
+            located.Add((at.Block, position, new Located(at.Index, mark.Kind, mark.Place, mark.From, mark.Requires, mark.Wrapped, nulls, mark.Joins, mark.Through, mark.References)));
         }
 
         var marksByBlock = located
@@ -79,7 +79,8 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
     // the Set before it, see PathMark.
     [StructLayout(LayoutKind.Auto)]
     private readonly record struct Located(
-        int Index, PathMarkKind Kind, int Place, ulong From, ulong Requires, bool Wrapped, bool Nulls, bool Joins);
+        int Index, PathMarkKind Kind, int Place, ulong From, ulong Requires, bool Wrapped, bool Nulls, bool Joins,
+        ulong Through, ReferenceChange? References);
 
     // Whether the write `node` stores a null constant in a local, `s = null` or `s = default`,
     // so that the local is known to be null after it. A null stored in an array element,
@@ -328,7 +329,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             var unmodelled = false;
             var visited = new HashSet<(int Block, bool Transferred, Holding Holding)>();
             var pending = new Stack<(BasicBlock Block, int From, bool Transferred, Holding Holding)>();
-            pending.Push((graph.Blocks[origin.Block], origin.Index + 1, false, new Holding(Held: 1, Wrapped: 0, KnownNull: 0)));
+            pending.Push((graph.Blocks[origin.Block], origin.Index + 1, false, new Holding(Held: 1, Wrapped: 0, KnownNull: 0, References: 0)));
 
             while (pending.Count > 0)
             {
@@ -376,9 +377,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         // Which places hold the value on a path, as masks over place indexes: `Held`, the places
         // that hold it; `Wrapped`, those of them that hold a wrapper of it, as `s` after
         // `s = new BufferedStream(s)`; `KnownNull`, the places whose local is known to be null
-        // after a write of a null constant.
+        // after a write of a null constant; `References`, a mask over references instead, those
+        // that stand, see ReferenceChange. One to an object that does not hold the value is
+        // never set: it says nothing, and would only multiply the states.
         [StructLayout(LayoutKind.Auto)]
-        private readonly record struct Holding(ulong Held, ulong Wrapped, ulong KnownNull);
+        private readonly record struct Holding(ulong Held, ulong Wrapped, ulong KnownNull, ulong References);
 
         // Whether the value reaches the path: some local place holds it together with every
         // place it needs, see PlaceMap.Reaches. A path the value no longer reaches cannot release
@@ -443,13 +446,15 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             var after = Cleared(holding, 0, nulls: false);
             foreach (var mark in refills)
             {
-                if (mark.Kind == PathMarkKind.Clear)
+                if (mark.References is { } change)
+                    after = Referred(after, change);
+                else if (mark.Kind == PathMarkKind.Clear)
                     after = Cleared(after, mark.Place, nulls: false);
                 else if ((mark.From & ~holding.Held) == 0)
                     after = after with { Held = after.Held | (1UL << mark.Place), Wrapped = WrappedAfter(holding, after, mark) };
             }
 
-            return after;
+            return WithoutIdleReferences(after);
         }
 
         private static ulong WrappedAfter(in Holding before, in Holding after, in Located mark)
@@ -457,7 +462,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
         // Applies the marks of one block whose operation index is in [from, until), and says
         // whether a full release ended the path there.
-        private static Ending Apply(List<Located>? here, int from, int until, ref bool transferred, ref Holding holding)
+        private Ending Apply(List<Located>? here, int from, int until, ref bool transferred, ref Holding holding)
         {
             if (here is null)
                 return Ending.None;
@@ -469,10 +474,14 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                 switch (mark.Kind)
                 {
                     case PathMarkKind.Set:
-                        holding = Filled(holding, mark);
+                        holding = WithoutIdleReferences(Filled(holding, mark));
                         continue;
                     case PathMarkKind.Clear:
-                        holding = Cleared(holding, mark.Place, mark.Nulls);
+                        if (mark.Through == 0 || (mark.Through & holding.References) != 0)
+                            holding = WithoutIdleReferences(Cleared(holding, mark.Place, mark.Nulls));
+                        continue;
+                    case PathMarkKind.Refer:
+                        holding = WithoutIdleReferences(Referred(holding, mark.References!));
                         continue;
                 }
 
@@ -520,6 +529,34 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                 Wrapped = holding.Wrapped & ~bit,
                 KnownNull = nulls ? holding.KnownNull | bit : holding.KnownNull & ~bit,
             };
+        }
+
+        // What refers to what after a node that changes it. Every copy reads the references from
+        // before the node, as `(a, b) = (b, a)` does.
+        private static Holding Referred(in Holding holding, ReferenceChange change)
+        {
+            var after = (holding.References & ~change.Drops) | change.Gives;
+            foreach (var (from, to) in change.Copies)
+            {
+                if ((holding.References & from) != 0)
+                    after |= to;
+            }
+
+            return holding with { References = after };
+        }
+
+        private Holding WithoutIdleReferences(in Holding holding)
+        {
+            var standing = holding.References;
+            if (standing == 0)
+                return holding;
+            foreach (var (place, references) in places.Objects)
+            {
+                if ((holding.Held & (1UL << place)) == 0)
+                    standing &= ~references;
+            }
+
+            return holding with { References = standing };
         }
 
         // How the paths that leave `block` end, one or more per branch taken. A throw ends the

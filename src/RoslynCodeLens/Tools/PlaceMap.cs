@@ -9,9 +9,11 @@ namespace RoslynCodeLens.Tools;
 // `items` in `var items = new[] { s };` needs both itself and the array object. The value
 // reaches a path while some entry of `Reaches` is held in full. An array that still holds the
 // value but that no local refers to does not reach it, so nothing on the path can release it.
-internal sealed record PlaceMap(IReadOnlyDictionary<ILocalSymbol, ulong> LocalPlaces, IReadOnlyList<ulong> Reaches)
+// `Objects` gives for each object place the mask of the references to it, see ReferenceChange.
+internal sealed record PlaceMap(
+    IReadOnlyDictionary<ILocalSymbol, ulong> LocalPlaces, IReadOnlyList<ulong> Reaches, IReadOnlyList<(int Place, ulong References)> Objects)
 {
     // Only the origin local, `local`, as place 0.
     public static PlaceMap Single(ILocalSymbol local)
-        => new(new Dictionary<ILocalSymbol, ulong>(SymbolEqualityComparer.Default) { [local] = 1 }, [1]);
+        => new(new Dictionary<ILocalSymbol, ulong>(SymbolEqualityComparer.Default) { [local] = 1 }, [1], []);
 }

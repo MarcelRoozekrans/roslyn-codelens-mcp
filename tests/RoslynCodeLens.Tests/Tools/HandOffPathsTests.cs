@@ -1047,7 +1047,7 @@ public class HandOffPathsTests
             localPlaces[(ILocalSymbol)model.GetDeclaredSymbol(other)!] = mask;
         }
 
-        return new HandOffPaths(model).WorstPath(local, declarator, marks, places: new PlaceMap(localPlaces, reaches));
+        return new HandOffPaths(model).WorstPath(local, declarator, marks, places: new PlaceMap(localPlaces, reaches, []));
     }
 
     private static List<SyntaxNode> Nodes(SyntaxNode within, string text)

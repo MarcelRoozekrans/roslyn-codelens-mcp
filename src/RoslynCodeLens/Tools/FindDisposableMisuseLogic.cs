@@ -910,6 +910,8 @@ public static partial class FindDisposableMisuseLogic
     {
         private Dictionary<ILocalSymbol, List<LocalReference>>? _byLocal;
 
+        public IOperation Root => root;
+
         public List<LocalReference> ReferencesOf(ILocalSymbol local)
         {
             _byLocal ??= Build(root);
@@ -1284,7 +1286,8 @@ public static partial class FindDisposableMisuseLogic
                 element.Parent!.Syntax,
             IMemberReferenceOperation member when ReferenceEquals(member.Instance, child) && IsWrittenThrough(member) =>
                 member.Parent!.Syntax,
-            IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } argument => argument.Parent!.Syntax,
+            // An `out` argument replaces what the local refers to, and leaves the old contents.
+            IArgumentOperation { Parameter.RefKind: RefKind.Ref } argument => argument.Parent!.Syntax,
             IArgumentOperation { Parent: IInvocationOperation call } argument when IsKnownMutation(call, argument.Parameter) => call.Syntax,
             IInvocationOperation call when ReferenceEquals(call.Instance, child) && IsKnownMutation(call, null) => call.Syntax,
             _ => null,
