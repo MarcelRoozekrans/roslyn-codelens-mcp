@@ -34,7 +34,8 @@ public static class FindDisposableMisuseTool
         "(OwnershipTransferred, info: the wrapper may have been told to leave it open). " +
         "A value created and assigned to an existing local, `s = new X();` or an element of a " +
         "tuple deconstruction, is judged on its own and reported at the assignment; there a " +
-        "disposal in any block counts on the paths that pass it, and `s ??= new X()` is not judged. " +
+        "disposal in any block counts on the paths that pass it, and `s ??= new X()` and " +
+        "`(s, t) = Make()` are not judged. " +
         "A local read from a field, property, element or parameter is not reported, nor one " +
         "taken out of such a location by Interlocked.Exchange/CompareExchange, or stored into " +
         "one that outlives the method by Interlocked.Exchange, or by a CompareExchange of the " +

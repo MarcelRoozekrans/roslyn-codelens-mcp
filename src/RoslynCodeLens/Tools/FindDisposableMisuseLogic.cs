@@ -203,7 +203,8 @@ public static partial class FindDisposableMisuseLogic
 
     // The plain locals an assignment writes, each with the value it gets: the target of `s = value`,
     // and each element of a deconstruction into a tuple of the same shape, nested ones included,
-    // as `s` in `((s, x), y) = ((new X(), 0), 0);`. A ref local names a location that may be
+    // as `s` in `((s, x), y) = ((new X(), 0), 0);`. In `(s, t) = Make();` the call creates the
+    // tuple, and what its elements own is not known, so it gives none. A ref local names a location that may be
     // outside the method, as `slot` in `ref var slot = ref _field; slot = new X();`, so a write
     // through it is not a write of a local.
     private static IEnumerable<(ILocalSymbol Local, IOperation Value)> LocalsAssigned(IOperation target, IOperation value)
@@ -975,9 +976,10 @@ public static partial class FindDisposableMisuseLogic
         // is often released outside the block of its assignment, as in `if (k) s = new X();
         // s?.Dispose();`, which the source order cannot follow, so the graph always decides, see
         // PathOutcomeFrom. An assignment that never runs, as in `while (false) { s = new X(); }`,
-        // creates nothing. With `replaced`, the assignment itself writes the local again and loses
-        // the value. One that is itself disposed, returned, stored or handed on, `using (s =
-        // new X())` or `_s = s = new X();`, releases the value there.
+        // creates nothing. One that is itself disposed, returned, stored or handed on, `using (s =
+        // new X())`, `_s = s = new X();` or `_pair = (s, t) = (new X(), new X());`, releases the
+        // value there. With `replaced`, the assignment itself writes the local again, so the local
+        // no longer holds the value.
         //
         // A lambda made before the assignment reads the local when it runs, so in `_act = () =>
         // s?.Dispose(); s = new X();` it releases the value the local holds in the end, not one
@@ -993,16 +995,12 @@ public static partial class FindDisposableMisuseLogic
             _origin = FunctionOf(assignment);
             if (paths.IsReachable(local.ContainingSymbol, assignment.Syntax) == false)
                 return Ownership.Released;
+            if (ResultConsumerOf(assignment).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation } && IsOwned(creation))
+                return Ownership.Transferred;
+            if (IsOwned(assignment))
+                return Ownership.Released;
             if (replaced)
                 return Ownership.Kept;
-
-            if (assignment is ISimpleAssignmentOperation)
-            {
-                if (ResultConsumerOf(assignment).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation } && IsOwned(creation))
-                    return Ownership.Transferred;
-                if (IsOwned(assignment))
-                    return Ownership.Released;
-            }
 
             var delegates = ReferencesOf(local)
                 .Where(r => r.Position < assignment.Syntax.SpanStart && IsReleasedByDelegate(r.Reference, local, assignment.Syntax, madeBefore: true))

@@ -105,10 +105,11 @@ internal static class FluentCall
         return SymbolEqualityComparer.Default.Equals(method.ReturnType, WithoutConversions(receiver)?.Type);
     }
 
+    // A call on `base` always runs the method it names.
     private static bool MayRunOverride(IMethodSymbol method, IOperation receiver)
         => (method.IsVirtual || method.IsAbstract || method.IsOverride)
            && !method.IsSealed
-           && WithoutConversions(receiver)?.Type is not { IsSealed: true };
+           && WithoutConversions(receiver) is not ({ Syntax: BaseExpressionSyntax } or { Type.IsSealed: true });
 
     // Every return of the method's own, not those of a lambda or local function inside it, returns
     // `this`, or for an extension method its `this` parameter, through any casts. An expression

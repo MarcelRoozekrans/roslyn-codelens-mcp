@@ -47,6 +47,11 @@ public class FindDisposableMisuseAssignedTests
             public override ClosedBuilder With(int n) => this;
         }
 
+        public class DerivedBuilder : OpenBuilder
+        {
+            public override OpenBuilder With(int n) => n > 0 ? new DerivedBuilder() : this;
+        }
+
         public static class BuilderExtensions
         {
             public static Builder Named(this Builder value) => value;
@@ -87,10 +92,11 @@ public class FindDisposableMisuseAssignedTests
             private static void Renew(ref Builder value) => value = new Builder();
         }
 
-        public sealed class Cases
+        public class Cases : OpenBuilder
         {
             private Stream? _stream;
             private Action? _act;
+            private (Stream, Stream) _pair;
             private Stream _slot = Stream.Null;
 
             private static Stream? Next() => null;
@@ -407,6 +413,17 @@ public class FindDisposableMisuseAssignedTests
                 s.Dispose();
             }
 
+            public void DeconstructionResultDropped()
+            {
+                Stream s, t;
+                var kept = (s, t) = (new MemoryStream(), Stream.Null); // leak
+            }
+
+            public void FluentCallOnThisLeaks()
+            {
+                var b = this.With(1); // leak
+            }
+
             // An override may return a new value.
             public void VirtualFluentCallLeaks(OpenBuilder given)
             {
@@ -660,6 +677,27 @@ public class FindDisposableMisuseAssignedTests
                 var d = given.With(1);
                 var e = given.Named();
                 var f = closed.With(1);
+            }
+
+            // `base` runs no override.
+            public void FluentCallOnBase()
+            {
+                var b = base.With(1);
+                OpenBuilder c;
+                c = base.With(1);
+            }
+
+            public void DeconstructionResultStored()
+            {
+                Stream s, t;
+                _pair = (s, t) = (new MemoryStream(), new MemoryStream());
+                _pair = (s, s) = (new MemoryStream(), new MemoryStream());
+            }
+
+            public (Stream, Stream) DeconstructionResultReturned()
+            {
+                Stream s, t;
+                return (s, t) = (new MemoryStream(), new MemoryStream());
             }
 
             // On the local itself the shape is enough.
