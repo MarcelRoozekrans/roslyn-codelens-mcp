@@ -669,6 +669,12 @@ public class FindDisposableMisuseAssignedTests
                 b = b.With(1).With(2);
             }
 
+            public void AssignedTwiceInDeadCode()
+            {
+                Stream s;
+                while (false) { (s, s) = (new MemoryStream(), new MemoryStream()); }
+            }
+
             public void DeconstructedFromCall()
             {
                 Stream s;

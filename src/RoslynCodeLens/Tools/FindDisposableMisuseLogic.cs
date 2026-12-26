@@ -192,7 +192,7 @@ public static partial class FindDisposableMisuseLogic
                     // `(s, s) = (new X(), new X());` writes from left to right, so the first
                     // value is lost there.
                     var replaced = assigned.Skip(i + 1).Any(later => SymbolEqualityComparer.Default.Equals(later.Local, local));
-                    Report(replaced ? Ownership.Kept : AnalysisOf(assignment).ClassifyAssigned(local, assignment), syntax);
+                    Report(AnalysisOf(assignment).ClassifyAssigned(local, assignment, replaced), syntax);
                 }
             }
         }
@@ -975,7 +975,8 @@ public static partial class FindDisposableMisuseLogic
         // is often released outside the block of its assignment, as in `if (k) s = new X();
         // s?.Dispose();`, which the source order cannot follow, so the graph always decides, see
         // PathOutcomeFrom. An assignment that never runs, as in `while (false) { s = new X(); }`,
-        // creates nothing. One that is itself disposed, returned, stored or handed on, `using (s =
+        // creates nothing. With `replaced`, the assignment itself writes the local again and loses
+        // the value. One that is itself disposed, returned, stored or handed on, `using (s =
         // new X())` or `_s = s = new X();`, releases the value there.
         //
         // A lambda made before the assignment reads the local when it runs, so in `_act = () =>
@@ -986,12 +987,14 @@ public static partial class FindDisposableMisuseLogic
         // Where the graph gives no answer, the source order would report a value released in
         // another block or function, `Run(() => { s = new X(); }); s?.Dispose();`, so there a
         // release the value may reach is enough, see IsReleasedSomewhere.
-        public Ownership ClassifyAssigned(ILocalSymbol local, IAssignmentOperation assignment)
+        public Ownership ClassifyAssigned(ILocalSymbol local, IAssignmentOperation assignment, bool replaced)
         {
             _home = HomeOf(local);
             _origin = FunctionOf(assignment);
             if (paths.IsReachable(local.ContainingSymbol, assignment.Syntax) == false)
                 return Ownership.Released;
+            if (replaced)
+                return Ownership.Kept;
 
             if (assignment is ISimpleAssignmentOperation)
             {
