@@ -11,7 +11,8 @@ public static class ApplyCodeActionTool
      Description("Apply a code action (refactoring or fix) by its title. " +
                  "Use get_code_actions first to discover available actions. " +
                  "Defaults to preview mode (returns diff without writing files). " +
-                 "Set preview=false to apply changes to disk.")]
+                 "Set preview=false to apply changes to disk. " +
+                 "When the solution loaded degraded, the preview carries a warning and applying is refused unless force=true.")]
     public static async Task<CodeActionResult> Execute(
         MultiSolutionManager manager,
         [Description("Full path to the C# source file")] string filePath,
@@ -21,6 +22,7 @@ public static class ApplyCodeActionTool
         [Description("End line for text selection (1-based, optional)")] int? endLine = null,
         [Description("End column for text selection (1-based, optional)")] int? endColumn = null,
         [Description("Preview only — return diff without writing to disk (default: true)")] bool preview = true,
+        [Description("Apply even when the solution loaded degraded, for example with a project that is not restored (default: false)")] bool force = false,
         [Description(SolutionArgument.Description)] string? solution = null,
         CancellationToken ct = default)
     {
@@ -28,7 +30,7 @@ public static class ApplyCodeActionTool
         var loaded = sm.EnsureLoaded().Loaded;
         return await ApplyCodeActionLogic.ExecuteAsync(
             loaded, filePath, line, column,
-            endLine, endColumn, actionTitle, preview,
+            endLine, endColumn, actionTitle, preview, force,
             // After a successful apply, push the written texts into the in-memory snapshot so
             // follow-up queries see them immediately (no watcher-debounce stale window).
             sm.CommitDocumentTextsAsync, ct).ConfigureAwait(false);

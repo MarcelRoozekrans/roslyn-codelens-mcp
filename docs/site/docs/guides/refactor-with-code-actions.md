@@ -31,6 +31,8 @@ Use apply_code_action for MyFile.cs at line 42 with title="Extract Method" and p
 
 Writes to disk. The `FileChangeTracker` picks up the change automatically.
 
+When the solution loaded degraded, for example because a project is not restored, the edits can be incomplete. The preview then has a `warning`, and applying is refused. Fix the cause (often `dotnet restore`), run `rebuild_solution` and retry, or pass `force=true` to apply anyway.
+
 ## Common actions
 
 | Goal | Title to use |
