@@ -9,7 +9,7 @@ public static class FindNamingViolationsTool
 {
     private const int DefaultLimit = 500;
 
-    [McpServerTool(Name = "find_naming_violations"),
+    [McpServerTool(Name = "find_naming_violations", ReadOnly = true),
      Description("Check .NET naming convention compliance. A file whose .editorconfig or global analyzer config in a project sets dotnet_naming_rule.* keys " +
                  "is checked in that project with those rules by Roslyn's own IDE1006 analyzer, and only those rules apply to it there (source 'editorconfig'); " +
                  "a rule with severity silent or none reports nothing. Every other file, and a linked file in a project that doesn't configure it, gets the " +

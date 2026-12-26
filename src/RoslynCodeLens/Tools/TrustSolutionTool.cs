@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class TrustSolutionTool
 {
-    [McpServerTool(Name = "trust_solution"),
+    [McpServerTool(Name = "trust_solution", ReadOnly = false),
      Description("Mark a solution path (or directory root) as trusted for analyzer execution. " +
                  "Required before get_diagnostics will load Roslyn analyzer DLLs from the solution. " +
                  "Always confirm with the user before calling this tool — analyzer DLLs run as in-process code.")]

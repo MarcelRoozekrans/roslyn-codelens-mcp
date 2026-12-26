@@ -9,7 +9,7 @@ public static class FindCatchBlocksTool
 {
     private const int DefaultLimit = 500;
 
-    [McpServerTool(Name = "find_catch_blocks")]
+    [McpServerTool(Name = "find_catch_blocks", ReadOnly = true)]
     [Description(
         "Find the `catch` clauses that handle an exception type across the solution, and say " +
         "what each one does with it. Each item reports `hasFilter` (a `when` clause, so the " +

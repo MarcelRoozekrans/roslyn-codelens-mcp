@@ -9,7 +9,7 @@ public static class FindReflectionUsageTool
 {
     private const int DefaultLimit = 500;
 
-    [McpServerTool(Name = "find_reflection_usage"),
+    [McpServerTool(Name = "find_reflection_usage", ReadOnly = true),
      Description("Detect dynamic/reflection-based usage like Type.GetType, Activator.CreateInstance, MethodInfo.Invoke. " +
                  "Returns an envelope with items, totalCount, truncated, limit (default 500), and a byKind summary.")]
     public static ToolListResult<ReflectionUsage> Execute(

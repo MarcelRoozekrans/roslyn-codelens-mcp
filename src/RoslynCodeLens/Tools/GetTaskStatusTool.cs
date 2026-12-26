@@ -8,7 +8,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetTaskStatusTool
 {
-    [McpServerTool(Name = "get_task_status"),
+    [McpServerTool(Name = "get_task_status", ReadOnly = true),
      Description("Get the current status of a background task by its taskId. " +
                  "Pass waitSeconds to wait on the server while the task is Running: the call returns as soon as " +
                  "the task finishes, or after waitSeconds with the task still Running. Prefer one call with a " +

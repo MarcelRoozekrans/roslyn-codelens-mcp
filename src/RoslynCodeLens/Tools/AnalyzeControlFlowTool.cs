@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class AnalyzeControlFlowTool
 {
-    [McpServerTool(Name = "analyze_control_flow"),
+    [McpServerTool(Name = "analyze_control_flow", ReadOnly = true),
      Description("Analyze control flow within a range of statements in a C# method. " +
                  "Returns reachability of start/end points, return statements, and exit points. " +
                  "Useful for detecting unreachable code and understanding branching.")]

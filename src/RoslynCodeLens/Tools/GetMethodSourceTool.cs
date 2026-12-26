@@ -9,7 +9,7 @@ public static class GetMethodSourceTool
 {
     private const int DefaultLimit = 100;
 
-    [McpServerTool(Name = "get_method_source"),
+    [McpServerTool(Name = "get_method_source", ReadOnly = true),
      Description("Return the full declaration source (XML docs, attributes, signature, body — original " +
                  "formatting) of one or more members by name: methods (all overloads returned), " +
                  "constructors (request as `Widget.Widget` or fully qualified `Ns.Widget.Widget`; " +

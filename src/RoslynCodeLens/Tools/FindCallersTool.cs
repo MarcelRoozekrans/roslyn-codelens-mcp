@@ -9,7 +9,7 @@ public static class FindCallersTool
 {
     private const int DefaultLimit = 500;
 
-    [McpServerTool(Name = "find_callers"),
+    [McpServerTool(Name = "find_callers", ReadOnly = true),
      Description("Find every call site for a method or constructor. For a constructor pass `Type.Type` (or " +
                  "`Type..ctor`): creation sites of every overload are returned, target-typed `new(...)` included. " +
                  "Returns an envelope with items, totalCount, truncated, limit, and a summary with byProject and " +

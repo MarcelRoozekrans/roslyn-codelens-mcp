@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetTestSummaryTool
 {
-    [McpServerTool(Name = "get_test_summary")]
+    [McpServerTool(Name = "get_test_summary", ReadOnly = true)]
     [Description(
         "Per-project inventory of test methods. Each test reports framework " +
         "(xUnit/NUnit/MSTest), attribute kind ([Fact]/[Theory]/[Test]/[TestCase]/" +

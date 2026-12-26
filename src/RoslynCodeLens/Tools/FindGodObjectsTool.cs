@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class FindGodObjectsTool
 {
-    [McpServerTool(Name = "find_god_objects")]
+    [McpServerTool(Name = "find_god_objects", ReadOnly = true)]
     [Description(
         "Find types that combine high size with high coupling — 'god classes' that violate " +
         "single-responsibility and become refactoring nightmares. Sharper signal than " +

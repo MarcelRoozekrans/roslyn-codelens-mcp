@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class RenameSymbolTool
 {
-    [McpServerTool(Name = "rename_symbol"),
+    [McpServerTool(Name = "rename_symbol", ReadOnly = false),
      Description("Safely rename a type or member across the entire solution (Roslyn Renamer). " +
                  "Cascades to references, constructors, overrides, nameof, and XML doc crefs. " +
                  "Defaults to preview mode (returns edits without writing files); set preview=false to apply. " +

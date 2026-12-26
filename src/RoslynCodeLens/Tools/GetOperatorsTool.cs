@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetOperatorsTool
 {
-    [McpServerTool(Name = "get_operators")]
+    [McpServerTool(Name = "get_operators", ReadOnly = true)]
     [Description(
         "Return every user-defined operator and conversion operator on a type in one call — source AND metadata. " +
         "Each entry includes the operator kind (such as +, ==, implicit, explicit, plus all comparison and bitwise operators), full signature, " +

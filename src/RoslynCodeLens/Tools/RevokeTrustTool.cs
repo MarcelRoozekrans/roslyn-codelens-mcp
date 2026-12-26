@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class RevokeTrustTool
 {
-    [McpServerTool(Name = "revoke_trust"),
+    [McpServerTool(Name = "revoke_trust", ReadOnly = false),
      Description("Remove a previously trusted solution path or trusted root. Removes both session and persistent entries.")]
     public static string Execute(
         TrustStore trustStore,

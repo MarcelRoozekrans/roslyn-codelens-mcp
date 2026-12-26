@@ -9,7 +9,7 @@ public static class SearchSymbolsTool
 {
     private const int DefaultLimit = 200;
 
-    [McpServerTool(Name = "search_symbols"),
+    [McpServerTool(Name = "search_symbols", ReadOnly = true),
      Description("Search for types, methods, properties, and fields by name (case-insensitive substring match). " +
                  "Returns an envelope with items sorted by match quality (exact → prefix → substring), " +
                  "totalCount, truncated, limit (default 200), and a byKind summary.")]

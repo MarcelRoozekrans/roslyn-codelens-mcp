@@ -9,7 +9,7 @@ public static class GetComplexityMetricsTool
 {
     private const int DefaultLimit = 100;
 
-    [McpServerTool(Name = "get_complexity_metrics"),
+    [McpServerTool(Name = "get_complexity_metrics", ReadOnly = true),
      Description("Calculate complexity for members (methods, constructors, properties, indexers, operators). " +
                  "Reports both 'complexity' (cyclomatic - the number of paths, starts at 1) and 'cognitive' " +
                  "(how hard the code is to follow, starts at 0 - a 0 is not a bug), plus 'maxNesting'. " +
