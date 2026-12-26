@@ -71,7 +71,7 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 - **inspect_external_assembly** — Browse types, members, and XML docs from closed-source NuGet packages and referenced assemblies
 - **peek_il** — Decompile any method to ilasm-style IL bytecode from closed-source or generated assemblies
 - **get_code_actions** — Discover available refactorings and fixes at any position (extract method, rename, inline variable, and more)
-- **apply_code_action** — Execute any Roslyn refactoring by title, with preview mode (returns a diff before writing to disk)
+- **apply_code_action** — Execute any Roslyn refactoring by title, with preview mode (returns a diff before writing to disk); refuses to apply when the solution loaded degraded, unless `force` is true
 - **rename_symbol** — Solution-wide safe rename of a type or member via Roslyn's Renamer, with preview mode, conflict reporting, and a freshness check against on-disk edits
 - **change_signature** — Add, remove, and reorder the parameters of a method or constructor, a positional record's primary constructor included, and rewrite every call site; handles named/optional arguments, `params` and extension methods, reports the overrides and interface implementations it cascaded to, and warns about record properties, deconstructions and positional patterns the rewrite does not reach
 - **list_solutions** — List all loaded solutions and which one is currently active
