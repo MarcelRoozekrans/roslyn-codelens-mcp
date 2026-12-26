@@ -107,17 +107,17 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
     // that holds `start`, which it can reach before any node has run.
     public bool? RunsOneBefore(ISymbol function, IReadOnlyCollection<SyntaxNode> nodes, SyntaxNode start)
     {
-        if (GraphOf(function, start) is not { } graph || Locate(graph, start) is not { } target)
-            return null;
-
-        var passed = new Dictionary<int, int>();
-        foreach (var node in nodes)
+        if (GraphOf(function, start) is not { } graph
+            || Locate(graph, start) is not { } target
+            || nodes.Any(node => Locate(graph, node) is null))
         {
-            if (Locate(graph, node) is not { } at)
-                return null;
-            passed[at.Block] = passed.TryGetValue(at.Block, out var first) ? Math.Min(first, at.Index) : at.Index;
+            return null;
         }
 
+        var passed = nodes
+            .Select(node => Locate(graph, node)!.Value)
+            .GroupBy(at => at.Block)
+            .ToDictionary(g => g.Key, g => g.Min(at => at.Index));
         return !ReachesPastNone(graph, graph.Blocks[0], target, passed);
     }
 
@@ -133,10 +133,12 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             var stopsAt = passed.TryGetValue(block.Ordinal, out var first) ? first : int.MaxValue;
             if (block.Ordinal == target.Block && target.Index <= stopsAt)
                 return true;
-            if (stopsAt != int.MaxValue)
-                continue;
 
-            foreach (var next in EntriesFrom(block))
+            // What runs in the block before the first node may still throw.
+            var entries = stopsAt == int.MaxValue ? Successors(block).Concat(Handlers(block))
+                : stopsAt > 0 ? Handlers(block)
+                : [];
+            foreach (var next in entries)
             {
                 if (seen.Add(next.Ordinal))
                     pending.Push(next);
@@ -145,7 +147,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
         return false;
 
-        IEnumerable<BasicBlock> EntriesFrom(BasicBlock block)
+        IEnumerable<BasicBlock> Successors(BasicBlock block)
         {
             foreach (var branch in new[] { block.ConditionalSuccessor, block.FallThroughSuccessor }.OfType<ControlFlowBranch>())
             {
@@ -166,7 +168,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                 if (!stopped && branch.Destination is { } destination)
                     yield return destination;
             }
+        }
 
+        // The catches around `block` that hold the target.
+        IEnumerable<BasicBlock> Handlers(BasicBlock block)
+        {
             for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
             {
                 if (region is not { Kind: ControlFlowRegionKind.Try, EnclosingRegion: { Kind: ControlFlowRegionKind.TryAndCatch } around })

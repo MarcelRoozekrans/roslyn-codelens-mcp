@@ -181,13 +181,18 @@ public static partial class FindDisposableMisuseLogic
                 continue;
             }
 
-            foreach (var (local, value) in LocalsAssignedBy(assignment))
+            var assigned = LocalsAssigned(assignment.Target, assignment.Value).ToList();
+            for (var i = 0; i < assigned.Count; i++)
             {
+                var (local, value) = assigned[i];
                 if (CreatesValue(value, interlocked)
                     && ImplementsDisposable(semanticModel.GetTypeInfo(value.Syntax).Type, idisposable, iasyncDisposable, task)
                     && !IsFluentCallOnExisting(local, value, semanticModel.Compilation))
                 {
-                    Report(AnalysisOf(assignment).ClassifyAssigned(local, assignment), syntax);
+                    // `(s, s) = (new X(), new X());` writes from left to right, so the first
+                    // value is lost there.
+                    var replaced = assigned.Skip(i + 1).Any(later => SymbolEqualityComparer.Default.Equals(later.Local, local));
+                    Report(replaced ? Ownership.Kept : AnalysisOf(assignment).ClassifyAssigned(local, assignment), syntax);
                 }
             }
         }
@@ -196,16 +201,11 @@ public static partial class FindDisposableMisuseLogic
             containingMethodName, projectName, violations);
     }
 
-    // The plain locals `assignment` writes, each with the value it gets: the target of `s = value`,
+    // The plain locals an assignment writes, each with the value it gets: the target of `s = value`,
     // and each element of a deconstruction into a tuple of the same shape, nested ones included,
     // as `s` in `((s, x), y) = ((new X(), 0), 0);`. A ref local names a location that may be
     // outside the method, as `slot` in `ref var slot = ref _field; slot = new X();`, so a write
     // through it is not a write of a local.
-    private static IEnumerable<(ILocalSymbol Local, IOperation Value)> LocalsAssignedBy(IAssignmentOperation assignment)
-        => assignment is ISimpleAssignmentOperation or IDeconstructionAssignmentOperation
-            ? LocalsAssigned(assignment.Target, assignment.Value)
-            : [];
-
     private static IEnumerable<(ILocalSymbol Local, IOperation Value)> LocalsAssigned(IOperation target, IOperation value)
     {
         if (target is ILocalReferenceOperation { Local: { RefKind: RefKind.None } local })
@@ -221,7 +221,8 @@ public static partial class FindDisposableMisuseLogic
     // `b = given.WithSize(1);`: a fluent call on an existing value hands that value back, so
     // giving it to `local` creates nothing, see FluentCall. The method's source has to show it: a
     // library method that returns its receiver's type may create, as `CopyWithPrivateKey` of a
-    // certificate does. It is taken as fluent only in `b = b.WithSize(1);`, on the local itself.
+    // certificate does, and an override of a virtual method may. Those are
+    // taken as fluent only in `b = b.WithSize(1);`, on the local itself.
     private static bool IsFluentCallOnExisting(ILocalSymbol local, IOperation value, Compilation compilation)
         => WithoutConversions(value) is IInvocationOperation call
            && (FluentCall.ReturnsReceiver(call, compilation, proven: true)

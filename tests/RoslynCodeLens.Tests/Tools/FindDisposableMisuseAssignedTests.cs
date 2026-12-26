@@ -36,6 +36,57 @@ public class FindDisposableMisuseAssignedTests
             public void Dispose() { }
         }
 
+        public class OpenBuilder : IDisposable
+        {
+            public virtual OpenBuilder With(int n) => this;
+            public void Dispose() { }
+        }
+
+        public sealed class ClosedBuilder : OpenBuilder
+        {
+            public override ClosedBuilder With(int n) => this;
+        }
+
+        public static class BuilderExtensions
+        {
+            public static Builder Named(this Builder value) => value;
+
+            public static Builder Replaced(this Builder value)
+            {
+                value = new Builder();
+                return value;
+            }
+
+            public static Builder ReplacedByRef(this Builder value)
+            {
+                Renew(ref value);
+                return value;
+            }
+
+            public static Builder ReplacedThroughAlias(this Builder value)
+            {
+                ref var alias = ref value;
+                alias = new Builder();
+                return value;
+            }
+
+            public static Builder ReplacedInLambda(this Builder value)
+            {
+                Action renew = () => value = new Builder();
+                renew();
+                return value;
+            }
+
+            public static Builder ReplacedInTuple(this Builder value)
+            {
+                int n;
+                (value, n) = (new Builder(), 1);
+                return value;
+            }
+
+            private static void Renew(ref Builder value) => value = new Builder();
+        }
+
         public sealed class Cases
         {
             private Stream? _stream;
@@ -46,6 +97,7 @@ public class FindDisposableMisuseAssignedTests
             private static bool Check(Stream s) => s.CanRead;
             private static Task<Stream> OpenAsync() => Task.FromResult<Stream>(new MemoryStream());
             private static void Run(Action action) => action();
+            private static (Stream, int) Pair() => (Stream.Null, 0);
 
             // ============ REPORTED ============
 
@@ -347,6 +399,93 @@ public class FindDisposableMisuseAssignedTests
                 var d = new Builder().With(1); // leak
             }
 
+            // Each element creates a value, and the second replaces the first.
+            public void AssignedTwiceInOneDeconstruction()
+            {
+                Stream s;
+                (s, s) = (new MemoryStream(), new MemoryStream()); // leak
+                s.Dispose();
+            }
+
+            // An override may return a new value.
+            public void VirtualFluentCallLeaks(OpenBuilder given)
+            {
+                OpenBuilder b;
+                b = given.With(1); // leak
+                var d = given.With(1); // leak
+            }
+
+            public void ExtensionThatReplacesItsReceiverLeaks(Builder given)
+            {
+                var a = given.Replaced(); // leak
+                var b = given.ReplacedByRef(); // leak
+                var c = given.ReplacedThroughAlias(); // leak
+                var d = given.ReplacedInLambda(); // leak
+                var e = given.ReplacedInTuple(); // leak
+            }
+
+            // Check may throw before the lambda is made.
+            public void AssignedInCatchAfterThrowBeforeTheLambda()
+            {
+                Stream? s = null;
+                try
+                {
+                    Check(_slot);
+                    _act = () => s?.Dispose();
+                }
+                catch (IOException)
+                {
+                    s = new MemoryStream(); // leak
+                }
+            }
+
+            public void DisposedByBlockingTaskBefore()
+            {
+                Stream? s = null;
+                Task.Run(() => s?.Dispose()).GetAwaiter().GetResult();
+                s = new MemoryStream(); // leak
+            }
+
+            public async Task DisposedByAwaitedConvertedTaskBefore()
+            {
+                Stream? s = null;
+                await (Task)Task.Run(() => { s?.Dispose(); return 1; });
+                s = new MemoryStream(); // leak
+            }
+
+            public void WrappedThenDisposedByEarlierLambda()
+            {
+                Stream? s = null;
+                _act = () => s?.Dispose();
+                s = new MemoryStream(); // handed
+                s = new Wrap(s);
+            }
+
+            public void AliasClearedByTheSameDeconstruction(int n)
+            {
+                Stream? s = null;
+                Stream? t = null;
+                while (n-- > 0)
+                {
+                    t = s;
+                    (s, t) = (new MemoryStream(), null); // leak
+                }
+                s?.Dispose();
+                t?.Dispose();
+            }
+
+            public void AssignedInFinallyBeforeAnotherFinally()
+            {
+                Stream? s = null;
+                try { Check(_slot); }
+                finally
+                {
+                    s = new MemoryStream(); // leak
+                    try { Check(_slot); }
+                    finally { Check(_slot); }
+                }
+            }
+
             // The lambda disposes the value of the last pass only.
             public void DisposedByEarlierLambdaButReplacedPerPass(int n)
             {
@@ -514,11 +653,67 @@ public class FindDisposableMisuseAssignedTests
                 finally { Check(_slot); }
             }
 
-            public void FluentCallOnGivenValue(Builder given)
+            public void FluentCallOnGivenValue(Builder given, ClosedBuilder closed)
             {
                 Builder b;
                 b = given.With(1).With(2);
                 var d = given.With(1);
+                var e = given.Named();
+                var f = closed.With(1);
+            }
+
+            // On the local itself the shape is enough.
+            public void VirtualFluentCallOnItself(OpenBuilder given)
+            {
+                var b = given;
+                b = b.With(1).With(2);
+            }
+
+            public void DeconstructedFromCall()
+            {
+                Stream s;
+                int n;
+                (s, n) = Pair();
+            }
+
+            public void DisposedByLambdaStoredTwiceBefore()
+            {
+                Stream? s = null;
+                _act = () => s?.Dispose();
+                _act = () => s?.Dispose();
+                s = new MemoryStream();
+            }
+
+            public void AssignedInCatchAfterTheLambda()
+            {
+                Stream? s = null;
+                try
+                {
+                    _act = () => s?.Dispose();
+                    Check(_slot);
+                }
+                catch (IOException) { s = new MemoryStream(); }
+            }
+
+            public void DisposedByRunningTaskBefore()
+            {
+                Stream? s = null;
+                Task.Run(() => s?.Dispose());
+                s = new MemoryStream();
+            }
+
+            public void DisposedByAsyncCallbackBefore()
+            {
+                Stream? s = null;
+                Parallel.Invoke(async () => { await Task.Yield(); s?.Dispose(); });
+                s = new MemoryStream();
+            }
+
+            public void AssignedInLambdaAndDisposedByEarlierLambda()
+            {
+                Stream? s = null;
+                _act = () => s?.Dispose();
+                Run(() => { s = new MemoryStream(); });
             }
 
             public void AssignedOutsideReplacedInLambda()
