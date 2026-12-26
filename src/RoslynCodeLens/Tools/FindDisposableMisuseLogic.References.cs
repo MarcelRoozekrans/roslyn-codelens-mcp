@@ -80,8 +80,8 @@ public static partial class FindDisposableMisuseLogic
             AddUnseenFlows(found.Origin, needs, flows);
             var bits = BitsOf(flows, needs, changes);
             var marks = new List<PathMark>();
-            foreach (var (node, holder, place) in changes)
-                marks.Add(new PathMark(node, PathMarkKind.Clear, Place: place, Through: bits.GetValueOrDefault((holder, place))));
+            foreach (var (node, holder, place, always) in changes)
+                marks.Add(new PathMark(node, PathMarkKind.Clear, Place: place, Through: always ? 0 : bits.GetValueOrDefault((holder, place))));
 
             AddReferenceChanges(marks, found, flows, needs, bits);
             var objects = bits
@@ -258,11 +258,12 @@ public static partial class FindDisposableMisuseLogic
         }
 
         // Each visible change through a local, and the object place it empties when the local
-        // refers to it. A change inside a lambda or local function cannot be placed, the known
+        // refers to it. `Always` is set when the local is written between its read and the change,
+        // which then is of what it referred to before, `items[0] = (items = Make())[0]`. A change inside a lambda or local function cannot be placed, the known
         // limit VisibleChangeAt describes.
-        private List<(SyntaxNode Node, Holder Holder, int Object)> ChangesOf(Dictionary<(Holder Holder, int Object), int> needs)
+        private List<(SyntaxNode Node, Holder Holder, int Object, bool Always)> ChangesOf(Dictionary<(Holder Holder, int Object), int> needs)
         {
-            var changes = new List<(SyntaxNode Node, Holder Holder, int Object)>();
+            var changes = new List<(SyntaxNode Node, Holder Holder, int Object, bool Always)>();
             foreach (var ((holder, o), need) in needs)
             {
                 if (holder.Local is not { } local)
@@ -270,7 +271,7 @@ public static partial class FindDisposableMisuseLogic
                 foreach (var (reference, _, _) in ReferencesOf(local))
                 {
                     if (VisibleChangeAt(reference) is { } change && change.Depth >= need && IsInHome(reference, local))
-                        changes.Add((change.Node, holder, o));
+                        changes.Add((change.Node, holder, o, IsWrittenBetween(local, reference.Syntax, change.Node)));
                 }
             }
 
@@ -281,7 +282,7 @@ public static partial class FindDisposableMisuseLogic
         // limit. A reference without one is taken to stand always, as is that of a local written
         // where the source order cannot place it, see IsWrittenOutOfOrder.
         private Dictionary<(Holder Holder, int Object), ulong> BitsOf(
-            List<Flow> flows, Dictionary<(Holder Holder, int Object), int> needs, List<(SyntaxNode Node, Holder Holder, int Object)> changes)
+            List<Flow> flows, Dictionary<(Holder Holder, int Object), int> needs, List<(SyntaxNode Node, Holder Holder, int Object, bool Always)> changes)
         {
             var bits = new Dictionary<(Holder Holder, int Object), ulong>();
             var seen = new HashSet<(Holder Holder, int Object)>();
@@ -464,8 +465,10 @@ public static partial class FindDisposableMisuseLogic
         }
 
         // What reads from or leads outside the method: a parameter, a member of `this` or a static
-        // one, `this` itself, or a call of code that may use one. A static method of the framework
-        // keeps nothing it is given, `Task.FromResult(items)`, and a constructor is taken to keep
+        // one, `this` itself, or a call of code that may use one, a user-defined operator included,
+        // or a lambda, which may give what it captures, `Task.Run(() => items).Result`. A
+        // static method of the framework keeps nothing it is given, `Task.FromResult(items)`,
+        // except the data of AppContext, and a constructor is taken to keep
         // it in the new object only.
         private static bool IsOutside(IOperation operation) => operation switch
         {
@@ -474,10 +477,15 @@ public static partial class FindDisposableMisuseLogic
             IFieldReferenceOperation { Field.IsConst: true } => false,
             IMemberReferenceOperation { Instance: null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } } => true,
             IInvocationOperation { TargetMethod: var method } =>
-                method.MethodKind is MethodKind.LocalFunction || method.IsStatic && !IsOfFramework(method),
-            IDynamicInvocationOperation => true,
+                method.MethodKind is MethodKind.LocalFunction || method.IsStatic && MayKeep(method),
+            IConversionOperation { OperatorMethod: { } method } => MayKeep(method),
+            IBinaryOperation { OperatorMethod: { } method } => MayKeep(method),
+            IUnaryOperation { OperatorMethod: { } method } => MayKeep(method),
+            IDynamicInvocationOperation or IAnonymousFunctionOperation => true,
             _ => false,
         };
+
+        private static bool MayKeep(IMethodSymbol method) => !IsOfFramework(method) || method.ContainingType.Name is "AppContext";
 
         private static bool IsOfFramework(ISymbol symbol)
         {
@@ -496,7 +504,7 @@ public static partial class FindDisposableMisuseLogic
             ILocalReferenceOperation { Local: var local, IsDeclaration: false } =>
                 WriteOf(operation) is null && !SymbolEqualityComparer.Default.Equals(local, source) && CanHoldContainer(local.Type, origin),
             _ when !IsOutside(operation) => false,
-            IInvocationOperation or IDynamicInvocationOperation => true,
+            IInvocationOperation or IDynamicInvocationOperation or IConversionOperation or IBinaryOperation or IUnaryOperation => true,
             _ => WriteOf(operation) is null ? CanHoldContainer(operation.Type, origin) : CanLead(operation.Type, origin),
         };
 

@@ -1416,6 +1416,17 @@ public class FindDisposableMisuseHolderTests
     [InlineData("var outer = new[] { view }; outer = new Stream?[1][]; outer[0] = view; items = outer[0];", true)]
     [InlineData("var names = Array.ConvertAll(view, x => x?.ToString()); items = Make();", false)]
     [InlineData("var first = view[0]; items = Make();", false)]
+    [InlineData("AppContext.SetData(\"held\", view); items = (Stream?[])AppContext.GetData(\"held\")!;", true)]
+    [InlineData("_ = (Tag)view; items = Tag.Last;", true)]
+    [InlineData("_ = view + default(Tag); items = Tag.Last;", true)]
+    [InlineData("view[0] = null; var bag = new Bag { s }; var held = bag; _ = !bag; bag = new Bag(); bag = Bag.Last; bag.Clear(); _bag = held;", true)]
+    [InlineData("view[0] = null; var bag = new Bag { s }; var held = bag; bag = new Bag(); bag = Bag.Last; bag.Clear(); _bag = held;", false)]
+    [InlineData("items = view; items[0] = (items = new Stream?[1])[0];", true)]
+    [InlineData("items = view; Array.Clear(items, 0, (items = new Stream?[1]).Length);", true)]
+    [InlineData("items = new Lazy<Stream?[]>(() => view).Value;", true)]
+    [InlineData("items = new Func<Stream?[]>(() => view)();", true)]
+    [InlineData("items = Array.ConvertAll(new[] { 1 }, _ => view)[0];", true)]
+    [InlineData("items = Array.ConvertAll(new[] { 1 }, _ => Make())[0];", false)]
     public void ArrayGivenBack_ClearCounts(string statement, bool reported)
     {
         var loaded = Load($$"""
@@ -1435,6 +1446,19 @@ public class FindDisposableMisuseHolderTests
                 public void Put(Stream?[] items) => Items = items;
             }
 
+            public readonly struct Tag
+            {
+                public static Stream?[] Last = [];
+                public static implicit operator Tag(Stream?[] items) { Last = items; return default; }
+                public static int operator +(Stream?[] items, Tag tag) { Last = items; return 0; }
+            }
+
+            public sealed class Bag : List<Stream?>
+            {
+                public static Bag Last = [];
+                public static bool operator !(Bag bag) { Last = bag; return false; }
+            }
+
             public sealed class Held(Stream?[] items) : MemoryStream
             {
                 public Stream?[] Items => items;
@@ -1446,6 +1470,7 @@ public class FindDisposableMisuseHolderTests
                 private readonly List<Stream?[]> _kept = [];
                 private readonly Box _box = new();
                 private Stream?[]? _items;
+                private Bag? _bag;
                 private void Keep(Stream?[] items) => _kept.Add(items);
                 private Stream?[] Kept() => _kept[0];
                 private static void Store(Stream?[] items) => Shared.Add(items);
