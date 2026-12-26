@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
@@ -9,8 +10,8 @@ namespace RoslynCodeLens.Tests.Tools;
 /// <summary>
 /// Issue 740: a value the method creates and assigns to an existing local is judged on its own and
 /// reported at the assignment. In <see cref="Source"/> a line ending in <c>// leak</c> must be
-/// reported as not disposed and one ending in <c>// handed</c> as transferred; every other line of
-/// a case must not be reported.
+/// reported as not disposed, one ending in <c>// leak twice</c> for two values, and one ending in
+/// <c>// handed</c> as transferred; every other line of a case must not be reported.
 /// </summary>
 public class FindDisposableMisuseAssignedTests
 {
@@ -419,6 +420,25 @@ public class FindDisposableMisuseAssignedTests
                 var kept = (s, t) = (new MemoryStream(), Stream.Null); // leak
             }
 
+            // The tuple loses the first value before it is returned. Once an element is written, the
+            // returned tuple proves nothing for the other one either, so both are reported.
+            public (Stream, Stream) DeconstructionResultChangedThenReturned()
+            {
+                Stream s;
+                var pair = (s, s) = (new MemoryStream(), new MemoryStream()); // leak twice
+                pair.Item1 = null!;
+                return pair;
+            }
+
+            public (Stream, Stream) DeconstructionResultCopiedChangedThenReturned()
+            {
+                Stream s;
+                var pair = (s, s) = (new MemoryStream(), new MemoryStream()); // leak twice
+                var copy = pair;
+                copy.Item1 = null!;
+                return copy;
+            }
+
             public void FluentCallOnThisLeaks()
             {
                 var b = this.With(1); // leak
@@ -700,6 +720,13 @@ public class FindDisposableMisuseAssignedTests
                 return (s, t) = (new MemoryStream(), new MemoryStream());
             }
 
+            public (Stream, Stream) DeconstructionResultReturnedThroughLocal()
+            {
+                Stream s, t;
+                var pair = (s, t) = (new MemoryStream(), new MemoryStream());
+                return pair;
+            }
+
             // On the local itself the shape is enough.
             public void VirtualFluentCallOnItself(OpenBuilder given)
             {
@@ -944,13 +971,23 @@ public class FindDisposableMisuseAssignedTests
         {
             var line = lines[i].TrimEnd();
             if (line.StartsWith("    public ", StringComparison.Ordinal))
-                cases[line[..line.IndexOf('(', StringComparison.Ordinal)].Split(' ')[^1]] = current = [];
+                cases.Add(MethodNameIn(line), current = []);
             else if (line.EndsWith("// leak", StringComparison.Ordinal))
                 current!.Add($"{i + 1}: DisposableNotDisposed Warning");
+            else if (line.EndsWith("// leak twice", StringComparison.Ordinal))
+                current!.AddRange(Enumerable.Repeat($"{i + 1}: DisposableNotDisposed Warning", 2));
             else if (line.EndsWith("// handed", StringComparison.Ordinal))
                 current!.Add($"{i + 1}: OwnershipTransferred Info");
         }
 
         return cases;
+    }
+
+    // The word before the parameter list; a tuple return type has a parenthesis of its own.
+    private static string MethodNameIn(string line)
+    {
+        var match = Regex.Match(line, @" \w+\(", RegexOptions.None, TimeSpan.FromSeconds(1));
+        Assert.True(match.Success, $"No method name in: {line}");
+        return match.Value.Trim(' ', '(');
     }
 }

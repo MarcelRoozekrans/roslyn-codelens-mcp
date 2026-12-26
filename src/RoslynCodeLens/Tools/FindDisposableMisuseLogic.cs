@@ -997,7 +997,7 @@ public static partial class FindDisposableMisuseLogic
                 return Ownership.Released;
             if (ResultConsumerOf(assignment).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation } && IsOwned(creation))
                 return Ownership.Transferred;
-            if (IsOwned(assignment))
+            if (IsOwned(assignment) && !(assignment is IDeconstructionAssignmentOperation && MayLoseElement(assignment)))
                 return Ownership.Released;
             if (replaced)
                 return Ownership.Kept;
@@ -1013,6 +1013,14 @@ public static partial class FindDisposableMisuseLogic
             var ownership = ClassifyInSourceOrder(local, assignment.Syntax);
             return ownership == Ownership.Kept && IsReleasedSomewhere(local, assignment) ? Ownership.Released : ownership;
         }
+
+        // Whether the tuple `result` goes into a local that may not keep every element: an element
+        // is written, as in `pair.Item1 = null`, or the tuple is copied to another local, where the
+        // same can happen. That the local is returned or stored proves nothing for one element then.
+        private bool MayLoseElement(IOperation result)
+            => TargetOf(result, wrapped: false) is { } held
+               && ReferencesOf(held.Local).Exists(r => VisibleChangeAt(r.Reference) is not null
+                                                       || r.Write is null && TargetOf(r.Reference, wrapped: false) is not null);
 
         private static Ownership? OwnershipOf(PathOutcome? outcome) => outcome switch
         {
