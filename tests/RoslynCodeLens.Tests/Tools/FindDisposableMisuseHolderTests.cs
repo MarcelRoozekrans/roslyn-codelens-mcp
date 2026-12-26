@@ -887,9 +887,6 @@ public class FindDisposableMisuseHolderTests
     [Theory]
     [InlineData("StoredOrDisposedByTaskRunThenCleared", "s = new MemoryStream()")]
     [InlineData("StoredOrDisposedByInvokedLocalDelegate", "s = new MemoryStream()")]
-    [InlineData("RotatedWithoutDisposeThenStored", "current = new MemoryStream()")]
-    [InlineData("RotatedWithoutDisposeThenDisposed", "current = new MemoryStream()")]
-    [InlineData("RetriedWithoutDispose", "s = new MemoryStream()")]
     [InlineData("CopyClearedWithoutDispose", "s = new MemoryStream()")]
     [InlineData("AliasBypassWithoutDispose", "s = new MemoryStream()")]
     [InlineData("NestedArrayClearedWithoutDispose", "s = new MemoryStream()")]
@@ -905,8 +902,6 @@ public class FindDisposableMisuseHolderTests
     [InlineData("OriginRefilledThroughCallUnderNullTest", "s = new MemoryStream()")]
     [InlineData("AliasStoredAfterRefReset", "s = new MemoryStream()")]
     [InlineData("ReturnedFromTaskRunLambda", "s = new MemoryStream()")]
-    [InlineData("StoredThenReplacedByDeconstructionInLoop", "s = new MemoryStream()")]
-    [InlineData("DisposedThenReplacedByNestedDeconstructionInLoop", "s = new MemoryStream()")]
     [InlineData("StoredOrGuardedDisposalInArrayForEach", "s = new MemoryStream()")]
     [InlineData("StoredOrDisposedByUnawaitedParallelForEachAsyncThenCleared", "s = new MemoryStream()")]
     [InlineData("StoredOnlyThroughTryCast", "s = new MemoryStream()")]
@@ -936,6 +931,27 @@ public class FindDisposableMisuseHolderTests
         Assert.Equal(DisposableMisusePattern.DisposableNotDisposed, hit.Pattern);
         Assert.Equal(DisposableMisuseSeverity.Warning, hit.Severity);
         Assert.Equal(snippet, hit.Snippet);
+    }
+
+    // Issue 740: each value is judged on its own, the declared one at the declaration and one
+    // assigned to an existing local at its assignment, which alone is reported when the declared
+    // value is released.
+    [Theory]
+    [InlineData("RotatedWithoutDisposeThenStored", "DisposableNotDisposed: current = new MemoryStream()", "DisposableNotDisposed: current = new MemoryStream()")]
+    [InlineData("RotatedWithoutDisposeThenDisposed", "DisposableNotDisposed: current = new MemoryStream()", "DisposableNotDisposed: current = new MemoryStream()")]
+    [InlineData("RetriedWithoutDispose", "DisposableNotDisposed: s = new MemoryStream()", "DisposableNotDisposed: s = new MemoryStream()")]
+    [InlineData("StoredThenReplacedByDeconstructionInLoop", "DisposableNotDisposed: (s, n) = (new MemoryStream(), n - 1)")]
+    [InlineData("DisposedThenReplacedByNestedDeconstructionInLoop", "DisposableNotDisposed: ((s, x), y) = ((new MemoryStream(), 0), n--)")]
+    public void AssignedValue_IsReportedBesideTheDeclaredOne(string method, params string[] expected)
+    {
+        var hits = HitsIn(method).OrderBy(h => h.Line).ToList();
+
+        Assert.Equal(expected, hits.Select(h => $"{h.Pattern}: {h.Snippet}"));
+        Assert.All(hits, h => Assert.Equal(
+            h.Pattern == DisposableMisusePattern.OwnershipTransferred ? DisposableMisuseSeverity.Info : DisposableMisuseSeverity.Warning,
+            h.Severity));
+        // Two values with the same text must not both be reported at the declaration.
+        Assert.Equal(hits.Count, hits.Select(h => h.Line).Distinct().Count());
     }
 
     [Theory]

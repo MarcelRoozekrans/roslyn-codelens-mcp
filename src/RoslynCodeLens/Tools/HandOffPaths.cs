@@ -18,23 +18,39 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
     private readonly Dictionary<ISymbol, ControlFlowGraph?> _graphs = new(SymbolEqualityComparer.Default);
 
+    // Each value of a local is searched from its own start with the same marks, so a node is
+    // looked up in its graph many times.
+    private readonly Dictionary<(ControlFlowGraph Graph, SyntaxNode Node), (int Block, int Index)?> _located = [];
+
     // The worst outcome over every normal path from just after `start` (a declarator or an
     // assignment) in the function declaring `local`, or null when `start` or a mark cannot be
     // mapped onto that function's graph. A guess would turn into a finding nobody can justify,
     // so the caller keeps its own answer then. `places` says which locals hold the value on a
-    // path, see PlaceMap; without it `local` is the only place.
-    public PathOutcome? WorstPath(ILocalSymbol local, SyntaxNode start, IReadOnlyList<PathMark> marks, PlaceMap? places = null)
+    // path, see PlaceMap; without it `local` is the only place. With `releasedAtExit`, what
+    // `local` holds when the function ends is released, by a delegate that reads it later.
+    public PathOutcome? WorstPath(
+        ILocalSymbol local, SyntaxNode start, IReadOnlyList<PathMark> marks, PlaceMap? places = null, bool releasedAtExit = false)
     {
         if (GraphOf(local.ContainingSymbol, start) is not { } graph || Locate(graph, start) is not { } origin)
             return null;
 
         var located = new List<(int Block, int Position, Located Mark)>(marks.Count);
+        var refills = new List<Located>();
         foreach (var mark in marks)
         {
-            // A mark at the origin's own operation, as in `Use(s = Make())`, cannot be ordered
-            // against it, so the search would have to drop it.
-            if (Locate(graph, mark.Node) is not { } at || at == origin)
+            if (Locate(graph, mark.Node) is not { } at)
                 return null;
+            if (at == origin)
+            {
+                // A fill by the origin itself, `s = new Wrap(s)` in a loop, happens when a later
+                // pass runs it again. Any other mark at the origin's own operation, as in
+                // `Use(s = Make())`, cannot be ordered against it, so the search would have to
+                // drop it.
+                if (mark.Kind is not (PathMarkKind.Set or PathMarkKind.Clear) || mark.Node != start)
+                    return null;
+                refills.Add(new Located(at.Index, mark.Kind, mark.Place, mark.From, mark.Requires, mark.Wrapped, Nulls: false, mark.Joins));
+                continue;
+            }
 
             // Within one operation a write takes effect where it ends, after its right-hand side
             // and arguments: `s = Keep(s)` reads `s` before it replaces it.
@@ -48,8 +64,15 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             .ToDictionary(
                 g => g.Key,
                 g => g.OrderBy(m => m.Mark.Index).ThenBy(m => m.Position).Select(m => m.Mark).ToList());
-        return new Search(graph, places ?? PlaceMap.Single(local), origin, marksByBlock, budget).Worst();
+        return new Search(graph, places ?? PlaceMap.Single(local), origin, marksByBlock, refills, FinalliesOutlivedBy(local, start), releasedAtExit, budget).Worst();
     }
+
+    // How many finally blocks around `start`, counted from the innermost, `local` is declared
+    // outside of, so that it still holds its value when they end.
+    private static int FinalliesOutlivedBy(ILocalSymbol local, SyntaxNode start)
+        => start.Ancestors().OfType<FinallyClauseSyntax>()
+            .TakeWhile(around => !local.DeclaringSyntaxReferences.Any(r => around.Span.Contains(r.Span)))
+            .Count();
 
     // A mark placed in its block: the operation index it runs at, and its effect, with `Nulls`
     // set on a Clear that writes a null constant to a local, and `Joins` on a Set that adds to
@@ -78,6 +101,84 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         => GraphOf(function, node) is { } graph && Locate(graph, node) is { } at
             ? graph.Blocks[at.Block].IsReachable
             : null;
+
+    // Whether every path in `function` that reaches `start` runs one of `nodes` first, or null
+    // when the graph cannot place `start` or a node. An exception is followed only into a catch
+    // that holds `start`, which it can reach before any node has run.
+    public bool? RunsOneBefore(ISymbol function, IReadOnlyCollection<SyntaxNode> nodes, SyntaxNode start)
+    {
+        if (GraphOf(function, start) is not { } graph || Locate(graph, start) is not { } target)
+            return null;
+
+        var passed = new Dictionary<int, int>();
+        foreach (var node in nodes)
+        {
+            if (Locate(graph, node) is not { } at)
+                return null;
+            passed[at.Block] = passed.TryGetValue(at.Block, out var first) ? Math.Min(first, at.Index) : at.Index;
+        }
+
+        return !ReachesPastNone(graph, graph.Blocks[0], target, passed);
+    }
+
+    // Whether a path from the start of `from` reaches `target` without running a node of
+    // `passed`, which maps a block to the index of its first one.
+    private static bool ReachesPastNone(
+        ControlFlowGraph graph, BasicBlock from, (int Block, int Index) target, Dictionary<int, int> passed)
+    {
+        var seen = new HashSet<int> { from.Ordinal };
+        var pending = new Stack<BasicBlock>([from]);
+        while (pending.TryPop(out var block))
+        {
+            var stopsAt = passed.TryGetValue(block.Ordinal, out var first) ? first : int.MaxValue;
+            if (block.Ordinal == target.Block && target.Index <= stopsAt)
+                return true;
+            if (stopsAt != int.MaxValue)
+                continue;
+
+            foreach (var next in EntriesFrom(block))
+            {
+                if (seen.Add(next.Ordinal))
+                    pending.Push(next);
+            }
+        }
+
+        return false;
+
+        IEnumerable<BasicBlock> EntriesFrom(BasicBlock block)
+        {
+            foreach (var branch in new[] { block.ConditionalSuccessor, block.FallThroughSuccessor }.OfType<ControlFlowBranch>())
+            {
+                var stopped = false;
+                foreach (var region in branch.FinallyRegions)
+                {
+                    var entry = graph.Blocks[region.FirstBlockOrdinal];
+                    if (Holds(region, target.Block))
+                        yield return entry;
+                    // A finally that always runs a node ends the paths through it.
+                    if (!ReachesPastNone(graph, entry, (region.LastBlockOrdinal, int.MaxValue), passed))
+                    {
+                        stopped = true;
+                        break;
+                    }
+                }
+
+                if (!stopped && branch.Destination is { } destination)
+                    yield return destination;
+            }
+
+            for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+            {
+                if (region is not { Kind: ControlFlowRegionKind.Try, EnclosingRegion: { Kind: ControlFlowRegionKind.TryAndCatch } around })
+                    continue;
+                foreach (var handler in around.NestedRegions.Where(h => !ReferenceEquals(h, region) && Holds(h, target.Block)))
+                    yield return graph.Blocks[handler.FirstBlockOrdinal];
+            }
+        }
+
+        static bool Holds(ControlFlowRegion region, int block)
+            => region.FirstBlockOrdinal <= block && block <= region.LastBlockOrdinal;
+    }
 
     private ControlFlowGraph? GraphOf(ISymbol function, SyntaxNode start)
     {
@@ -148,7 +249,14 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
     // A node that no operation contains maps to the last operation in block order inside it.
     // `return s;` is one: its only operation is the branch value `s`, and that is where the
     // return happens.
-    private static (int Block, int Index)? Locate(ControlFlowGraph graph, SyntaxNode node)
+    private (int Block, int Index)? Locate(ControlFlowGraph graph, SyntaxNode node)
+    {
+        if (!_located.TryGetValue((graph, node), out var at))
+            _located[(graph, node)] = at = FindIn(graph, node);
+        return at;
+    }
+
+    private static (int Block, int Index)? FindIn(ControlFlowGraph graph, SyntaxNode node)
     {
         (int Block, int Index, int Length)? containing = null;
         (int Block, int Index)? inside = null;
@@ -190,6 +298,9 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         PlaceMap places,
         (int Block, int Index) origin,
         Dictionary<int, List<Located>> marks,
+        List<Located> refills,
+        int outlivedFinallies,
+        bool releasedAtExit,
         int budget)
     {
         private readonly Dictionary<(ControlFlowRegion Region, Holding Holding), HashSet<PathEnd>> _finallyEnds = [];
@@ -283,7 +394,9 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         // Reaching the origin's block again runs the origin again, which writes a new value into
         // place 0: for the value being followed that is a Clear of place 0. The path goes on with
         // the other places, as `previous` in a loop that runs `var previous = current;
-        // current = new();`, and has lost the value only when no place still reaches it.
+        // current = new();`, and has lost the value only when no place still reaches it. An origin
+        // that wraps what it reads, `s = new Wrap(s)`, keeps the value in place 0 instead, see
+        // Refilled.
         //
         // A Set and a Clear change which places hold the value, so a release counts only while
         // every place it requires holds it. The loss counts where the path ends: a path that goes on to a throw nothing in the
@@ -296,7 +409,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             {
                 if (Apply(here, 0, origin.Index, ref transferred, ref holding) is not Ending.None and var before)
                     return before;
-                holding = Cleared(holding, 0, nulls: false);
+                holding = Refilled(holding);
                 if (!Reaches(holding))
                     return Ending.Lost;
                 from = origin.Index + 1;
@@ -304,8 +417,37 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
             if (Apply(here, from, int.MaxValue, ref transferred, ref holding) is not Ending.None and var ending)
                 return ending;
-            return block.Kind == BasicBlockKind.Exit ? Ending.Lost : Ending.None;
+            if (block.Kind != BasicBlockKind.Exit)
+                return Ending.None;
+            if (!releasedAtExit || (holding.Held & 1) == 0)
+                return Ending.Lost;
+
+            // What is released is the wrapper, as for a full release, see Apply.
+            if ((holding.Wrapped & 1) == 0)
+                return Ending.Released;
+            transferred = true;
+            return Ending.Lost;
         }
+
+        // What the places hold after the origin runs again: place 0 holds the new value, which
+        // holds the followed one only when a mark of the origin itself fills it from a place that
+        // still does.
+        private Holding Refilled(in Holding holding)
+        {
+            var after = Cleared(holding, 0, nulls: false);
+            foreach (var mark in refills)
+            {
+                if (mark.Kind == PathMarkKind.Clear)
+                    after = Cleared(after, mark.Place, nulls: false);
+                else if ((mark.From & ~holding.Held) == 0)
+                    after = after with { Held = after.Held | (1UL << mark.Place), Wrapped = WrappedAfter(holding, after, mark) };
+            }
+
+            return after;
+        }
+
+        private static ulong WrappedAfter(in Holding before, in Holding after, in Located mark)
+            => mark.Wrapped || (mark.From & before.Wrapped) != 0 ? after.Wrapped | (1UL << mark.Place) : after.Wrapped;
 
         // Applies the marks of one block whose operation index is in [from, until), and says
         // whether a full release ended the path there.
@@ -402,9 +544,12 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                     case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
                         or ControlFlowBranchSemantics.ProgramTermination:
                         continue;
-                    case ControlFlowBranchSemantics.StructuredExceptionHandling when IsEndOfFinallyAroundOrigin(block):
-                        // The local is declared in this finally, so its scope ends with it.
-                        ends.Add(new PathEnd(Ending.Lost, transferred, holding));
+                    case ControlFlowBranchSemantics.StructuredExceptionHandling when FinallyAroundOriginEndingAt(block) is var (region, depth):
+                        if (depth < outlivedFinallies)
+                            ends.AddRange(EndsAfterFinally(region, transferred, holding));
+                        else
+                            // The local is declared in this finally, so its scope ends with it.
+                            ends.Add(new PathEnd(Ending.Lost, transferred, holding));
                         continue;
                     case not (ControlFlowBranchSemantics.Regular or ControlFlowBranchSemantics.Return):
                         // The end of a filter region, or of a finally the origin is not in,
@@ -414,16 +559,33 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                         continue;
                 }
 
-                foreach (var end in ThroughFinallies(branch, transferred, holding))
-                {
-                    ends.Add(end.Ending != Ending.None ? end
-                        : branch.Destination is { } destination ? end with { Destination = destination }
-                        : end with { Ending = Ending.Unmodelled });
-                }
+                ends.AddRange(EndsAt(branch, ranFinallies: 0, transferred, holding));
             }
 
             return ends;
         }
+
+        // The paths that take `branch`, through the finally regions it runs after the first
+        // `ranFinallies`, to its destination.
+        private IEnumerable<PathEnd> EndsAt(ControlFlowBranch branch, int ranFinallies, bool transferred, Holding holding)
+            => ThroughFinallies(branch, transferred, holding, ranFinallies).Select(end =>
+                end.Ending != Ending.None ? end
+                : branch.Destination is { } destination ? end with { Destination = destination }
+                : end with { Ending = Ending.Unmodelled });
+
+        // How the paths go on after the finally `region` that holds the origin, for a local
+        // declared outside it: along each branch that runs the region. Which of them the path
+        // entered by is not known, so all count, as both edges of a condition do. An entry by an
+        // exception goes on to a throw, which has no outcome. A branch in dead code runs nothing,
+        // unless the origin is in dead code itself: its value goes where that code would go.
+        private IEnumerable<PathEnd> EndsAfterFinally(ControlFlowRegion region, bool transferred, Holding holding)
+            => graph.Blocks
+                .Where(b => b.IsReachable || !graph.Blocks[origin.Block].IsReachable)
+                .SelectMany(b => new[] { b.ConditionalSuccessor, b.FallThroughSuccessor })
+                .OfType<ControlFlowBranch>()
+                .Where(b => b.Semantics is ControlFlowBranchSemantics.Regular or ControlFlowBranchSemantics.Return
+                            && b.FinallyRegions.Contains(region))
+                .SelectMany(b => EndsAt(b, b.FinallyRegions.IndexOf(region) + 1, transferred, holding));
 
         // The catch regions in this function that may take what `block` throws, or null when the
         // route to them is not modelled. Only a plain throw caught by the catches of the
@@ -502,30 +664,43 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             return false;
         }
 
-        // Whether `block` ends the innermost finally region around it, and that region holds the
-        // origin: a path that completes it normally leaves the scope of a local declared there.
-        private bool IsEndOfFinallyAroundOrigin(BasicBlock block)
+        // The innermost finally region around `block`, when `block` ends it and it holds the
+        // origin, and how many finally regions around the origin lie inside it. A path that
+        // completes the region normally leaves the scope of a local declared there.
+        private (ControlFlowRegion Region, int Depth)? FinallyAroundOriginEndingAt(BasicBlock block)
         {
             var region = block.EnclosingRegion;
             while (region is not null && region.Kind != ControlFlowRegionKind.Finally)
                 region = region.EnclosingRegion;
 
-            return region is not null
-                   && region.LastBlockOrdinal == block.Ordinal
-                   && region.FirstBlockOrdinal <= origin.Block
-                   && origin.Block <= region.LastBlockOrdinal;
+            if (region is null
+                || region.LastBlockOrdinal != block.Ordinal
+                || region.FirstBlockOrdinal > origin.Block
+                || origin.Block > region.LastBlockOrdinal)
+            {
+                return null;
+            }
+
+            var depth = 0;
+            for (var inner = graph.Blocks[origin.Block].EnclosingRegion; !ReferenceEquals(inner, region); inner = inner!.EnclosingRegion)
+            {
+                if (inner!.Kind == ControlFlowRegionKind.Finally)
+                    depth++;
+            }
+
+            return (region, depth);
         }
 
-        // The paths through the finally regions `branch` runs, innermost first, for a path
-        // that enters them with `transferred` and `holding`. A path through a finally is walked
-        // like any other: a full release ends it as released, a Set or Clear changes the holders, and a
-        // wrapper hand-off sets the transferred flag. A path that comes out of the last region
-        // ends with None.
-        private HashSet<PathEnd> ThroughFinallies(ControlFlowBranch branch, bool transferred, in Holding holding)
+        // The paths through the finally regions `branch` runs, innermost first and without the
+        // first `ranFinallies`, for a path that enters them with `transferred` and `holding`. A
+        // path through a finally is walked like any other: a full release ends it as released, a
+        // Set or Clear changes the holders, and a wrapper hand-off sets the transferred flag. A
+        // path that comes out of the last region ends with None.
+        private HashSet<PathEnd> ThroughFinallies(ControlFlowBranch branch, bool transferred, in Holding holding, int ranFinallies = 0)
         {
             var going = new HashSet<(bool Transferred, Holding Holding)> { (transferred, holding) };
             var ends = new HashSet<PathEnd>();
-            foreach (var region in branch.FinallyRegions)
+            foreach (var region in branch.FinallyRegions.Skip(ranFinallies))
             {
                 var next = new HashSet<(bool Transferred, Holding Holding)>();
                 foreach (var entered in going)
@@ -711,6 +886,9 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             {
                 case ILocalReferenceOperation read:
                     return IsNullOn(read.Local, holding);
+                // `while ((s = Next()) != null)` tests what it has just assigned.
+                case ISimpleAssignmentOperation { Target: ILocalReferenceOperation written }:
+                    return IsNullOn(written.Local, holding);
                 case IFlowCaptureReferenceOperation capture:
                     bool? answer = null;
                     foreach (var value in Captures[capture.Id])

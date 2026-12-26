@@ -178,6 +178,25 @@ public static partial class FindDisposableMisuseLogic
         private bool AddTargetOf(Discovery found, SyntaxNode start, int source, ILocalReferenceOperation reference)
         {
             var from = found.Places[source];
+
+            // The origin assignment reads the value only when a loop runs it again: in
+            // `foreach (var m in inner) s = new Wrap(m, s);` each pass wraps the value of the pass
+            // before, and so does `s = new Wrap(s ?? first)`. That is a fill of place 0 at the
+            // origin itself, see HandOffPaths.
+            if (start is AssignmentExpressionSyntax
+                && start.Span.Contains(reference.Syntax.Span)
+                && IsInLoopAround(start, start)
+                && from.Binding < 0
+                && !from.ValueContainer
+                && TargetOf(reference, wrapped: false, heldValue: true) is { Contained: false } again
+                && SymbolEqualityComparer.Default.Equals(again.Local, found.Origin)
+                && ReferenceEquals(again.Start, start))
+            {
+                found.Fills.Add(new Fill(start, 0, source, again.Wrapped, KeepsNull: !again.ThroughCall && KeepsValue(reference)));
+                found.Feeds.Add(reference);
+                return true;
+            }
+
             if (TargetOf(reference, wrapped: false) is not { } target
                 || !SymbolEqualityComparer.Default.Equals(target.Local.ContainingSymbol, found.Origin.ContainingSymbol)
                 || (SymbolEqualityComparer.Default.Equals(target.Local, found.Origin) && ReferenceEquals(target.Start, start)))
@@ -544,6 +563,10 @@ public static partial class FindDisposableMisuseLogic
                         AddClears(marks, write.Syntax, own);
                     continue;
                 }
+
+                // What the origin assignment reads outside a loop is an older value.
+                if (start is AssignmentExpressionSyntax && start.Span.Contains(reference.Syntax.Span) && !IsInLoopAround(start, start))
+                    continue;
 
                 if (found.Feeds.Contains(reference) || ReleaseOf(reference, holder, releaseStart) is not { } release)
                     continue;

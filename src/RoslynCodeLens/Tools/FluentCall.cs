@@ -21,32 +21,42 @@ internal static class FluentCall
     // `Widget.Create().WithSize(1)` discard the instance they create. The discard is skipped only
     // when the chain starts at an existing value. Every other start, such as `await`, `??`, `?:`,
     // `switch` or `new T()`, may create the instance and stays reported.
-    private static bool ReturnsReceiver(IInvocationOperation call, Compilation compilation)
+    // With `proven`, each call of the chain must show in its source that it is fluent.
+    public static bool ReturnsReceiver(IInvocationOperation call, Compilation compilation, bool proven = false)
     {
         var receiver = ReceiverOf(call);
         return receiver is not null
-               && IsFluent(call, receiver, compilation)
-               && IsExistingValue(receiver, compilation);
+               && IsFluent(call, receiver, compilation, proven)
+               && IsExistingValue(receiver, compilation, proven);
+    }
+
+    // The value a chain of calls starts at, `w` in `w.WithSize(1).WithSize(2)`.
+    public static IOperation? StartOf(IInvocationOperation call)
+    {
+        var start = WithoutConversions(ReceiverOf(call));
+        while (start is IInvocationOperation inner)
+            start = WithoutConversions(ReceiverOf(inner));
+        return start;
     }
 
     // A local, a parameter, `this`, a static field or property, or a location read, at any depth,
     // off one of those.
     // In `new Holder().Widget` the statement creates the holder, and the widget goes with it.
-    private static bool IsExistingValue(IOperation? value, Compilation compilation)
+    private static bool IsExistingValue(IOperation? value, Compilation compilation, bool proven)
     {
         return WithoutConversions(value) switch
         {
-            IInvocationOperation inner => ReturnsReceiver(inner, compilation),
+            IInvocationOperation inner => ReturnsReceiver(inner, compilation, proven),
             ILocalReferenceOperation or IParameterReferenceOperation => true,
             IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => true,
-            IFieldReferenceOperation field => field.Instance is null || IsExistingValue(field.Instance, compilation),
-            IArrayElementReferenceOperation element => IsExistingValue(element.ArrayReference, compilation),
+            IFieldReferenceOperation field => field.Instance is null || IsExistingValue(field.Instance, compilation, proven),
+            IArrayElementReferenceOperation element => IsExistingValue(element.ArrayReference, compilation, proven),
             // A getter or indexer is trusted to return an existing value; one that creates a new
             // instance on each read is missed. `list[^1]` binds to the int indexer; a range binds
             // to a Slice method, which returns a new value, and stays reported.
-            IPropertyReferenceOperation property => property.Instance is null || IsExistingValue(property.Instance, compilation),
+            IPropertyReferenceOperation property => property.Instance is null || IsExistingValue(property.Instance, compilation, proven),
             IImplicitIndexerReferenceOperation { IndexerSymbol: IPropertySymbol } indexer =>
-                IsExistingValue(indexer.Instance, compilation),
+                IsExistingValue(indexer.Instance, compilation, proven),
             _ => false,
         };
     }
@@ -60,7 +70,7 @@ internal static class FluentCall
         return call.TargetMethod.IsStatic ? null : call.Instance;
     }
 
-    private static bool IsFluent(IInvocationOperation call, IOperation receiver, Compilation compilation)
+    private static bool IsFluent(IInvocationOperation call, IOperation receiver, Compilation compilation, bool proven)
     {
         var definition = call.TargetMethod.OriginalDefinition;
         definition = definition.PartialImplementationPart ?? definition;
@@ -76,6 +86,9 @@ internal static class FluentCall
                 .Any(declaration => (declaration.Body ?? (SyntaxNode?)declaration.ExpressionBody) is not null
                                     && ReturnsOnlyItsReceiver(declaration, definition, compilation));
         }
+
+        if (proven)
+            return false;
 
         // A method from metadata has no body to read. It is taken as fluent when it returns its
         // receiver's type, which is the usual fluent shape. This is a heuristic: a metadata method
