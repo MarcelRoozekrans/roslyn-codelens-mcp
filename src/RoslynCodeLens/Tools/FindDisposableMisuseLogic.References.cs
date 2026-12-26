@@ -18,6 +18,9 @@ public static partial class FindDisposableMisuseLogic
             public static Holder Of(ILocalSymbol local) => new(local, -1);
             public static Holder Of(int place) => new(null, place);
 
+            // Whatever may refer to an object unseen, see AddUnseenFlows.
+            public static Holder Elsewhere => new(null, -1);
+
             public bool Equals(Holder other)
                 => Object == other.Object && SymbolEqualityComparer.Default.Equals(Local, other.Local);
 
@@ -67,20 +70,20 @@ public static partial class FindDisposableMisuseLogic
         // one, whose contents the search no longer follows. A write of a local ends what the
         // local referred to, and a change of its contents does not: which slot of `outer` holds
         // the array is not known. A write ends a reference only when nothing that may lead to the
-        // old container takes part in it, see LooseWrites. Past 64 references the rest are taken
+        // old container takes part in it, see AddUnseenFlows. Past 64 references the rest are taken
         // to stand always.
         private ObjectReferences ReferencesFrom(Discovery found)
         {
             var flows = new List<Flow>(found.Flows);
             var needs = NeedsOf(found, flows);
-            var unknown = LooseWrites(found.Origin, needs, flows);
             var changes = ChangesOf(needs);
+            AddUnseenFlows(found.Origin, needs, flows);
             var bits = BitsOf(flows, needs, changes);
             var marks = new List<PathMark>();
             foreach (var (node, holder, place) in changes)
                 marks.Add(new PathMark(node, PathMarkKind.Clear, Place: place, Through: bits.GetValueOrDefault((holder, place))));
 
-            AddReferenceChanges(marks, found, flows, unknown, needs, bits);
+            AddReferenceChanges(marks, found, flows, needs, bits);
             var objects = bits
                 .GroupBy(b => b.Key.Object, b => b.Value)
                 .Select(g => (g.Key, g.Aggregate(0UL, (mask, bit) => mask | bit)))
@@ -170,7 +173,7 @@ public static partial class FindDisposableMisuseLogic
         // The locals that get what `reference` reads, itself or through a conditional, `??` or
         // switch arm, an element read, see ElementReadOf, a deconstruction or a chained assignment,
         // `b = c = items`. `Followed` is false when it also goes through anything else, such as a
-        // call or a new container, see LooseWrites.
+        // call or a new container, see AddUnseenFlows.
         private static (List<(ILocalSymbol Local, SyntaxNode Node, int Depth)> Locals, bool Followed) LocalsGiven(ILocalReferenceOperation reference)
         {
             var locals = new List<(ILocalSymbol Local, SyntaxNode Node, int Depth)>();
@@ -309,7 +312,6 @@ public static partial class FindDisposableMisuseLogic
             List<PathMark> marks,
             Discovery found,
             List<Flow> flows,
-            List<(ILocalSymbol Local, SyntaxNode Node)> unknown,
             Dictionary<(Holder Holder, int Object), int> needs,
             Dictionary<(Holder Holder, int Object), ulong> bits)
         {
@@ -338,9 +340,6 @@ public static partial class FindDisposableMisuseLogic
                     Change(node, own, 0);
             }
 
-            foreach (var (local, node) in unknown)
-                Change(node, 0, MaskOf(bits, b => SymbolEqualityComparer.Default.Equals(b.Holder.Local, local)));
-
             foreach (var flow in flows)
             {
                 foreach (var ((holder, o), to) in bits)
@@ -361,135 +360,145 @@ public static partial class FindDisposableMisuseLogic
             }
         }
 
-        // The writes that may give a local a container it referred to before by a way that
-        // LocalsGiven does not follow. Whatever takes part in the same expression as something
-        // that may lead to a container is taken to get hold of it, see PartOf:
+        // Adds the flows that LocalsGiven does not follow, so that a local keeps or gets back each
+        // reference that a write may give it. They are weak, except that a reference they pass on
+        // may be passed on again. What takes part in the same expression as a container is taken
+        // to get hold of it, see PartOf:
         //
-        //   TryGet(out items, view);                  the call may give `items` what `view` is
-        //   if (o is Stream?[] z) items = z;          z may be the container o refers to
-        //   map[0] = view;  items = map[0];           and so may anything map holds
-        //   var get = () => view;  items = get();     or anything get can reach
+        //   TryGet(out items, view);              items may refer to what view does
         //
-        // A local that only the search follows, such as `view`, gives the written local what it
-        // still refers to, a weak flow, added to `flows`. A carrier is a local that may lead to a
-        // container unseen. A write that one takes part in, or a function that captures one, is
-        // returned: every reference of the written local stands after it. All other writes, such
-        // as `items = Make();`, give another container.
-        private List<(ILocalSymbol Local, SyntaxNode Node)> LooseWrites(
-            ILocalSymbol origin, Dictionary<(Holder Holder, int Object), int> needs, List<Flow> flows)
+        // Everything else that may get hold of one is a single holder, Elsewhere, from where any
+        // later write that reads something not followed may get it:
+        //
+        //   map[0] = view;    items = map[0];     another local, by whatever name it is read
+        //   Keep(view);       items = Kept();     a member, a parameter, a call that may use one
+        //   get = () => view; items = get();      a function that captures the local
+        //
+        // A write that reads no such thing, `items = new Stream?[1];`, gives another container,
+        // and so does `items = Make();` as long as no container went elsewhere. Which of the unseen
+        // holders has it is not tracked: a list of ways between them always missed one.
+        private void AddUnseenFlows(ILocalSymbol origin, Dictionary<(Holder Holder, int Object), int> needs, List<Flow> flows)
         {
-            var objects = needs.Keys.Where(n => n.Holder.Local is not null)
-                .GroupBy<(Holder Holder, int Object), ILocalSymbol>(n => n.Holder.Local!, SymbolEqualityComparer.Default)
-                .ToDictionary<IGrouping<ILocalSymbol, (Holder Holder, int Object)>, ILocalSymbol, HashSet<int>>(
-                    g => g.Key, g => g.Select(n => n.Object).ToHashSet(), SymbolEqualityComparer.Default);
-            var carriers = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
-            var weak = new HashSet<Flow>();
-            var unknown = new List<(ILocalSymbol Local, SyntaxNode Node)>();
-            var pending = new Queue<ILocalSymbol>(objects.Keys);
-
-            void Carry(ILocalSymbol local)
+            if (needs.Count == 0)
+                return;
+            var followed = needs.Keys.Select(n => n.Holder.Local).OfType<ILocalSymbol>().ToHashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
+            var unseen = new HashSet<Flow>();
+            foreach (var source in followed)
             {
-                if (carriers.Add(local))
-                    pending.Enqueue(local);
-            }
-
-            void Write(ILocalSymbol local, SyntaxNode node)
-            {
-                if (objects.ContainsKey(local))
-                    unknown.Add((local, node));
-                Carry(local);
-            }
-
-            while (pending.TryDequeue(out var source))
-            {
-                foreach (var (part, value, direct) in PartsWith(source, carriers.Contains(source), origin))
+                var captured = false;
+                foreach (var (reference, write, _) in ReferencesOf(source))
                 {
-                    foreach (var (local, node) in WrittenIn(part, value, origin))
-                    {
-                        if (!direct || !objects.TryGetValue(local, out var known))
-                        {
-                            Write(local, node);
-                            continue;
-                        }
-
-                        weak.Add(new Flow(
-                            Holder.Of(source), Holder.Of(local), node, 0, Weak: true, Always: IsWrittenBetween(source, value.Syntax, node)));
-                        if (!objects[source].IsSubsetOf(known))
-                            Carry(local);
-                    }
-
-                    foreach (var local in ChangeableIn(part, source, origin))
-                        Carry(local);
-                }
-            }
-
-            flows.AddRange(weak);
-            return unknown;
-        }
-
-        // Each expression that something `source` may lead to takes part in, see PartOf, by a read
-        // of it or a use of a function that captures it, except where LocalsGiven follows it all
-        // the way. `Direct` is set for a read in its own function by a local that is no carrier.
-        private IEnumerable<(IOperation Part, IOperation Value, bool Direct)> PartsWith(ILocalSymbol source, bool carrier, ILocalSymbol origin)
-        {
-            foreach (var (reference, write, _) in ReferencesOf(source))
-            {
-                if (write is not null || reference.IsDeclaration || PartOf(reference, origin) is not { } part)
-                    continue;
-
-                var inHome = IsInHome(reference, source);
-                var direct = inHome && !carrier;
-                if (!direct || !LocalsGiven(reference).Followed)
-                    yield return (part, reference, direct);
-                if (inHome)
-                    continue;
-                foreach (var use in UsesOfFunctionsAround(reference, source))
-                {
-                    if (PartOf(use, origin) is { } around)
-                        yield return (around, use, false);
-                }
-            }
-        }
-
-        // The lambdas around `reference` that capture `local`, and each use of a local function
-        // around it that does: what they give when they run may come from the local. A use inside
-        // another such function leads on to the uses of that one, `H` in
-        // `Stream G() => s; Stream H() => G();`.
-        private static List<IOperation> UsesOfFunctionsAround(IOperation reference, ILocalSymbol local)
-        {
-            var uses = new List<IOperation>();
-            var seen = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
-            var pending = new Stack<IOperation>([reference]);
-            while (pending.TryPop(out var at))
-            {
-                for (var node = at.Parent; node is not null; node = node.Parent)
-                {
-                    if (node is not (IAnonymousFunctionOperation or ILocalFunctionOperation))
+                    if (write is not null || reference.IsDeclaration || PartOf(reference, origin) is not { } part)
                         continue;
-                    var function = node is IAnonymousFunctionOperation lambda ? lambda.Symbol : ((ILocalFunctionOperation)node).Symbol;
-                    if (SymbolEqualityComparer.Default.Equals(function, HomeOf(local)) || !seen.Add(function))
-                        break;
-                    if (node is IAnonymousFunctionOperation)
-                    {
-                        uses.Add(node);
-                        continue;
-                    }
+                    if (IsInHome(reference, source))
+                        AddFlowsOutOf(unseen, reference, part, followed, origin);
+                    else
+                        captured = true;
+                }
 
-                    foreach (var use in UsesOf(function, RootOf(node)))
-                    {
-                        uses.Add(use);
-                        pending.Push(use);
-                    }
+                // When the function runs is not known, so all that the local gets goes elsewhere.
+                if (!captured)
+                    continue;
+                foreach (var flow in flows)
+                {
+                    if (flow.To.Equals(Holder.Of(source)))
+                        unseen.Add(flow with { To = Holder.Elsewhere, Weak = true });
                 }
             }
 
-            return uses;
+            if (unseen.Any(f => f.To.Equals(Holder.Elsewhere)))
+                AddFlowsFromElsewhere(unseen, followed, origin);
+            flows.AddRange(unseen);
+
+            var pending = new Queue<Holder>(needs.Keys.Select(n => n.Holder).Distinct());
+            var places = needs.Keys.Max(n => n.Object) + 1;
+            while (pending.TryDequeue(out var holder))
+            {
+                foreach (var flow in flows)
+                {
+                    if (flow.From.Equals(holder) && Spread(needs, flow, places))
+                        pending.Enqueue(flow.To);
+                }
+            }
         }
 
-        private static IEnumerable<IOperation> UsesOf(IMethodSymbol function, IOperation root)
-            => root.Descendants().Where(use =>
-                use is IInvocationOperation call && SymbolEqualityComparer.Default.Equals(call.TargetMethod, function)
-                || use is IMethodReferenceOperation group && SymbolEqualityComparer.Default.Equals(group.Method, function));
+        // The flows out of a read of a followed local into the locals that `part`, the expression
+        // it takes part in, writes, and elsewhere.
+        private void AddFlowsOutOf(
+            HashSet<Flow> unseen, ILocalReferenceOperation reference, IOperation part, HashSet<ILocalSymbol> followed, ILocalSymbol origin)
+        {
+            if (LocalsGiven(reference).Followed)
+                return;
+
+            var from = Holder.Of(reference.Local);
+            var leaves = part.DescendantsAndSelf().Any(o => TakesIn(o, reference.Local, origin));
+            foreach (var (local, node) in WrittenIn(part, reference, origin))
+            {
+                if (followed.Contains(local))
+                    unseen.Add(new Flow(from, Holder.Of(local), node, 0, Weak: true, Always: IsWrittenBetween(reference.Local, reference.Syntax, node)));
+                else
+                    leaves = true;
+            }
+
+            if (leaves)
+                unseen.Add(new Flow(from, Holder.Elsewhere, reference.Syntax, 0, Weak: true));
+        }
+
+        // The flows into each followed local that a write gives something not followed. A
+        // followed local counts as such too when a container can be put in it, `outer[0] = view`.
+        private void AddFlowsFromElsewhere(HashSet<Flow> unseen, HashSet<ILocalSymbol> followed, ILocalSymbol origin)
+        {
+            foreach (var value in index.Root.Descendants())
+            {
+                var read = value is ILocalReferenceOperation { IsDeclaration: false } reference
+                    ? WriteOf(reference) is null && (!followed.Contains(reference.Local) || CanHoldContainer(reference.Local.Type, origin))
+                    : IsOutside(value);
+                if (!read || PartOf(value, origin) is not { } part)
+                    continue;
+                foreach (var (local, node) in WrittenIn(part, value, origin))
+                {
+                    if (followed.Contains(local))
+                        unseen.Add(new Flow(Holder.Elsewhere, Holder.Of(local), node, 0, Weak: true));
+                }
+            }
+        }
+
+        // What reads from or leads outside the method: a parameter, a member of `this` or a static
+        // one, `this` itself, or a call of code that may use one. A static method of the framework
+        // keeps nothing it is given, `Task.FromResult(items)`, and a constructor is taken to keep
+        // it in the new object only.
+        private static bool IsOutside(IOperation operation) => operation switch
+        {
+            IParameterReferenceOperation => true,
+            IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => operation.Parent is not IMemberReferenceOperation,
+            IFieldReferenceOperation { Field.IsConst: true } => false,
+            IMemberReferenceOperation { Instance: null or IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } } => true,
+            IInvocationOperation { TargetMethod: var method } =>
+                method.MethodKind is MethodKind.LocalFunction || method.IsStatic && !IsOfFramework(method),
+            IDynamicInvocationOperation => true,
+            _ => false,
+        };
+
+        private static bool IsOfFramework(ISymbol symbol)
+        {
+            var name = symbol.ContainingNamespace;
+            while (name is { ContainingNamespace.IsGlobalNamespace: false })
+                name = name.ContainingNamespace;
+            return name is { Name: "System" };
+        }
+
+        // Whether `operation` can keep the container that `source` gives an expression both are
+        // in: it runs code, makes an object, is written, or can hold one. An array of streams
+        // that is only read cannot.
+        private static bool TakesIn(IOperation operation, ILocalSymbol source, ILocalSymbol origin) => operation switch
+        {
+            IObjectCreationOperation or IDynamicObjectCreationOperation => CanHoldContainer(operation.Type!, origin),
+            ILocalReferenceOperation { Local: var local, IsDeclaration: false } =>
+                WriteOf(operation) is null && !SymbolEqualityComparer.Default.Equals(local, source) && CanHoldContainer(local.Type, origin),
+            _ when !IsOutside(operation) => false,
+            IInvocationOperation or IDynamicInvocationOperation => true,
+            _ => WriteOf(operation) is null ? CanHoldContainer(operation.Type, origin) : CanLead(operation.Type, origin),
+        };
 
         // The widest expression around `value` that may pass on what it yields: up to the statement,
         // or up to a value that cannot lead to a container, such as the result of `Fits(view)`. An
@@ -498,6 +507,8 @@ public static partial class FindDisposableMisuseLogic
         private static IOperation? PartOf(IOperation value, ILocalSymbol origin)
         {
             var node = value;
+            while (node.Parent is IConversionOperation conversion)
+                node = conversion;
             while (node.Parent is { } parent
                 && !IsStatement(parent)
                 && (node.Type is null || CanLead(node.Type, origin) || parent is IObjectOrCollectionInitializerOperation))
@@ -532,37 +543,50 @@ public static partial class FindDisposableMisuseLogic
             _ => PatternLocalOf(operation) is { } named ? [(named, operation.Syntax)] : [],
         };
 
-        // The locals other than `source` that `part` reads and that can be made to hold a
-        // container: `map` in `map.Add(0, view)`, but not an array of streams.
-        private static IEnumerable<ILocalSymbol> ChangeableIn(IOperation part, ILocalSymbol source, ILocalSymbol origin)
-            => part.DescendantsAndSelf().OfType<ILocalReferenceOperation>()
-                .Where(r => WriteOf(r) is null && !r.IsDeclaration && !SymbolEqualityComparer.Default.Equals(r.Local, source) && CanHoldContainer(r.Local.Type, origin))
-                .Select(r => r.Local);
-
-        private static bool CanHoldContainer(ITypeSymbol type, ILocalSymbol origin) => type switch
+        // Whether a container can be put in a value of `type`: in a map of arrays, but not in an
+        // array of streams.
+        private static bool CanHoldContainer(ITypeSymbol? type, ILocalSymbol origin) => type switch
         {
             IArrayTypeSymbol array => CanLead(array.ElementType, origin),
-            INamedTypeSymbol { IsGenericType: true } named when CanContain(type) => named.TypeArguments.Any(t => CanLead(t, origin)),
+            INamedTypeSymbol { IsGenericType: true } named when CanContain(type) => ArgumentsOf(named).Any(t => CanLead(t, origin)),
             _ => CanLead(type, origin),
         };
 
-        // Whether a value of `type` may be or hold a container: not a number or a string, nor the
-        // disposable value itself, as an element of a `Stream[]` is when the local is one.
-        private static bool CanLead(ITypeSymbol? type, ILocalSymbol origin)
+        // Whether a value of `type` may be or hold a container: not a number or a string, nor an
+        // array or framework collection of those, nor the disposable value itself, as an element
+        // of a `Stream[]` is when the local is one.
+        private static bool CanLead(ITypeSymbol? type, ILocalSymbol origin) => type switch
         {
-            if (type is null or { SpecialType: SpecialType.System_Object } or { TypeKind: TypeKind.Interface or TypeKind.Dynamic or TypeKind.TypeParameter })
-                return type is not null;
-            if (type.TypeKind == TypeKind.Enum || type.SpecialType is not (SpecialType.None or SpecialType.System_Nullable_T or SpecialType.System_Array))
-                return false;
-            if (type.IsValueType || CanContain(type))
-                return true;
-            for (var own = origin.Type; own is not null; own = own.BaseType)
+            null or { TypeKind: TypeKind.Enum }
+                or { SpecialType: (>= SpecialType.System_Void and <= SpecialType.System_UIntPtr) or SpecialType.System_DateTime } => false,
+            IArrayTypeSymbol array => CanBeIn(array.ElementType, origin),
+            INamedTypeSymbol { IsGenericType: true } named when CanContain(type) && IsOfFramework(type) => ArgumentsOf(named).Any(t => CanBeIn(t, origin)),
+            _ => !IsValue(type, origin),
+        };
+
+        // The type arguments of `type` and of the types it is nested in, as the key and value of
+        // a `Dictionary<int, Stream[]>.ValueCollection`.
+        private static IEnumerable<ITypeSymbol> ArgumentsOf(INamedTypeSymbol type)
+        {
+            for (var own = type; own is not null; own = own.ContainingType)
+            {
+                foreach (var argument in own.TypeArguments)
+                    yield return argument;
+            }
+        }
+
+        private static bool CanBeIn(ITypeSymbol element, ILocalSymbol origin) => IsValue(element, origin) || CanLead(element, origin);
+
+        // Whether `type` is that of the disposable value or a base class of it other than `object`.
+        private static bool IsValue(ITypeSymbol type, ILocalSymbol origin)
+        {
+            for (var own = origin.Type; own is { SpecialType: not SpecialType.System_Object }; own = own.BaseType)
             {
                 if (SymbolEqualityComparer.Default.Equals(own, type))
-                    return false;
+                    return true;
             }
 
-            return true;
+            return false;
         }
 
         private static ILocalSymbol? PatternLocalOf(IOperation operation) => operation switch

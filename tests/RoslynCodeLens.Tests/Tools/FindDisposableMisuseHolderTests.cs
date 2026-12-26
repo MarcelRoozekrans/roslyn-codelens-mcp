@@ -1329,8 +1329,9 @@ public class FindDisposableMisuseHolderTests
         => Assert.DoesNotContain(HitsIn("WrapperKeepsValueThroughEitherArgument"), h => h.Pattern == DisposableMisusePattern.DisposableNotDisposed);
 
     // 743: `items` was given another array, and the statement may give it back the one `view`
-    // refers to, by a way the search does not follow. Then the clear counts. A value that `view`
-    // takes no part in is another array.
+    // refers to, by a way the search does not follow, also through a place outside the method
+    // that `view` went to before. Then the clear counts. A value that `view` takes no part in is
+    // another array.
     [Theory]
     [InlineData("Set(ref items, view);", true)]
     [InlineData("TryGet(out items, view);", true)]
@@ -1361,7 +1362,8 @@ public class FindDisposableMisuseHolderTests
     [InlineData("(items, items) = (view, items = Make());", false)]
     [InlineData("var ((a, b), c) = ((view, Make()), Make()); items = b;", false)]
     [InlineData("(_, items) = (view, Make());", false)]
-    [InlineData("TryGet(out var x, view); (x, items) = (items, Make());", false)]
+    [InlineData("Stream?[] x = Make(); (x, items) = (items, new Stream?[1]);", false)]
+    [InlineData("_ = Count(view); items = Make();", true)]
     [InlineData("var n = Count(view); items = new Stream?[n];", false)]
     [InlineData("dynamic restore = this; restore.Restore(out items, view);", true)]
     [InlineData("dynamic from = view; _ = new Box(out items, from);", true)]
@@ -1380,6 +1382,40 @@ public class FindDisposableMisuseHolderTests
     [InlineData("Func<int> get = () => view.Length; items = new Stream?[get()];", false)]
     [InlineData("items = new Box { Items = Make() }.Items;", false)]
     [InlineData("if (view.Length is int n) items = new Stream?[n];", false)]
+    [InlineData("kept.Add(view); items = kept[0];", true)]
+    [InlineData("kept.Add(view); if (kept[0] is { } z) items = z;", true)]
+    [InlineData("kept.Add(view); foreach (var x in kept) items = x;", true)]
+    [InlineData("kept.Add(view); var copy = new List<Stream?[]>(); copy.AddRange(kept); items = copy[0];", true)]
+    [InlineData("argument = view; items = argument;", true)]
+    [InlineData("save(view); items = load();", true)]
+    [InlineData("dynamic unseen = kept; unseen.Add(view); items = unseen[0];", true)]
+    [InlineData("_kept.Add(view); items = _kept[0];", true)]
+    [InlineData("Shared.Add(view); items = Shared[0];", true)]
+    [InlineData("Keep(view); items = Kept();", true)]
+    [InlineData("void Hold() => _kept.Add(view); Hold(); items = _kept[0];", true)]
+    [InlineData("var box = _box; box.Put(view); items = _box.Items;", true)]
+    [InlineData("var box = _box; _box.Put(view); items = box.Items;", true)]
+    [InlineData("for (var i = 0; i < 2; i++) { if (i == 1) items = kept[0]; else kept.Add(view); }", true)]
+    [InlineData("items = kept[0]; kept.Add(view);", false)]
+    [InlineData("items = Kept();", false)]
+    [InlineData("items = argument;", false)]
+    [InlineData("var other = Retry() ? view : argument; items = argument;", false)]
+    [InlineData("Console.WriteLine(view); items = Make();", false)]
+    [InlineData("kept.Add(view); items = new Stream?[kept.Count];", false)]
+    [InlineData("var list = new List<Stream?[]>(); var same = list; same.Add(view); items = list[0];", true)]
+    [InlineData("var box = new Box(); var same = box; same.Items = view; items = box.Items;", true)]
+    [InlineData("var box = new Box(); Action hold = () => box.Put(view); hold(); items = box.Items;", true)]
+    [InlineData("var map = new Dictionary<int, Stream?[]> { [0] = view }; foreach (var x in map.Values) items = x;", true)]
+    [InlineData("Delegate get = (Func<Stream?[]>)(() => view); items = (Stream?[])get.DynamicInvoke()!;", true)]
+    [InlineData("ValueType pair = (view, 1); items = ((ValueTuple<Stream?[], int>)pair).Item1;", true)]
+    [InlineData("using Stream held = new Held(view); items = ((Held)held).Items;", true)]
+    [InlineData("var names = new List<string>(); names.Add(view.Length.ToString()); items = new Stream?[names.Count];", false)]
+    [InlineData("var copy = new[] { items }; items = copy[0]; var t = items; items = view; view = t; t = items; items = view; view = t;", false)]
+    [InlineData("dynamic unseen = view; Given.Store(unseen); items = Shared[0];", true)]
+    [InlineData("var map = new Dictionary<int, Stream?[]> { [0] = view }; items = new List<Stream?[]>(map.Values)[0];", true)]
+    [InlineData("var outer = new[] { view }; outer = new Stream?[1][]; outer[0] = view; items = outer[0];", true)]
+    [InlineData("var names = Array.ConvertAll(view, x => x?.ToString()); items = Make();", false)]
+    [InlineData("var first = view[0]; items = Make();", false)]
     public void ArrayGivenBack_ClearCounts(string statement, bool reported)
     {
         var loaded = Load($$"""
@@ -1399,9 +1435,20 @@ public class FindDisposableMisuseHolderTests
                 public void Put(Stream?[] items) => Items = items;
             }
 
+            public sealed class Held(Stream?[] items) : MemoryStream
+            {
+                public Stream?[] Items => items;
+            }
+
             public sealed class Given
             {
+                private static readonly List<Stream?[]> Shared = [];
+                private readonly List<Stream?[]> _kept = [];
+                private readonly Box _box = new();
                 private Stream?[]? _items;
+                private void Keep(Stream?[] items) => _kept.Add(items);
+                private Stream?[] Kept() => _kept[0];
+                private static void Store(Stream?[] items) => Shared.Add(items);
                 private static Stream?[] Make() => new Stream?[1];
                 private static bool Retry() => DateTime.Now.Ticks % 2 == 0;
                 private static void Set(ref Stream?[] to, Stream?[] from) => to = from;
@@ -1410,7 +1457,7 @@ public class FindDisposableMisuseHolderTests
                 private static int Count(Stream?[] items) => items.Length;
                 private static bool TryGet(out Stream?[] to, Stream?[] from) { to = from; return true; }
 
-                public void Back()
+                public void Back(List<Stream?[]> kept, Stream?[] argument, Action<Stream?[]> save, Func<Stream?[]> load)
                 {
                     var s = new MemoryStream();
                     var items = new Stream?[] { s };

@@ -910,6 +910,8 @@ public static partial class FindDisposableMisuseLogic
     {
         private Dictionary<ILocalSymbol, List<LocalReference>>? _byLocal;
 
+        public IOperation Root => root;
+
         public List<LocalReference> ReferencesOf(ILocalSymbol local)
         {
             _byLocal ??= Build(root);
