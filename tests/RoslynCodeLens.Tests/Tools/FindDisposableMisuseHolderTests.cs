@@ -33,6 +33,12 @@ public class FindDisposableMisuseHolderTests
             private (Stream?[], int) _arrayPair;
             private (Stream?, string) _namedPair;
             private object?[]? _objects;
+            private IDisposable? _disposable;
+
+            public sealed class Bag : List<IDisposable>, IDisposable
+            {
+                public void Dispose() => ForEach(d => d.Dispose());
+            }
             private (Stream?, Stream?) _twoStreams;
             private Duo? _duo;
 
@@ -45,6 +51,10 @@ public class FindDisposableMisuseHolderTests
             private static bool Retry() => DateTime.Now.Ticks % 2 == 0;
             private static MemoryStream? Pass(MemoryStream m) => m.CanRead ? m : null;
             private static void Reset(ref Stream?[] items) => items[0] = null;
+            private static void Renew(out Stream?[] items) => items = new Stream?[1];
+            private static void Touch(ref Stream?[][] items) => items[0] ??= [];
+            private static Stream?[] Same(Stream?[] items) => items;
+            private static Stream?[] First((Stream?[], Stream?[]) pair) => pair.Item1;
 
             // 690 shape 1: the previous value is disposed in each pass, the last one stored.
             public void RotatedThenStored(int n)
@@ -332,7 +342,7 @@ public class FindDisposableMisuseHolderTests
                 if (k) s.Dispose(); else h.Dispose();
             }
 
-            // Control: `last` still refers to the array of an earlier pass, and its clear counts.
+            // 743: `last` refers to the array of an earlier pass, and the one of this pass is stored.
             public void StaleReferenceClearedAfterRefill()
             {
                 var s = new MemoryStream();
@@ -413,9 +423,8 @@ public class FindDisposableMisuseHolderTests
                 do { s.Dispose(); ((s, x), y) = ((new MemoryStream(), 0), n--); } while (n > 0);
             }
 
-            // Known limit: `items` refers to another array when it is cleared, and `view` stores
-            // the untouched first one, so nothing leaks. The approved conservative rule clears
-            // every array a local was bound to, see StaleReferenceClearedAfterRefill.
+            // 743: `items` refers to another array when it is cleared, and `view` stores the
+            // untouched first one, so nothing leaks.
             public void ArrayClearedAfterLocalRebound()
             {
                 var s = new MemoryStream();
@@ -424,6 +433,289 @@ public class FindDisposableMisuseHolderTests
                 items = new Stream?[1];
                 items[0] = null;
                 _items = view;
+            }
+
+            // 743: the copy refers to another array when it is cleared.
+            public void CopyClearedAfterRebound()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                view = new Stream?[1];
+                Array.Clear(view);
+                _items = items;
+            }
+
+            // 743: the alias refers to `other` alone when it is cleared.
+            public void ArmAliasClearedAfterRebound(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                b = other;
+                b[0] = null;
+                _items = items;
+            }
+
+            // 743: `outer` no longer holds `items` when its element is cleared.
+            public void NestedElementClearedAfterOuterRebound()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var outer = new[] { items };
+                outer = new[] { new Stream?[1] };
+                outer[0][0] = null;
+                _items = items;
+            }
+
+            // 743: the swap leaves `items` with the other array.
+            public void ArrayClearedAfterSwap()
+            {
+                var other = new Stream?[1];
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                (items, other) = (other, items);
+                items[0] = null;
+                _items = view;
+            }
+
+            // 743: an `out` argument gives `items` another array, and leaves the first.
+            public void ArrayClearedAfterOutArgument()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                Renew(out items);
+                items[0] = null;
+                _items = view;
+            }
+
+            // 743: reading the length of the old array does not keep it.
+            public void ArrayClearedAfterCopyOfLength()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                items = new Stream?[items.Length];
+                items[0] = null;
+                _items = view;
+            }
+
+            // 743: the new array holds the element, but is not the old array.
+            public void ArrayClearedAfterElementsMoved()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                items = new[] { items[0] };
+                items[0] = null;
+                _items = view;
+            }
+
+            // 743: the write replaces the array in the tuple, and `items` keeps `s`.
+            public void TupleArrayReplacedInnerStored()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var pair = (items, 0);
+                pair.Item1 = new Stream?[1];
+                _items = items;
+            }
+
+            // Control: `items` still refers to the first array when `k` does not hold.
+            public void ArrayClearedAfterReboundOnOneBranch(bool k)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                if (k) items = new Stream?[1];
+                items[0] = null;
+                _items = view;
+            }
+
+            // Control: `items` refers to the first array again.
+            public void ArrayClearedAfterReboundBack()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                items = new Stream?[1];
+                items = view;
+                items[0] = null;
+                _items = view;
+            }
+
+            // Control: the swap gives `other` the array.
+            public void ArrayClearedThroughSwappedLocal()
+            {
+                var other = new Stream?[1];
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                (items, other) = (other, items);
+                other[0] = null;
+                _items = view;
+            }
+
+            // Control: `b` gets the array from a nested tuple.
+            public void ArrayClearedThroughNestedDeconstruction()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                (var n, (var b, _)) = (0, (items, 1));
+                b[0] = null;
+                _items = items;
+            }
+
+            // Control: the call may return the array it gets.
+            public void ArmAliasClearedAfterCall(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                b = Same(b);
+                b[0] = null;
+                _items = items;
+            }
+
+            // Control: the new outer array still holds the `items` array.
+            public void ArmAliasClearedAfterFreshOuter(bool k, Stream?[][] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var outer = new[] { items };
+                var b = k ? outer : other;
+                b = new[] { b[0] };
+                b[0][0] = null;
+                _items = items;
+            }
+
+            // Control: `??=` leaves `items` as it was when it is not null.
+            public void ArrayClearedAfterCoalesceAssignment(Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                items ??= other;
+                items[0] = null;
+                _items = view;
+            }
+
+            // Control: `b` may get the array.
+            public void CoalesceAssignedAliasClearedThenStored(Stream?[]? b)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var c = b;
+                c ??= items;
+                c[0] = null;
+                _items = items;
+            }
+
+            // Control: both locals get the array.
+            public void ChainedAliasClearedThenStored(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                Stream?[] b, c;
+                b = c = k ? items : other;
+                b[0] = null;
+                _items = items;
+            }
+
+            // Control: `b` gets the array before `items` is rebound in the same statement.
+            public void AliasReadBeforeSourceRebound(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                var b = k ? items : items = other;
+                b[0] = null;
+                _items = view;
+            }
+
+            // Control: the lambda may never run, so `b` may still refer to the array.
+            public void AliasWrittenInLambdaCleared(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                Action rebind = () => b = other;
+                b[0] = null;
+                _items = items;
+            }
+
+            // Control: `last` refers to an older outer array, which holds the same `items`.
+            public void StaleOuterClearedAfterRefill()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                Stream?[][]? last = null;
+                for (;;)
+                {
+                    var outer = new[] { items };
+                    if (last != null) { last[0][0] = null; _items = items; break; }
+                    last = outer;
+                }
+            }
+
+            // Control: the call may leave `outer` with the array.
+            public void NestedElementClearedAfterRefArgument()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var outer = new[] { items };
+                Touch(ref outer);
+                outer[0][0] = null;
+                _items = items;
+            }
+
+            // 743: the second pass gives `bag` a new value, so the clear leaves the stored one alone.
+            public void AliasClearedAfterOriginRunsAgain(bool k, Bag other)
+            {
+                Bag? stored = null;
+                for (;;)
+                {
+                    Bag bag;
+                    bag = new Bag();
+                    bag.Clear();
+                    _disposable = stored;
+                    stored = new Bag { bag };
+                    bag = k ? stored : other;
+                }
+            }
+
+            // Control: `b` gets the array that `items` held before the same statement rebinds it.
+            public void ArrayTakenBeforeSourceRebound(Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var view = items;
+                var b = view;
+                b = new[] { items, items = other }[0];
+                b[0] = null;
+                _items = view;
+            }
+
+            // Control: the call takes the array out of the tuple again.
+            public void ArrayTakenOutOfTupleByCallCleared()
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var inner = First((items, items));
+                inner[0] = null;
+                _items = items;
+            }
+
+            // Known limit: the change in the lambda cannot be placed, see VisibleChangeAt.
+            public void ArmAliasClearedInLambda(bool k, Stream?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                Action clear = () => b[0] = null;
+                _items = items;
             }
 
             // Control: the callback disposes only when `dispose` holds.
@@ -882,6 +1174,18 @@ public class FindDisposableMisuseHolderTests
     [InlineData("ArmAliasInLambda")]
     [InlineData("TupleTextReadThenStored")]
     [InlineData("AliasCycleReadThenStored")]
+    [InlineData("StaleReferenceClearedAfterRefill")]
+    [InlineData("ArrayClearedAfterLocalRebound")]
+    [InlineData("CopyClearedAfterRebound")]
+    [InlineData("ArmAliasClearedAfterRebound")]
+    [InlineData("NestedElementClearedAfterOuterRebound")]
+    [InlineData("ArrayClearedAfterSwap")]
+    [InlineData("ArrayClearedAfterOutArgument")]
+    [InlineData("ArrayClearedAfterCopyOfLength")]
+    [InlineData("ArrayClearedAfterElementsMoved")]
+    [InlineData("TupleArrayReplacedInnerStored")]
+    [InlineData("AliasClearedAfterOriginRunsAgain")]
+    [InlineData("ArmAliasClearedInLambda")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
 
     [Theory]
@@ -894,7 +1198,6 @@ public class FindDisposableMisuseHolderTests
     [InlineData("ArrayClearedThenStoredInSamePass", "s = new MemoryStream()")]
     [InlineData("ArrayClearedThroughOtherReference", "s = new MemoryStream()")]
     [InlineData("ArrayLocalReplacedOnOneBranch", "s = new MemoryStream()")]
-    [InlineData("StaleReferenceClearedAfterRefill", "s = new MemoryStream()")]
     [InlineData("CopyRedeclaredInLaterPass", "s = new MemoryStream()")]
     [InlineData("StaleViewStoredAfterRefill", "s = new MemoryStream()")]
     [InlineData("ArrayCopyRebound", "s = new MemoryStream()")]
@@ -905,7 +1208,6 @@ public class FindDisposableMisuseHolderTests
     [InlineData("StoredOrGuardedDisposalInArrayForEach", "s = new MemoryStream()")]
     [InlineData("StoredOrDisposedByUnawaitedParallelForEachAsyncThenCleared", "s = new MemoryStream()")]
     [InlineData("StoredOnlyThroughTryCast", "s = new MemoryStream()")]
-    [InlineData("ArrayClearedAfterLocalRebound", "s = new MemoryStream()")]
     [InlineData("StoredOrDisposedByAsyncForEachCallbackThenCleared", "s = new MemoryStream()")]
     [InlineData("NestedElementClearedThenStored", "s = new MemoryStream()")]
     [InlineData("NestedElementArrayClearedThenStored", "s = new MemoryStream()")]
@@ -925,6 +1227,21 @@ public class FindDisposableMisuseHolderTests
     [InlineData("ArmAliasRebound", "s = new MemoryStream()")]
     [InlineData("ReusedPlaceShallowerReadCleared", "s = new MemoryStream()")]
     [InlineData("AliasCycleClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("ArrayClearedAfterReboundOnOneBranch", "s = new MemoryStream()")]
+    [InlineData("ArrayClearedAfterReboundBack", "s = new MemoryStream()")]
+    [InlineData("ArrayClearedThroughSwappedLocal", "s = new MemoryStream()")]
+    [InlineData("ArrayClearedThroughNestedDeconstruction", "s = new MemoryStream()")]
+    [InlineData("ArmAliasClearedAfterCall", "s = new MemoryStream()")]
+    [InlineData("ArmAliasClearedAfterFreshOuter", "s = new MemoryStream()")]
+    [InlineData("ArrayClearedAfterCoalesceAssignment", "s = new MemoryStream()")]
+    [InlineData("CoalesceAssignedAliasClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("ChainedAliasClearedThenStored", "s = new MemoryStream()")]
+    [InlineData("AliasReadBeforeSourceRebound", "s = new MemoryStream()")]
+    [InlineData("AliasWrittenInLambdaCleared", "s = new MemoryStream()")]
+    [InlineData("StaleOuterClearedAfterRefill", "s = new MemoryStream()")]
+    [InlineData("NestedElementClearedAfterRefArgument", "s = new MemoryStream()")]
+    [InlineData("ArrayTakenBeforeSourceRebound", "s = new MemoryStream()")]
+    [InlineData("ArrayTakenOutOfTupleByCallCleared", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -981,6 +1298,126 @@ public class FindDisposableMisuseHolderTests
     [Fact]
     public void WrapperFilledThroughEitherArgument_IsNotReportedAsNotDisposed()
         => Assert.DoesNotContain(HitsIn("WrapperKeepsValueThroughEitherArgument"), h => h.Pattern == DisposableMisusePattern.DisposableNotDisposed);
+
+    // 743: `items` was given another array, and the statement may give it back the one `view`
+    // refers to, by a way the search does not follow. Then the clear counts. A value that `view`
+    // takes no part in is another array.
+    [Theory]
+    [InlineData("Set(ref items, view);", true)]
+    [InlineData("TryGet(out items, view);", true)]
+    [InlineData("TryGet(out var x, view); items = x;", true)]
+    [InlineData("foreach (var x in new[] { view }) items = x;", true)]
+    [InlineData("object o = view; if (o is Stream?[] z) items = z;", true)]
+    [InlineData("if (view is { } z) items = z;", true)]
+    [InlineData("if (view is [_, ..] z) items = z;", true)]
+    [InlineData("switch (view) { case Stream?[] z: items = z; break; }", true)]
+    [InlineData("items = view switch { Stream?[] z => z };", true)]
+    [InlineData("Func<Stream?[]> get = () => view; items = get();", true)]
+    [InlineData("Stream?[] Get() => view; items = Get();", true)]
+    [InlineData("Stream?[] Get() => view; Func<Stream?[]> get = Get; items = get();", true)]
+    [InlineData("var box = new Box { Items = view }; items = box.Items;", true)]
+    [InlineData("items = new Box { Items = view }.Items;", true)]
+    [InlineData("var map = new Dictionary<int, Stream?[]> { [0] = view }; items = map[0];", true)]
+    [InlineData("var map = new Dictionary<int, Stream?[]>(); map[0] = view; items = map[0];", true)]
+    [InlineData("var map = new Dictionary<int, Stream?[]>(); map.Add(0, view); items = map[0];", true)]
+    [InlineData("var box = new Box(); box.Inner.Items = view; Stream?[] x; (x, _) = (box.Inner.Items, 0); items = x;", true)]
+    [InlineData("items = new[] { view }[0];", true)]
+    [InlineData("dynamic restore = this; restore.Restore(out items, view);", true)]
+    [InlineData("dynamic from = view; _ = new Box(out items, from);", true)]
+    [InlineData("dynamic box = new Box(); box.Put(view); items = box.Items;", true)]
+    [InlineData("dynamic restore = this; restore.Restore(out items, Make());", false)]
+    [InlineData("Stream?[] Get() => view; Stream?[] Again() => Get(); items = Again();", true)]
+    [InlineData("Stream?[] Get() => view; Func<Stream?[]> again = () => Get(); items = again();", true)]
+    [InlineData("Stream?[] Get() => Retry() ? view : Again(); Stream?[] Again() => Get(); items = Again();", true)]
+    [InlineData("var map = new Dictionary<int, Stream?[]> { [0] = view }; map.TryGetValue(0, out items!);", true)]
+    [InlineData("var weak = new WeakReference<Stream?[]>(view); weak.TryGetTarget(out var x); items = x!;", true)]
+    [InlineData("var map = new Dictionary<int, Stream?[]> { [0] = Make() }; map.TryGetValue(0, out items!);", false)]
+    [InlineData("items = (view, 1).Item1;", true)]
+    [InlineData("items = Make();", false)]
+    [InlineData("var map = new Dictionary<int, Stream?[]> { [0] = Make() }; items = map[0];", false)]
+    [InlineData("TryGet(out items, Make());", false)]
+    [InlineData("Func<int> get = () => view.Length; items = new Stream?[get()];", false)]
+    [InlineData("items = new Box { Items = Make() }.Items;", false)]
+    [InlineData("if (view.Length is int n) items = new Stream?[n];", false)]
+    public void ArrayGivenBack_ClearCounts(string statement, bool reported)
+    {
+        var loaded = Load($$"""
+            using System;
+            using System.Collections.Generic;
+            using System.IO;
+
+            namespace Holders;
+
+            public sealed class Box
+            {
+                public Stream?[] Items = [];
+                public Box Inner => this;
+                public Box() { }
+                public Box(out Stream?[] to, Stream?[] from) => to = from;
+                public Box(out Stream?[] to, string from) => to = [];
+                public void Put(Stream?[] items) => Items = items;
+            }
+
+            public sealed class Given
+            {
+                private Stream?[]? _items;
+                private static Stream?[] Make() => new Stream?[1];
+                private static bool Retry() => DateTime.Now.Ticks % 2 == 0;
+                private static void Set(ref Stream?[] to, Stream?[] from) => to = from;
+                public void Restore(out Stream?[] to, Stream?[] from) => to = from;
+                private static bool TryGet(out Stream?[] to, Stream?[] from) { to = from; return true; }
+
+                public void Back()
+                {
+                    var s = new MemoryStream();
+                    var items = new Stream?[] { s };
+                    var view = items;
+                    items = new Stream?[1];
+                    {{statement}}
+                    items[0] = null;
+                    _items = view;
+                }
+            }
+            """);
+        Assert.Empty(Errors(loaded));
+
+        var hits = FindDisposableMisuseLogic.Execute(loaded, new SymbolResolver(loaded)).Violations;
+
+        Assert.Equal(reported ? ["s = new MemoryStream()"] : [], hits.Select(h => h.Snippet));
+    }
+
+    // 743: the search follows what 64 references point at. A change through one past that counts
+    // even when its local refers to another array by then.
+    [Theory]
+    [InlineData(3, false)]
+    [InlineData(65, true)]
+    public void AliasesRebound_ClearCountsPastTheLimit(int aliases, bool reported)
+    {
+        var changes = string.Join("\n", Enumerable.Range(1, aliases).Select(i => $"        var b{i} = k ? items : other; b{i} = other; b{i}[0] = null;"));
+        var loaded = Load($$"""
+            using System.IO;
+
+            namespace Holders;
+
+            public sealed class Aliases
+            {
+                private Stream?[]? _items;
+
+                public void Rebound(bool k, Stream?[] other)
+                {
+                    var s = new MemoryStream();
+                    var items = new Stream?[] { s };
+            {{changes}}
+                    _items = items;
+                }
+            }
+            """);
+        Assert.Empty(Errors(loaded));
+
+        var hits = FindDisposableMisuseLogic.Execute(loaded, new SymbolResolver(loaded)).Violations;
+
+        Assert.Equal(reported ? ["s = new MemoryStream()"] : [], hits.Select(h => h.Snippet));
+    }
 
     // More places than a mask can hold: the source order decides, and follows the chain of
     // copies to the store through IsOwned. The store on one branch is still a leak.
