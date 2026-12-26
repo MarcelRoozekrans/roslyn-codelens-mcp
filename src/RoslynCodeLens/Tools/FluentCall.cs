@@ -21,32 +21,43 @@ internal static class FluentCall
     // `Widget.Create().WithSize(1)` discard the instance they create. The discard is skipped only
     // when the chain starts at an existing value. Every other start, such as `await`, `??`, `?:`,
     // `switch` or `new T()`, may create the instance and stays reported.
-    private static bool ReturnsReceiver(IInvocationOperation call, Compilation compilation)
+    // With `proven`, the source of each call of the chain must show that it is fluent, and no
+    // override may run instead.
+    public static bool ReturnsReceiver(IInvocationOperation call, Compilation compilation, bool proven = false)
     {
         var receiver = ReceiverOf(call);
         return receiver is not null
-               && IsFluent(call, receiver, compilation)
-               && IsExistingValue(receiver, compilation);
+               && IsFluent(call, receiver, compilation, proven)
+               && IsExistingValue(receiver, compilation, proven);
+    }
+
+    // The value a chain of calls starts at, `w` in `w.WithSize(1).WithSize(2)`.
+    public static IOperation? StartOf(IInvocationOperation call)
+    {
+        var start = WithoutConversions(ReceiverOf(call));
+        while (start is IInvocationOperation inner)
+            start = WithoutConversions(ReceiverOf(inner));
+        return start;
     }
 
     // A local, a parameter, `this`, a static field or property, or a location read, at any depth,
     // off one of those.
     // In `new Holder().Widget` the statement creates the holder, and the widget goes with it.
-    private static bool IsExistingValue(IOperation? value, Compilation compilation)
+    private static bool IsExistingValue(IOperation? value, Compilation compilation, bool proven)
     {
         return WithoutConversions(value) switch
         {
-            IInvocationOperation inner => ReturnsReceiver(inner, compilation),
+            IInvocationOperation inner => ReturnsReceiver(inner, compilation, proven),
             ILocalReferenceOperation or IParameterReferenceOperation => true,
             IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => true,
-            IFieldReferenceOperation field => field.Instance is null || IsExistingValue(field.Instance, compilation),
-            IArrayElementReferenceOperation element => IsExistingValue(element.ArrayReference, compilation),
+            IFieldReferenceOperation field => field.Instance is null || IsExistingValue(field.Instance, compilation, proven),
+            IArrayElementReferenceOperation element => IsExistingValue(element.ArrayReference, compilation, proven),
             // A getter or indexer is trusted to return an existing value; one that creates a new
             // instance on each read is missed. `list[^1]` binds to the int indexer; a range binds
             // to a Slice method, which returns a new value, and stays reported.
-            IPropertyReferenceOperation property => property.Instance is null || IsExistingValue(property.Instance, compilation),
+            IPropertyReferenceOperation property => property.Instance is null || IsExistingValue(property.Instance, compilation, proven),
             IImplicitIndexerReferenceOperation { IndexerSymbol: IPropertySymbol } indexer =>
-                IsExistingValue(indexer.Instance, compilation),
+                IsExistingValue(indexer.Instance, compilation, proven),
             _ => false,
         };
     }
@@ -60,10 +71,13 @@ internal static class FluentCall
         return call.TargetMethod.IsStatic ? null : call.Instance;
     }
 
-    private static bool IsFluent(IInvocationOperation call, IOperation receiver, Compilation compilation)
+    private static bool IsFluent(IInvocationOperation call, IOperation receiver, Compilation compilation, bool proven)
     {
         var definition = call.TargetMethod.OriginalDefinition;
         definition = definition.PartialImplementationPart ?? definition;
+
+        if (proven && (definition.DeclaringSyntaxReferences.Length == 0 || MayRunOverride(call.TargetMethod, receiver)))
+            return false;
 
         if (definition.DeclaringSyntaxReferences.Length > 0)
         {
@@ -91,10 +105,17 @@ internal static class FluentCall
         return SymbolEqualityComparer.Default.Equals(method.ReturnType, WithoutConversions(receiver)?.Type);
     }
 
+    // A call on `base` always runs the method it names.
+    private static bool MayRunOverride(IMethodSymbol method, IOperation receiver)
+        => (method.IsVirtual || method.IsAbstract || method.IsOverride)
+           && !method.IsSealed
+           && WithoutConversions(receiver) is not ({ Syntax: BaseExpressionSyntax } or { Type.IsSealed: true });
+
     // Every return of the method's own, not those of a lambda or local function inside it, returns
     // `this`, or for an extension method its `this` parameter, through any casts. An expression
     // body is one implicit return. An iterator's `yield return` hands its value to a new
-    // enumerator and does not count.
+    // enumerator and does not count. An extension method that writes its `this` parameter, or takes
+    // a reference to it, may return another value.
     private static bool ReturnsOnlyItsReceiver(
         MethodDeclarationSyntax declaration, IMethodSymbol definition, Compilation compilation)
     {
@@ -111,8 +132,15 @@ internal static class FluentCall
         pending.Push(body);
         while (pending.TryPop(out var operation))
         {
+            if (thisParameter is not null && MayWrite(operation, thisParameter))
+                return false;
+
             if (operation is IAnonymousFunctionOperation or ILocalFunctionOperation)
+            {
+                if (thisParameter is not null && operation.Descendants().Any(o => MayWrite(o, thisParameter)))
+                    return false;
                 continue;
+            }
 
             if (operation is IReturnOperation returned)
             {
@@ -126,6 +154,24 @@ internal static class FluentCall
         }
 
         return returnsAny;
+    }
+
+    // Whether `operation` is a reference to `parameter` that is assigned, passed by `ref` or `out`,
+    // or bound to a ref local.
+    private static bool MayWrite(IOperation operation, IParameterSymbol parameter)
+    {
+        if (operation is not IParameterReferenceOperation reference
+            || !SymbolEqualityComparer.Default.Equals(reference.Parameter, parameter))
+        {
+            return false;
+        }
+
+        var target = operation;
+        while (target.Parent is ITupleOperation)
+            target = target.Parent;
+        return target.Parent is IAssignmentOperation assignment && ReferenceEquals(assignment.Target, target)
+               || operation.Parent is IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out }
+               || operation.Syntax.Parent is RefExpressionSyntax;
     }
 
     private static bool IsReceiver(IOperation? value, IParameterSymbol? thisParameter)

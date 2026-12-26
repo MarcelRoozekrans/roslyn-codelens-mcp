@@ -116,9 +116,34 @@ public static partial class FindDisposableMisuseLogic
         // local's to dispose; one read from an element, field or property, or a cast of an existing
         // value, belongs to whoever created it. A value handed to a wrapper that is returned,
         // stored or disposed is reported at Info, because the wrapper may have been told to leave
-        // it open. The references of the body's locals are indexed once per operation tree, and
-        // the control-flow graphs the every-path search needs are built at most once per tree.
+        // it open. A value assigned to an existing local is judged on its own, from its assignment,
+        // see OwnershipAnalysis.ClassifyAssigned. The references of the body's locals are indexed
+        // once per operation tree, and the control-flow graphs the every-path search needs are
+        // built at most once per tree.
         var indexes = new Dictionary<IOperation, (LocalReferenceIndex Index, HandOffPaths Paths)>(ReferenceEqualityComparer.Instance);
+        OwnershipAnalysis AnalysisOf(IOperation operation)
+        {
+            var root = RootOf(operation);
+            if (!indexes.TryGetValue(root, out var perRoot))
+                indexes[root] = perRoot = (new LocalReferenceIndex(root), new HandOffPaths(semanticModel));
+            return new OwnershipAnalysis(perRoot.Index, semanticModel, interlocked, perRoot.Paths);
+        }
+
+        void Report(Ownership ownership, SyntaxNode origin)
+        {
+            if (ownership == Ownership.Released)
+                return;
+
+            var transferred = ownership == Ownership.Transferred;
+            violations.Add(BuildViolation(
+                transferred ? DisposableMisusePattern.OwnershipTransferred : DisposableMisusePattern.DisposableNotDisposed,
+                transferred ? DisposableMisuseSeverity.Info : DisposableMisuseSeverity.Warning,
+                origin.GetLocation(),
+                containingMethodName,
+                projectName,
+                Snippet(origin.ToString())));
+        }
+
         foreach (var localDecl in body.DescendantNodes().OfType<LocalDeclarationStatementSyntax>())
         {
             // Skip `using var x = ...;` declarations.
@@ -138,28 +163,73 @@ public static partial class FindDisposableMisuseLogic
                     continue;
 
                 var local = (ILocalSymbol)semanticModel.GetDeclaredSymbol(declarator)!;
-                var root = RootOf(value);
-                if (!indexes.TryGetValue(root, out var perRoot))
-                    indexes[root] = perRoot = (new LocalReferenceIndex(root), new HandOffPaths(semanticModel));
-                var ownership = new OwnershipAnalysis(perRoot.Index, semanticModel, interlocked, perRoot.Paths)
-                    .Classify(local, declarator);
-                if (ownership == Ownership.Released)
+                if (IsFluentCallOnExisting(local, value, semanticModel.Compilation))
                     continue;
 
-                var transferred = ownership == Ownership.Transferred;
-                violations.Add(BuildViolation(
-                    transferred ? DisposableMisusePattern.OwnershipTransferred : DisposableMisusePattern.DisposableNotDisposed,
-                    transferred ? DisposableMisuseSeverity.Info : DisposableMisuseSeverity.Warning,
-                    declarator.GetLocation(),
-                    containingMethodName,
-                    projectName,
-                    Snippet(declarator.ToString())));
+                Report(AnalysisOf(value).Classify(local, declarator), declarator);
+            }
+        }
+
+        foreach (var syntax in body.DescendantNodes().OfType<AssignmentExpressionSyntax>())
+        {
+            // Most assignments write a member, which the syntax or the symbol rules out before the
+            // operation tree of the body is built.
+            if (!syntax.IsKind(SyntaxKind.SimpleAssignmentExpression)
+                || !(syntax.Left is TupleExpressionSyntax || semanticModel.GetSymbolInfo(syntax.Left).Symbol is ILocalSymbol)
+                || semanticModel.GetOperation(syntax) is not IAssignmentOperation assignment)
+            {
+                continue;
+            }
+
+            var assigned = LocalsAssigned(assignment.Target, assignment.Value).ToList();
+            for (var i = 0; i < assigned.Count; i++)
+            {
+                var (local, value) = assigned[i];
+                if (CreatesValue(value, interlocked)
+                    && ImplementsDisposable(semanticModel.GetTypeInfo(value.Syntax).Type, idisposable, iasyncDisposable, task)
+                    && !IsFluentCallOnExisting(local, value, semanticModel.Compilation))
+                {
+                    // `(s, s) = (new X(), new X());` writes from left to right, so the first
+                    // value is lost there.
+                    var replaced = assigned.Skip(i + 1).Any(later => SymbolEqualityComparer.Default.Equals(later.Local, local));
+                    Report(AnalysisOf(assignment).ClassifyAssigned(local, assignment, replaced), syntax);
+                }
             }
         }
 
         AnalyzeDiscards(body, semanticModel, idisposable, iasyncDisposable, interlocked, task,
             containingMethodName, projectName, violations);
     }
+
+    // The plain locals an assignment writes, each with the value it gets: the target of `s = value`,
+    // and each element of a deconstruction into a tuple of the same shape, nested ones included,
+    // as `s` in `((s, x), y) = ((new X(), 0), 0);`. In `(s, t) = Make();` the call creates the
+    // tuple, and what its elements own is not known, so it gives none. A ref local names a location that may be
+    // outside the method, as `slot` in `ref var slot = ref _field; slot = new X();`, so a write
+    // through it is not a write of a local.
+    private static IEnumerable<(ILocalSymbol Local, IOperation Value)> LocalsAssigned(IOperation target, IOperation value)
+    {
+        if (target is ILocalReferenceOperation { Local: { RefKind: RefKind.None } local })
+            return [(local, value)];
+
+        return target is ITupleOperation targets
+               && WithoutConversions(value) is ITupleOperation values
+               && values.Elements.Length == targets.Elements.Length
+            ? targets.Elements.Zip(values.Elements).SelectMany(pair => LocalsAssigned(pair.First, pair.Second))
+            : [];
+    }
+
+    // `b = given.WithSize(1);`: a fluent call on an existing value hands that value back, so
+    // giving it to `local` creates nothing, see FluentCall. The method's source has to show it: a
+    // library method that returns its receiver's type may create, as `CopyWithPrivateKey` of a
+    // certificate does, and an override of a virtual method may. Those are
+    // taken as fluent only in `b = b.WithSize(1);`, on the local itself.
+    private static bool IsFluentCallOnExisting(ILocalSymbol local, IOperation value, Compilation compilation)
+        => WithoutConversions(value) is IInvocationOperation call
+           && (FluentCall.ReturnsReceiver(call, compilation, proven: true)
+               || FluentCall.StartOf(call) is ILocalReferenceOperation start
+                  && SymbolEqualityComparer.Default.Equals(start.Local, local)
+                  && FluentCall.ReturnsReceiver(call, compilation));
 
     // Pattern 2: bare-expression-statement discard. A discarded Interlocked.Exchange or
     // CompareExchange drops the old value of its location, not a value the method created.
@@ -878,6 +948,10 @@ public static partial class FindDisposableMisuseLogic
         // body: a return from there hands the value to the caller of that function.
         private IMethodSymbol? _home;
 
+        // The lambda or local function the classified assignment is in, or `_home` for a
+        // declaration: a return from there hands the value on as well.
+        private IMethodSymbol? _origin;
+
         private readonly Dictionary<ILocalSymbol, Dictionary<(SyntaxNode Start, bool EveryPath), bool>> _owned =
             new(SymbolEqualityComparer.Default);
 
@@ -894,99 +968,102 @@ public static partial class FindDisposableMisuseLogic
         // ClassifyInSourceOrder.
         public Ownership Classify(ILocalSymbol local, SyntaxNode declarator)
         {
+            _home = _origin = HomeOf(local);
+            return OwnershipOf(PathOutcomeFrom(local, declarator)) ?? ClassifyInSourceOrder(local, declarator);
+        }
+
+        // As Classify, for a value the method creates and assigns to an existing local. The value
+        // is often released outside the block of its assignment, as in `if (k) s = new X();
+        // s?.Dispose();`, which the source order cannot follow, so the graph always decides, see
+        // PathOutcomeFrom. An assignment that never runs, as in `while (false) { s = new X(); }`,
+        // creates nothing. One that is itself disposed, returned, stored or handed on, `using (s =
+        // new X())`, `_s = s = new X();` or `_pair = (s, t) = (new X(), new X());`, releases the
+        // value there. With `replaced`, the assignment itself writes the local again, so the local
+        // no longer holds the value.
+        //
+        // A lambda made before the assignment reads the local when it runs, so in `_act = () =>
+        // s?.Dispose(); s = new X();` it releases the value the local holds in the end, not one
+        // that a later write or a later pass of a loop replaces. It counts when every path to the
+        // assignment makes such a lambda.
+        //
+        // Where the graph gives no answer, the source order would report a value released in
+        // another block or function, `Run(() => { s = new X(); }); s?.Dispose();`, so there a
+        // release the value may reach is enough, see IsReleasedSomewhere.
+        public Ownership ClassifyAssigned(ILocalSymbol local, IAssignmentOperation assignment, bool replaced)
+        {
             _home = HomeOf(local);
-            var ownership = PathOutcomeFrom(local, declarator) switch
-            {
-                null => ClassifyInSourceOrder(local, declarator),
-                PathOutcome.Leaked => Ownership.Kept,
-                PathOutcome.Transferred => Ownership.Transferred,
-                _ => Ownership.Released,
-            };
-            return ownership != Ownership.Kept && LeaksValueCreatedInLoop(local, declarator) ? Ownership.Kept : ownership;
+            _origin = FunctionOf(assignment);
+            if (paths.IsReachable(local.ContainingSymbol, assignment.Syntax) == false)
+                return Ownership.Released;
+            if (ResultConsumerOf(assignment).Consumer is IArgumentOperation { Parent: IObjectCreationOperation creation } && IsOwned(creation))
+                return Ownership.Transferred;
+            if (IsOwned(assignment) && !(assignment is IDeconstructionAssignmentOperation && MayLoseElement(assignment)))
+                return Ownership.Released;
+            if (replaced)
+                return Ownership.Kept;
+
+            var delegates = ReferencesOf(local)
+                .Where(r => r.Position < assignment.Syntax.SpanStart && IsReleasedByDelegate(r.Reference, local, assignment.Syntax, madeBefore: true))
+                .Select(r => EnclosingLambda(r.Reference)!.Syntax)
+                .ToList();
+            var releasedAtExit = delegates.Count > 0
+                && paths.RunsOneBefore(local.ContainingSymbol, delegates, assignment.Syntax) == true;
+            if (OwnershipOf(PathOutcomeFrom(local, assignment.Syntax, graphDecides: true, releasedAtExit)) is { } decided)
+                return decided;
+            var ownership = ClassifyInSourceOrder(local, assignment.Syntax);
+            return ownership == Ownership.Kept && IsReleasedSomewhere(local, assignment) ? Ownership.Released : ownership;
         }
 
-        // Whether a value the method creates and assigns to the local inside a loop that does
-        // not hold the declaration leaks: only declarations are classified, so the declaration
-        // stands for the values its local takes in such a loop. In
-        // `var s = new MemoryStream(); do { _stream = s; s = new MemoryStream(); } while (--n > 0);`
-        // the declared value is stored on the first pass, but the value the last pass creates is
-        // never released, so `s` is reported. Each such value is judged from its assignment as
-        // a value kept in a local is, see IsOwned(ILocalSymbol). A deconstruction,
-        // `(s, n) = (new MemoryStream(), n - 1);`, assigns the element at the local's position.
-        private bool LeaksValueCreatedInLoop(ILocalSymbol local, SyntaxNode declarator)
-        {
-            var references = ReferencesOf(local);
-            foreach (var (_, write, _) in references)
-            {
-                if (write is not null
-                    && !IsWrapOfItself(write, local)
-                    && AssignedValueOf(write, local) is { } value
-                    && CreatesValue(value, interlocked)
-                    && IsInLoopWritingLocal(write.Syntax, declarator, references)
-                    && IsReachable(local, write.Syntax)
-                    && !IsOwned(local, write.Syntax, everyPath: true))
-                {
-                    return true;
-                }
-            }
+        // Whether the tuple `result` goes into a local that may not keep every element: an element
+        // is written, as in `pair.Item1 = null`, or the tuple is copied to another local, where the
+        // same can happen. That the local is returned or stored proves nothing for one element then.
+        private bool MayLoseElement(IOperation result)
+            => TargetOf(result, wrapped: false) is { } held
+               && ReferencesOf(held.Local).Exists(r => VisibleChangeAt(r.Reference) is not null
+                                                       || r.Write is null && TargetOf(r.Reference, wrapped: false) is not null);
 
-            return false;
+        private static Ownership? OwnershipOf(PathOutcome? outcome) => outcome switch
+        {
+            null => null,
+            PathOutcome.Leaked => Ownership.Kept,
+            PathOutcome.Transferred => Ownership.Transferred,
+            _ => Ownership.Released,
+        };
+
+        // Whether some reference that may read the value `assignment` gives the local disposes it
+        // or hands it on: one after it, one in a loop around both, or any when either is in a
+        // lambda or local function other than the local's own, which may run at any call.
+        private bool IsReleasedSomewhere(ILocalSymbol local, IAssignmentOperation assignment)
+        {
+            var start = assignment.Syntax;
+            var inHome = IsInHome(assignment, local);
+            return ReferencesOf(local).Exists(r => r.Write is null
+                && (r.Position > start.Span.End || !inHome || !IsInHome(r.Reference, local) || IsInLoopAround(r.Reference.Syntax, start))
+                && (UsesAsDisposal(r.Reference) || ReleaseOf(r.Reference, local, start) is not null));
         }
 
-        // Whether `node` can run, by the reachability of its block in the control-flow graph: in
-        // `s.Dispose(); while (false) { s = new MemoryStream(); }` and in
-        // `for (; false; s = new MemoryStream()) { }` the assignment never runs, so it creates no
-        // value that could leak. Where the graph cannot place it, it is taken to run.
-        private bool IsReachable(ILocalSymbol local, SyntaxNode node)
-            => paths.IsReachable(local.ContainingSymbol, node) ?? true;
-
-        // The value a simple assignment or a deconstruction into a tuple of the same shape
-        // gives the local, or null. A nested deconstruction, `((s, x), y) = ((new X(), 0), 0);`,
-        // is followed into the inner tuples that match in shape.
-        private static IOperation? AssignedValueOf(IOperation write, ILocalSymbol local)
-            => write switch
-            {
-                ISimpleAssignmentOperation { Target: ILocalReferenceOperation } assignment => assignment.Value,
-                IDeconstructionAssignmentOperation { Target: ITupleOperation targets } deconstruction =>
-                    ElementValueOf(targets, deconstruction.Value, local),
-                _ => null,
-            };
-
-        private static IOperation? ElementValueOf(ITupleOperation targets, IOperation values, ILocalSymbol local)
+        private static bool UsesAsDisposal(IOperation reference)
         {
-            while (values is IConversionOperation conversion)
-                values = conversion.Operand;
-            if (values is not ITupleOperation tuple || tuple.Elements.Length != targets.Elements.Length)
-                return null;
-            for (var i = 0; i < targets.Elements.Length; i++)
-            {
-                switch (targets.Elements[i])
-                {
-                    case ILocalReferenceOperation target when SymbolEqualityComparer.Default.Equals(target.Local, local):
-                        return tuple.Elements[i];
-                    case ITupleOperation inner when ElementValueOf(inner, tuple.Elements[i], local) is { } value:
-                        return value;
-                }
-            }
-
-            return null;
+            var (child, consumer) = ConsumerOf(reference);
+            return DisposalOf(child, consumer) is not null;
         }
 
         // The worst outcome over the normal paths from `start` for the value the local holds
         // there, or null when the source order decides: the value is disposed on every path by a
         // statement the source order places, see IsDisposedOnEveryPathFrom, no reference hands
         // it on and none is read on a later pass of a loop that writes the local, see
-        // IsReadOnLaterPass, or the graph cannot place `start` or a mark.
-        private PathOutcome? PathOutcomeFrom(ILocalSymbol local, SyntaxNode start)
+        // IsReadOnLaterPass, or the graph cannot place `start` or a mark. With `graphDecides`, the
+        // graph answers without a hand-off too, see ClassifyAssigned.
+        private PathOutcome? PathOutcomeFrom(ILocalSymbol local, SyntaxNode start, bool graphDecides = false, bool releasedAtExit = false)
         {
             if (IsDisposedOnEveryPathFrom(local, start)
                 || MarksOf(local, start) is not { } marks
-                || !(marks.HasHandOff || IsReadOnLaterPass(local, start)))
+                || !(marks.HasHandOff || graphDecides || IsReadOnLaterPass(local, start)))
             {
                 return null;
             }
 
-            return paths.WorstPath(local, start, marks.Marks, marks.Places);
+            return paths.WorstPath(local, start, marks.Marks, marks.Places, releasedAtExit);
         }
 
         // Whether a reference of the local is read on a later pass of a loop, which only the graph
@@ -1135,10 +1212,12 @@ public static partial class FindDisposableMisuseLogic
         // An array, collection or tuple that holds the value is followed as IsOwned(IOperation)
         // follows it, so in `var items = new[] { s }; if (k) _items = items; else s.Dispose();`
         // the store and the disposal cover one path each.
-        private LocalTarget? TargetOf(IOperation value, bool wrapped)
+        //
+        // With `heldValue`, `value` is known not to be null, so `s ?? other` yields it.
+        private LocalTarget? TargetOf(IOperation value, bool wrapped, bool heldValue = false)
         {
             var (child, consumer) = ResultConsumerOf(value);
-            if (IsArmOnTheWay(value, child))
+            if (IsArmOnTheWay(value, child, heldValue))
                 return null;
 
             return consumer switch
@@ -1262,13 +1341,22 @@ public static partial class FindDisposableMisuseLogic
                 or "ExceptWith" or "IntersectWith" or "SymmetricExceptWith" or "TryTake" or "Take" or "Fill" or "Resize";
         }
 
-        // Whether `location` is written, incremented, or passed or taken by a writable ref. An
+        // Whether `location` is written, also as an element of a deconstruction,
+        // `(items[0], n) = (null, 0)`, incremented, or passed or taken by a writable ref. An
         // `in` or `ref readonly` argument, and a `ref readonly` local, can only read it.
         private static bool IsWrittenThrough(IOperation location)
-            => location.Parent is IAssignmentOperation assignment && ReferenceEquals(assignment.Target, location)
+            => IsAssignmentTarget(location)
                || location.Parent is IIncrementOrDecrementOperation
                || location.Parent is IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out }
                || location.Syntax.Parent is RefExpressionSyntax refExpression && !IsReadOnlyRef(refExpression);
+
+        private static bool IsAssignmentTarget(IOperation location)
+        {
+            var target = location;
+            while (target.Parent is ITupleOperation)
+                target = target.Parent;
+            return target.Parent is IAssignmentOperation assignment && ReferenceEquals(assignment.Target, target);
+        }
 
         // Whether `ref x` initializes a `ref readonly` local, which cannot write through it.
         private static bool IsReadOnlyRef(RefExpressionSyntax refExpression)
@@ -1292,13 +1380,16 @@ public static partial class FindDisposableMisuseLogic
         }
 
         // Whether ResultConsumerOf went from `value` up to `outermost` through an arm of a
-        // conditional, `??` or switch expression.
-        private static bool IsArmOnTheWay(IOperation value, IOperation outermost)
+        // conditional, `??` or switch expression. With `heldValue`, the left side of a `??` is none.
+        private static bool IsArmOnTheWay(IOperation value, IOperation outermost, bool heldValue = false)
         {
             for (var node = value; !ReferenceEquals(node, outermost); node = node.Parent!)
             {
-                if (node.Parent is IConditionalOperation or ICoalesceOperation or ISwitchExpressionArmOperation)
+                if (node.Parent is IConditionalOperation or ISwitchExpressionArmOperation
+                    || node.Parent is ICoalesceOperation coalesce && !(heldValue && ReferenceEquals(coalesce.Value, node)))
+                {
                     return true;
+                }
             }
 
             return false;
@@ -1372,7 +1463,10 @@ public static partial class FindDisposableMisuseLogic
         // matter. `Task.Run(() => s.Dispose());` runs it later, so the no-write rule still holds.
         // Only a disposing delegate releases by running: `Task.Run(() => s)` puts the value in a
         // task, which takes it along only when the task is returned, stored or handed on.
-        private bool IsReleasedByDelegate(IOperation reference, ILocalSymbol local, SyntaxNode start)
+        // With `madeBefore`, the delegate is made before `start` gives the local its value: one
+        // that has already run, as under `await Task.Run(...)`, and a method group, which is bound
+        // to the older value, do not count, and the path search follows the writes after `start`.
+        private bool IsReleasedByDelegate(IOperation reference, ILocalSymbol local, SyntaxNode start, bool madeBefore = false)
         {
             var (child, consumer) = ConsumerOf(reference);
             IOperation? function = null;
@@ -1380,6 +1474,7 @@ public static partial class FindDisposableMisuseLogic
             if (consumer is IMethodReferenceOperation group
                 && ReferenceEquals(group.Instance, child)
                 && group.Method.Name is "Dispose" or "DisposeAsync"
+                && !madeBefore
                 && IsInHome(reference, local))
             {
                 function = group;
@@ -1407,10 +1502,41 @@ public static partial class FindDisposableMisuseLogic
             if (runs == RunNow.BeforeReturn && function is IAnonymousFunctionOperation { Symbol.IsAsync: true })
                 runs = RunNow.Later;
             if (runs == RunNow.BeforeReturn)
-                return true;
+                return !madeBefore;
+            if (madeBefore && runs == RunNow.Later && IsWaitedFor(creation))
+                return false;
 
             return (runs == RunNow.Later || IsOwned(creation))
-                && !ReferencesOf(local).Any(r => r.Write is not null && r.Position > start.Span.End);
+                && (madeBefore || !ReferencesOf(local).Any(r => r.Write is not null && r.Position > start.Span.End));
+        }
+
+        // Whether the call that `creation` is an argument of returns a task that is awaited or
+        // waited for in the same expression, so that the delegate has run when the statement ends:
+        // `await Task.Run(...).ConfigureAwait(false);` or `Task.Run(...).Wait();`.
+        private static bool IsWaitedFor(IDelegateCreationOperation creation)
+        {
+            if (creation.Parent is not IArgumentOperation { Parent: IInvocationOperation started })
+                return false;
+
+            IOperation task = started;
+            while (true)
+            {
+                switch (task.Parent)
+                {
+                    case IAwaitOperation:
+                        return true;
+                    case IConversionOperation conversion:
+                        task = conversion;
+                        break;
+                    case IInvocationOperation call when ReferenceEquals(call.Instance, task):
+                        if (call.TargetMethod.Name is "GetResult" || call.TargetMethod is { Name: "Wait", Parameters.IsEmpty: true })
+                            return true;
+                        task = call;
+                        break;
+                    default:
+                        return false;
+                }
+            }
         }
 
         private enum RunNow { No, BeforeReturn, Later }
@@ -1548,7 +1674,8 @@ public static partial class FindDisposableMisuseLogic
         };
 
         private bool IsReturnFromHome(IReturnOperation returned)
-            => SymbolEqualityComparer.Default.Equals(FunctionOf(returned), _home);
+            => FunctionOf(returned) is var function
+               && (SymbolEqualityComparer.Default.Equals(function, _home) || SymbolEqualityComparer.Default.Equals(function, _origin));
 
         // Whether `argument`, holding `value`, is the `value` argument of an Interlocked.Exchange
         // or CompareExchange that stores it outside the method, as an assignment to the location

@@ -2686,7 +2686,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("StoredByCompareExchangeResultCastToStream", "s = new MemoryStream()")]
     [InlineData("StoredInSlotAfterUsingOfIt", "s = new MemoryStream()")]
     [InlineData("StoredInSlotByLambdaInsideUsingOfIt", "s = new MemoryStream()")]
-    [InlineData("StoredInSlotReplacedInsideUsingOfIt", "s = new MemoryStream()")]
     // Round 15: a nullable scalar result, or a using of a struct local copied before the store.
     [InlineData("PassedToNullableIntReturningCallReturned", "s = new MemoryStream()")]
     [InlineData("PassedToNullableIntArrayReturningCallReturned", "s = new MemoryStream()")]
@@ -2712,7 +2711,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("HandedToConditionalWrapperUsedAsReceiver", "s = new MemoryStream()")]
     // 1c: the release is of a later value.
     [InlineData("LocalReassignedThenDisposed", "s = new MemoryStream()")]
-    [InlineData("LocalReassignedThenHandedToReturnedWrapper", "s = new MemoryStream()")]
     [InlineData("DisposedInFinallyAfterThrow", "s = new MemoryStream()")]
     [InlineData("DisposedAfterContinue", "s = new MemoryStream()")]
     [InlineData("HandedToCreationAssignedToParameter", "s = new MemoryStream()")]
@@ -2734,7 +2732,6 @@ public class FindDisposableMisuseFlowTests
     [InlineData("WrapperUsedInStoredExpression", "s = new MemoryStream()")]
     [InlineData("WrapperPassedToCallUsedInReturnedExpression", "s = new MemoryStream()")]
     // The wrapper is assigned to a local that is dropped.
-    [InlineData("HandedToCreationAssignedToLocalThenDropped", "s = new MemoryStream()")]
     [InlineData("HandedToInitializerWrapperDropped", "s = new MemoryStream()")]
     [InlineData("StoredInLocalArrayElement", "s = new MemoryStream()")]
     [InlineData("StoredInLocalDictionaryIndexer", "s = new MemoryStream()")]
@@ -2745,11 +2742,8 @@ public class FindDisposableMisuseFlowTests
     [InlineData("ReturnedByBlockLambda", "s = new MemoryStream()")]
     [InlineData("ReturnedByLocalFunction", "s = new MemoryStream()")]
     [InlineData("PassedToCallReturnedByLambda", "s = new MemoryStream()")]
-    [InlineData("AssignedInConditionThenDisposed", "s = new MemoryStream()")]
     [InlineData("DisposedAfterLaterDeclaratorThrows", "s = new()")]
-    [InlineData("WrappedInItselfThenDropped", "s = new MemoryStream()")]
     [InlineData("HandedToNestedMemberInitializerDropped", "s = new MemoryStream()")]
-    [InlineData("LocalReassignedOnLoopBackEdge", "s = new MemoryStream()")]
     [InlineData("LocalReassignedInLambda", "s = new MemoryStream()")]
     [InlineData("LocalReassignedThroughRefAlias", "s = new MemoryStream()")]
     [InlineData("PassedToBoolReturningCallReturned", "s = new MemoryStream()")]
@@ -2868,6 +2862,28 @@ public class FindDisposableMisuseFlowTests
         Assert.Equal(snippet, hit.Snippet);
     }
 
+    // Issue 740: each value is judged on its own, the declared one at the declaration and one
+    // assigned to an existing local at its assignment.
+    [Theory]
+    [InlineData("AssignedInConditionThenDisposed", "DisposableNotDisposed: s = new MemoryStream()", "DisposableNotDisposed: h = new Holder(s)")]
+    [InlineData("HandedToCreationAssignedToLocalThenDropped", "DisposableNotDisposed: s = new MemoryStream()", "DisposableNotDisposed: h = new Holder(s)")]
+    [InlineData("LocalReassignedOnLoopBackEdge", "DisposableNotDisposed: s = new MemoryStream()", "DisposableNotDisposed: s = new MemoryStream()")]
+    [InlineData("LocalReassignedThenHandedToReturnedWrapper", "DisposableNotDisposed: s = new MemoryStream()", "OwnershipTransferred: s = new MemoryStream()")]
+    [InlineData("StoredInSlotReplacedInsideUsingOfIt", "DisposableNotDisposed: s = new MemoryStream()", "DisposableNotDisposed: slot = new Slot()")]
+    [InlineData("WrappedInItselfThenDropped", "DisposableNotDisposed: s = new MemoryStream()", "DisposableNotDisposed: s = new BufferedStream(s)")]
+    [InlineData("WrapperReassignedOnLoopBackEdge", "DisposableNotDisposed: s = new MemoryStream()", "DisposableNotDisposed: h = new Holder(s)", "DisposableNotDisposed: h = new Holder(Stream.Null)")]
+    public void AssignedValue_IsReportedBesideTheDeclaredOne(string method, params string[] expected)
+    {
+        var hits = HitsIn(method).OrderBy(h => h.Line).ToList();
+
+        Assert.Equal(expected, hits.Select(h => $"{h.Pattern}: {h.Snippet}"));
+        Assert.All(hits, h => Assert.Equal(
+            h.Pattern == DisposableMisusePattern.OwnershipTransferred ? DisposableMisuseSeverity.Info : DisposableMisuseSeverity.Warning,
+            h.Severity));
+        // Two values with the same text must not both be reported at the declaration.
+        Assert.Equal(hits.Count, hits.Select(h => h.Line).Distinct().Count());
+    }
+
     [Theory]
     // 1a controls: the twin is disposed, not h; or h is disposed on one path only.
     [InlineData("HandedToWrapperWhoseTwinIsDisposed", "h = new Holder(s)")]
@@ -2891,7 +2907,6 @@ public class FindDisposableMisuseFlowTests
     // Round 9: the wrapper's first value is replaced before the return, or only read in it.
     [InlineData("WrapperReassignedThenReturned", "h = new Holder(s)")]
     [InlineData("WrapperReassignedOnOnePathThenReturned", "h = new Holder(s)")]
-    [InlineData("WrapperReassignedOnLoopBackEdge", "h = new Holder(s)")]
     [InlineData("WrapperLocalUsedInReturnedExpression", "h = new Holder(s)")]
     public void WrapperKept_ReportsBothLocals(string method, string other)
     {
