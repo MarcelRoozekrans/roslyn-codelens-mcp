@@ -686,6 +686,29 @@ public class FindDisposableMisuseHolderTests
                 }
             }
 
+            // Control: the new array holds the old one, so the nested write empties it.
+            public void AliasWrappedInNewArrayCleared(bool k, object?[] other)
+            {
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                var b = k ? items : other;
+                b = new object?[] { b };
+                ((Stream?[])b[0]!)[0] = null;
+                _items = items;
+            }
+
+            // 743: the last write of `b` counts, which gives it the other array.
+            public void AliasWrittenTwiceInDeconstruction()
+            {
+                var other = new Stream?[1];
+                var s = new MemoryStream();
+                var items = new Stream?[] { s };
+                Stream?[] b;
+                (b, b) = (items, other);
+                b[0] = null;
+                _items = items;
+            }
+
             // Control: `b` gets the array that `items` held before the same statement rebinds it.
             public void ArrayTakenBeforeSourceRebound(Stream?[] other)
             {
@@ -708,13 +731,15 @@ public class FindDisposableMisuseHolderTests
                 _items = items;
             }
 
-            // Known limit: the change in the lambda cannot be placed, see VisibleChangeAt.
+            // Known limit: the lambda empties the array, but the change in it cannot be placed, see
+            // VisibleChangeAt, so the leak is missed.
             public void ArmAliasClearedInLambda(bool k, Stream?[] other)
             {
                 var s = new MemoryStream();
                 var items = new Stream?[] { s };
                 var b = k ? items : other;
                 Action clear = () => b[0] = null;
+                clear();
                 _items = items;
             }
 
@@ -1185,8 +1210,11 @@ public class FindDisposableMisuseHolderTests
     [InlineData("ArrayClearedAfterElementsMoved")]
     [InlineData("TupleArrayReplacedInnerStored")]
     [InlineData("AliasClearedAfterOriginRunsAgain")]
-    [InlineData("ArmAliasClearedInLambda")]
+    [InlineData("AliasWrittenTwiceInDeconstruction")]
     public void Released_IsNotReported(string method) => Assert.Empty(HitsIn(method));
+
+    [Fact]
+    public void ChangeInInvokedLambda_IsMissed() => Assert.Empty(HitsIn("ArmAliasClearedInLambda"));
 
     [Theory]
     [InlineData("StoredOrDisposedByTaskRunThenCleared", "s = new MemoryStream()")]
@@ -1242,6 +1270,7 @@ public class FindDisposableMisuseHolderTests
     [InlineData("NestedElementClearedAfterRefArgument", "s = new MemoryStream()")]
     [InlineData("ArrayTakenBeforeSourceRebound", "s = new MemoryStream()")]
     [InlineData("ArrayTakenOutOfTupleByCallCleared", "s = new MemoryStream()")]
+    [InlineData("AliasWrappedInNewArrayCleared", "s = new MemoryStream()")]
     public void Kept_IsReportedAsNotDisposed(string method, string snippet)
     {
         var hit = Assert.Single(HitsIn(method));
@@ -1322,6 +1351,18 @@ public class FindDisposableMisuseHolderTests
     [InlineData("var map = new Dictionary<int, Stream?[]>(); map.Add(0, view); items = map[0];", true)]
     [InlineData("var box = new Box(); box.Inner.Items = view; Stream?[] x; (x, _) = (box.Inner.Items, 0); items = x;", true)]
     [InlineData("items = new[] { view }[0];", true)]
+    [InlineData("(Stream?[], int) pair; (pair, _) = ((view, 1), 2); items = pair.Item1;", true)]
+    [InlineData("var spare = new Stream?[] { s }; spare = new Box { Items = view }.Items; items = spare;", true)]
+    [InlineData("foreach (var x in new List<Stream?[]> { view }) items = x;", true)]
+    [InlineData("var list = new List<Stream?[]> { view }; foreach (var x in list) items = x;", true)]
+    [InlineData("void Restore(out Stream?[] to) => TryGet(out to, view); Restore(out items);", true)]
+    [InlineData("var box = new Box(); Link(box, view); items = box.Items;", true)]
+    [InlineData("(items, items) = (items, view);", true)]
+    [InlineData("(items, items) = (view, items = Make());", false)]
+    [InlineData("var ((a, b), c) = ((view, Make()), Make()); items = b;", false)]
+    [InlineData("(_, items) = (view, Make());", false)]
+    [InlineData("TryGet(out var x, view); (x, items) = (items, Make());", false)]
+    [InlineData("var n = Count(view); items = new Stream?[n];", false)]
     [InlineData("dynamic restore = this; restore.Restore(out items, view);", true)]
     [InlineData("dynamic from = view; _ = new Box(out items, from);", true)]
     [InlineData("dynamic box = new Box(); box.Put(view); items = box.Items;", true)]
@@ -1365,6 +1406,8 @@ public class FindDisposableMisuseHolderTests
                 private static bool Retry() => DateTime.Now.Ticks % 2 == 0;
                 private static void Set(ref Stream?[] to, Stream?[] from) => to = from;
                 public void Restore(out Stream?[] to, Stream?[] from) => to = from;
+                private static void Link(Box box, Stream?[] items) => box.Items = items;
+                private static int Count(Stream?[] items) => items.Length;
                 private static bool TryGet(out Stream?[] to, Stream?[] from) { to = from; return true; }
 
                 public void Back()
