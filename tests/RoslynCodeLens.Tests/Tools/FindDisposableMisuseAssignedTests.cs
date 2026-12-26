@@ -98,6 +98,7 @@ public class FindDisposableMisuseAssignedTests
             private Stream? _stream;
             private Action? _act;
             private (Stream, Stream) _pair;
+            private Stream[]? _items;
             private Stream _slot = Stream.Null;
 
             private static Stream? Next() => null;
@@ -430,6 +431,24 @@ public class FindDisposableMisuseAssignedTests
                 return pair;
             }
 
+            public (Stream, Stream) DeconstructionResultChangedByDeconstructionThenReturned()
+            {
+                Stream s;
+                int n, m;
+                var pair = (s, s) = (new MemoryStream(), new MemoryStream()); // leak twice
+                ((pair.Item1, n), m) = ((null!, 0), 0);
+                return pair;
+            }
+
+            public void ArrayClearedByDeconstructionThenStored()
+            {
+                int n;
+                var s = new MemoryStream(); // leak
+                var items = new Stream[] { s };
+                (items[0], n) = (null!, 0);
+                _items = items;
+            }
+
             public (Stream, Stream) DeconstructionResultCopiedChangedThenReturned()
             {
                 Stream s;
@@ -718,6 +737,16 @@ public class FindDisposableMisuseAssignedTests
             {
                 Stream s, t;
                 return (s, t) = (new MemoryStream(), new MemoryStream());
+            }
+
+            public void ArrayElementReadIntoTupleThenStored()
+            {
+                Stream first;
+                int n;
+                var s = new MemoryStream();
+                var items = new Stream[] { s };
+                (first, n) = (items[0], 0);
+                _items = items;
             }
 
             public (Stream, Stream) DeconstructionResultReturnedThroughLocal()

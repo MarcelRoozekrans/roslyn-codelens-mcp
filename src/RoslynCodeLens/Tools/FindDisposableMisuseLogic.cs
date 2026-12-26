@@ -1341,13 +1341,22 @@ public static partial class FindDisposableMisuseLogic
                 or "ExceptWith" or "IntersectWith" or "SymmetricExceptWith" or "TryTake" or "Take" or "Fill" or "Resize";
         }
 
-        // Whether `location` is written, incremented, or passed or taken by a writable ref. An
+        // Whether `location` is written, also as an element of a deconstruction,
+        // `(items[0], n) = (null, 0)`, incremented, or passed or taken by a writable ref. An
         // `in` or `ref readonly` argument, and a `ref readonly` local, can only read it.
         private static bool IsWrittenThrough(IOperation location)
-            => location.Parent is IAssignmentOperation assignment && ReferenceEquals(assignment.Target, location)
+            => IsAssignmentTarget(location)
                || location.Parent is IIncrementOrDecrementOperation
                || location.Parent is IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out }
                || location.Syntax.Parent is RefExpressionSyntax refExpression && !IsReadOnlyRef(refExpression);
+
+        private static bool IsAssignmentTarget(IOperation location)
+        {
+            var target = location;
+            while (target.Parent is ITupleOperation)
+                target = target.Parent;
+            return target.Parent is IAssignmentOperation assignment && ReferenceEquals(assignment.Target, target);
+        }
 
         // Whether `ref x` initializes a `ref readonly` local, which cannot write through it.
         private static bool IsReadOnlyRef(RefExpressionSyntax refExpression)
