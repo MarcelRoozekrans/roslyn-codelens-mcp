@@ -98,7 +98,13 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 
 ## Read-only tools
 
-Every tool carries the MCP `readOnlyHint` annotation, so a client can approve lookups without asking and still prompt for changes. Five tools are not read-only: `rename_symbol`, `change_signature` and `apply_code_action` write source files when `preview` is false, and `trust_solution` and `revoke_trust` change which solutions may run analyzers. Loading, switching, rebuilding and unloading solutions changes only the server's memory, so those tools are marked read-only.
+Every tool carries the MCP `readOnlyHint` annotation, so a client can approve lookups without asking and still prompt for changes. Six tools are not read-only:
+
+- `rename_symbol`, `change_signature` and `apply_code_action` write source files when `preview` is false.
+- `trust_solution` and `revoke_trust` change which solutions may run analyzers.
+- `load_solution` opens a path the caller chooses, which runs that solution's MSBuild files and source generators.
+
+Read-only means that the tool itself changes nothing outside the server's memory. It does not mean that no project code runs: any tool that compiles a loaded solution, `rebuild_solution` included, runs its source generators, see [SECURITY.md](SECURITY.md). Load only solutions you trust.
 
 ## Response shape
 

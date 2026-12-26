@@ -10,10 +10,11 @@ namespace RoslynCodeLens.Tests;
 /// </summary>
 public class ToolReadOnlyHintTests
 {
-    // These write source files or the trust store. Loading, switching, rebuilding and unloading solutions
-    // changes only the memory of the server, so those tools are read-only.
-    private static readonly string[] WritingTools =
-        ["apply_code_action", "change_signature", "rename_symbol", "revoke_trust", "trust_solution"];
+    // These write source files or the trust store, except load_solution: it opens a path the caller chooses, and
+    // that runs the solution's MSBuild files and source generators. The other tools work on solutions that are
+    // already loaded, and switching, rebuilding and unloading those changes only the memory of the server.
+    private static readonly string[] ToolsThatNeedApproval =
+        ["apply_code_action", "change_signature", "load_solution", "rename_symbol", "revoke_trust", "trust_solution"];
 
     [Fact]
     public void EveryTool_DeclaresWhetherItIsReadOnly()
@@ -35,7 +36,7 @@ public class ToolReadOnlyHintTests
     }
 
     [Fact]
-    public void OnlyTheWritingTools_AreListedAsNotReadOnly()
+    public void OnlyTheToolsThatNeedApproval_AreListedAsNotReadOnly()
     {
         var services = new ServiceCollection();
         services.AddMcpServer().WithToolsFromAssembly(typeof(ToolSelection).Assembly);
@@ -47,6 +48,6 @@ public class ToolReadOnlyHintTests
             .Select(t => t.Name)
             .Order(StringComparer.Ordinal);
 
-        Assert.Equal(WritingTools, notReadOnly, StringComparer.Ordinal);
+        Assert.Equal(ToolsThatNeedApproval, notReadOnly, StringComparer.Ordinal);
     }
 }
