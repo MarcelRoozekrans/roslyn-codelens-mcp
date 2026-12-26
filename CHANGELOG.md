@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.26.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.14...v2.26.0) (2026-12-26)
+
+
+### Features
+
+* **find_disposable_misuse:** judge values assigned to an existing local ([#836](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/836)) ([da64e55](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/da64e55f08bc433630f695be7b124426fa29c498)), refs [#740](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/740)
+
 ## [2.25.14](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.13...v2.25.14) (2026-12-25)
 
 
