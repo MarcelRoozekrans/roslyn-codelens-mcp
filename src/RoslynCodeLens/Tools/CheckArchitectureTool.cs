@@ -31,7 +31,7 @@ public static class CheckArchitectureTool
 {
     private const int DefaultLimit = 100;
 
-    [McpServerTool(Name = "check_architecture"),
+    [McpServerTool(Name = "check_architecture", ReadOnly = true),
      Description("Check user-supplied layering rules against the solution's real semantic type " +
                  "graph (resolved symbols, not `using` directives — so a fully qualified reference " +
                  "with no `using` is still caught, and an unused `using` is not reported). " +

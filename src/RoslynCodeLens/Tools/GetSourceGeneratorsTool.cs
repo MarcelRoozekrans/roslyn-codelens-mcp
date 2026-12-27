@@ -9,7 +9,7 @@ public static class GetSourceGeneratorsTool
 {
     private const int DefaultLimit = 100;
 
-    [McpServerTool(Name = "get_source_generators"),
+    [McpServerTool(Name = "get_source_generators", ReadOnly = true),
      Description("List source generators and their output per project. " +
                  "Returns an envelope with items sorted by project then generator name, totalCount, truncated, and limit (default 100).")]
     public static async Task<ToolListResult<SourceGeneratorInfo>> Execute(

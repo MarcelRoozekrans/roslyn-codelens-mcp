@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetOverloadsTool
 {
-    [McpServerTool(Name = "get_overloads")]
+    [McpServerTool(Name = "get_overloads", ReadOnly = true)]
     [Description(
         "Return every overload of a method (or constructor) in one call — source AND metadata. " +
         "Each overload includes the full signature, parameter names/types/modifiers (ref/out/in/" +

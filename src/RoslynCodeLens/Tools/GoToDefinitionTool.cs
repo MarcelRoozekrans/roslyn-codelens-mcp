@@ -9,7 +9,7 @@ public static class GoToDefinitionTool
 {
     private const int DefaultLimit = 50;
 
-    [McpServerTool(Name = "go_to_definition"),
+    [McpServerTool(Name = "go_to_definition", ReadOnly = true),
      Description("Find the source file and line where a symbol is defined. " +
                  "Returns an envelope with items, totalCount, truncated, and limit.")]
     public static ToolListResult<SymbolLocation> Execute(

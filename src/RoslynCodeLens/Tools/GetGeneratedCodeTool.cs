@@ -9,7 +9,7 @@ public static class GetGeneratedCodeTool
 {
     private const int DefaultLimit = 200;
 
-    [McpServerTool(Name = "get_generated_code"),
+    [McpServerTool(Name = "get_generated_code", ReadOnly = true),
      Description("Inspect generated source code from source generators. " +
                  "Returns an envelope with items sorted by project then file path, totalCount, truncated, and limit (default 200).")]
     public static ToolListResult<GeneratedFileInfo> Execute(

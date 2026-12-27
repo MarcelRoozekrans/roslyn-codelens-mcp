@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetNugetDependenciesTool
 {
-    [McpServerTool(Name = "get_nuget_dependencies"),
+    [McpServerTool(Name = "get_nuget_dependencies", ReadOnly = true),
      Description("List NuGet package references for projects in the solution")]
     public static NugetDependencyGraph? Execute(
         MultiSolutionManager manager,

@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class FindAsyncViolationsTool
 {
-    [McpServerTool(Name = "find_async_violations")]
+    [McpServerTool(Name = "find_async_violations", ReadOnly = true)]
     [Description(
         "Detect six classes of async/await misuse across all production projects: " +
         "sync-over-async (.Result, .Wait*, GetAwaiter().GetResult()), async void " +

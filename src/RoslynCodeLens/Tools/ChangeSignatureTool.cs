@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class ChangeSignatureTool
 {
-    [McpServerTool(Name = "change_signature"),
+    [McpServerTool(Name = "change_signature", ReadOnly = false),
      Description("Add, remove, or reorder a method's or constructor's parameters and update every call site " +
                  "(Roslyn's own change-signature engine). A type name or `Type.Type` targets the " +
                  "type's primary constructor (positional record, record struct, or C# 12 class/struct " +

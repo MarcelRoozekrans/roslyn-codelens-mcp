@@ -9,7 +9,7 @@ public static class FindUnusedSymbolsTool
 {
     private const int DefaultLimit = 500;
 
-    [McpServerTool(Name = "find_unused_symbols"),
+    [McpServerTool(Name = "find_unused_symbols", ReadOnly = true),
      Description("Find potentially unused types and members (dead code detection). Checks public symbols for references across the solution. " +
                  "Filters out test methods, MCP tools, source-generator output, MEF-composed services, interop-laid-out fields, and BenchmarkDotNet entry points. " +
                  "Source-generator output is a symbol with a generated-code attribute, or one declared only in generator output; the Razor generator's output for .razor and .cshtml files comes from markup the user wrote and is still checked. " +

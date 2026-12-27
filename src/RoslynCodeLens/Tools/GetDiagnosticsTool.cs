@@ -9,7 +9,7 @@ public static class GetDiagnosticsTool
 {
     private const int DefaultLimit = 1000;
 
-    [McpServerTool(Name = "get_diagnostics"),
+    [McpServerTool(Name = "get_diagnostics", ReadOnly = true),
      Description("List compiler errors and warnings across the solution, optionally including analyzer diagnostics. " +
                  "Analyzer diagnostics require the solution to be trusted (see 'trust_solution'). " +
                  "Returns an envelope with items, totalCount, truncated, limit, and a severity summary.")]

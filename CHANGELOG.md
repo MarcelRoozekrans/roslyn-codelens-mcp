@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.26.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.26.0...v2.26.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **find_disposable_misuse:** empty a container only through a local that still refers to it ([#839](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/839)) ([f04d015](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/f04d01508ba713ad2165c5e54f9939179cc4fd64)), refs [#743](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/743)
+
 ## [2.26.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.25.14...v2.26.0) (2026-12-26)
 
 

@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class FindBreakingChangesTool
 {
-    [McpServerTool(Name = "find_breaking_changes")]
+    [McpServerTool(Name = "find_breaking_changes", ReadOnly = true)]
     [Description(
         "Diff the current solution's public API surface against a baseline (JSON snapshot " +
         "from a prior get_public_api_surface run, or a baseline .dll file). Reports five " +

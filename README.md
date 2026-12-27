@@ -71,7 +71,7 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 - **inspect_external_assembly** — Browse types, members, and XML docs from closed-source NuGet packages and referenced assemblies
 - **peek_il** — Decompile any method to ilasm-style IL bytecode from closed-source or generated assemblies
 - **get_code_actions** — Discover available refactorings and fixes at any position (extract method, rename, inline variable, and more)
-- **apply_code_action** — Execute any Roslyn refactoring by title, with preview mode (returns a diff before writing to disk)
+- **apply_code_action** — Execute any Roslyn refactoring by title, with preview mode (returns a diff before writing to disk); refuses to apply when the solution loaded degraded, unless `force` is true
 - **rename_symbol** — Solution-wide safe rename of a type or member via Roslyn's Renamer, with preview mode, conflict reporting, and a freshness check against on-disk edits
 - **change_signature** — Add, remove, and reorder the parameters of a method or constructor, a positional record's primary constructor included, and rewrite every call site; handles named/optional arguments, `params` and extension methods, reports the overrides and interface implementations it cascaded to, and warns about record properties, deconstructions and positional patterns the rewrite does not reach
 - **list_solutions** — List all loaded solutions and which one is currently active
@@ -95,6 +95,16 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 - **get_operators** — Every user-defined operator and conversion operator on a type (source + metadata) with kind, signature, parameters, and source location. Includes synthesized record equality and .NET 7+ checked variants
 - **get_call_graph** — Transitive caller/callee graph for a method, depth-bounded with cycle detection. `expandDispatch: true` follows abstract, virtual and interface callees declared in source to their implementations and overrides in source, except those a call to that member can be shown not to run, such as an `IRepo<string>` implementation for a call on `IRepo<int>`; a call through `base` adds no `Dispatch` edges. It runs solution-wide searches, so it is slower on large solutions
 - **get_file_overview** — Compound tool: types defined in a file + file-scoped diagnostics in one call
+
+## Read-only tools
+
+Every tool carries the MCP `readOnlyHint` annotation, so a client can approve lookups without asking and still prompt for changes. Six tools are not read-only:
+
+- `rename_symbol`, `change_signature` and `apply_code_action` write source files when `preview` is false.
+- `trust_solution` and `revoke_trust` change which solutions may run analyzers.
+- `load_solution` opens a path the caller chooses, which runs that solution's MSBuild files and source generators.
+
+Read-only means that the tool itself changes nothing outside the server's memory. It does not mean that no project code runs: any tool that compiles a loaded solution, `rebuild_solution` included, runs its source generators, see [SECURITY.md](SECURITY.md). Load only solutions you trust.
 
 ## Response shape
 

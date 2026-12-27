@@ -9,7 +9,7 @@ public static class FindThrowSitesTool
 {
     private const int DefaultLimit = 500;
 
-    [McpServerTool(Name = "find_throw_sites")]
+    [McpServerTool(Name = "find_throw_sites", ReadOnly = true)]
     [Description(
         "Find every place an exception type is thrown across the solution — `throw new T(...)`, " +
         "`throw expr;` and bare `throw;` rethrows (whose type comes from the enclosing `catch`). " +

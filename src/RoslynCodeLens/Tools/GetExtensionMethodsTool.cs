@@ -9,7 +9,7 @@ public static class GetExtensionMethodsTool
 {
     private const int DefaultLimit = 100;
 
-    [McpServerTool(Name = "get_extension_methods")]
+    [McpServerTool(Name = "get_extension_methods", ReadOnly = true)]
     [Description(
         "Answer 'what extension members can I call on this type?' — every extension method and " +
         "C# 14 extension property applicable to a receiver type, from solution source AND " +

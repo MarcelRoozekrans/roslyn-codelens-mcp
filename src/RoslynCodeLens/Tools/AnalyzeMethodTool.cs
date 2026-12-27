@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class AnalyzeMethodTool
 {
-    [McpServerTool(Name = "analyze_method"),
+    [McpServerTool(Name = "analyze_method", ReadOnly = true),
      Description("Get a comprehensive analysis of a method in one call: signature, location, all callers, " +
                  "and all outgoing calls (methods this method invokes). " +
                  "More efficient than calling find_callers separately.")]

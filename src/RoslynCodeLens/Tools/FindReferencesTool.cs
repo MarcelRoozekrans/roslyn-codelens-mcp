@@ -15,7 +15,7 @@ public static class FindReferencesTool
     private static readonly IReadOnlySet<string> ValidKinds =
         new HashSet<string>(ReferenceClassifier.AllKinds, StringComparer.OrdinalIgnoreCase);
 
-    [McpServerTool(Name = "find_references"),
+    [McpServerTool(Name = "find_references", ReadOnly = true),
      Description("Find all references to a symbol (type, method, property, field, or event) across the " +
                  "solution, each tagged with a kind. Kinds: `read`, `write`, `readwrite` (compound " +
                  "assignment / `++` / `ref`), `invocation`, `method_group`, `object_creation`, `cast`, " +

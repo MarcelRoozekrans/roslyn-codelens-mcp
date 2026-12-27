@@ -9,7 +9,7 @@ public static class GetCodeActionsTool
 {
     private const int DefaultLimit = 100;
 
-    [McpServerTool(Name = "get_code_actions"),
+    [McpServerTool(Name = "get_code_actions", ReadOnly = true),
      Description("List available code actions (refactorings and fixes) at a position in a C# file. " +
                  "Optionally specify endLine/endColumn to select a range for extract-method style refactorings. " +
                  "Returns action titles that can be passed to apply_code_action. " +

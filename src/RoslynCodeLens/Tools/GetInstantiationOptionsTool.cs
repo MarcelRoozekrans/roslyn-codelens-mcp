@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetInstantiationOptionsTool
 {
-    [McpServerTool(Name = "get_instantiation_options")]
+    [McpServerTool(Name = "get_instantiation_options", ReadOnly = true)]
     [Description(
         "Answer 'how do I construct this type?' in one call — accessible constructors, static " +
         "factory methods declared anywhere in the solution, and DI registrations. " +
