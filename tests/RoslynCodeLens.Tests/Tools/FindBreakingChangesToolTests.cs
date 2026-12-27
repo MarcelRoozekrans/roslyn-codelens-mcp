@@ -234,6 +234,59 @@ public class FindBreakingChangesToolTests
         }
     }
 
+    // get_code_fixes loads code fix DLLs from the solution's bin, and a clean or a rebuild deletes them there
+    // while they stay loaded in the server.
+    [Fact]
+    public void Assembly_Baseline_IgnoresALoadedAssemblyWhoseFileIsGone()
+    {
+        var directory = Directory.CreateTempSubdirectory("rcl-baseline-").FullName;
+        try
+        {
+            var baseline = EmitEmptyType(directory, $"Baseline{Guid.NewGuid():N}");
+            var loaded = EmitEmptyType(directory, $"Loaded{Guid.NewGuid():N}");
+            System.Reflection.Assembly.LoadFrom(loaded);
+            try { File.Delete(loaded); }
+            catch (UnauthorizedAccessException) { return; /* Windows locks a loaded file, so it cannot go missing. */ }
+
+            var result = FindBreakingChangesLogic.Execute(_loaded, _resolver, baseline);
+
+            Assert.Contains(result.Changes, c => c.Name == "Probe" && c.Kind == BreakingChangeKind.Removed);
+        }
+        finally
+        {
+            try { Directory.Delete(directory, recursive: true); } catch { /* best effort */ }
+        }
+
+        static string EmitEmptyType(string directory, string name)
+        {
+            var path = Path.Combine(directory, name + ".dll");
+            var emit = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText("public class Probe { }")],
+                [TestReferences.CoreLib], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Emit(path);
+            Assert.True(emit.Success, string.Join(", ", emit.Diagnostics));
+            return path;
+        }
+    }
+
+    [Fact]
+    public void Assembly_Baseline_CanBeAnAssemblyTheServerUsesItself()
+    {
+        var directory = Directory.CreateTempSubdirectory("rcl-baseline-").FullName;
+        try
+        {
+            var baseline = Path.Combine(directory, "System.Text.Json.dll");
+            File.Copy(typeof(System.Text.Json.JsonSerializer).Assembly.Location, baseline);
+
+            var result = FindBreakingChangesLogic.Execute(_loaded, _resolver, baseline);
+
+            Assert.Contains(result.Changes, c =>
+                c.Name == "System.Text.Json.JsonSerializer" && c.Kind == BreakingChangeKind.Removed);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     [Fact]
     public void Assembly_Baseline_RoundtripsCleanly()
     {
