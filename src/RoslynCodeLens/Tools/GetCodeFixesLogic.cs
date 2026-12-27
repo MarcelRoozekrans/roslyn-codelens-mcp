@@ -69,7 +69,7 @@ public static class GetCodeFixesLogic
         {
             ct.ThrowIfCancellationRequested();
             var diagnostic = matchingDiagnostics[i];
-            var fixes = await CodeFixRunner.GetFixesAsync(targetProject, diagnostic, ct).ConfigureAwait(false);
+            var fixes = await CodeFixRunner.GetFixesAsync(targetProject, diagnostic, allowlist, ct).ConfigureAwait(false);
             results.AddRange(fixes);
         }
 

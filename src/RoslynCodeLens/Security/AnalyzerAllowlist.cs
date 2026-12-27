@@ -1,3 +1,6 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Diagnostics;
+
 namespace RoslynCodeLens.Security;
 
 public sealed class AnalyzerAllowlist
@@ -18,6 +21,21 @@ public sealed class AnalyzerAllowlist
 
     public static string DefaultNugetGlobal() => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+
+    /// <summary>
+    /// The project's analyzer references whose DLL may be loaded. Everything that runs code from an analyzer
+    /// reference, analyzers and code fix providers alike, takes its references from here.
+    /// </summary>
+    /// <remarks>
+    /// A reference without a path, and any reference of a solution without one, cannot be placed and is left out.
+    /// </remarks>
+    public IEnumerable<AnalyzerReference> AllowedReferences(Project project)
+    {
+        var solutionDir = Path.GetDirectoryName(project.Solution.FilePath);
+        return string.IsNullOrEmpty(solutionDir)
+            ? []
+            : project.AnalyzerReferences.Where(r => r.FullPath is { } path && IsAllowed(path, solutionDir));
+    }
 
     public bool IsAllowed(string analyzerDllPath, string solutionDir)
     {

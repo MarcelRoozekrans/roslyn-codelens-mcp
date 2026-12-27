@@ -6,12 +6,13 @@ Use [GitHub Security Advisories](https://github.com/MarcelRoozekrans/roslyn-code
 
 ## Threat Model
 
-This MCP server loads .NET solutions and exposes them to an AI assistant. Two operations execute code from the target solution as a side effect of inspection:
+This MCP server loads .NET solutions and exposes them to an AI assistant. Three operations execute code from the target solution as a side effect of inspection:
 
 1. **Roslyn analyzers** (DLLs referenced via `<Analyzer Include="..." />` in `.csproj`). These run inside the MCP server process when `get_diagnostics` is called with `includeAnalyzers=true`, or when `get_code_fixes` is called for any diagnostic.
 2. **Source generators** (DLLs referenced as analyzers, executed during `Compilation` creation). These run any time a project is compiled — i.e., on every tool invocation that requests a `Compilation`.
+3. **MSBuild files** (the projects themselves and the `.props` and `.targets` files they import). MSBuild evaluates them and runs their design-time targets when a solution is loaded, and again when `rebuild_solution` reloads it.
 
-Both are arbitrary managed code with the privileges of the user running the MCP server.
+All three are arbitrary code with the privileges of the user running the MCP server.
 
 ## Trust Model
 
@@ -26,7 +27,7 @@ To mitigate untrusted analyzer execution ([GHSA-552p-8f74-6x7q](https://github.c
 
 ### Analyzer allowlist
 
-Even for trusted solutions, only analyzer DLLs from known-safe locations are loaded. Default policy `nuget-and-solution-bin` accepts:
+Even for trusted solutions, only analyzer DLLs from known-safe locations are loaded, both for the analyzers and for the code fixes that `get_code_fixes` offers. Default policy `nuget-and-solution-bin` accepts:
 
 - `<userprofile>\.nuget\packages\**` — packages installed by NuGet restore
 - `<dotnet-sdk-root>\**` — analyzers shipped with the .NET SDK

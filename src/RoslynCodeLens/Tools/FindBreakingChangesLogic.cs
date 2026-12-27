@@ -175,15 +175,17 @@ public static class FindBreakingChangesLogic
     {
         // Without BCL references, every signature mentioning a referenced type (string, int,
         // Task<T>, ...) renders as an error type and FQNs diverge from the source-walked
-        // counterpart. Pull the assemblies loaded in this process so signatures resolve.
+        // counterpart. The assemblies the runtime was started with, the shared framework and the server's
+        // own, make them resolve. Not the assemblies loaded at the moment: those include code fix DLLs that
+        // get_code_fixes loaded from a solution's bin, where a clean or a rebuild deletes them.
         //
         // AssemblyMetadata.CreateFromFile maps each file instead of copying it, and the metadata is
         // disposed as soon as the entries are extracted. MetadataReference.CreateFromFile would copy
-        // every loaded assembly into native memory on each call, freed only when a finalizer runs —
+        // every assembly into native memory on each call, freed only when a finalizer runs —
         // memory the GC cannot see, which piled up to gigabytes in the test host (#763).
-        var bclPaths = AppDomain.CurrentDomain.GetAssemblies()
-            .Where(a => !a.IsDynamic && !string.IsNullOrEmpty(a.Location))
-            .Select(a => a.Location);
+        var bclPaths = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Where(p => p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
 
         var metadata = new List<AssemblyMetadata>();
         try
