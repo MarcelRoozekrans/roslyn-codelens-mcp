@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using RoslynCodeLens.Metadata;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
@@ -12,12 +13,24 @@ public sealed class MultiSolutionManager : IDisposable
     private string? _activeKey;
     private readonly Lock _lock = new();
 
+    // The order in which load_solution calls were made and finished, by solution path. Guarded by _lock, and only
+    // meaningful while the path is in _managers.
+    private readonly Dictionary<string, LoadTimes> _loadTimes = new(StringComparer.OrdinalIgnoreCase);
+    private long _loadClock;
+
+    // Requested: when the last call that got this solution was made. Registered: when its projects were put in place.
+    [StructLayout(LayoutKind.Auto)]
+    private readonly record struct LoadTimes(long Requested, long Registered);
+
     // Runs after an unload, once the unloaded manager is out of reach. Replaceable so a test can observe it
     // without forcing a collection.
     internal Action MemoryReleaser { get; set; } = MemoryRelease.CollectAndDecommit;
 
     // Asked for a release after load_solution replaced a loaded solution. Replaceable for the same reason.
     internal IdleMemoryRelease IdleRelease { get; set; } = IdleMemoryRelease.Shared;
+
+    // Opens a solution for load_solution. Replaceable so a test can decide in which order concurrent loads finish.
+    internal Func<string, ProjectFilter?, Task<SolutionManager>> OpenSolution { get; set; } = SolutionManager.CreateAsync;
 
     private MultiSolutionManager(ConcurrentDictionary<string, SolutionManager> managers, string? activeKey)
     {
@@ -144,7 +157,7 @@ public sealed class MultiSolutionManager : IDisposable
                         status = "unknown";
                     }
                 }
-                return new SolutionInfo(kvp.Key, string.Equals(kvp.Key, activeKey, StringComparison.Ordinal), projectCount, status, skipped,
+                return new SolutionInfo(kvp.Key, string.Equals(kvp.Key, activeKey, StringComparison.OrdinalIgnoreCase), projectCount, status, skipped,
                     DescribeWatchFailure(m), loadDiagnostics);
             })
             .ToList();
@@ -167,90 +180,139 @@ public sealed class MultiSolutionManager : IDisposable
     }
 
     /// <summary>
-    /// Load a new solution at runtime. If it's already loaded with no (seeded) filter,
-    /// just activates it. If it's already loaded and a seeded <paramref name="filter"/> is
-    /// supplied, the previous workspace is disposed and reloaded fresh so the new filter
-    /// takes effect (replace semantics — no coexisting filtered views).
-    /// Returns the normalised path of the loaded solution.
-    /// With <paramref name="activate"/> false the active solution stays as it is (unless there is none),
-    /// so a caller that passes <c>solution</c> per call does not switch it for everyone else.
+    /// Loads a solution at runtime and returns its normalised path. The active solution changes to it, unless
+    /// <paramref name="activate"/> is false and there is an active one, so a caller that passes <c>solution</c> per
+    /// call does not switch it for everyone else.
+    /// <para>
+    /// For a path that is already loaded, a call without a filter only activates it, and so does
+    /// <paramref name="wholeSolution"/> when it is loaded whole. A filter with seeds, or
+    /// <paramref name="wholeSolution"/> on a filtered load, replaces it (no coexisting filtered views). The loaded
+    /// solution answers until the replacement is ready and stays when that fails; both are in memory meanwhile (#796).
+    /// </para>
+    /// <para>
+    /// Of two loads of one path at the same time, the one asked for last stays loaded. The other fails when it finishes
+    /// last, unless both asked for the same projects.
+    /// </para>
     /// </summary>
-    public async Task<string> LoadSolutionAsync(string solutionPath, ProjectFilter? filter = null, bool activate = true)
+    public async Task<string> LoadSolutionAsync(
+        string solutionPath, ProjectFilter? filter = null, bool activate = true, bool wholeSolution = false)
     {
         var normalised = Path.GetFullPath(solutionPath);
+        if (filter is { HasSeeds: false })
+            filter = null;
+        if (wholeSolution && filter is not null)
+            throw new ArgumentException("The whole solution has no filter.", nameof(filter));
 
-        SolutionManager? toDispose = null;
+        long requested;
         lock (_lock)
         {
-            if (_managers.TryGetValue(normalised, out var existing) && filter is not null && filter.HasSeeds)
+            requested = ++_loadClock;
+            if (filter is null && _managers.TryGetValue(normalised, out var loaded)
+                && (!wholeSolution || loaded is { Filter: null, HasLoadFailure: false }))
             {
-                // Replace semantics: a filtered re-load disposes the previous workspace
-                // so the new filter takes effect rather than silently re-activating the old view.
-                _managers.TryRemove(normalised, out _);
-                toDispose = existing;
-            }
-            else if (_managers.ContainsKey(normalised))
-            {
-                // No-filter (or seedless filter) re-load of an already-loaded path → re-activate fast path.
+                // Asked for the whole solution, so an earlier filtered load that is still running must not replace it.
+                if (wholeSolution)
+                    _loadTimes[normalised] = LoadTimesOf(normalised) with { Requested = requested };
                 _activeKey = NextActiveKey(_activeKey, normalised, activate);
                 return normalised;
             }
         }
 
-        // Dispose the replaced manager OUTSIDE the lock to avoid blocking other callers.
-        toDispose?.Dispose();
-        var replaced = toDispose is not null;
+        var manager = await OpenReplacementAsync(normalised, filter).ConfigureAwait(false);
 
-        // CreateAsync reports an open failure through HasLoadFailure rather than throwing.
-        var manager = await SolutionManager.CreateAsync(normalised, filter).ConfigureAwait(false);
+        var dropped = Install(normalised, manager, requested, activate, out var superseded);
 
-        // A flag, because reading toDispose here would keep the replaced solution in memory during the load.
-        if (replaced)
-            IdleRelease.Request();
-
-        if (manager.HasLoadFailure)
+        // Outside the lock, to avoid blocking other callers.
+        if (dropped is not null)
         {
-            var message = manager.LoadFailureMessage!;
-            manager.Dispose();
-            // A failed filtered re-load has already dropped the previous workspace; the active key
-            // must not keep pointing at it.
-            DropDanglingActiveKey();
+            dropped.Dispose();
+            IdleRelease.Request();
+        }
+
+        if (superseded)
             throw new McpToolException(
                 ToolErrorCode.InvalidArgument,
-                message,
-                new { solutionPath = normalised, reason = message });
-        }
-
-        lock (_lock)
-        {
-            // Double-check: another concurrent call may have loaded this solution while we were creating the manager.
-            if (_managers.ContainsKey(normalised))
-            {
-                manager.Dispose();
-                IdleRelease.Request();
-            }
-            else
-            {
-                _managers[normalised] = manager;
-            }
-            _activeKey = NextActiveKey(_activeKey, normalised, activate);
-        }
+                "A later load_solution call for this solution asked for other projects and finished first, so this load " +
+                "was dropped and the projects of the later call stay loaded. Call load_solution again to replace them.",
+                new { solutionPath = normalised });
 
         return normalised;
     }
 
     /// <summary>
-    /// Moves the active key off a solution that is no longer loaded, the same way unloading the active
-    /// solution does: to another loaded solution if there is one, otherwise to none.
+    /// Puts <paramref name="manager"/> in place unless a call made after <paramref name="requested"/> already did that.
+    /// Returns the manager that is no longer needed, which can be the new one, for the caller to dispose outside the lock.
     /// </summary>
-    private void DropDanglingActiveKey()
+    private SolutionManager? Install(string path, SolutionManager manager, long requested, bool activate, out bool superseded)
     {
         lock (_lock)
         {
-            if (_activeKey is not null && !_managers.ContainsKey(_activeKey))
-                _activeKey = _managers.Keys.FirstOrDefault();
+            superseded = false;
+            var dropped = _managers.GetValueOrDefault(path);
+            if (dropped is not null)
+            {
+                var times = LoadTimesOf(path);
+                var laterRequest = times.Requested > requested;
+                if ((laterRequest || times.Registered > requested) && ProjectFilter.SelectSame(dropped.Filter, manager.Filter))
+                {
+                    // Another call loaded the same projects meanwhile. Keep those: its caller may be using them.
+                    _loadTimes[path] = times with { Requested = Math.Max(times.Requested, requested) };
+                    _activeKey = NextActiveKey(_activeKey, path, activate);
+                    return manager;
+                }
+
+                if (laterRequest)
+                {
+                    superseded = true;
+                    return manager;
+                }
+            }
+
+            _managers[path] = manager;
+            _loadTimes[path] = new LoadTimes(requested, ++_loadClock);
+            _activeKey = NextActiveKey(_activeKey, path, activate);
+            return dropped;
         }
     }
+
+    /// <summary>
+    /// Opens the solution, and when it would replace a loaded one also waits until it has compiled, so a replacement
+    /// that does not load costs nothing but the attempt. Throws when it does not load.
+    /// </summary>
+    private async Task<SolutionManager> OpenReplacementAsync(string path, ProjectFilter? filter)
+    {
+        // Reports an open failure through HasLoadFailure rather than throwing.
+        var manager = await OpenSolution(path, filter).ConfigureAwait(false);
+        if (manager.HasLoadFailure)
+        {
+            var message = manager.LoadFailureMessage!;
+            manager.Dispose();
+            IdleRelease.Request();
+            throw new McpToolException(
+                ToolErrorCode.InvalidArgument,
+                message,
+                new { solutionPath = path, reason = message });
+        }
+
+        if (!_managers.ContainsKey(path))
+            return manager;
+
+        try
+        {
+            await manager.WaitForWarmupAsync().ConfigureAwait(false);
+            _ = manager.GetLoadedSolution(); // throws when the warm-up failed
+            return manager;
+        }
+        catch
+        {
+            manager.Dispose();
+            IdleRelease.Request();
+            throw;
+        }
+    }
+
+    // Read under _lock. A solution given at startup has no times: every load is later than it.
+    private LoadTimes LoadTimesOf(string path) => _loadTimes.GetValueOrDefault(path);
 
     /// <summary>
     /// The active key after loading <paramref name="loaded"/>. Without activation the current key stays,

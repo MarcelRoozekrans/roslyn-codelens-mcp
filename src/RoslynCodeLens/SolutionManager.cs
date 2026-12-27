@@ -64,6 +64,9 @@ public sealed class SolutionManager : IDisposable
         _loadFailureMessage = SolutionLoadFailure.Describe(solutionPath, loadException);
     }
 
+    /// <summary>The filter the solution was loaded with, or null for the whole solution.</summary>
+    internal ProjectFilter? Filter => _filter;
+
     public bool HasLoadFailure => _loadException != null;
     public string? LoadFailureMessage => _loadFailureMessage;
 
@@ -560,7 +563,7 @@ public sealed class SolutionManager : IDisposable
         {
             throw new ProjectFilterException(
                 "the project filter this solution was loaded with no longer fits it. Call load_solution with a new " +
-                $"filter, or unload_solution and load it again without one. {ex.Message}", ex);
+                $"filter, or with wholeSolution: true to load every project. {ex.Message}", ex);
         }
     }
 

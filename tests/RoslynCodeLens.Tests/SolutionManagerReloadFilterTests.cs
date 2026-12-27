@@ -54,7 +54,7 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ForceReloadAsync());
 
         Assert.Contains("filter this solution was loaded with", error.Message, StringComparison.Ordinal);
-        Assert.Contains("unload_solution", error.Message, StringComparison.Ordinal);
+        Assert.Contains("wholeSolution: true", error.Message, StringComparison.Ordinal);
         Assert.Contains("rootProjects names 1 project(s) that do not exist", error.Message, StringComparison.Ordinal);
         Assert.Equal(["Removed"], ProjectNames(manager));
         // Later callers did not see the error, so the state left in place carries it until a reload succeeds.
