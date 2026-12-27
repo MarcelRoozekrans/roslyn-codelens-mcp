@@ -14,8 +14,9 @@ namespace RoslynCodeLens.Symbols;
 // owned by its SymbolResolver.
 // Intentional omissions: type-parameter names (may differ between source and metadata) and
 // assembly version (to tolerate multi-targeting and binding redirects).
-// The extension blocks of a class have no name. Their metadata name tells them apart: the compiler derives it from the
-// receiver and the type parameters, so it is the same in every compilation of the block.
+// The extension blocks of a class have no name, so the receiver tells them apart, compared as SymbolSignatureComparer
+// compares a parameter. Not their metadata name: it also changes with the receiver's name, attributes and nullability,
+// in which the target frameworks of one project can differ.
 // Null-safe on ContainingNamespace and ContainingAssembly to tolerate ErrorTypeSymbol
 // instances (e.g. NoPiaMissingCanonicalTypeSymbol) that surface from AllInterfaces / BaseType
 // when references are unresolved.
@@ -33,7 +34,8 @@ internal sealed class NamedTypeSignatureComparer : IEqualityComparer<INamedTypeS
 		if (ReferenceEquals(x, y)) return true;
 		if (x is null || y is null) return false;
 		if (x.Arity != y.Arity
-			|| !string.Equals(NameKey(x), NameKey(y), StringComparison.Ordinal)
+			|| !string.Equals(x.Name, y.Name, StringComparison.Ordinal)
+			|| !string.Equals(ReceiverKey(x), ReceiverKey(y), StringComparison.Ordinal)
 			|| !NamespacesEqual(x.ContainingNamespace, y.ContainingNamespace))
 		{
 			return false;
@@ -48,7 +50,8 @@ internal sealed class NamedTypeSignatureComparer : IEqualityComparer<INamedTypeS
 	public int GetHashCode(INamedTypeSymbol obj)
 	{
 		return HashCode.Combine(
-			NameKey(obj),
+			obj.Name,
+			ReceiverKey(obj),
 			obj.Arity,
 			NamespaceHashCode(obj.ContainingNamespace),
 			obj.ContainingType is { } containingType
@@ -56,7 +59,11 @@ internal sealed class NamedTypeSignatureComparer : IEqualityComparer<INamedTypeS
 				: StringComparer.Ordinal.GetHashCode(_forwarding.GetCanonicalAssemblyName(obj) ?? string.Empty));
 	}
 
-	private static string NameKey(INamedTypeSymbol type) => type.IsExtension ? type.MetadataName : type.Name;
+	// Null for any type but an extension block, and for a block whose receiver does not parse.
+	private static string? ReceiverKey(INamedTypeSymbol type) =>
+		type is { IsExtension: true, ExtensionParameter: { } receiver }
+			? $"{receiver.RefKind} {SymbolSignatureComparer.TypeKey(receiver.Type)}"
+			: null;
 
 	// Name by name rather than through ToDisplayString(): the index hashes every type of every compilation.
 	private static bool NamespacesEqual(INamespaceSymbol? x, INamespaceSymbol? y)
