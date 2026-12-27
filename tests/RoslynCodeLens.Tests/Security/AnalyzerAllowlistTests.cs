@@ -1,3 +1,5 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Diagnostics;
 using RoslynCodeLens.Security;
 
 namespace RoslynCodeLens.Tests.Security;
@@ -60,5 +62,23 @@ public class AnalyzerAllowlistTests
         var policy = new AnalyzerAllowlist("strict", AnalyzerAllowlist.DefaultNugetGlobal(), dotnetSdkRoot: null);
         var dll = Path.Combine("c:\\repos\\my-app", "src", "MyProj", "bin", "Debug", "net8.0", "MyProj.Analyzers.dll");
         Assert.False(policy.IsAllowed(dll, solutionDir: "c:\\repos\\my-app"));
+    }
+
+    [Theory]
+    [InlineData("App.sln", 1)]
+    [InlineData(null, 0)]
+    public void AllowedReferences_LeavesOutWhatHasNoPath(string? solutionPath, int expected)
+    {
+        using var workspace = new AdhocWorkspace();
+        var dll = Path.Combine(Path.GetTempPath(), "SomeAnalyzer.dll");
+        var project = workspace
+            .AddSolution(SolutionInfo.Create(SolutionId.CreateNewId(), VersionStamp.Create(),
+                solutionPath is null ? null : Path.Combine(Path.GetTempPath(), solutionPath)))
+            .AddProject("P", "P", LanguageNames.CSharp)
+            .AddAnalyzerReference(new UnresolvedAnalyzerReference(dll))
+            .AddAnalyzerReference(new AnalyzerImageReference([]));
+        var policy = new AnalyzerAllowlist("all", AnalyzerAllowlist.DefaultNugetGlobal(), dotnetSdkRoot: null);
+
+        Assert.Equal(Enumerable.Repeat(dll, expected), policy.AllowedReferences(project).Select(r => r.FullPath));
     }
 }

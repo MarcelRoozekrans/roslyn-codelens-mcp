@@ -6,15 +6,16 @@ using Microsoft.CodeAnalysis.CodeFixes;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.Security;
 
 namespace RoslynCodeLens;
 
 public static class CodeFixRunner
 {
     public static async Task<IReadOnlyList<CodeFixSuggestion>> GetFixesAsync(
-        Project project, Diagnostic diagnostic, CancellationToken ct)
+        Project project, Diagnostic diagnostic, AnalyzerAllowlist allowlist, CancellationToken ct)
     {
-        var providers = GetCodeFixProviders(project, diagnostic.Id);
+        var providers = GetCodeFixProviders(project, allowlist, diagnostic.Id);
         if (providers.Count == 0)
             return [];
 
@@ -67,9 +68,10 @@ public static class CodeFixRunner
             applyOp.ChangedSolution, project.Solution, ct).ConfigureAwait(false);
     }
 
-    private static List<CodeFixProvider> GetCodeFixProviders(Project project, string diagnosticId)
+    private static List<CodeFixProvider> GetCodeFixProviders(
+        Project project, AnalyzerAllowlist allowlist, string diagnosticId)
     {
-        var analyzerProviders = project.AnalyzerReferences
+        var analyzerProviders = allowlist.AllowedReferences(project)
             .Select(analyzerRef => LoadProvidersFromAnalyzer(analyzerRef, project.Language, diagnosticId))
             .SelectMany(p => p);
 

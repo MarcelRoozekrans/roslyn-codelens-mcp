@@ -104,7 +104,7 @@ Every tool carries the MCP `readOnlyHint` annotation, so a client can approve lo
 - `trust_solution` and `revoke_trust` change which solutions may run analyzers.
 - `load_solution` opens a path the caller chooses, which runs that solution's MSBuild files and source generators.
 
-Read-only means that the tool itself changes nothing outside the server's memory. It does not mean that no project code runs: any tool that compiles a loaded solution, `rebuild_solution` included, runs its source generators, see [SECURITY.md](SECURITY.md). Load only solutions you trust.
+Read-only means that the tool itself changes nothing outside the server's memory. It does not mean that no project code runs: any tool that compiles a loaded solution runs its source generators, and `rebuild_solution` also runs its MSBuild files again, see [SECURITY.md](SECURITY.md). Load only solutions you trust.
 
 ## Response shape
 

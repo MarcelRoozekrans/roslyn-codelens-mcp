@@ -71,21 +71,8 @@ public static class AnalyzerRunner
     private static ImmutableArray<DiagnosticAnalyzer> GetAnalyzers(Project project, AnalyzerAllowlist allowlist)
     {
         var analyzers = ImmutableArray.CreateBuilder<DiagnosticAnalyzer>();
-        var solutionDir = Path.GetDirectoryName(project.Solution.FilePath);
-        if (string.IsNullOrEmpty(solutionDir))
-            return ImmutableArray<DiagnosticAnalyzer>.Empty;
-
-        foreach (var analyzerRef in project.AnalyzerReferences)
-        {
-            // FullPath is null for in-memory analyzer references; treat those as not-allowed
-            // unless policy is "all" (which the allowlist enforces internally).
-            var path = analyzerRef.FullPath;
-            if (path is null || !allowlist.IsAllowed(path, solutionDir))
-                continue;
-
-            foreach (var analyzer in analyzerRef.GetAnalyzers(project.Language))
-                analyzers.Add(analyzer);
-        }
+        foreach (var analyzerRef in allowlist.AllowedReferences(project))
+            analyzers.AddRange(analyzerRef.GetAnalyzers(project.Language));
 
         return analyzers.ToImmutable();
     }

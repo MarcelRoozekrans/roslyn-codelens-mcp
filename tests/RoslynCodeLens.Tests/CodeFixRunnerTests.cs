@@ -29,7 +29,7 @@ public class CodeFixRunnerTests : IAsyncLifetime
 
         if (fixable == null) return;
 
-        var fixes = await CodeFixRunner.GetFixesAsync(project, fixable, CancellationToken.None);
+        var fixes = await CodeFixRunner.GetFixesAsync(project, fixable, allowlist, CancellationToken.None);
         Assert.NotNull(fixes);
     }
 
@@ -41,7 +41,8 @@ public class CodeFixRunnerTests : IAsyncLifetime
         var diagnostic = Diagnostic.Create("FAKE001", "Test", "Fake message",
             DiagnosticSeverity.Warning, DiagnosticSeverity.Warning, true, 1);
 
-        var fixes = await CodeFixRunner.GetFixesAsync(project, diagnostic, CancellationToken.None);
+        var allowlist = new RoslynCodeLens.Security.AnalyzerAllowlist("all", RoslynCodeLens.Security.AnalyzerAllowlist.DefaultNugetGlobal(), dotnetSdkRoot: null);
+        var fixes = await CodeFixRunner.GetFixesAsync(project, diagnostic, allowlist, CancellationToken.None);
         Assert.Empty(fixes);
     }
 }
