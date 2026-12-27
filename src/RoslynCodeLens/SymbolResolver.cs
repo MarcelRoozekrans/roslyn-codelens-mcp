@@ -46,7 +46,7 @@ public partial class SymbolResolver
             .Select(c => c.Assembly)
             .GroupBy(a => a.Identity.Name, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
-        _targetFrameworkCounterparts = BuildTargetFrameworkCounterparts(_allTypes, _compilationAssembliesByName);
+        _targetFrameworkCounterparts = BuildTargetFrameworkCounterparts(_allTypes, _compilationAssembliesByName, _typeComparer);
         (_typesBySimpleName, _typesByFullName, _typesByStrippedFullName) = BuildTypeLookups(_allTypes);
         (_fileToProjectName, _documentPathsByAssembly, _projectIdToName, _assemblyToProjectName) = BuildProjectLookups(loaded);
         (_interfaceImplementors, _derivedTypes) = BuildInheritanceMaps(_allTypes, _typeComparer);
@@ -148,8 +148,7 @@ public partial class SymbolResolver
                 }
                 else if (type.IsExtension && SymbolEqualityComparer.Default.Equals(type.ContainingType, list[0].ContainingType))
                 {
-                    // Another part of the same extension block: the compiler merges blocks with the same receiver, but in
-                    // source each has a symbol of its own that holds only its own members.
+                    // Another part of the same extension block, see BlockParts.
                     allTypes.Add(type);
                 }
                 else if (!ContainsAssembly(list, type.ContainingAssembly?.Identity.Name))
@@ -168,7 +167,8 @@ public partial class SymbolResolver
     // instance of each type. A member that exists only in another target framework (a target-specific file, #if) is
     // declared only on that framework's instance, so the members of a type are read from these counterparts too.
     private static Dictionary<INamedTypeSymbol, INamedTypeSymbol[]> BuildTargetFrameworkCounterparts(
-        List<INamedTypeSymbol> allTypes, Dictionary<string, IAssemblySymbol[]> assembliesByName)
+        List<INamedTypeSymbol> allTypes, Dictionary<string, IAssemblySymbol[]> assembliesByName,
+        NamedTypeSignatureComparer comparer)
     {
         var counterparts = new Dictionary<INamedTypeSymbol, INamedTypeSymbol[]>(SymbolEqualityComparer.Default);
         foreach (var type in allTypes)
@@ -180,23 +180,33 @@ public partial class SymbolResolver
                 continue;
             }
 
-            var metadataName = FullMetadataName(type);
+            // The parts of an extension block have no counterpart each, so the first one gets every part of the others.
+            if (type.IsExtension && !ReferenceEquals(BlockParts(type.ContainingType, type, comparer).First(), type))
+                continue;
+
+            var metadataName = FullMetadataName(type.IsExtension ? type.ContainingType : type);
             List<INamedTypeSymbol>? found = null;
             foreach (var other in assemblies)
             {
                 if (!SymbolEqualityComparer.Default.Equals(other, assembly)
                     && other.GetTypeByMetadataName(metadataName) is { } counterpart)
                 {
-                    (found ??= []).Add(counterpart);
+                    (found ??= []).AddRange(type.IsExtension ? BlockParts(counterpart, type, comparer) : [counterpart]);
                 }
             }
 
-            if (found is not null)
+            if (found is { Count: > 0 })
                 counterparts[type] = [.. found];
         }
 
         return counterparts;
     }
+
+    // The extension blocks of a class with the same receiver as the given one. The compiler merges them into one, but in
+    // source each has a symbol of its own that holds only its own members.
+    private static IEnumerable<INamedTypeSymbol> BlockParts(
+        INamedTypeSymbol containingType, INamedTypeSymbol block, NamedTypeSignatureComparer comparer)
+        => containingType.GetTypeMembers().Where(t => t.IsExtension && comparer.Equals(t, block));
 
     private static bool ContainsAssembly(List<INamedTypeSymbol> types, string? assemblyName)
     {
@@ -421,6 +431,7 @@ public partial class SymbolResolver
         if (!_targetFrameworkCounterparts.TryGetValue(type, out var counterparts))
             return;
 
+        INamedTypeSymbol[] parts = type.IsExtension ? [.. BlockParts(type.ContainingType, type, _typeComparer)] : [type];
         var known = new List<ISymbol>();
         foreach (var counterpart in counterparts)
         {
@@ -428,7 +439,7 @@ public partial class SymbolResolver
             {
                 if (member.IsImplicitlyDeclared || string.IsNullOrEmpty(member.Name)
                     || member is IMethodSymbol { MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove }
-                    || type.GetMembers(member.Name).Contains(member, _symbolComparer)
+                    || parts.Any(p => p.GetMembers(member.Name).Contains(member, _symbolComparer))
                     || known.Contains(member, _symbolComparer))
                 {
                     continue;
@@ -507,10 +518,19 @@ public partial class SymbolResolver
         foreach (var type in _allTypes)
         {
             if (filter.Matches(GetProjectName(type)))
+            {
                 yield return type;
+            }
             else if (_targetFrameworkCounterparts.TryGetValue(type, out var counterparts)
                 && counterparts.FirstOrDefault(c => filter.Matches(GetProjectName(c))) is { } counterpart)
-                yield return counterpart;
+            {
+                // One, except for an extension block that this framework declares in parts.
+                foreach (var part in counterparts)
+                {
+                    if (SymbolEqualityComparer.Default.Equals(part.ContainingAssembly, counterpart.ContainingAssembly))
+                        yield return part;
+                }
+            }
         }
     }
 

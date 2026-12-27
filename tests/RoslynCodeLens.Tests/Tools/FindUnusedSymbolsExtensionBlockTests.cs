@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
@@ -240,6 +241,46 @@ public class FindUnusedSymbolsExtensionBlockTests
             .Where(s => s.File.EndsWith("Ext.cs", StringComparison.Ordinal));
 
         Assert.Equal([3, 4, 5], found.Select(s => s.Line).Order());
+    }
+
+    // A block has no metadata name to look its counterpart in the other target framework up by.
+    [Fact]
+    public void BlockMembersOfOneTargetFramework_AreFoundOnce_AndListedForThatFramework()
+    {
+        var file = ("Lib/Ext.cs", """
+            public static class Ext
+            {
+            #if NET11
+                extension(string s) { public int SizeA => 2; }
+            #endif
+                extension(string s)
+                {
+                    public int SizeB => 2;
+            #if NET11
+                    public int SizeC => 2;
+            #endif
+                }
+            #if NET11
+                extension(int i)    { public int SizeD => 2; }
+            #endif
+            }
+            """);
+        var (loaded, resolver) = RenameTestWorkspace.CreateCompilations(
+            ("Lib(net10.0)", "Lib", [], [file]), ("Lib(net11.0)", "Lib", ["NET11"], [file]));
+
+        var found = SearchSymbolsLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), "Size")
+            .Where(s => s.File.EndsWith("Ext.cs", StringComparison.Ordinal));
+        Assert.Equal([4, 8, 10, 14], found.Select(s => s.Line).Order());
+
+        Assert.Equal(["SizeB"], BlockProperties("Lib(net10.0)"));
+        Assert.Equal(["SizeA", "SizeB", "SizeC", "SizeD"], BlockProperties("Lib(net11.0)"));
+
+        IEnumerable<string> BlockProperties(string project) =>
+            resolver.TypesIn(ProjectSelector.Create(loaded.Solution, project))
+                .Where(t => t.IsExtension)
+                .SelectMany(t => t.GetMembers().OfType<IPropertySymbol>())
+                .Select(p => p.Name)
+                .Order(StringComparer.Ordinal);
     }
 
     private static string[] Unused(string source, Func<UnusedSymbolInfo, string>? show = null) =>
