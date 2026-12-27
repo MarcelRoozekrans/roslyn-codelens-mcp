@@ -68,6 +68,10 @@ public sealed class SolutionManager : IDisposable
     internal ProjectFilter? Filter => _filter;
 
     public bool HasLoadFailure => _loadException != null;
+
+    /// <summary>True when the solution opened but its compilation failed, until a reload succeeds.</summary>
+    internal bool HasWarmupFailure => _warmupException != null;
+
     public string? LoadFailureMessage => _loadFailureMessage;
 
     public static async Task<SolutionManager> CreateAsync(string solutionPath, ProjectFilter? filter = null)

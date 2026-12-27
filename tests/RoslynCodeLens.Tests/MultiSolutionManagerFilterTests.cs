@@ -103,6 +103,31 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
     }
 
     [Fact]
+    public async Task LoadSolutionAsync_WholeSolution_ReplacesAWholeOneThatDidNotCompile()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(_slnx);
+        var failed = manager.Resolve(null);
+        await failed.WaitForWarmupAsync();
+        failed.FailWarmupForTest(new InvalidOperationException("compilation failed"));
+
+        await manager.LoadSolutionAsync(_slnx, wholeSolution: true);
+
+        Assert.Equal(AllProjects, ProjectNames(manager).Length);
+    }
+
+    [Fact]
+    public async Task ListSolutions_PathGivenInAnotherCase_StillMarksTheSolutionActive()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(_slnx, Unrelated);
+
+        await manager.LoadSolutionAsync(_slnx.ToUpperInvariant());
+
+        Assert.True(Assert.Single(manager.ListSolutions()).IsActive);
+    }
+
+    [Fact]
     public async Task LoadSolutionAsync_WithoutAFilter_KeepsTheFilteredLoad()
     {
         using var manager = MultiSolutionManager.CreateEmpty();

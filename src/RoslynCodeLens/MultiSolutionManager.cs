@@ -208,7 +208,7 @@ public sealed class MultiSolutionManager : IDisposable
         {
             requested = ++_loadClock;
             if (filter is null && _managers.TryGetValue(normalised, out var loaded)
-                && (!wholeSolution || loaded is { Filter: null, HasLoadFailure: false }))
+                && (!wholeSolution || loaded is { Filter: null, HasLoadFailure: false, HasWarmupFailure: false }))
             {
                 // Asked for the whole solution, so an earlier filtered load that is still running must not replace it.
                 if (wholeSolution)
@@ -218,18 +218,15 @@ public sealed class MultiSolutionManager : IDisposable
             }
         }
 
-        var manager = await OpenReplacementAsync(normalised, filter).ConfigureAwait(false);
-
-        var dropped = Install(normalised, manager, requested, activate, out var superseded);
-
-        // Outside the lock, to avoid blocking other callers.
-        if (dropped is not null)
+        var manager = await OpenAsync(normalised, filter).ConfigureAwait(false);
+        var outcome = InstallAndDispose(normalised, manager, requested, activate, compiled: false);
+        if (outcome == InstallOutcome.NotCompiled)
         {
-            dropped.Dispose();
-            IdleRelease.Request();
+            await CompileAsync(manager).ConfigureAwait(false);
+            outcome = InstallAndDispose(normalised, manager, requested, activate, compiled: true);
         }
 
-        if (superseded)
+        if (outcome == InstallOutcome.Superseded)
             throw new McpToolException(
                 ToolErrorCode.InvalidArgument,
                 "A later load_solution call for this solution asked for other projects and finished first, so this load " +
@@ -239,69 +236,100 @@ public sealed class MultiSolutionManager : IDisposable
         return normalised;
     }
 
+    private enum InstallOutcome
+    {
+        /// <summary>The projects asked for are loaded, by this call or by another one.</summary>
+        Loaded,
+
+        /// <summary>Nothing changed: the manager would replace a loaded solution and has to compile first.</summary>
+        NotCompiled,
+
+        /// <summary>Nothing changed: a later call loaded other projects.</summary>
+        Superseded,
+    }
+
     /// <summary>
-    /// Puts <paramref name="manager"/> in place unless a call made after <paramref name="requested"/> already did that.
-    /// Returns the manager that is no longer needed, which can be the new one, for the caller to dispose outside the lock.
+    /// Puts <paramref name="manager"/> in place unless a call made after <paramref name="requested"/> already loaded the
+    /// path, and disposes the manager that is no longer needed. A method of its own, so that manager is no longer a live
+    /// local when a collection runs after the load.
     /// </summary>
-    private SolutionManager? Install(string path, SolutionManager manager, long requested, bool activate, out bool superseded)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private InstallOutcome InstallAndDispose(string path, SolutionManager manager, long requested, bool activate, bool compiled)
+    {
+        var outcome = Install(path, manager, requested, activate, compiled, out var dropped);
+
+        // Outside the lock, to avoid blocking other callers.
+        if (dropped is not null)
+        {
+            dropped.Dispose();
+            IdleRelease.Request();
+        }
+        return outcome;
+    }
+
+    private InstallOutcome Install(
+        string path, SolutionManager manager, long requested, bool activate, bool compiled, out SolutionManager? dropped)
     {
         lock (_lock)
         {
-            superseded = false;
-            var dropped = _managers.GetValueOrDefault(path);
-            if (dropped is not null)
+            if (_managers.TryGetValue(path, out var current))
             {
                 var times = LoadTimesOf(path);
                 var laterRequest = times.Requested > requested;
-                if ((laterRequest || times.Registered > requested) && ProjectFilter.SelectSame(dropped.Filter, manager.Filter))
+                if ((laterRequest || times.Registered > requested) && ProjectFilter.SelectSame(current.Filter, manager.Filter))
                 {
                     // Another call loaded the same projects meanwhile. Keep those: its caller may be using them.
                     _loadTimes[path] = times with { Requested = Math.Max(times.Requested, requested) };
                     _activeKey = NextActiveKey(_activeKey, path, activate);
-                    return manager;
+                    dropped = manager;
+                    return InstallOutcome.Loaded;
                 }
 
                 if (laterRequest)
                 {
-                    superseded = true;
-                    return manager;
+                    dropped = manager;
+                    return InstallOutcome.Superseded;
+                }
+
+                if (!compiled)
+                {
+                    dropped = null;
+                    return InstallOutcome.NotCompiled;
                 }
             }
 
             _managers[path] = manager;
             _loadTimes[path] = new LoadTimes(requested, ++_loadClock);
             _activeKey = NextActiveKey(_activeKey, path, activate);
-            return dropped;
+            dropped = current;
+            return InstallOutcome.Loaded;
         }
     }
 
-    /// <summary>
-    /// Opens the solution, and when it would replace a loaded one also waits until it has compiled, so a replacement
-    /// that does not load costs nothing but the attempt. Throws when it does not load.
-    /// </summary>
-    private async Task<SolutionManager> OpenReplacementAsync(string path, ProjectFilter? filter)
+    /// <summary>Opens the solution. Throws when that fails.</summary>
+    private async Task<SolutionManager> OpenAsync(string path, ProjectFilter? filter)
     {
         // Reports an open failure through HasLoadFailure rather than throwing.
         var manager = await OpenSolution(path, filter).ConfigureAwait(false);
-        if (manager.HasLoadFailure)
-        {
-            var message = manager.LoadFailureMessage!;
-            manager.Dispose();
-            IdleRelease.Request();
-            throw new McpToolException(
-                ToolErrorCode.InvalidArgument,
-                message,
-                new { solutionPath = path, reason = message });
-        }
-
-        if (!_managers.ContainsKey(path))
+        if (!manager.HasLoadFailure)
             return manager;
 
+        var message = manager.LoadFailureMessage!;
+        manager.Dispose();
+        IdleRelease.Request();
+        throw new McpToolException(
+            ToolErrorCode.InvalidArgument,
+            message,
+            new { solutionPath = path, reason = message });
+    }
+
+    /// <summary>Waits until an opened solution has compiled. Disposes it and throws when that fails.</summary>
+    private async Task CompileAsync(SolutionManager manager)
+    {
         try
         {
             await manager.WaitForWarmupAsync().ConfigureAwait(false);
             _ = manager.GetLoadedSolution(); // throws when the warm-up failed
-            return manager;
         }
         catch
         {
