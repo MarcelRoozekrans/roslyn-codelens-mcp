@@ -19,8 +19,8 @@ public static class FindImplementationsTool
         MultiSolutionManager manager,
         [Description("Type name (simple or fully qualified), or a member as Type.Member, optionally with a parameter list " +
                      "to select one overload: Type.Member(int)")] string symbol,
-        [Description("Maximum number of items to return (default: 200). Items are sorted by file, then line; for a member, " +
-                     "those in compiled assemblies, which have no file, come last.")]
+        [Description("Maximum number of items to return (default: 200). Items are sorted by file, then line; " +
+                     "those in compiled assemblies, which have no file, come last, sorted by name.")]
             int? limit = null,
         [Description(SolutionArgument.Description)] string? solution = null)
     {
@@ -41,23 +41,17 @@ public static class FindImplementationsTool
         object summary = DegradedLoadNotice.ForLookup(loadDiagnostics ?? []) is { } unreliable
             ? new { status, unreliable }
             : new { status };
-        var sorted = Sort(result.Implementations);
-        // Compiled implementations have no file, so they sort first, and hundreds of them implement a framework member
-        // such as IDisposable.Dispose: they would push the source ones past the limit.
-        if (result.IsMember)
-        {
-            sorted = sorted.OrderBy(s => s.File.Length == 0)
-                .ThenBy(s => s.File, StringComparer.Ordinal).ThenBy(s => s.Line)
-                .ThenBy(s => s.FullName, StringComparer.Ordinal).ThenBy(s => s.Origin?.AssemblyVersion, StringComparer.Ordinal)
-                .ToList();
-        }
-
-        return ToolListResult.Create(sorted, limit, summary);
+        return ToolListResult.Create(Sort(result.Implementations), limit, summary);
     }
 
+    // Compiled implementations have no file, and hundreds of them implement a framework type or member such as
+    // IDisposable: listed first, as an empty file name sorts, they would push the source ones past the limit.
     internal static IReadOnlyList<SymbolLocation> Sort(IReadOnlyList<SymbolLocation> items)
         => items
-            .OrderBy(s => s.File, StringComparer.Ordinal)
+            .OrderBy(s => s.File.Length == 0)
+            .ThenBy(s => s.File, StringComparer.Ordinal)
             .ThenBy(s => s.Line)
+            .ThenBy(s => s.FullName, StringComparer.Ordinal)
+            .ThenBy(s => s.Origin?.AssemblyVersion, StringComparer.Ordinal)
             .ToList();
 }

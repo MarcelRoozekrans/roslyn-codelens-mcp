@@ -9,9 +9,7 @@ namespace RoslynCodeLens.Models;
 /// The implementing and derived types, or the implementing and overriding members; empty when <paramref name="Found"/> is
 /// false.
 /// </param>
-/// <param name="IsMember">Whether the name resolved to a member and not to a type.</param>
-public record FindImplementationsResult(
-    bool Found, IReadOnlyList<SymbolLocation> Implementations, bool IsMember = false)
+public record FindImplementationsResult(bool Found, IReadOnlyList<SymbolLocation> Implementations)
 {
     public static FindImplementationsResult NotFound { get; } = new(false, []);
 }
