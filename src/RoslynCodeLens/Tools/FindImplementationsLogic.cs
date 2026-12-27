@@ -61,12 +61,15 @@ public static class FindImplementationsLogic
                     TypeKind.Interface => "interface",
                     _ => "class"
                 };
-                results.Add(new SymbolLocation(kind, fullName, file, line, project, source.IsGenerated(file)));
+                results.Add(new SymbolLocation(kind, fullName, file, line, project, IsGenerated(source, file)));
             }
         }
 
         return new FindImplementationsResult(true, results);
     }
+
+    // A compiled symbol has no file, which SymbolResolver.IsGenerated takes for generated code.
+    private static bool IsGenerated(SymbolResolver source, string file) => file.Length > 0 && source.IsGenerated(file);
 
     /// <summary>
     /// The members a name refers to. "Type.Type" and "Type..ctor" name constructors, which nothing implements, but which
@@ -89,11 +92,10 @@ public static class FindImplementationsLogic
             results.Add(new SymbolLocation(
                 GoToDefinitionLogic.KindOf(member), member.ToDisplayString(), file, line,
                 source.GetProjectName(member),
-                // A compiled member has no file, which IsGenerated takes for generated code.
-                IsGenerated: file.Length > 0 && source.IsGenerated(file),
+                IsGenerated: IsGenerated(source, file),
                 Origin: MetadataSymbolResolver.ToOrigin(member)));
         }
 
-        return new FindImplementationsResult(true, results, IsMember: true);
+        return new FindImplementationsResult(true, results);
     }
 }
