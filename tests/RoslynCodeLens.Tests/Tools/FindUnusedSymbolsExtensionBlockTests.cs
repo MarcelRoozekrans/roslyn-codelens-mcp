@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
 
@@ -216,6 +217,29 @@ public class FindUnusedSymbolsExtensionBlockTests
             """;
 
         Assert.Equal(["Outer", "Outer.Nested.A"], Unused(source));
+    }
+
+    // The compiler merges blocks with the same receiver into one, but in source each is a symbol of its own.
+    [Theory]
+    [InlineData("Lib", "Lib")]
+    [InlineData("Lib(net10.0)", "Lib", "Lib(net11.0)", "Lib")]
+    public void BlocksWithTheSameReceiver_AreAllFoundOnce(params string[] projects)
+    {
+        var file = ("Shared/Ext.cs", """
+            public static class Ext
+            {
+                extension(string s) { public int SizeA => 2; }
+                extension(string s) { public int SizeB => 2; }
+                extension(string t) { public int SizeC => 2; }
+            }
+            """);
+        var (loaded, resolver) = RenameTestWorkspace.CreateCompilations(
+            projects.Chunk(2).Select(p => (p[0], p[1], Array.Empty<string>(), new[] { file })).ToArray());
+
+        var found = SearchSymbolsLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), "Size")
+            .Where(s => s.File.EndsWith("Ext.cs", StringComparison.Ordinal));
+
+        Assert.Equal([3, 4, 5], found.Select(s => s.Line).Order());
     }
 
     private static string[] Unused(string source, Func<UnusedSymbolInfo, string>? show = null) =>

@@ -146,6 +146,12 @@ public partial class SymbolResolver
                     instances[type] = [type];
                     allTypes.Add(type);
                 }
+                else if (type.IsExtension && SymbolEqualityComparer.Default.Equals(type.ContainingType, list[0].ContainingType))
+                {
+                    // Another part of the same extension block: the compiler merges blocks with the same receiver, but in
+                    // source each has a symbol of its own that holds only its own members.
+                    allTypes.Add(type);
+                }
                 else if (!ContainsAssembly(list, type.ContainingAssembly?.Identity.Name))
                 {
                     list.Add(type);
