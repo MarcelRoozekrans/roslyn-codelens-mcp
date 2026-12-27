@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using RoslynCodeLens;
 using RoslynCodeLens.BackgroundTasks;
 using RoslynCodeLens.Models;
@@ -154,10 +155,11 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         Assert.Empty(manager.ListSolutions());
     }
 
+    // The loads are let go in the opposite order, which must not matter.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ConcurrentLoads_TheLaterOneReplacesTheEarlier(bool alreadyLoaded)
+    public async Task ConcurrentLoads_RunInTheOrderTheyWereCalled_AndEachReturnsItsOwn(bool alreadyLoaded)
     {
         using var manager = MultiSolutionManager.CreateEmpty();
         if (alreadyLoaded)
@@ -166,111 +168,219 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         var earlier = manager.LoadSolutionAsync(_slnx, App);
         var later = manager.LoadSolutionAsync(_slnx, Unrelated);
 
-        loads.Finish(App);
-        await earlier;
-        loads.Finish(Unrelated);
-        await later;
+        loads.LetGo(Unrelated);
+        loads.LetGo(App);
+        var (_, first) = await earlier;
+        var (_, second) = await later;
 
+        Assert.Equal([App, Unrelated], loads.Opened);
+        Assert.Same(App, first.Filter);
+        Assert.Same(second, manager.Resolve(null));
         Assert.Equal(["Sample.Unrelated"], ProjectNames(manager));
         Assert.Single(manager.ListSolutions());
     }
 
-    // The caller of the earlier load must not take the other caller's projects for its own.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ConcurrentLoads_TheEarlierOneFinishingLast_FailsAndChangesNothing(bool alreadyLoaded)
+    [Fact]
+    public async Task ConcurrentLoads_AFailedOneDoesNotStopTheNext()
     {
         using var manager = MultiSolutionManager.CreateEmpty();
-        if (alreadyLoaded)
-            await manager.LoadSolutionAsync(_slnx, Shared);
-        var loads = new HeldLoads(manager);
-        var earlier = manager.LoadSolutionAsync(_slnx, App);
+        var earlier = manager.LoadSolutionAsync(_slnx, new ProjectFilter([], ["No.Such.Project"]));
         var later = manager.LoadSolutionAsync(_slnx, Unrelated);
 
-        loads.Finish(Unrelated);
+        await Assert.ThrowsAsync<McpToolException>(() => earlier);
         await later;
-        var loaded = manager.Resolve(null);
-        loads.Finish(App);
-        var error = await Assert.ThrowsAsync<McpToolException>(() => earlier);
 
-        Assert.Contains("later load_solution", error.Message, StringComparison.Ordinal);
-        Assert.Same(loaded, manager.Resolve(null));
         Assert.Equal(["Sample.Unrelated"], ProjectNames(manager));
     }
 
-    // Both callers asked for the same projects, so neither has anything to be told.
     [Theory]
-    [InlineData(true)]
     [InlineData(false)]
-    public async Task ConcurrentLoads_OfTheSameProjects_BothSucceedOnTheFirstToFinish(bool earlierFinishesFirst)
+    [InlineData(true)]
+    public async Task ConcurrentLoads_OfTheWholeSolution_OpenItOnce(bool wholeSolution)
     {
         using var manager = MultiSolutionManager.CreateEmpty();
         var loads = new HeldLoads(manager);
-        var first = new ProjectFilter(["App.*"], ["Sample.Unrelated"]);
-        var second = new ProjectFilter(["app.*"], ["Sample.Unrelated", "Sample.Unrelated"]);
-        var earlier = manager.LoadSolutionAsync(_slnx, first);
-        var later = manager.LoadSolutionAsync(_slnx, second);
+        var earlier = manager.LoadSolutionAsync(_slnx, wholeSolution: wholeSolution);
+        var later = manager.LoadSolutionAsync(_slnx, wholeSolution: wholeSolution);
 
-        loads.Finish(earlierFinishesFirst ? first : second);
-        await (earlierFinishesFirst ? earlier : later);
-        var loaded = manager.Resolve(null);
-        loads.Finish(earlierFinishesFirst ? second : first);
-        await Task.WhenAll(earlier, later);
+        loads.LetGo(null);
 
-        Assert.Same(loaded, manager.Resolve(null));
+        Assert.Same((await earlier).Solution, (await later).Solution);
+        Assert.Single(loads.Opened);
     }
 
-    // The whole solution was asked for last, although nothing had to be loaded for it.
     [Fact]
-    public async Task WholeSolution_AlreadyLoadedWhole_WinsFromAnEarlierLoadStillRunning()
+    public async Task WholeSolution_AfterAFirstLoadThatDidNotCompile_LoadsItAgain()
     {
         using var manager = MultiSolutionManager.CreateEmpty();
-        await manager.LoadSolutionAsync(_slnx);
-        var loads = new HeldLoads(manager);
-        var earlier = manager.LoadSolutionAsync(_slnx, App);
+        var opened = 0;
+        manager.OpenSolution = async (path, filter) =>
+        {
+            var solution = await SolutionManager.CreateAsync(path, filter);
+            await solution.WaitForWarmupAsync();
+            if (++opened == 1)
+                solution.FailWarmupForTest(new InvalidOperationException("compilation failed"));
+            return solution;
+        };
 
-        await manager.LoadSolutionAsync(_slnx, wholeSolution: true);
-        loads.Finish(App);
+        var earlier = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
+        var later = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
+        await Task.WhenAll(earlier, later);
 
-        await Assert.ThrowsAsync<McpToolException>(() => earlier);
+        Assert.Equal(2, opened);
         Assert.Equal(AllProjects, ProjectNames(manager).Length);
     }
 
-    // A solution unloaded meanwhile leaves no later load to give way to.
     [Fact]
-    public async Task EarlierLoad_AfterTheLaterOneWasUnloaded_IsInstalled()
+    public async Task LoadWithoutAFilter_WhileAReplacementLoads_ActivatesWithoutWaiting()
     {
         using var manager = MultiSolutionManager.CreateEmpty();
+        var (_, loaded) = await manager.LoadSolutionAsync(_slnx, Unrelated);
         var loads = new HeldLoads(manager);
-        var earlier = manager.LoadSolutionAsync(_slnx, App);
-        var later = manager.LoadSolutionAsync(_slnx, Unrelated);
-        loads.Finish(Unrelated);
-        await later;
+        var replacement = manager.LoadSolutionAsync(_slnx, App);
+
+        var activation = manager.LoadSolutionAsync(_slnx);
+
+        Assert.True(activation.IsCompletedSuccessfully);
+        Assert.Same(loaded, (await activation).Solution);
+        loads.LetGo(App);
+        await replacement;
+    }
+
+    // The place in line is taken by the call, not when its task gets a thread.
+    [Fact]
+    public async Task BackgroundLoad_IsFollowedByTheCallAfterIt_AndReportsItsOwnProjects()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        using var store = new BackgroundTaskStore();
+        await manager.LoadSolutionAsync(_slnx);
+
+        var task = (BackgroundTaskInfo)await LoadSolutionTool.Execute(
+            manager, store, _slnx, include: ["App.*"], background: true);
+        await LoadSolutionTool.Execute(manager, store, _slnx, wholeSolution: true);
+
+        Assert.Equal(AllProjects, ProjectNames(manager).Length);
+        Assert.Contains("\"loadedProjects\":5", await ResultAsync(store, task), StringComparison.Ordinal);
+    }
+
+    // An unload that was confirmed must not be undone by a load that was called before it.
+    [Fact]
+    public async Task Unload_WhileAReplacementLoads_StaysUnloaded()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(_slnx, Unrelated);
+        var loads = new HeldLoads(manager);
+        var running = manager.LoadSolutionAsync(_slnx, App);
+        var waiting = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
+        var rebuild = manager.RebuildAsync(_slnx);
+
         manager.UnloadSolution(_slnx);
+        loads.LetGo(App);
 
-        loads.Finish(App);
-        await earlier;
+        foreach (var call in new Task[] { running, waiting, rebuild })
+        {
+            var error = await Assert.ThrowsAsync<McpToolException>(() => call);
+            Assert.Contains("was unloaded", error.Message, StringComparison.Ordinal);
+        }
+        Assert.Empty(manager.ListSolutions());
 
-        Assert.Equal(5, ProjectNames(manager).Length);
+        // A call made after the unload is not affected.
+        loads.LetGo(Shared);
+        await manager.LoadSolutionAsync(_slnx, Shared);
+        Assert.Equal(["Shared.Common"], ProjectNames(manager));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Rebuild_WhileAReplacementLoads_RebuildsTheReplacement(bool background)
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        using var store = new BackgroundTaskStore();
+        await manager.LoadSolutionAsync(_slnx, Unrelated);
+        var loads = new HeldLoads(manager);
+        var replacement = manager.LoadSolutionAsync(_slnx, App);
+
+        string result;
+        if (background)
+        {
+            var task = StartBackgroundTaskTool.Execute(manager, store, "rebuild_solution");
+            loads.LetGo(App);
+            result = await ResultAsync(store, task);
+        }
+        else
+        {
+            var rebuild = RebuildSolutionTool.Execute(manager);
+            loads.LetGo(App);
+            result = await rebuild;
+        }
+
+        Assert.Contains(background ? "\"projectCount\":5" : "5 project(s)", result, StringComparison.Ordinal);
+        Assert.Same((await replacement).Solution, manager.Resolve(null));
+    }
+
+    // The replacement starts its watchers while the old solution still holds its own, which can exhaust the host's limit.
+    [Fact]
+    public async Task Replacement_WithoutWatchHandles_StartsWatchingOnceTheOldSolutionIsGone()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(_slnx, Unrelated);
+        var starts = 0;
+        manager.OpenSolution = async (path, filter) =>
+        {
+            var solution = await SolutionManager.CreateAsync(path, filter);
+            await solution.WaitForWarmupAsync();
+            solution.AttachTrackerForTest(new FileChangeTracker(solution.GetLoadedSolution(), path, _ =>
+            {
+                if (++starts == 1)
+                    throw new IOException("no inotify instance left");
+            }));
+            Assert.NotNull(solution.FileWatchFailure);
+            return solution;
+        };
+
+        var (_, replacement) = await manager.LoadSolutionAsync(_slnx, App);
+
+        Assert.Null(replacement.FileWatchFailure);
+    }
+
+    private static async Task<string> ResultAsync(BackgroundTaskStore store, BackgroundTaskInfo task)
+    {
+        for (var i = 0; i < 600; i++)
+        {
+            var info = store.Get(task.TaskId)!;
+            if (info.Status != BackgroundTaskStatus.Running)
+            {
+                Assert.True(info.Status == BackgroundTaskStatus.Succeeded, info.ErrorMessage);
+                return System.Text.Json.JsonSerializer.Serialize(info.Result);
+            }
+            await Task.Delay(100);
+        }
+        throw new TimeoutException("The background task did not finish.");
     }
 
     private static string[] ProjectNames(MultiSolutionManager manager) =>
         manager.Resolve(null).GetLoadedSolution().Solution.Projects.Select(p => p.Name).ToArray();
 
-    /// <summary>Holds each load of a manager until the test lets the one with that filter finish.</summary>
+    /// <summary>Holds each load of a manager until the test lets the one with that filter go, before or after it starts.</summary>
     private sealed class HeldLoads
     {
-        private readonly Dictionary<ProjectFilter, TaskCompletionSource> _held = new(ReferenceEqualityComparer.Instance);
+        private static readonly ProjectFilter Whole = new([], []);
+        private readonly ConcurrentDictionary<ProjectFilter, TaskCompletionSource> _held = new(ReferenceEqualityComparer.Instance);
+        private readonly ConcurrentQueue<ProjectFilter?> _opened = new();
 
         public HeldLoads(MultiSolutionManager manager) => manager.OpenSolution = async (path, filter) =>
         {
-            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _held.Add(filter!, held);
-            await held.Task;
+            _opened.Enqueue(filter);
+            await Hold(filter).Task;
             return await SolutionManager.CreateAsync(path, filter);
         };
 
-        public void Finish(ProjectFilter filter) => _held[filter].SetResult();
+        public IEnumerable<ProjectFilter?> Opened => _opened;
+
+        public void LetGo(ProjectFilter? filter) => Hold(filter).TrySetResult();
+
+        private TaskCompletionSource Hold(ProjectFilter? filter) =>
+            _held.GetOrAdd(filter ?? Whole, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
     }
 }

@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using RoslynCodeLens.Metadata;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
@@ -13,14 +12,13 @@ public sealed class MultiSolutionManager : IDisposable
     private string? _activeKey;
     private readonly Lock _lock = new();
 
-    // The order in which load_solution calls were made and finished, by solution path. Guarded by _lock, and only
-    // meaningful while the path is in _managers.
-    private readonly Dictionary<string, LoadTimes> _loadTimes = new(StringComparer.OrdinalIgnoreCase);
-    private long _loadClock;
+    // Loads and rebuilds of one path run one after another, in the order they were called: the end of the last one, by
+    // solution path. Guarded by _lock.
+    private readonly Dictionary<string, Task> _lastInLine = new(StringComparer.OrdinalIgnoreCase);
 
-    // Requested: when the last call that got this solution was made. Registered: when its projects were put in place.
-    [StructLayout(LayoutKind.Auto)]
-    private readonly record struct LoadTimes(long Requested, long Registered);
+    // How often each path was unloaded, so a load or rebuild that was called before an unload does not undo it.
+    // Guarded by _lock.
+    private readonly Dictionary<string, int> _unloads = new(StringComparer.OrdinalIgnoreCase);
 
     // Runs after an unload, once the unloaded manager is out of reach. Replaceable so a test can observe it
     // without forcing a collection.
@@ -29,7 +27,7 @@ public sealed class MultiSolutionManager : IDisposable
     // Asked for a release after load_solution replaced a loaded solution. Replaceable for the same reason.
     internal IdleMemoryRelease IdleRelease { get; set; } = IdleMemoryRelease.Shared;
 
-    // Opens a solution for load_solution. Replaceable so a test can decide in which order concurrent loads finish.
+    // Opens a solution for load_solution. Replaceable so a test can hold a load.
     internal Func<string, ProjectFilter?, Task<SolutionManager>> OpenSolution { get; set; } = SolutionManager.CreateAsync;
 
     private MultiSolutionManager(ConcurrentDictionary<string, SolutionManager> managers, string? activeKey)
@@ -80,7 +78,7 @@ public sealed class MultiSolutionManager : IDisposable
     public static MultiSolutionManager CreateEmpty() =>
         new(new ConcurrentDictionary<string, SolutionManager>(StringComparer.OrdinalIgnoreCase), null);
 
-    private SolutionManager Active
+    private KeyValuePair<string, SolutionManager> ActiveEntry
     {
         get
         {
@@ -93,7 +91,7 @@ public sealed class MultiSolutionManager : IDisposable
                         ? "No solution loaded. Pass a .sln/.slnx path as argument."
                         : $"Active solution key '{key}' not found in loaded solutions.",
                     new { activeKey = key });
-            return m;
+            return new(key, m);
         }
     }
 
@@ -104,14 +102,17 @@ public sealed class MultiSolutionManager : IDisposable
     /// <c>set_active_solution</c> or <c>load_solution</c> from another caller cannot switch it mid-call.
     /// A named solution never falls back to the active one.
     /// </summary>
-    public SolutionManager Resolve(string? solution)
+    public SolutionManager Resolve(string? solution) => ResolveEntry(solution).Value;
+
+    private KeyValuePair<string, SolutionManager> ResolveEntry(string? solution)
     {
         if (string.IsNullOrWhiteSpace(solution))
-            return Active;
+            return ActiveEntry;
 
         // Match over one snapshot so the key and its manager come from the same moment.
         var snapshot = _managers.ToArray().ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
-        return snapshot[SolutionMatcher.Match(snapshot.Keys, solution)];
+        var key = SolutionMatcher.Match(snapshot.Keys, solution);
+        return new(key, snapshot[key]);
     }
 
 
@@ -163,13 +164,8 @@ public sealed class MultiSolutionManager : IDisposable
             .ToList();
     }
 
-    /// <summary>
-    /// The warning to show when the given solution's files are not being watched (see <see cref="Resolve"/>),
-    /// or <c>null</c> while they are.
-    /// </summary>
-    public string? GetFileWatchWarning(string? solution) => DescribeWatchFailure(Resolve(solution));
-
-    private static string? DescribeWatchFailure(SolutionManager manager) =>
+    /// <summary>The warning to show when a solution's files are not being watched, or <c>null</c> while they are.</summary>
+    internal static string? DescribeWatchFailure(SolutionManager manager) =>
         manager.FileWatchFailure is { } failure ? FileChangeTracker.DescribeWatchFailure(failure) : null;
 
     public string SetActiveSolution(string name)
@@ -180,9 +176,9 @@ public sealed class MultiSolutionManager : IDisposable
     }
 
     /// <summary>
-    /// Loads a solution at runtime and returns its normalised path. The active solution changes to it, unless
-    /// <paramref name="activate"/> is false and there is an active one, so a caller that passes <c>solution</c> per
-    /// call does not switch it for everyone else.
+    /// Loads a solution at runtime. Returns its normalised path and what this call loaded or activated, which a later call
+    /// can replace. The active solution changes to it, unless <paramref name="activate"/> is false and there is an active
+    /// one, so a caller that passes <c>solution</c> per call does not switch it for everyone else.
     /// <para>
     /// For a path that is already loaded, a call without a filter only activates it, and so does
     /// <paramref name="wholeSolution"/> when it is loaded whole. A filter with seeds, or
@@ -190,119 +186,171 @@ public sealed class MultiSolutionManager : IDisposable
     /// solution answers until the replacement is ready and stays when that fails; both are in memory meanwhile (#796).
     /// </para>
     /// <para>
-    /// Of two loads of one path at the same time, the one asked for last stays loaded. The other fails when it finishes
-    /// last, unless both asked for the same projects.
+    /// Takes its place in line before it returns, so of two loads of one path the later call stays loaded. Only
+    /// activating a loaded solution does not wait. A load that was called before the solution was unloaded fails.
     /// </para>
     /// </summary>
-    public async Task<string> LoadSolutionAsync(
+    public Task<(string Path, SolutionManager Solution)> LoadSolutionAsync(
         string solutionPath, ProjectFilter? filter = null, bool activate = true, bool wholeSolution = false)
     {
-        var normalised = Path.GetFullPath(solutionPath);
+        var path = Path.GetFullPath(solutionPath);
         if (filter is { HasSeeds: false })
             filter = null;
         if (wholeSolution && filter is not null)
             throw new ArgumentException("The whole solution has no filter.", nameof(filter));
 
-        long requested;
-        lock (_lock)
-        {
-            requested = ++_loadClock;
-            if (filter is null && _managers.TryGetValue(normalised, out var loaded)
-                && (!wholeSolution || loaded is { Filter: null, HasLoadFailure: false, HasWarmupFailure: false }))
-            {
-                // Asked for the whole solution, so an earlier filtered load that is still running must not replace it.
-                if (wholeSolution)
-                    _loadTimes[normalised] = LoadTimesOf(normalised) with { Requested = requested };
-                _activeKey = NextActiveKey(_activeKey, normalised, activate);
-                return normalised;
-            }
-        }
+        if (filter is null && !wholeSolution && TryActivate(path, wholeSolution: false, activate) is { } loaded)
+            return Task.FromResult((path, loaded));
 
-        var manager = await OpenAsync(normalised, filter).ConfigureAwait(false);
-        var outcome = InstallAndDispose(normalised, manager, requested, activate, compiled: false);
-        if (outcome == InstallOutcome.NotCompiled)
-        {
-            await CompileAsync(manager).ConfigureAwait(false);
-            outcome = InstallAndDispose(normalised, manager, requested, activate, compiled: true);
-        }
-
-        if (outcome == InstallOutcome.Superseded)
-            throw new McpToolException(
-                ToolErrorCode.InvalidArgument,
-                "A later load_solution call for this solution asked for other projects and finished first, so this load " +
-                "was dropped and the projects of the later call stay loaded. Call load_solution again to replace them.",
-                new { solutionPath = normalised });
-
-        return normalised;
-    }
-
-    private enum InstallOutcome
-    {
-        /// <summary>The projects asked for are loaded, by this call or by another one.</summary>
-        Loaded,
-
-        /// <summary>Nothing changed: the manager would replace a loaded solution and has to compile first.</summary>
-        NotCompiled,
-
-        /// <summary>Nothing changed: a later call loaded other projects.</summary>
-        Superseded,
+        return InLineAsync(path, async unloads =>
+            (path, await LoadInTurnAsync(path, filter, activate, wholeSolution, unloads).ConfigureAwait(false)));
     }
 
     /// <summary>
-    /// Puts <paramref name="manager"/> in place unless a call made after <paramref name="requested"/> already loaded the
-    /// path, and disposes the manager that is no longer needed. A method of its own, so that manager is no longer a live
-    /// local when a collection runs after the load.
+    /// Reloads a solution, matched as <see cref="Resolve"/> does when this is called, not when its turn comes: a later
+    /// set_active_solution from another caller must not redirect it. It waits for the loads of that solution called
+    /// before it, so it reloads what those put in place and not a solution about to be replaced.
     /// </summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private InstallOutcome InstallAndDispose(string path, SolutionManager manager, long requested, bool activate, bool compiled)
+    public Task<(int ProjectCount, TimeSpan Elapsed)> RebuildAsync(string? solution)
     {
-        var outcome = Install(path, manager, requested, activate, compiled, out var dropped);
-
-        // Outside the lock, to avoid blocking other callers.
-        if (dropped is not null)
+        var (path, _) = ResolveEntry(solution);
+        return InLineAsync(path, async unloads =>
         {
-            dropped.Dispose();
-            IdleRelease.Request();
-        }
-        return outcome;
+            SolutionManager manager;
+            lock (_lock)
+            {
+                ThrowIfUnloaded(path, unloads);
+                manager = _managers[path];
+            }
+            manager.EnsureReloadable();
+            return await manager.ForceReloadAsync().ConfigureAwait(false);
+        });
     }
 
-    private InstallOutcome Install(
-        string path, SolutionManager manager, long requested, bool activate, bool compiled, out SolutionManager? dropped)
+    /// <summary>
+    /// Runs <paramref name="work"/> once everything called before it for this path has ended. Never runs it on the
+    /// caller's thread, so a background task can take its place in line before it starts.
+    /// </summary>
+    private async Task<T> InLineAsync<T>(string path, Func<int, Task<T>> work)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task previous;
+        int unloads;
+        lock (_lock)
+        {
+            previous = _lastInLine.GetValueOrDefault(path, Task.CompletedTask);
+            _lastInLine[path] = done.Task;
+            unloads = _unloads.GetValueOrDefault(path);
+        }
+
+        try
+        {
+            await previous.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            return await work(unloads).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                if (_lastInLine.GetValueOrDefault(path) == done.Task)
+                    _lastInLine.Remove(path);
+            }
+            done.SetResult();
+        }
+    }
+
+    private async Task<SolutionManager> LoadInTurnAsync(
+        string path, ProjectFilter? filter, bool activate, bool wholeSolution, int unloads)
     {
         lock (_lock)
         {
-            if (_managers.TryGetValue(path, out var current))
+            ThrowIfUnloaded(path, unloads);
+        }
+        if (filter is null && TryActivate(path, wholeSolution, activate) is { } loaded)
+            return loaded;
+
+        var manager = await OpenAsync(path, filter).ConfigureAwait(false);
+        try
+        {
+            // Nothing else puts a solution in place at this path now, so only an unload can change the answer.
+            if (_managers.ContainsKey(path))
             {
-                var times = LoadTimesOf(path);
-                var laterRequest = times.Requested > requested;
-                if ((laterRequest || times.Registered > requested) && ProjectFilter.SelectSame(current.Filter, manager.Filter))
-                {
-                    // Another call loaded the same projects meanwhile. Keep those: its caller may be using them.
-                    _loadTimes[path] = times with { Requested = Math.Max(times.Requested, requested) };
-                    _activeKey = NextActiveKey(_activeKey, path, activate);
-                    dropped = manager;
-                    return InstallOutcome.Loaded;
-                }
+                await manager.WaitForWarmupAsync().ConfigureAwait(false);
+                _ = manager.GetLoadedSolution(); // throws when the warm-up failed
+            }
+            InstallAndDisposeReplaced(path, manager, activate, unloads);
+        }
+        catch
+        {
+            manager.Dispose();
+            IdleRelease.Request();
+            throw;
+        }
 
-                if (laterRequest)
-                {
-                    dropped = manager;
-                    return InstallOutcome.Superseded;
-                }
+        // The replaced solution may have held the watch handles that this one needs.
+        manager.RetryWatching();
 
-                if (!compiled)
-                {
-                    dropped = null;
-                    return InstallOutcome.NotCompiled;
-                }
+        // A first load answers as soon as it is open, but its turn ends when it has compiled, so the next in line sees
+        // whether that worked.
+        await manager.WaitForWarmupAsync().ConfigureAwait(false);
+        lock (_lock)
+        {
+            ThrowIfUnloaded(path, unloads);
+        }
+        return manager;
+    }
+
+    /// <summary>
+    /// Activates the solution at <paramref name="path"/> and returns it, or returns null when there is none or, with
+    /// <paramref name="wholeSolution"/>, when it is not the whole solution in a usable state.
+    /// </summary>
+    private SolutionManager? TryActivate(string path, bool wholeSolution, bool activate)
+    {
+        lock (_lock)
+        {
+            if (!_managers.TryGetValue(path, out var loaded)
+                || (wholeSolution && loaded is not { Filter: null, HasLoadFailure: false, HasWarmupFailure: false }))
+            {
+                return null;
             }
 
-            _managers[path] = manager;
-            _loadTimes[path] = new LoadTimes(requested, ++_loadClock);
             _activeKey = NextActiveKey(_activeKey, path, activate);
-            dropped = current;
-            return InstallOutcome.Loaded;
+            return loaded;
+        }
+    }
+
+    // Call with _lock held.
+    private void ThrowIfUnloaded(string path, int unloads)
+    {
+        if (_unloads.GetValueOrDefault(path) != unloads)
+            throw new McpToolException(
+                ToolErrorCode.InvalidArgument,
+                "The solution was unloaded while this call was waiting or running, so it stays unloaded. Call load_solution " +
+                "to load it again.",
+                new { solutionPath = path });
+    }
+
+    /// <summary>
+    /// Puts <paramref name="manager"/> in place and disposes the one it replaces. A method of its own, so that one is no
+    /// longer a live local when a collection runs after the load.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void InstallAndDisposeReplaced(string path, SolutionManager manager, bool activate, int unloads)
+    {
+        SolutionManager? replaced;
+        lock (_lock)
+        {
+            ThrowIfUnloaded(path, unloads);
+            _managers.TryGetValue(path, out replaced);
+            _managers[path] = manager;
+            _activeKey = NextActiveKey(_activeKey, path, activate);
+        }
+
+        // Outside the lock, to avoid blocking other callers.
+        if (replaced is not null)
+        {
+            replaced.Dispose();
+            IdleRelease.Request();
         }
     }
 
@@ -322,25 +370,6 @@ public sealed class MultiSolutionManager : IDisposable
             message,
             new { solutionPath = path, reason = message });
     }
-
-    /// <summary>Waits until an opened solution has compiled. Disposes it and throws when that fails.</summary>
-    private async Task CompileAsync(SolutionManager manager)
-    {
-        try
-        {
-            await manager.WaitForWarmupAsync().ConfigureAwait(false);
-            _ = manager.GetLoadedSolution(); // throws when the warm-up failed
-        }
-        catch
-        {
-            manager.Dispose();
-            IdleRelease.Request();
-            throw;
-        }
-    }
-
-    // Read under _lock. A solution given at startup has no times: every load is later than it.
-    private LoadTimes LoadTimesOf(string path) => _loadTimes.GetValueOrDefault(path);
 
     /// <summary>
     /// The active key after loading <paramref name="loaded"/>. Without activation the current key stays,
@@ -386,7 +415,10 @@ public sealed class MultiSolutionManager : IDisposable
             }
 
             if (_managers.TryRemove(key, out var manager))
+            {
                 managerToDispose = manager;
+                _unloads[key] = _unloads.GetValueOrDefault(key) + 1;
+            }
         }
 
         managerToDispose?.Dispose();

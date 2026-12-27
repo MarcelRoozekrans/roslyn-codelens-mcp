@@ -16,16 +16,4 @@ public sealed record ProjectFilter(
     IReadOnlyList<string> RootProjects)
 {
     public bool HasSeeds => Include.Count > 0 || RootProjects.Count > 0;
-
-    /// <summary>
-    /// True when both filters name the same seeds, in any order. No filter selects the whole solution.
-    /// </summary>
-    internal static bool SelectSame(ProjectFilter? x, ProjectFilter? y)
-    {
-        if (x is null || y is null)
-            return x is null && y is null;
-
-        return x.Include.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(y.Include)
-            && x.RootProjects.ToHashSet(StringComparer.Ordinal).SetEquals(y.RootProjects);
-    }
 }

@@ -147,7 +147,7 @@ public class MultiSolutionManagerTests : IAsyncLifetime
     {
         var multi = MultiSolutionManager.CreateEmpty();
 
-        var loaded = await multi.LoadSolutionAsync(_solutionPath);
+        var (loaded, _) = await multi.LoadSolutionAsync(_solutionPath);
 
         Assert.Contains("TestSolution", loaded, StringComparison.OrdinalIgnoreCase);
         multi.Resolve(null).EnsureLoaded(); // must not throw — solution is active
@@ -164,7 +164,7 @@ public class MultiSolutionManagerTests : IAsyncLifetime
         await multi.Resolve(null).WaitForWarmupAsync();
 
         // Load the same solution again — should not throw, just activate
-        var loaded = await multi.LoadSolutionAsync(_solutionPath);
+        var (loaded, _) = await multi.LoadSolutionAsync(_solutionPath);
 
         Assert.Contains("TestSolution", loaded, StringComparison.OrdinalIgnoreCase);
         var list = multi.ListSolutions();

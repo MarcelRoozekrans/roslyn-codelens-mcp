@@ -733,6 +733,16 @@ public sealed class SolutionManager : IDisposable
         get { lock (_lock) return _tracker?.WatchFailure; }
     }
 
+    /// <summary>Starts the file watchers again when they could not start before. Does nothing while they run.</summary>
+    internal void RetryWatching()
+    {
+        FileChangeTracker? tracker;
+        lock (_lock)
+            tracker = _tracker;
+        if (tracker is { IsWatching: false })
+            tracker.RetryWatching();
+    }
+
     public async Task<(int ProjectCount, TimeSpan Elapsed)> ForceReloadAsync()
     {
         if (_solutionPath == null)

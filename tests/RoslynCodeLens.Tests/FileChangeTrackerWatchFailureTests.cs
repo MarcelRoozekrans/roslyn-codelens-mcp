@@ -238,7 +238,7 @@ public class FileChangeTrackerWatchFailureTests
         Assert.NotNull(info.FileWatchWarning);
         Assert.Contains("no inotify instance left", info.FileWatchWarning, StringComparison.Ordinal);
         Assert.Contains("rebuild_solution", info.FileWatchWarning, StringComparison.Ordinal);
-        Assert.Equal(info.FileWatchWarning, multi.GetFileWatchWarning(SolutionPath));
+        Assert.Equal(info.FileWatchWarning, MultiSolutionManager.DescribeWatchFailure(multi.Resolve(SolutionPath)));
     }
 
     [Fact]
@@ -251,6 +251,6 @@ public class FileChangeTrackerWatchFailureTests
             SolutionPath);
 
         Assert.Null(Assert.Single(multi.ListSolutions()).FileWatchWarning);
-        Assert.Null(multi.GetFileWatchWarning(SolutionPath));
+        Assert.Null(MultiSolutionManager.DescribeWatchFailure(multi.Resolve(SolutionPath)));
     }
 }
