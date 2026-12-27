@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.27.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.27.0...v2.27.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **get_code_fixes:** apply the analyzer allowlist to code fix providers ([#848](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/848)) ([3d2c9ce](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3d2c9ce832c7b9b67f69dc7a7105d7c16a39ce65))
+
 ## [2.27.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.26.1...v2.27.0) (2026-12-27)
 
 
