@@ -4,10 +4,11 @@ using RoslynCodeLens.Models;
 namespace RoslynCodeLens;
 
 /// <summary>
-/// Safety gates shared by every tool that rewrites the solution (rename_symbol, change_signature):
-/// the degraded-load guard and the compiler-diagnostics delta that turns "this edit would introduce
-/// new errors" into reportable <see cref="RenameConflict"/>s. Both tools must judge risk the same
-/// way, so the logic lives here once rather than being copied per tool.
+/// Safety gates shared by the tools that write source files: the degraded-load guard
+/// (rename_symbol, change_signature, apply_code_action) and the compiler-diagnostics delta that turns
+/// "this edit would introduce new errors" into reportable <see cref="RenameConflict"/>s (rename_symbol,
+/// change_signature). The tools must judge risk the same way, so the logic lives here once rather than
+/// being copied per tool.
 /// </summary>
 public static class SolutionChangeSafety
 {
@@ -15,7 +16,7 @@ public static class SolutionChangeSafety
     /// Apply-mode refusal message for a degraded load, or null when there is nothing to refuse.
     /// A load with missing references can make Roslyn miss references entirely, silently producing
     /// an incomplete rewrite; writing in that state is refused unless the caller forces it.
-    /// <paramref name="operation"/> names the edit in prose ("rename", "signature change").
+    /// <paramref name="operation"/> names the edit in prose ("rename", "signature change", "code action").
     /// </summary>
     public static string? DegradedApplyRefusal(LoadedSolution loaded, bool force, string operation)
     {

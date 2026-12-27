@@ -8,7 +8,7 @@ public static class ApplyCodeActionLogic
     public static async Task<CodeActionResult> ExecuteAsync(
         LoadedSolution loaded, string filePath, int line, int column,
         int? endLine, int? endColumn,
-        string actionTitle, bool preview,
+        string actionTitle, bool preview, bool force,
         CommitWrittenDocuments? commitToMemory, CancellationToken ct)
     {
         var normalizedPath = Path.GetFullPath(filePath);
@@ -49,9 +49,25 @@ public static class ApplyCodeActionLogic
                 ErrorMessage: $"No compilation available for project: {targetProject.Name}");
         }
 
-        return await CodeActionRunner.ApplyActionAsync(
+        // An action computed with missing references can produce an incomplete edit, so writing one is refused
+        // unless forced, and a preview says so.
+        var degradedRefusal = preview
+            ? null
+            : SolutionChangeSafety.DegradedApplyRefusal(loaded, force, "code action");
+        if (degradedRefusal != null)
+            return new CodeActionResult(Success: false, Title: actionTitle, Edits: [], ErrorMessage: degradedRefusal);
+
+        var result = await CodeActionRunner.ApplyActionAsync(
             targetProject, targetDocument, compilation,
             line, column, endLine, endColumn,
             actionTitle, preview, commitToMemory, ct).ConfigureAwait(false);
+
+        return preview && result.Success && loaded.Degraded
+            ? result with
+            {
+                Warning = SolutionChangeSafety.DegradedPreviewWarning(
+                    loaded, "code action", "Applying it is refused unless force=true."),
+            }
+            : result;
     }
 }
