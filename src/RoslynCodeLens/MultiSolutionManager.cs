@@ -216,11 +216,13 @@ public sealed class MultiSolutionManager : IDisposable
         var (path, _) = ResolveEntry(solution);
         return InLineAsync(path, async unloads =>
         {
-            SolutionManager manager;
+            SolutionManager? manager;
             lock (_lock)
             {
                 ThrowIfUnloaded(path, unloads);
-                manager = _managers[path];
+                // Also when it was unloaded between the match above and taking the place in line.
+                if (!_managers.TryGetValue(path, out manager))
+                    throw Unloaded(path);
             }
             manager.EnsureReloadable();
             return await manager.ForceReloadAsync().ConfigureAwait(false);
@@ -290,8 +292,8 @@ public sealed class MultiSolutionManager : IDisposable
         // The replaced solution may have held the watch handles that this one needs.
         manager.RetryWatching();
 
-        // A first load answers as soon as it is open, but its turn ends when it has compiled, so the next in line sees
-        // whether that worked.
+        // A first load is in place as soon as it is open, but its turn ends when it has compiled, so the next in line
+        // sees whether that worked.
         await manager.WaitForWarmupAsync().ConfigureAwait(false);
         lock (_lock)
         {
@@ -323,12 +325,14 @@ public sealed class MultiSolutionManager : IDisposable
     private void ThrowIfUnloaded(string path, int unloads)
     {
         if (_unloads.GetValueOrDefault(path) != unloads)
-            throw new McpToolException(
-                ToolErrorCode.InvalidArgument,
-                "The solution was unloaded while this call was waiting or running, so it stays unloaded. Call load_solution " +
-                "to load it again.",
-                new { solutionPath = path });
+            throw Unloaded(path);
     }
+
+    private static McpToolException Unloaded(string path) => new(
+        ToolErrorCode.InvalidArgument,
+        "The solution was unloaded while this call was waiting or running, so it stays unloaded. Call load_solution " +
+        "to load it again.",
+        new { solutionPath = path });
 
     /// <summary>
     /// Puts <paramref name="manager"/> in place and disposes the one it replaces. A method of its own, so that one is no
