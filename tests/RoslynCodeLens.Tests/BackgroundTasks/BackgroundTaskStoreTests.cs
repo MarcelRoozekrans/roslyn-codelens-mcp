@@ -116,6 +116,24 @@ public class BackgroundTaskStoreTests
         await WaitForTerminal(store, info.TaskId).ConfigureAwait(false);
     }
 
+    // More tasks than there are adjective and noun pairs, so some must share a pair.
+    [Fact]
+    public async Task Start_MoreTasksThanNames_EachKeepsItsOwnIdAndResult()
+    {
+        using var store = new BackgroundTaskStore();
+        var ids = Enumerable.Range(0, 1000)
+            .Select(i => store.Start("test_tool", _ => Task.FromResult<object?>(i)).TaskId)
+            .ToList();
+
+        var results = new List<object?>();
+        foreach (var id in ids)
+            results.Add((await store.WaitAsync(id, TimeSpan.FromSeconds(30), CancellationToken.None))!.Result);
+
+        Assert.Equal(ids.Count, ids.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(Enumerable.Range(0, 1000).Cast<object?>(), results);
+        Assert.Equal(ids.Count, store.ListRunning().Count);
+    }
+
     [Fact]
     public async Task Start_SucceededTask_PreservesResult()
     {
