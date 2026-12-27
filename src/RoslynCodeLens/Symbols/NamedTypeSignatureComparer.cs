@@ -14,6 +14,9 @@ namespace RoslynCodeLens.Symbols;
 // owned by its SymbolResolver.
 // Intentional omissions: type-parameter names (may differ between source and metadata) and
 // assembly version (to tolerate multi-targeting and binding redirects).
+// The extension blocks of a class have no name, so the receiver tells them apart, compared as SymbolSignatureComparer
+// compares a parameter. Not their metadata name: it also changes with the receiver's name, attributes and nullability,
+// in which the target frameworks of one project can differ.
 // Null-safe on ContainingNamespace and ContainingAssembly to tolerate ErrorTypeSymbol
 // instances (e.g. NoPiaMissingCanonicalTypeSymbol) that surface from AllInterfaces / BaseType
 // when references are unresolved.
@@ -32,6 +35,7 @@ internal sealed class NamedTypeSignatureComparer : IEqualityComparer<INamedTypeS
 		if (x is null || y is null) return false;
 		if (x.Arity != y.Arity
 			|| !string.Equals(x.Name, y.Name, StringComparison.Ordinal)
+			|| !string.Equals(ReceiverKey(x), ReceiverKey(y), StringComparison.Ordinal)
 			|| !NamespacesEqual(x.ContainingNamespace, y.ContainingNamespace))
 		{
 			return false;
@@ -47,12 +51,19 @@ internal sealed class NamedTypeSignatureComparer : IEqualityComparer<INamedTypeS
 	{
 		return HashCode.Combine(
 			obj.Name,
+			ReceiverKey(obj),
 			obj.Arity,
 			NamespaceHashCode(obj.ContainingNamespace),
 			obj.ContainingType is { } containingType
 				? GetHashCode(containingType)
 				: StringComparer.Ordinal.GetHashCode(_forwarding.GetCanonicalAssemblyName(obj) ?? string.Empty));
 	}
+
+	// Null for any type but an extension block, and for a block whose receiver does not parse.
+	private static string? ReceiverKey(INamedTypeSymbol type) =>
+		type is { IsExtension: true, ExtensionParameter: { } receiver }
+			? $"{receiver.RefKind} {SymbolSignatureComparer.TypeKey(receiver.Type)}"
+			: null;
 
 	// Name by name rather than through ToDisplayString(): the index hashes every type of every compilation.
 	private static bool NamespacesEqual(INamespaceSymbol? x, INamespaceSymbol? y)

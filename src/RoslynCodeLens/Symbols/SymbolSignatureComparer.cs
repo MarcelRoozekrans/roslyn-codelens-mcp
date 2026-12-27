@@ -103,7 +103,7 @@ internal sealed class SymbolSignatureComparer : IEqualityComparer<ISymbol>
 
 	// The display string, with each type parameter replaced by its position. Display strings leave out the assembly on
 	// purpose, see the header comment.
-	private static string TypeKey(ITypeSymbol type)
+	internal static string TypeKey(ITypeSymbol type)
 	{
 		if (!ContainsTypeParameter(type))
 			return type.ToDisplayString(TypeFormat);

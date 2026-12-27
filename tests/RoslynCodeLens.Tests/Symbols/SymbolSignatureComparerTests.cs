@@ -51,6 +51,35 @@ public class SymbolSignatureComparerTests
 		return (sourceSymbol, metadataSymbol);
 	}
 
+	// Extension blocks have no name, so the receiver tells them apart. As for a parameter, nullability, attributes and the
+	// names of type parameters do not count: target frameworks of one project can differ in them.
+	[Theory]
+	[InlineData("extension(string s)", "extension(int s)", false)]
+	[InlineData("extension(int s)", "extension(ref int s)", false)]
+	[InlineData("extension<T>(T[] s)", "extension<T>(T s)", false)]
+	[InlineData("extension(string s)", "extension(string other)", true)]
+	[InlineData("extension(string s)", "extension(string? s)", true)]
+	[InlineData("extension(string s)", "extension([System.Diagnostics.CodeAnalysis.NotNull] string s)", true)]
+	[InlineData("extension<T>(T[] s)", "extension<U>(U[] s)", true)]
+	public void ExtensionBlocks_AreComparedByTheirReceiver(string first, string second, bool same)
+	{
+		var (x, y) = (Block(first), Block(second));
+
+		Assert.Equal(same, TypeComparer.Equals(x, y));
+		Assert.Equal(same, SymbolComparer.Equals(x.GetMembers("Size").Single(), y.GetMembers("Size").Single()));
+		if (same)
+			Assert.Equal(TypeComparer.GetHashCode(x), TypeComparer.GetHashCode(y));
+
+		static INamedTypeSymbol Block(string declaration)
+		{
+			var compilation = CSharpCompilation.Create("Lib",
+				[CSharpSyntaxTree.ParseText($"#nullable enable\npublic static class Ext {{ {declaration} {{ public int Size => 2; }} }}")],
+				[TestReferences.CoreLib], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+			Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+			return compilation.GetTypeByMetadataName("Ext")!.GetTypeMembers().Single(t => t.IsExtension);
+		}
+	}
+
 	[Fact]
 	public void RoslynDefault_SameTypeFromDifferentCompilations_AreNotEqual()
 	{

@@ -31,6 +31,9 @@ public static class FindUnusedSymbolsLogic
         {
             if (!type.Locations.Any(l => l.IsInSource)) continue;
 
+            // The members of an extension block are checked with those of the class around it.
+            if (type.IsExtension) continue;
+
             var projectName = resolver.GetProjectName(type);
             if (ShouldSkipType(type, includeInternal)) continue;
 
@@ -44,6 +47,16 @@ public static class FindUnusedSymbolsLogic
             if (IsMarkupInfrastructure(markupSource))
                 continue;
 
+            // An extension block has no name to report, and the class also has a static method for each member of its
+            // blocks. Those stand for the members the user wrote, so the members of the blocks are checked instead.
+            var blockMembers = type.GetTypeMembers().Where(t => t.IsExtension).SelectMany(t => t.GetMembers()).ToList();
+            var blockImplementations = blockMembers.SelectMany(ExtensionImplementations).ToHashSet<ISymbol>(SymbolEqualityComparer.Default);
+            var ownMembers = type.GetMembers().Where(m => !blockImplementations.Contains(m)).ToList();
+
+            // A static class with extension methods is likely DI setup, so neither it nor its own members are reported.
+            var isExtensionMethodClass = type.IsStatic && ownMembers.Any(m => m is IMethodSymbol { IsExtensionMethod: true });
+            if (isExtensionMethodClass && blockMembers.Count == 0) continue;
+
             var typeReason = ClassifyWithLocation(type, resolver);
             if (typeReason != DeadCodeFilters.Reason.None)
             {
@@ -51,14 +64,15 @@ public static class FindUnusedSymbolsLogic
                 continue;
             }
 
-            if (!IsUsed(type, referencedSymbols, interfaceImplementations, shared))
+            var members = isExtensionMethodClass ? blockMembers : ownMembers.Concat(blockMembers);
+            if (!isExtensionMethodClass && !IsUsed(type, referencedSymbols, interfaceImplementations, shared))
             {
                 // BenchmarkDotNet discovers a benchmark class by reflection. Count it as filtered,
                 // then still walk its members so a dead helper inside it is reported.
                 if (DeadCodeFilters.IsBenchmarkType(type))
                 {
                     counts[KeyFor(DeadCodeFilters.Reason.Benchmark)]++;
-                    CollectUnusedMembers(type, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results, counts);
+                    CollectUnusedMembers(type, members, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results, counts);
                     continue;
                 }
 
@@ -70,7 +84,7 @@ public static class FindUnusedSymbolsLogic
             }
 
             CollectUnusedMembers(
-                type, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results,
+                type, members, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results,
                 counts);
         }
 
@@ -78,11 +92,11 @@ public static class FindUnusedSymbolsLogic
     }
 
     private static void CollectUnusedMembers(
-        INamedTypeSymbol type, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
-        SharedDeclarations shared, bool includeInternal, string projectName, SymbolResolver resolver, List<UnusedSymbolInfo> results,
-        Dictionary<string, int> counts)
+        INamedTypeSymbol type, IEnumerable<ISymbol> members, HashSet<ISymbol> referencedSymbols,
+        HashSet<ISymbol> interfaceImplementations, SharedDeclarations shared, bool includeInternal, string projectName,
+        SymbolResolver resolver, List<UnusedSymbolInfo> results, Dictionary<string, int> counts)
     {
-        foreach (var member in type.GetMembers())
+        foreach (var member in members)
         {
             if (ShouldSkipMember(member, includeInternal, interfaceImplementations)) continue;
 
@@ -127,13 +141,17 @@ public static class FindUnusedSymbolsLogic
         ISymbol symbol, HashSet<ISymbol> referencedSymbols, HashSet<ISymbol> interfaceImplementations,
         SharedDeclarations shared)
     {
-        if (referencedSymbols.Contains(symbol))
+        if (IsReferenced(symbol))
             return true;
 
         return shared.InstancesOf(symbol).Any(instance =>
-            referencedSymbols.Contains(instance)
+            IsReferenced(instance)
             || interfaceImplementations.Contains(instance)
             || DeadCodeFilters.Classify(instance) != DeadCodeFilters.Reason.None);
+
+        // A member of an extension block is looked up by its static methods, which code can also call directly.
+        bool IsReferenced(ISymbol instance) =>
+            ExtensionImplementations(instance).DefaultIfEmpty(instance).Any(referencedSymbols.Contains);
     }
 
     /// <summary>
@@ -317,7 +335,8 @@ public static class FindUnusedSymbolsLogic
 
     /// <summary>
     /// Counts <paramref name="symbol"/> and its containing type as referenced, except a
-    /// self-reference inside a generated file (see <see cref="CollectReferencedSymbols"/>).
+    /// self-reference inside a generated file (see <see cref="CollectReferencedSymbols"/>). A member of an extension
+    /// block also counts its static method, and with it the class around the block.
     /// </summary>
     private static void AddReference(
         ISymbol symbol, HashSet<ISymbol> referencedSymbols, bool suppressSelfReferences, string treePath)
@@ -329,6 +348,9 @@ public static class FindUnusedSymbolsLogic
                 referencedSymbols.Add(symbol.OriginalDefinition);
         }
 
+        foreach (var implementation in ExtensionImplementations(symbol))
+            AddReference(implementation, referencedSymbols, suppressSelfReferences, treePath);
+
         if (symbol.ContainingType != null
             && !(suppressSelfReferences && DeclaredInFile(symbol.ContainingType, treePath)))
         {
@@ -336,6 +358,25 @@ public static class FindUnusedSymbolsLogic
             if (symbol.ContainingType.OriginalDefinition != null)
                 referencedSymbols.Add(symbol.ContainingType.OriginalDefinition);
         }
+    }
+
+    /// <summary>
+    /// The static methods that the class around an extension block has for <paramref name="member"/> of the block: one
+    /// for a method or an operator, one per accessor for a property. Empty for any other symbol. Their signature
+    /// includes the receiver, and code can also call them directly.
+    /// </summary>
+    private static IEnumerable<ISymbol> ExtensionImplementations(ISymbol member)
+    {
+        if (member.ContainingType is not { IsExtension: true })
+            return [];
+
+        IEnumerable<IMethodSymbol?> methods = member.OriginalDefinition switch
+        {
+            IMethodSymbol method => [method],
+            IPropertySymbol property => [property.GetMethod, property.SetMethod],
+            _ => [],
+        };
+        return methods.Select(m => m?.AssociatedExtensionImplementation).OfType<ISymbol>();
     }
 
     /// <summary>True when one of the symbol's own declarations lives in <paramref name="path"/>.</summary>
@@ -432,17 +473,6 @@ public static class FindUnusedSymbolsLogic
         // Skip interfaces
         if (type.TypeKind == TypeKind.Interface)
             return true;
-
-        // Skip static classes with extension methods (likely DI setup)
-        if (type.IsStatic)
-        {
-            var members = type.GetMembers();
-            var hasExtensionMethods = members
-                .OfType<IMethodSymbol>()
-                .Any(m => m.IsExtensionMethod);
-            if (hasExtensionMethods)
-                return true;
-        }
 
         // Skip types containing a "Main" method (entry points)
         var mainMembers = type.GetMembers("Main");
