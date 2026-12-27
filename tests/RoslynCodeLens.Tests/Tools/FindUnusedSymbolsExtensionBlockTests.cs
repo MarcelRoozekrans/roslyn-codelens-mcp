@@ -129,6 +129,77 @@ public class FindUnusedSymbolsExtensionBlockTests
         Assert.Equal(["Ops", "Start.Go"], Unused(source.Replace(use + ";", "a;", StringComparison.Ordinal)));
     }
 
+    [Theory]
+    [InlineData("if (c) { }")]
+    [InlineData("while (c) { }")]
+    [InlineData("do { } while (c);")]
+    [InlineData("for (; c; ) { }")]
+    [InlineData("_ = c ? 1 : 2;")]
+    [InlineData("switch (1) { case 1 when c: break; }")]
+    [InlineData("try { } catch when (c) { }")]
+    public void OperatorTrueInACondition_IsUsed(string use)
+    {
+        var source = $$"""
+            public struct C { }
+            public static class Ops
+            {
+                extension(C) { public static bool operator true(C c) => true; public static bool operator false(C c) => false; }
+            }
+            public class Start { public void Go(C c) { {{use}} } }
+            """;
+
+        Assert.Equal(["Start.Go"], Unused(source));
+        Assert.Equal(["Ops", "Start.Go"], Unused(source.Replace(use, "_ = c;", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void ClassWithAnInstanceMethodInItsBlock_IsCheckedLikeAnyOther()
+    {
+        const string source = """
+            public static class Dead { extension(string s) { public int Do() => 2; } }
+            public static class Mixed { extension(string s) { public int Used => 2; public int Idle => 2; public int Do() => 2; } }
+            public class Start { public int Go() => "a".Used; }
+            """;
+
+        Assert.Equal(["Dead", "Mixed.Do", "Mixed.Idle", "Start"], Unused(source));
+    }
+
+    // A class with a classic extension method is skipped, as likely DI setup; the members of its blocks are not.
+    [Fact]
+    public void ClassWithAClassicExtensionMethod_StillHasItsBlockMembersChecked()
+    {
+        const string source = """
+            public static class Setup
+            {
+                public static int AddIt(this string s) => 2;
+                public static int Plain() => 2;
+                extension(string s) { public int Used => 2; public int Idle => 2; }
+            }
+            public class Start { public int Go() => "a".Used; }
+            """;
+
+        Assert.Equal(["Setup.Idle", "Start"], Unused(source));
+    }
+
+    // Each project uses the property of another receiver.
+    [Fact]
+    public void SameMemberNameForTwoReceivers_InALinkedFile_MatchesEachToItsOwn()
+    {
+        var linked = ("Shared/Sizes.cs", """
+            public static class Sizes
+            {
+                extension(string s) { public int Size => 2; }
+                extension(int i)    { public int Size => 2; }
+                extension(long i)   { public int Size => 2; }
+            }
+            """);
+        var workspace = RenameTestWorkspace.CreateCompilations(
+            ("Lib", "Lib", [], [linked, ("Lib/A.cs", "public class A { public int Go() => \"a\".Size; }")]),
+            ("App", "App", [], [linked, ("App/B.cs", "public class B { public int Go() => 1.Size; }")]));
+
+        Assert.Equal(["A:1", "B:1", "Sizes.Size:5"], Unused(workspace, i => $"{i.SymbolName}:{i.Line}").Distinct());
+    }
+
     // The block's own code reads its receiver, which must not make the class look used.
     [Fact]
     public void DeadClassWhoseBlockReadsItsReceiver_IsReported()

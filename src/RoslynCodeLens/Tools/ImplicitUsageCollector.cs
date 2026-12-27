@@ -13,6 +13,18 @@ namespace RoslynCodeLens.Tools;
 /// </summary>
 internal static class ImplicitUsageCollector
 {
+    private static ExpressionSyntax? ConditionOf(SyntaxNode node) => node switch
+    {
+        IfStatementSyntax statement => statement.Condition,
+        WhileStatementSyntax statement => statement.Condition,
+        DoStatementSyntax statement => statement.Condition,
+        ForStatementSyntax statement => statement.Condition,
+        ConditionalExpressionSyntax expression => expression.Condition,
+        WhenClauseSyntax clause => clause.Condition,
+        CatchFilterClauseSyntax clause => clause.FilterExpression,
+        _ => null,
+    };
+
     /// <summary>
     /// Appends to <paramref name="found"/> every member the compiler binds implicitly at
     /// <paramref name="node"/>. Nested constructs are left to their own nodes, so a caller that
@@ -26,6 +38,14 @@ internal static class ImplicitUsageCollector
             && model.GetSymbolInfo(node).Symbol is IMethodSymbol { ContainingType.IsExtension: true } extensionOperator)
         {
             found.Add(extensionOperator);
+        }
+
+        // The operator true of an extension block, which a condition of another type than bool binds.
+        if (ConditionOf(node) is { } condition
+            && model.GetTypeInfo(condition).Type is { SpecialType: not SpecialType.System_Boolean }
+            && model.GetOperation(condition)?.Parent is IUnaryOperation { OperatorMethod: { ContainingType.IsExtension: true } operatorTrue })
+        {
+            found.Add(operatorTrue);
         }
 
         switch (node)
