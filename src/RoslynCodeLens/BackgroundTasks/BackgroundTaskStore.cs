@@ -34,9 +34,7 @@ public sealed class BackgroundTaskStore : IDisposable
 
     public BackgroundTaskInfo Start(string toolName, Func<CancellationToken, Task<object?>> work)
     {
-        var taskId = GenerateTaskId(toolName);
-        var task = new BackgroundTask(taskId, toolName);
-        _tasks[taskId] = task;
+        var task = Register(toolName);
 
         // Counted from here: a queued task already holds on to the solution it is for.
         var queued = IdleRelease.BeginWork();
@@ -136,6 +134,21 @@ public sealed class BackgroundTaskStore : IDisposable
                     removed.Dispose();
             }
         }
+    }
+
+    // There are only 400 names per tool and a finished task keeps its id until it is evicted, so names repeat.
+    // A repeated name gets a number: taking over the id would lose the older task.
+    private BackgroundTask Register(string toolName)
+    {
+        var name = GenerateTaskId(toolName);
+        var task = new BackgroundTask(name, toolName);
+        for (var n = 2; !_tasks.TryAdd(task.TaskId, task); n++)
+        {
+            task.Dispose();
+            task = new BackgroundTask($"{name}-{n}", toolName);
+        }
+
+        return task;
     }
 
     private static string GenerateTaskId(string toolName)

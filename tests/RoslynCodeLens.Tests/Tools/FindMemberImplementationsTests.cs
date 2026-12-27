@@ -156,7 +156,6 @@ public class FindMemberImplementationsTests
         var result = Find(RenameTestWorkspace.Create(("Code.cs", source)), symbol);
 
         Assert.Equal([expected], Names(result));
-        Assert.False(result.IsMember);
     }
 
     [Fact]

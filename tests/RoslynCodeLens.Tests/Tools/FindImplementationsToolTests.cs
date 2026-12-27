@@ -57,6 +57,32 @@ public class FindImplementationsToolTests
         Assert.Contains(results, r => r.FullName.Contains("CrossProjectGreeter", StringComparison.Ordinal));
     }
 
+    // Hundreds of compiled types implement IDisposable, more than the default limit.
+    [Fact]
+    public void FindImplementations_MetadataInterface_ListsTheSolutionsTypesBeforeCompiledOnes()
+    {
+        var result = FindImplementationsLogic.Execute(_loaded, _resolver, _metadata, "System.IDisposable");
+        var inSource = result.Implementations.Count(i => i.File.Length > 0);
+
+        var listed = FindImplementationsTool.BuildResult(result, limit: 200);
+
+        Assert.True(listed.Truncated);
+        Assert.InRange(inSource, 1, 199);
+        Assert.All(listed.Items.Take(inSource), i => Assert.NotEmpty(i.File));
+        Assert.All(listed.Items.Skip(inSource), i => Assert.Empty(i.File));
+        var compiled = listed.Items.Skip(inSource).Select(i => i.FullName).ToList();
+        Assert.Equal(compiled.Order(StringComparer.Ordinal), compiled);
+    }
+
+    [Fact]
+    public void FindImplementations_CompiledType_IsNotMarkedAsGenerated()
+    {
+        var results = FindImplementationsLogic.Execute(
+            _loaded, _resolver, _metadata, "System.IDisposable").Implementations;
+
+        Assert.DoesNotContain(results, r => r.File.Length == 0 && r.IsGenerated);
+    }
+
     [Fact]
     public void Sort_OrdersByFileThenLine()
     {
