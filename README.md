@@ -96,6 +96,16 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 - **get_call_graph** — Transitive caller/callee graph for a method, depth-bounded with cycle detection. `expandDispatch: true` follows abstract, virtual and interface callees declared in source to their implementations and overrides in source, except those a call to that member can be shown not to run, such as an `IRepo<string>` implementation for a call on `IRepo<int>`; a call through `base` adds no `Dispatch` edges. It runs solution-wide searches, so it is slower on large solutions
 - **get_file_overview** — Compound tool: types defined in a file + file-scoped diagnostics in one call
 
+## Read-only tools
+
+Every tool carries the MCP `readOnlyHint` annotation, so a client can approve lookups without asking and still prompt for changes. Six tools are not read-only:
+
+- `rename_symbol`, `change_signature` and `apply_code_action` write source files when `preview` is false.
+- `trust_solution` and `revoke_trust` change which solutions may run analyzers.
+- `load_solution` opens a path the caller chooses, which runs that solution's MSBuild files and source generators.
+
+Read-only means that the tool itself changes nothing outside the server's memory. It does not mean that no project code runs: any tool that compiles a loaded solution, `rebuild_solution` included, runs its source generators, see [SECURITY.md](SECURITY.md). Load only solutions you trust.
+
 ## Response shape
 
 All list-returning tools wrap their results in a uniform envelope:

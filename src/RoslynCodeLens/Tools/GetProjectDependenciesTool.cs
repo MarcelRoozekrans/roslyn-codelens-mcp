@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetProjectDependenciesTool
 {
-    [McpServerTool(Name = "get_project_dependencies"),
+    [McpServerTool(Name = "get_project_dependencies", ReadOnly = true),
      Description("Return the project reference graph (direct and transitive dependencies)")]
     public static ProjectDependencyGraph Execute(
         MultiSolutionManager manager,

@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class AnalyzeDataFlowTool
 {
-    [McpServerTool(Name = "analyze_data_flow"),
+    [McpServerTool(Name = "analyze_data_flow", ReadOnly = true),
      Description("Analyze data flow within a range of statements in a C# method. " +
                  "Returns variables declared, read, written, captured by lambdas, and flowing in/out of the region. " +
                  "Useful for understanding variable lifecycle before extracting code.")]

@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GenerateTestSkeletonTool
 {
-    [McpServerTool(Name = "generate_test_skeleton")]
+    [McpServerTool(Name = "generate_test_skeleton", ReadOnly = true)]
     [Description(
         "Emits a test-class skeleton (parseable C#) for a method or type. " +
         "Pass a type FQN like 'MyApp.Services.OrderService' to get a full test class " +

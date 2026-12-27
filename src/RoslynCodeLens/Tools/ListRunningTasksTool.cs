@@ -10,7 +10,7 @@ public static class ListRunningTasksTool
 {
     private const int DefaultLimit = 50;
 
-    [McpServerTool(Name = "list_running_tasks"),
+    [McpServerTool(Name = "list_running_tasks", ReadOnly = true),
      Description("List background tasks that are running or completed within the last 5 minutes.")]
     public static ToolListResult<BackgroundTaskInfo> Execute(
         BackgroundTaskStore store,

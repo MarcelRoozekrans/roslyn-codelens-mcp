@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetFileOverviewTool
 {
-    [McpServerTool(Name = "get_file_overview"),
+    [McpServerTool(Name = "get_file_overview", ReadOnly = true),
      Description("Get a summary of a C# file: which types are defined in it and any compiler diagnostics. " +
                  "Useful for quickly understanding a file's contents without reading it. " +
                  "Also accepts .razor/.cshtml markup, resolving it to the C# document its source generator produced.")]

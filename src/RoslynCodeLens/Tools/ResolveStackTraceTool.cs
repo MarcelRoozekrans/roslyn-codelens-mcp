@@ -9,7 +9,7 @@ public static class ResolveStackTraceTool
 {
     private const int DefaultLimit = 500;
 
-    [McpServerTool(Name = "resolve_stack_trace"),
+    [McpServerTool(Name = "resolve_stack_trace", ReadOnly = true),
      Description("Map a pasted .NET stack trace to file/line/symbol against the loaded solution, " +
                  "undoing compiler name mangling: async/iterator state machines (`<M>d__N.MoveNext`), " +
                  "lambdas (`<>c` / `<>c__DisplayClass`), local functions (`g__Name|`), explicit interface " +

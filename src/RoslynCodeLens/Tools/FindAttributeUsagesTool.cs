@@ -9,7 +9,7 @@ public static class FindAttributeUsagesTool
 {
     private const int DefaultLimit = 500;
 
-    [McpServerTool(Name = "find_attribute_usages"),
+    [McpServerTool(Name = "find_attribute_usages", ReadOnly = true),
      Description("Find all types and members decorated with a specific attribute (e.g., Obsolete, Authorize, Serializable). " +
                  "Returns an envelope with items, totalCount, truncated, limit, and a byProject summary.")]
     public static ToolListResult<AttributeUsageInfo> Execute(

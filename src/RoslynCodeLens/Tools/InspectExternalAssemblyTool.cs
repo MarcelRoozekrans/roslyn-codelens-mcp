@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class InspectExternalAssemblyTool
 {
-    [McpServerTool(Name = "inspect_external_assembly"),
+    [McpServerTool(Name = "inspect_external_assembly", ReadOnly = true),
      Description("Inspect a referenced closed-source assembly. mode='summary' returns namespaces + type counts; mode='namespace' returns public types and members for the given namespace.")]
     public static ExternalAssemblyOverview Execute(
         MultiSolutionManager manager,

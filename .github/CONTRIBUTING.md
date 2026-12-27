@@ -47,6 +47,7 @@ ci: add NuGet artifact upload to CI
 
 - Logic and tool wrapper are always separate files
 - Tools use `[McpServerToolType]` and `[McpServerTool]` attributes
+- Every `[McpServerTool]` sets `ReadOnly`: `false` when the tool writes files or the trust store, or opens a solution that was not loaded yet, `true` otherwise. A tool with `false` is also added to the list in `ToolReadOnlyHintTests`
 - Logic classes are `internal static` with a single `Execute`/`ExecuteAsync` method
 - All tools receive `SolutionManager` via DI
 

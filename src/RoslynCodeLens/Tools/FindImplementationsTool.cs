@@ -9,7 +9,7 @@ public static class FindImplementationsTool
 {
     private const int DefaultLimit = 200;
 
-    [McpServerTool(Name = "find_implementations"),
+    [McpServerTool(Name = "find_implementations", ReadOnly = true),
      Description("Find all classes/structs implementing an interface or extending a class, or, for a member name such as " +
                  "`IWorker.Run`, the members that implement or override it, explicit implementations included. " +
                  "Returns an envelope with items, totalCount, truncated, limit, and a summary with status: `ok`, " +

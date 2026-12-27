@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetTypeHierarchyTool
 {
-    [McpServerTool(Name = "get_type_hierarchy"),
+    [McpServerTool(Name = "get_type_hierarchy", ReadOnly = true),
      Description("Walk up (base classes, interfaces) and down (derived types) from a type")]
     public static TypeHierarchy Execute(
         MultiSolutionManager manager,

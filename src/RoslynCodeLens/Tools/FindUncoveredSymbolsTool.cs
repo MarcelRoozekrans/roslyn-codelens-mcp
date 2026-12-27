@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class FindUncoveredSymbolsTool
 {
-    [McpServerTool(Name = "find_uncovered_symbols")]
+    [McpServerTool(Name = "find_uncovered_symbols", ReadOnly = true)]
     [Description(
         "Report public methods and properties that no test method transitively reaches " +
         "(within 3 helper hops). Output sorted by cyclomatic complexity descending, " +

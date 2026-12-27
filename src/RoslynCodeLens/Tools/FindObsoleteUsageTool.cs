@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class FindObsoleteUsageTool
 {
-    [McpServerTool(Name = "find_obsolete_usage")]
+    [McpServerTool(Name = "find_obsolete_usage", ReadOnly = true)]
     [Description(
         "Find every call site referencing [Obsolete]-marked symbols in the solution, " +
         "grouped by deprecation message and severity. Sharper than find_attribute_usages " +

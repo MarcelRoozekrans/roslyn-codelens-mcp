@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class LoadSolutionTool
 {
-    [McpServerTool(Name = "load_solution"),
+    [McpServerTool(Name = "load_solution", ReadOnly = false),
      Description("Load a .sln/.slnx solution at runtime and make it the active solution. " +
                  "Both `include` and `rootProjects` match against the project FILE NAME without " +
                  "extension (the .csproj/.vbproj base name), NOT the assembly name. " +

@@ -7,7 +7,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class GetCallGraphTool
 {
-    [McpServerTool(Name = "get_call_graph")]
+    [McpServerTool(Name = "get_call_graph", ReadOnly = true)]
     [Description(
         "Transitive caller and/or callee graph for a method symbol, depth-bounded with cycle " +
         "detection. Output is an adjacency-list dict per direction (callees and/or callers), " +

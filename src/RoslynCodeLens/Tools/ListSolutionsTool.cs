@@ -9,7 +9,7 @@ public static class ListSolutionsTool
 {
     private const int DefaultLimit = 50;
 
-    [McpServerTool(Name = "list_solutions"),
+    [McpServerTool(Name = "list_solutions", ReadOnly = true),
      Description("List all solutions loaded by this server, showing which one is currently active. " +
                  "Each entry includes any projects that were skipped during load (e.g. legacy non-SDK-style projects), " +
                  "with the kind and reason for each skip. " +

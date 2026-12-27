@@ -8,7 +8,7 @@ namespace RoslynCodeLens.Tools;
 [McpServerToolType]
 public static class StartBackgroundTaskTool
 {
-    [McpServerTool(Name = "start_background_task"),
+    [McpServerTool(Name = "start_background_task", ReadOnly = true),
      Description("Queue a long-running tool to run in the background. Returns a taskId; " +
                  "wait with get_task_status and waitSeconds. Allowed tools: rebuild_solution.")]
     public static BackgroundTaskInfo Execute(
