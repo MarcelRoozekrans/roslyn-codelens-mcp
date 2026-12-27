@@ -20,6 +20,14 @@ internal static class ImplicitUsageCollector
     /// </summary>
     public static void Collect(SyntaxNode node, SemanticModel model, List<ISymbol> found)
     {
+        // a + b, -a, a++ and a += b. Only the operators of an extension block: any other operator is declared in the type of
+        // an operand, which the code names somewhere, while nothing names the class around the block.
+        if (node is BinaryExpressionSyntax or PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax or AssignmentExpressionSyntax
+            && model.GetSymbolInfo(node).Symbol is IMethodSymbol { ContainingType.IsExtension: true } extensionOperator)
+        {
+            found.Add(extensionOperator);
+        }
+
         switch (node)
         {
             case CommonForEachStatementSyntax forEach:
