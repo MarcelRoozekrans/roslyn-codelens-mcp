@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.27.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.27.1...v2.27.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **background tasks:** give every task its own id ([#849](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/849)) ([9eb5f82](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/9eb5f8298131ac1483452de27f73f9361f104bed)), refs [#846](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/846)
+* **find_implementations:** list the solution's own types before compiled ones ([#853](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/853)) ([3095afe](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3095afed17e7b6686529457fecac9d3af9122bc4)), refs [#820](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/820)
+
 ## [2.27.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.27.0...v2.27.1) (2026-12-27)
 
 
