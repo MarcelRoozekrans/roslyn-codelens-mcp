@@ -10,7 +10,7 @@
       "args": [
         "--yes",
         "--version",
-        "2.26.1",
+        "2.27.0",
         "RoslynCodeLens.Mcp"
       ],
       "transport": "stdio"

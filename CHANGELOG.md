@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.27.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.26.1...v2.27.0) (2026-12-27)
+
+
+### Features
+
+* **apply_code_action:** refuse to write on a degraded load unless forced ([#844](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/844)) ([5340cb4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/5340cb4425054a920b047bb39c5b01e52542d56a)), refs [#816](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/816)
+* mark lookup tools read-only so clients can tell them from edits ([#842](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/842)) ([0f1151c](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/0f1151c69119e92347395710a6f2cc730578b517)), refs [#757](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/757)
+
 ## [2.26.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.26.0...v2.26.1) (2026-12-26)
 
 
