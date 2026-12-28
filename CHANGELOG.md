@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.28.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.28.0...v2.28.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **file watcher:** pick up a file saved while its solution loads ([#861](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/861)) ([56ee379](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/56ee37902e6834b4b6df751e1357f567ae7b61a2)), refs [#857](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/857)
+
 ## [2.28.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.27.3...v2.28.0) (2026-12-28)
 
 
