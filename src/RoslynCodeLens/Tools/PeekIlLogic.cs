@@ -61,7 +61,7 @@ public static class PeekIlLogic
             var found = OneBuildPerType(
                 request.Select(FindExplicitImplementations(resolver, metadata, request, assembly)), resolver);
             if (found.Count == 0)
-                throw NotFound(metadata, methodSymbol, assembly);
+                throw NotFound(metadata, methodSymbol, request, assembly);
             method = SingleOverload(found, resolver, methodSymbol);
         }
 
@@ -71,21 +71,19 @@ public static class PeekIlLogic
 
     /// <summary>
     /// The member the request names in each assembly that declares its type, which only a source declaration precedes. One
-    /// build stands for an assembly, the first that has the member; with <paramref name="assembly"/> that is the only one.
+    /// build stands for an assembly, the first that has the member. With <paramref name="assembly"/>, the first one that this
+    /// assembly contains: a type can inherit it from another assembly than its own.
     /// </summary>
     private static List<ISymbol> FindNamed(
         SymbolResolver resolver, MetadataSymbolResolver metadata, string methodSymbol, MethodRequest request, AssemblyRequest? assembly)
     {
-        var named = Find(methodSymbol, static _ => true);
-        // The metadata resolver does not read a stack frame's parameters, nor type parameters without a parameter list.
-        return named.Count == 0 && request.HasSignature && !request.IsDocumentationId
-            ? Find(request.Name, symbol => request.Select([symbol]).Count > 0)
-            : named;
+        return WithEitherReading(methodSymbol, request, Find);
 
         List<ISymbol> Find(string name, Func<ISymbol, bool> accept)
         {
             if (assembly != null)
-                return metadata.ResolveInEachAssembly(name, accept, assembly.Matches).Take(1).Select(m => m.Member).ToList();
+                return metadata.ResolveInEachAssembly(name, accept, static _ => true).Select(m => m.Member)
+                    .Where(m => assembly.Matches(m.ContainingAssembly)).Take(1).ToList();
 
             var resolved = metadata.Resolve(name, accept)?.Symbol;
             if (resolved != null && resolved.Locations.Any(l => l.IsInSource))
@@ -107,6 +105,16 @@ public static class PeekIlLogic
         }
     }
 
+    // The metadata resolver does not read a stack frame's parameters, nor type parameters without a parameter list.
+    private static List<ISymbol> WithEitherReading(
+        string methodSymbol, MethodRequest request, Func<string, Func<ISymbol, bool>, List<ISymbol>> find)
+    {
+        var named = find(methodSymbol, static _ => true);
+        return named.Count == 0 && request.HasSignature && !request.IsDocumentationId
+            ? find(request.Name, symbol => request.Select([symbol]).Count > 0)
+            : named;
+    }
+
     // The builds of an assembly can declare different overloads. Those of one build are the choices.
     private static List<IMethodSymbol> OneBuildPerType(List<IMethodSymbol> methods, SymbolResolver resolver)
         => methods
@@ -115,14 +123,23 @@ public static class PeekIlLogic
                 m => SymbolEqualityComparer.Default.Equals(m.ContainingAssembly, type.First().ContainingAssembly)))
             .ToList();
 
-    private static ArgumentException NotFound(MetadataSymbolResolver metadata, string methodSymbol, AssemblyRequest? assembly)
+    private static ArgumentException NotFound(
+        MetadataSymbolResolver metadata, string methodSymbol, MethodRequest request, AssemblyRequest? assembly)
     {
-        if (assembly != null && !metadata.HasAssembly(assembly))
+        const string hint = "Pass a fully-qualified method name with parameter types.";
+        if (assembly == null)
+            return new ArgumentException($"Symbol '{methodSymbol}' not found. {hint}", nameof(methodSymbol));
+        if (!metadata.HasAssembly(assembly))
             return metadata.NotReferenced(assembly, nameof(assembly));
 
+        var elsewhere = WithEitherReading(methodSymbol, request, (name, accept) => metadata
+                .ResolveInEachAssembly(name, accept, static a => a.GetMetadata() != null).Select(m => m.Member).ToList())
+            .Select(m => $"'{m.ContainingAssembly.Identity.GetDisplayName()}'")
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
         return new ArgumentException(
-            $"Symbol '{methodSymbol}' not found{(assembly == null ? "" : $" in assembly '{assembly}'")}. "
-                + "Pass a fully-qualified method name with parameter types.",
+            $"Symbol '{methodSymbol}' not found in assembly '{assembly}'. "
+                + (elsewhere.Count > 0 ? $"It is in {string.Join(", ", elsewhere)}." : hint),
             nameof(methodSymbol));
     }
 

@@ -202,6 +202,37 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         Assert.Contains("not a method", error.Message, StringComparison.Ordinal);
     }
 
+    // Delta and Epsilon each declare Leaf, which inherits Shared from a Root in DeltaBase and EpsilonBase. The assembly is the
+    // one that contains the method, so each one the error lists can be passed with the name as it was, or as it is listed.
+    [Fact]
+    public void Peek_InheritedMethodOfTwoAssemblies_ListsAssembliesThatCanBePassed()
+    {
+        var error = Assert.Throws<McpToolException>(() => _libraries.Peek("Inh.Leaf.Shared()"));
+
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        Assert.Contains(
+            "Inh.Root.Shared() (assembly DeltaBase), Inh.Root.Shared() (assembly EpsilonBase)", error.Message, StringComparison.Ordinal);
+        foreach (var assembly in new[] { "DeltaBase", "EpsilonBase" })
+        {
+            foreach (var symbol in new[] { "Inh.Leaf.Shared()", "Inh.Root.Shared()", "Inh.Leaf.Shared" })
+            {
+                var result = _libraries.Peek(symbol, assembly);
+                Assert.Equal(assembly, result.AssemblyName);
+                Assert.Contains($"ldstr \"{assembly}.Shared\"", result.Il, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("Inh.Leaf.Shared()", "Delta", "It is in 'DeltaBase, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null'")]
+    [InlineData("Lib.Store.Load(String id)", "Beta", "It is in 'Alpha, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null', 'Alpha, Version=2.0.0.0")]
+    public void Peek_MethodThatTheAssemblyLacks_SaysWhereItIs(string symbol, string assembly, string elsewhere)
+    {
+        var error = Assert.Throws<ArgumentException>(() => _libraries.Peek(symbol, assembly));
+        Assert.Contains($"not found in assembly '{assembly}'", error.Message, StringComparison.Ordinal);
+        Assert.Contains(elsewhere, error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Peek_AssemblyOfALoadedProject_IsReportedAsSource()
     {
@@ -321,6 +352,10 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
             solution = AddProject(solution, "App1", alpha1, beta);
             solution = AddProject(solution, "App2", alpha2);
             solution = AddProject(solution, "App3", Compile("Copied", Copied, "1"));
+            var deltaBase = CompileRoot("DeltaBase");
+            var epsilonBase = CompileRoot("EpsilonBase");
+            solution = AddProject(
+                solution, "App4", deltaBase, epsilonBase, CompileLeaf("Delta", deltaBase), CompileLeaf("Epsilon", epsilonBase));
             solution = AddProject(solution, "Copied");
             solution = solution.AddDocument(
                 DocumentId.CreateNewId(solution.Projects.Single(p => p.Name is "Copied").Id), "Copied.cs", Copied, filePath: "Copied/Copied.cs");
@@ -359,11 +394,17 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                     filePath: $"{name}/Program.cs");
         }
 
-        private MetadataReference Compile(string name, string source, string version)
+        private MetadataReference CompileRoot(string name)
+            => Compile(name, $"namespace Inh {{ public class Root {{ public string Shared() => \"{name}.Shared\"; }} }}", "1");
+
+        private MetadataReference CompileLeaf(string name, MetadataReference root)
+            => Compile(name, "namespace Inh { public class Leaf : Root { } }", "1", root);
+
+        private MetadataReference Compile(string name, string source, string version, params MetadataReference[] references)
         {
             var path = Path.Combine(Directory.CreateDirectory(Path.Combine(_directory, version)).FullName, $"{name}.dll");
             var emitted = CSharpCompilation
-                .Create(name, [CSharpSyntaxTree.ParseText(source)], [TestReferences.CoreLib],
+                .Create(name, [CSharpSyntaxTree.ParseText(source)], [TestReferences.CoreLib, .. references],
                     new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
                 .Emit(path);
             Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics.Select(d => d.ToString())));

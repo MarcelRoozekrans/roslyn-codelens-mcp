@@ -129,16 +129,22 @@ public sealed class PEFileCacheTests : IDisposable
                 _cache.Invalidate(_path);
         });
 
-        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+        try
         {
-            for (var i = 0; i < 200; i++)
+            await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
             {
-                using var lease = _cache.Open(_path);
-                AssertReadable(lease);
-            }
-        })));
-        await stop.CancelAsync();
-        await watcher;
+                for (var i = 0; i < 200; i++)
+                {
+                    using var lease = _cache.Open(_path);
+                    AssertReadable(lease);
+                }
+            })));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await watcher;
+        }
 
         _cache.Invalidate(_path);
         Assert.True(IsClosed());

@@ -285,7 +285,7 @@ External symbols have `origin.kind = "metadata"` in tool results. Supply fully-q
   - For constructors: use `..ctor` notation (e.g. `Namespace.Type..ctor(ParamType)`)
   - For explicit interface implementations: continue the type's name with the interface member (e.g. ``System.Collections.Generic.List`1.System.Collections.IList.Add(object)``); the symbol `resolve_stack_trace` prints for one has this form
   - A documentation id (`M:...`) also works
-  - `assembly`: the assembly that declares the type, as a name or `Name, Version=1.2.3.0`. Pass it when `AmbiguousMatch` lists several assemblies, or to read the version an `origin` names
+  - `assembly`: the assembly that contains the method, as a name or `Name, Version=1.2.3.0`; for an inherited method, the base type's assembly. Pass it when `AmbiguousMatch` lists several assemblies, or to read the version an `origin` names
   - Output: raw IL instructions (`IL_0000: ldarg.0`, etc.) — not decompiled C#
   - When to use: after `find_callers` / `get_symbol_context` identifies an interesting external method and you want to understand its implementation
 
