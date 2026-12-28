@@ -52,10 +52,13 @@ internal static class ExplicitImplementationLookup
     /// <param name="implementing">The members that explicitly implement an interface member, by type name and stated
     /// arities; filled here, and shared between lookups.</param>
     /// <param name="isRequest">Whether the name is a request rather than a stack frame's.</param>
+    /// <param name="membersOf">The members of a type to consider. Defaults to those of all its instances, merged.</param>
     public static IReadOnlyList<ISymbol> Find(
         SymbolResolver resolver, string name, string? arityTypeName,
-        Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing, bool isRequest = false)
+        Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing, bool isRequest = false,
+        Func<INamedTypeSymbol, IEnumerable<ISymbol>>? membersOf = null)
     {
+        membersOf ??= type => resolver.GetMembersOfAllInstances(type);
         var frameName = RemoveWhitespace(name);
         var segments = TypeNameNormalizer.StripAngleGenerics(frameName).Split('.');
         // Each split point looks the type up and reads its members; a frame name longer than any real one is not tried.
@@ -67,7 +70,7 @@ internal static class ExplicitImplementationLookup
         {
             var matches = MatchMembers(
                 resolver, string.Join('.', segments[..split]), string.Join('.', segments[split..]), frameName,
-                arityTypeName, implementing, isRequest);
+                arityTypeName, implementing, isRequest, membersOf);
             if (matches != null)
                 return matches;
         }
@@ -81,12 +84,13 @@ internal static class ExplicitImplementationLookup
     /// none fits or, for a frame, when several interfaces do.</summary>
     private static IReadOnlyList<ISymbol>? MatchMembers(
         SymbolResolver resolver, string typeName, string interfaceMember, string frameName, string? arityTypeName,
-        Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing, bool isRequest)
+        Dictionary<(string TypeName, string? ArityTypeName), List<IMethodSymbol>> implementing, bool isRequest,
+        Func<INamedTypeSymbol, IEnumerable<ISymbol>> membersOf)
     {
         if (!implementing.TryGetValue((typeName, arityTypeName), out var members))
         {
             members = FindTypes(resolver, typeName, arityTypeName).Types
-                .SelectMany(type => resolver.GetMembersOfAllInstances(type))
+                .SelectMany(membersOf)
                 .OfType<IMethodSymbol>()
                 .Where(method => method.ExplicitInterfaceImplementations.Length > 0)
                 .ToList();

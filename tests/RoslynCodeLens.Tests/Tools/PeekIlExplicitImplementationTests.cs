@@ -445,6 +445,28 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         Assert.Contains("ldstr \"Other\"", library.Peek("Lib.Store.Other()").Il, StringComparison.Ordinal);
     }
 
+    // A build that replaces the library must not find it held by a call that is over (#802).
+    [Theory]
+    [InlineData("Lib.Store.One(int)", false)]
+    [InlineData("Lib.Store.One(int)", true)]
+    public void AfterACall_OnlyTheCacheHoldsTheFile(string symbol, bool replaced)
+    {
+        using var library = new Library();
+        if (replaced)
+        {
+            library.ReplaceOnDisk("namespace Lib { public class Store { public int Other() => 1; } }");
+            Assert.Throws<McpToolException>(() => library.Peek(symbol));
+        }
+        else
+        {
+            library.Peek(symbol);
+        }
+
+        library.DropFromCache();
+
+        library.OpenExclusively();
+    }
+
     [Fact]
     public void FullName_WinsOverALongerNameThatEndsInIt()
     {
@@ -534,6 +556,14 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
             File.Delete(path);
             if (!delete)
                 File.WriteAllBytes(path, bytes[..(bytes.Length / 3)]);
+        }
+
+        public void DropFromCache() => _peCache.Invalidate(Path.Combine(_directory, "Lib.dll"));
+
+        /// <summary>Throws when any handle on the library's file is left.</summary>
+        public void OpenExclusively()
+        {
+            using var _ = new FileStream(Path.Combine(_directory, "Lib.dll"), FileMode.Open, FileAccess.Read, FileShare.None);
         }
 
         private static void Compile(string source, string path)

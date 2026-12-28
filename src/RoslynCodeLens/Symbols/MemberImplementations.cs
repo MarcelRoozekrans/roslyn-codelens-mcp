@@ -5,6 +5,9 @@ namespace RoslynCodeLens.Symbols;
 /// <summary>A member that a request names through <paramref name="Type"/>, which declares or inherits it.</summary>
 internal readonly record struct RequestedMember(INamedTypeSymbol Type, ISymbol Member);
 
+/// <summary>The overloads that a request fits in <paramref name="Type"/>, declared by it or by one type it inherits from.</summary>
+internal readonly record struct RequestedOverloads(INamedTypeSymbol Type, IReadOnlyList<ISymbol> Members);
+
 /// <summary>
 /// The members that implement or override a member, in every type the solution knows, compiled ones included.
 /// </summary>

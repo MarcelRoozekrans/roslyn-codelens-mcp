@@ -34,11 +34,13 @@ To find available assembly names, call `get_nuget_dependencies`.
 
 `peek_il` disassembles a specific method to MSIL using [ICSharpCode.Decompiler](https://github.com/icsharpcode/ILSpy) (MIT license). Useful for understanding non-obvious behavior in third-party code.
 
+When a method name with parameter types, or a documentation comment id, fits several referenced assemblies, the call fails and lists them; pass one as `assembly`. For an ordinary method, a name without parameter types and type parameters returns the first overload. The name of an explicit interface implementation that fits several fails and lists them.
+
 The IL is always from the build the solution was loaded with. When a DLL was replaced since and that build can no longer be read, the call fails and asks for `rebuild_solution`.
 
 ## Which assembly name to use?
 
-Use the NuGet package name without the version, e.g. `Newtonsoft.Json`. To see all available names:
+Use the NuGet package name without the version, e.g. `Newtonsoft.Json`. When projects reference several versions of an assembly, `inspect_external_assembly` and the `assembly` argument of `peek_il` also accept `Newtonsoft.Json, Version=13.0.0.0`, with the version of the assembly, not of the package. To see all available names:
 
 ```
 Use get_nuget_dependencies
