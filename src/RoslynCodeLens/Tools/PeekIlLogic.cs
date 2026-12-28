@@ -51,11 +51,11 @@ public static class PeekIlLogic
         if (named.Count > 0)
         {
             method = MethodOf(named[0], methodSymbol);
-            // The resolver returns the first overload that fits; a request that states a signature means one of them.
+            // Without a signature, the first overload is the one meant. A signature means one of them.
             if (request.HasSignature)
                 method = SingleOverload(
                     OneBuildPerType(
-                        SelectPerType(named.SelectMany(m => m.ContainingType.GetMembers(m.Name)), request, out _), resolver),
+                        SelectPerType(named, request, out _), resolver),
                     request, resolver, methodSymbol);
         }
         else
@@ -76,9 +76,10 @@ public static class PeekIlLogic
     }
 
     /// <summary>
-    /// The member the request names in each assembly that declares its type, which only a source declaration precedes. One
-    /// build stands for an assembly, the first that has the member. With <paramref name="assembly"/>, the first one that this
-    /// assembly contains: a type can inherit it from another assembly than its own.
+    /// The overloads the request fits in each assembly that declares its type, which only a source declaration precedes. One
+    /// build stands for an assembly, the first that has one. With <paramref name="assembly"/>, those of the first type that
+    /// has any in this assembly: a type can inherit them from another assembly than its own. These are the only candidates,
+    /// so whatever is left out here is not chosen later.
     /// </summary>
     private static List<ISymbol> FindNamed(
         SymbolResolver resolver, MetadataSymbolResolver metadata, string methodSymbol, MethodRequest request, AssemblyRequest? assembly)
@@ -99,8 +100,8 @@ public static class PeekIlLogic
                 return [resolved];
 
             var inEach = metadata.ResolveInEachAssembly(name, accept, IsCompiled);
-            var first = inEach.FirstOrDefault(m => resolved == null || SymbolEqualityComparer.Default.Equals(m.Member, resolved));
-            if (first.Member == null)
+            var first = inEach.FirstOrDefault(m => resolved == null || m.Members.Contains(resolved, SymbolEqualityComparer.Default));
+            if (first.Members == null)
                 return resolved == null ? [] : [resolved];
 
             // A simple name also fits types of other namespaces, which are not the type that was found.
@@ -109,12 +110,12 @@ public static class PeekIlLogic
                 .Where(m => string.Equals(SymbolResolver.FullMetadataName(m.Type), typeName, StringComparison.Ordinal))
                 .Prepend(first)
                 .DistinctBy(m => m.Type, resolver.TypeComparer)
-                .Select(m => m.Member)
+                .SelectMany(m => m.Members)
                 .ToList();
         }
 
         List<ISymbol> InScope(string name, Func<ISymbol, bool> accept, Func<INamedTypeSymbol, bool> inScope)
-            => metadata.ResolveInEachAssembly(name, accept, inScope, assembly!.Matches).Select(m => m.Member).Take(1).ToList();
+            => metadata.ResolveInEachAssembly(name, accept, inScope, assembly!.Matches).Take(1).SelectMany(m => m.Members).ToList();
     }
 
     private static bool IsCompiled(INamedTypeSymbol type) => type.ContainingAssembly?.GetMetadata() != null;
@@ -161,7 +162,7 @@ public static class PeekIlLogic
 
         // Any assembly, but without the members that are hidden, because passing their assembly does not find them either.
         var members = WithEitherReading(methodSymbol, request, (name, accept) => metadata
-            .ResolveInEachAssembly(name, accept, IsCompiled, declaredIn: static _ => true).Select(m => m.Member).ToList());
+            .ResolveInEachAssembly(name, accept, IsCompiled, declaredIn: static _ => true).SelectMany(m => m.Members).ToList());
         if (members.Count == 0)
             members.AddRange(SelectPerType(FindExplicitImplementations(resolver, metadata, request, IsCompiled), request, out _));
         var elsewhere = members

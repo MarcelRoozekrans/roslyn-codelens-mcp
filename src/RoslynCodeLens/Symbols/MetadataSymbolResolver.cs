@@ -64,10 +64,10 @@ public sealed class MetadataSymbolResolver
             if (container == null || container.Locations.Any(l => l.IsInSource))
                 continue;
 
-            var member = FindMemberIncludingInherited(
-                container, memberName, members => firstOfAmbiguous ? query.Select(members, out _) : query.Select(members), accept);
-            if (member != null)
-                return new ResolvedSymbol(member, ToOrigin(member));
+            var members = FindMembersIncludingInherited(
+                container, memberName, accept, found => firstOfAmbiguous ? query.Select(found, out _) : query.Select(found));
+            if (members.Count > 0)
+                return new ResolvedSymbol(members[0], ToOrigin(members[0]));
         }
 
         return null;
@@ -88,9 +88,9 @@ public sealed class MetadataSymbolResolver
     }
 
     /// <summary>
-    /// The member "Type.Member" names in each assembly, and each build of one, that declares the type. As
-    /// <see cref="Resolve"/>, it gives one overload of each, and one that the type inherits if it declares none. Where the
-    /// name fits overloads it cannot choose between, that is the first of them: the caller can still leave out the type.
+    /// The members "Type.Member" names in each assembly, and each build of one, that declares the type: every overload that
+    /// fits, of the type itself or else of the nearest type it inherits from that has one. Where the name fits overloads it
+    /// cannot choose between, they are all included, because the caller can still leave out the type.
     /// </summary>
     /// <param name="name">The name, which can carry a signature.</param>
     /// <param name="accept">The members to consider.</param>
@@ -98,7 +98,7 @@ public sealed class MetadataSymbolResolver
     /// <param name="declaredIn">The assemblies whose members to consider. A type's member that is declared in another
     /// assembly is passed over for one it inherits, unless it hides or overrides that one. Null for the first member that
     /// fits, even if a member that does not fit hides it.</param>
-    internal IReadOnlyList<RequestedMember> ResolveInEachAssembly(
+    internal IReadOnlyList<RequestedOverloads> ResolveInEachAssembly(
         string name, Func<ISymbol, bool> accept, Func<INamedTypeSymbol, bool> inScope, Func<IAssemblySymbol, bool>? declaredIn = null)
     {
         var query = SignatureQuery.Parse(name);
@@ -111,12 +111,12 @@ public sealed class MetadataSymbolResolver
             .Concat(ReferencedAssemblies().Select(assembly => assembly.GetTypeByMetadataName(metadataName)).OfType<INamedTypeSymbol>())
             .Where(inScope)
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
-            .Select(type => (Type: type, Member: FindMemberIncludingInherited(
-                type, memberName, members => query.Select(members, out _),
+            .Select(type => new RequestedOverloads(type, FindMembersIncludingInherited(
+                type, memberName,
                 member => accept(member)
-                    && (declaredIn == null || (declaredIn(member.ContainingAssembly) && !IsHidden(member, type))))))
-            .Where(found => found.Member != null)
-            .Select(found => new RequestedMember(found.Type, found.Member!))
+                    && (declaredIn == null || (declaredIn(member.ContainingAssembly) && !IsHidden(member, type))),
+                members => query.Select(members, out _))))
+            .Where(found => found.Members.Count > 0)
             .ToList();
     }
 
@@ -246,45 +246,25 @@ public sealed class MetadataSymbolResolver
         => parameter.RefKind == RefKind.RefReadOnlyParameter ? RefKind.In : parameter.RefKind;
 
     /// <summary>
-    /// The first member of that name of <paramref name="container"/> or the types it inherits from that
-    /// <paramref name="select"/> selects by signature and <paramref name="accept"/> takes.
+    /// The members of that name which <paramref name="accept"/> takes and <paramref name="select"/> then selects by
+    /// signature, of <paramref name="container"/> or else of the first type it inherits from that has one.
     /// </summary>
-    private static ISymbol? FindMemberIncludingInherited(
-        INamedTypeSymbol container, string memberName, Func<IEnumerable<ISymbol>, IReadOnlyList<ISymbol>> select, Func<ISymbol, bool> accept)
+    private static IReadOnlyList<ISymbol> FindMembersIncludingInherited(
+        INamedTypeSymbol container, string memberName, Func<ISymbol, bool> accept,
+        Func<IEnumerable<ISymbol>, IReadOnlyList<ISymbol>> select)
     {
-        var direct = select(container.GetMembers(memberName)).FirstOrDefault(accept);
-        if (direct != null)
-            return direct;
-
-        // Constructors are not inherited.
-        if (string.Equals(memberName, WellKnownMemberNames.InstanceConstructorName, StringComparison.Ordinal))
-            return null;
-
         // For interfaces, search AllInterfaces for the member. For classes/structs,
         // walk the base chain. Matches how the compiler resolves member-access on
         // the static type.
-        if (container.TypeKind == TypeKind.Interface)
-        {
-            foreach (var iface in container.AllInterfaces)
-            {
-                var member = select(iface.GetMembers(memberName)).FirstOrDefault(accept);
-                if (member != null)
-                    return member;
-            }
-        }
-        else
-        {
-            var current = container.BaseType;
-            while (current != null)
-            {
-                var member = select(current.GetMembers(memberName)).FirstOrDefault(accept);
-                if (member != null)
-                    return member;
-                current = current.BaseType;
-            }
-        }
+        var levels = container.TypeKind == TypeKind.Interface ? container.AllInterfaces.Prepend(container) : BaseTypesAndSelf(container);
 
-        return null;
+        // Constructors are not inherited.
+        if (string.Equals(memberName, WellKnownMemberNames.InstanceConstructorName, StringComparison.Ordinal))
+            levels = [container];
+
+        return levels
+            .Select(level => select(level.GetMembers(memberName).Where(accept)))
+            .FirstOrDefault(members => members.Count > 0) ?? [];
     }
 
     /// <summary>The referenced assemblies, one per identity.</summary>

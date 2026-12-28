@@ -348,6 +348,13 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         Assert.DoesNotContain("It is in", error.Message, StringComparison.Ordinal);
     }
 
+    // Hiding hides Kept(int) and Taken(int). The request also fits an overload that it does not hide.
+    [Theory]
+    [InlineData("Veto.Hiding.Kept(int)", "Zeta.Kept<T>")]
+    [InlineData("Veto.Hiding.Taken(int)", "Zeta.Taken(ref int)")]
+    public void Peek_OneOverloadIsHidden_ReadsTheOtherAndNotTheHiddenOne(string symbol, string body)
+        => Assert.Contains($"ldstr \"{body}\"", _libraries.Peek(symbol, "Zeta").Il, StringComparison.Ordinal);
+
     // The overloads that differ in ref kinds are generic, and the one without type parameters is preferred.
     [Fact]
     public void Peek_NonGenericMethod_IsNotStoppedByGenericOverloads()
@@ -509,7 +516,9 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                 solution, "App4", deltaBase, epsilonBase, CompileLeaf("Delta", deltaBase, ""),
                 CompileLeaf("Epsilon", epsilonBase, "public new string Own() => \"Epsilon.Own\";"));
             var zeta = Compile("Zeta", "namespace Veto { public class Root { public string Run(int a, int b) => \"Zeta.Run\"; "
-                + "public string Name() => \"Zeta.Name\"; public string Part() => \"Zeta.Part\"; } "
+                + "public string Name() => \"Zeta.Name\"; public string Part() => \"Zeta.Part\"; "
+                + "public string Kept(int a) => \"Zeta.Kept\"; public string Kept<T>(int a) => \"Zeta.Kept<T>\"; "
+                + "public string Taken(int a) => \"Zeta.Taken(int)\"; public string Taken(ref int a) => \"Zeta.Taken(ref int)\"; } "
                 + "public class Maker { public string Make<T>() => \"Zeta.Make\"; "
                 + "public string Pick(int a, int b) => \"Zeta.Pick\"; "
                 + "public string Pick<T>(ref int a, int b) => null; public string Pick<T>(int a, ref int b) => null; } }", "1");
@@ -529,7 +538,8 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                             public string Run(ref int a, int b) => "Theta.Lone.Run(ref int, int)";
                             public string Run(int a, ref int b) => "Theta.Lone.Run(int, ref int)";
                         }
-                        public class Hiding : Root { public new string Run(int a, int b) => "Theta.Hiding.Run"; public new int Name; public new class Part { } }
+                        public class Hiding : Root { public new string Run(int a, int b) => "Theta.Hiding.Run"; public new int Name; public new class Part { }
+                            public new string Kept(int a) => "Theta.Kept"; public new string Taken(int a) => "Theta.Taken"; }
                     }
                     """, "1", zeta));
             solution = AddProject(solution, "App6", CompileSwapper("1", "ref int a, int b"));
