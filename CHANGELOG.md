@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.28.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.27.3...v2.28.0) (2026-12-28)
+
+
+### Features
+
+* **load_solution:** replace a loaded solution only once the new one has loaded ([#856](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/856)) ([4c13919](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/4c13919556f3c7f7ce77f6124e55b71d8444b2bf)), refs [#796](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/796)
+
 ## [2.27.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.27.2...v2.27.3) (2026-12-27)
 
 
