@@ -400,18 +400,21 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
     [CaseSensitivePathsFact]
     public async Task SolutionsWhosePathsDifferOnlyInCase_AreLoadedSideBySide()
     {
-        var other = Path.Combine(
-            Path.GetDirectoryName(_slnx)!, Path.GetFileName(_slnx).ToUpperInvariant().Replace(".SLNX", ".slnx", StringComparison.Ordinal));
-        Assert.NotEqual(_slnx, other);
-        File.Copy(_slnx, other);
+        // Names of its own: the test runs for each target framework work in this folder at the same time.
+        var folder = Path.GetDirectoryName(_slnx)!;
+        var id = Guid.NewGuid().ToString("N");
+        var first = Path.Combine(folder, $"case-{id}.slnx");
+        var other = Path.Combine(folder, $"CASE-{id}.slnx");
         try
         {
+            File.Copy(_slnx, first);
+            File.Copy(_slnx, other);
             using var manager = MultiSolutionManager.CreateEmpty();
-            await manager.LoadSolutionAsync(_slnx, Unrelated);
+            await manager.LoadSolutionAsync(first, Unrelated);
             await manager.LoadSolutionAsync(other, App);
 
             var listed = manager.ListSolutions();
-            Assert.Equal(1, Assert.Single(listed, s => string.Equals(s.Path, _slnx, StringComparison.Ordinal)).ProjectCount);
+            Assert.Equal(1, Assert.Single(listed, s => string.Equals(s.Path, first, StringComparison.Ordinal)).ProjectCount);
             var active = Assert.Single(listed, s => s.IsActive);
             Assert.Equal(other, active.Path);
             Assert.Equal(5, active.ProjectCount);
@@ -419,10 +422,11 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
             manager.UnloadSolution(other);
             Assert.Throws<McpToolException>(() => manager.UnloadSolution(other));
 
-            Assert.Equal(_slnx, Assert.Single(manager.ListSolutions(), s => s.IsActive).Path);
+            Assert.Equal(first, Assert.Single(manager.ListSolutions(), s => s.IsActive).Path);
         }
         finally
         {
+            File.Delete(first);
             File.Delete(other);
         }
     }
@@ -526,10 +530,14 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         using var manager = MultiSolutionManager.CreateEmpty();
         await manager.LoadSolutionAsync(_slnx);
         var compiled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        manager.Resolve(null).FailWarmupForTest(compiled.Task, new InvalidOperationException("compilation failed"));
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var starting = manager.Resolve(null);
+        starting.FailWarmupForTest(compiled.Task, new InvalidOperationException("compilation failed"));
+        starting.WarmupAwaitedForTest = () => waiting.TrySetResult();
         var loads = new HeldLoads(manager);
 
         var load = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(60));
         manager.UnloadSolution(_slnx);
         compiled.SetResult();
 

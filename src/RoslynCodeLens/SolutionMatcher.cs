@@ -6,8 +6,9 @@ namespace RoslynCodeLens;
 /// Matches a caller-supplied solution name against the loaded solution keys. One rule for
 /// <c>set_active_solution</c>, <c>unload_solution</c> and every tool's <c>solution</c> argument.
 /// Tiers, first tier with any match wins: exact full path (fully qualified names only), exact file name, substring.
-/// A full path to a .sln or .slnx file means that file, compared as the file system does, or a folder of that name, and never another solution:
-/// App.sln is also a part of App.slnx, and on Linux app.sln is another file. The other tiers ignore case.
+/// A full path to a .sln or .slnx file means that file, or a folder of that name, compared as the file system does, and
+/// never another solution: App.sln is also a part of App.slnx, and on Linux app.sln is another file. The other tiers
+/// ignore case.
 /// A relative name is never resolved against the server's working directory: with one worktree per agent,
 /// <c>App.sln</c> would otherwise silently pick the checkout the server happened to start in. On Windows a
 /// drive-relative name such as <c>\repo\App.sln</c> is rooted but depends on the current drive, so it is not
