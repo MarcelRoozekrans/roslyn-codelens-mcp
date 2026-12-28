@@ -314,6 +314,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         int budget)
     {
         private readonly Dictionary<(ControlFlowRegion Region, Holding Holding), HashSet<PathEnd>> _finallyEnds = [];
+        private readonly Dictionary<ILocalSymbol, bool> _replaced = new(SymbolEqualityComparer.Default);
         private ILookup<CaptureId, IOperation>? _captures;
         private int _visits;
 
@@ -703,12 +704,18 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         }
 
         // What the throw at the end of `block` throws. `throw null` throws a
-        // NullReferenceException, and a cast does not change what a new object is. A `throw;` throws what the catch around it
-        // took: the exception the path came in with, or, when the path started in the catch,
-        // something of the type it catches that no catch before it takes.
+        // NullReferenceException, and a cast does not change what a new object is. A `throw;`, or
+        // a throw of the variable of a catch, throws what that catch took: the exception the path
+        // came in with, or, when the path started in the catch, something of the type it catches
+        // that no catch before it takes. Any other value is taken for one of its type, not null.
         private Thrown ThrownBy(BasicBlock block, ControlFlowBranchSemantics semantics, Caught? caught)
         {
-            if (semantics == ControlFlowBranchSemantics.Throw)
+            ControlFlowRegion? handler;
+            if (semantics == ControlFlowBranchSemantics.Rethrow)
+            {
+                handler = CatchAround(block, variable: null);
+            }
+            else
             {
                 if (block.BranchValue is not { } value)
                     return new Thrown(Type: null, Exact: false);
@@ -718,24 +725,83 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                 var source = value;
                 while (source is IConversionOperation { OperatorMethod: null } conversion)
                     source = conversion.Operand;
-                return source is IObjectCreationOperation
-                    ? new Thrown(source.Type, Exact: true)
-                    : new Thrown(WithoutConversions(value).Type, Exact: false);
+                if (source is IObjectCreationOperation)
+                    return new Thrown(source.Type, Exact: true);
+
+                var thrown = WithoutConversions(value);
+                handler = thrown is ILocalReferenceOperation { Local: var variable } ? CatchAround(block, variable) : null;
+                if (handler is null || IsReplaced(((ILocalReferenceOperation)thrown).Local))
+                    return new Thrown(thrown.Type, Exact: false);
             }
 
-            var region = block.EnclosingRegion;
-            while (region is not null && region.Kind != ControlFlowRegionKind.Catch)
-                region = region.EnclosingRegion;
-            if (caught is not null && ReferenceEquals(caught.By, region))
-                return caught.Exception;
+            for (; caught is not null; caught = caught.Outer)
+            {
+                if (ReferenceEquals(caught.By, handler))
+                    return caught.Exception;
+            }
 
-            var handler = region?.EnclosingRegion is { Kind: ControlFlowRegionKind.FilterAndHandler } filtered ? filtered : region;
-            var passed = handler?.EnclosingRegion?.NestedRegions
-                .TakeWhile(before => !ReferenceEquals(before, handler))
+            var clause = handler?.EnclosingRegion is { Kind: ControlFlowRegionKind.FilterAndHandler } filtered ? filtered : handler;
+            var passed = clause?.EnclosingRegion?.NestedRegions
+                .TakeWhile(before => !ReferenceEquals(before, clause))
                 .Where(before => before.Kind == ControlFlowRegionKind.Catch)
                 .Aggregate((Passed?)null, (types, before) => new Passed(before.ExceptionType, types));
-            return new Thrown(region?.ExceptionType, Exact: false, passed);
+            return new Thrown(handler?.ExceptionType, Exact: false, passed);
         }
+
+        // The innermost catch around `block`, or with `variable` the one that declares it, null
+        // when none does. A catch with a filter declares it around both.
+        private static ControlFlowRegion? CatchAround(BasicBlock block, ILocalSymbol? variable)
+        {
+            ControlFlowRegion? inner = null;
+            for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+            {
+                if (region.Kind == ControlFlowRegionKind.Catch)
+                    inner = region;
+                else if (region.Kind != ControlFlowRegionKind.FilterAndHandler)
+                    continue;
+                if (variable is null || region.Locals.Contains(variable, SymbolEqualityComparer.Default))
+                    return inner;
+            }
+
+            return null;
+        }
+
+        // Whether the catch variable `variable` may hold something else than what the catch took:
+        // it is written after the catch stored the exception in it, passed by reference, or used
+        // in a lambda or local function, which could write it.
+        private bool IsReplaced(ILocalSymbol variable)
+        {
+            if (!_replaced.TryGetValue(variable, out var replaced))
+            {
+                _replaced[variable] = replaced = graph.Blocks
+                    .SelectMany(OperationsOf)
+                    .SelectMany(o => o.DescendantsAndSelf())
+                    .Any(o => o switch
+                    {
+                        ILocalReferenceOperation read when SymbolEqualityComparer.Default.Equals(read.Local, variable) =>
+                            read.Parent is not IAssignmentOperation { Value: ICaughtExceptionOperation }
+                            && IsWriteOrReference(read),
+                        IFlowAnonymousFunctionOperation => UsesByName(o.Syntax, variable),
+                        _ => false,
+                    })
+                    || graph.LocalFunctions.Any(f => f.DeclaringSyntaxReferences.Any(r => UsesByName(r.GetSyntax(), variable)));
+            }
+
+            return replaced;
+        }
+
+        private static bool IsWriteOrReference(ILocalReferenceOperation read) => read.Parent switch
+        {
+            IAssignmentOperation assignment => ReferenceEquals(assignment.Target, read) || assignment is ISimpleAssignmentOperation { IsRef: true },
+            IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } => true,
+            // An element of the left side of a deconstruction.
+            ITupleOperation => true,
+            _ => false,
+        };
+
+        private static bool UsesByName(SyntaxNode function, ILocalSymbol variable)
+            => function.DescendantNodes().OfType<IdentifierNameSyntax>()
+                .Any(name => string.Equals(name.Identifier.ValueText, variable.Name, StringComparison.Ordinal));
 
         // A catch that may take a throw, or null for the way out of the function, what is known of
         // the exception there, and the finally regions that run before it, innermost first.
@@ -782,7 +848,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                     var from = ClassOf(thrown.Type);
                     var narrows = ClassOf(handler.ExceptionType) is { } type && (from is null || !DerivesFrom(from, type));
                     routes.Add(new Route(handler, narrows ? thrown with { Type = handler.ExceptionType } : thrown, [.. finallies]));
-                    if (SurelyCatches(handler.ExceptionType, from))
+                    if (SurelyCatches(handler.ExceptionType, thrown.Type))
                         return routes;
                     thrown = thrown with { Passed = new Passed(handler.ExceptionType, thrown.Passed) };
                 }
@@ -797,7 +863,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         {
             for (var passed = thrown.Passed; passed is not null; passed = passed.Before)
             {
-                if (SurelyCatches(passed.Type, ClassOf(caught)))
+                if (SurelyCatches(passed.Type, caught))
                     return true;
             }
 
@@ -825,8 +891,15 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                 ? parameter.ConstraintTypes.Select(ClassOf).FirstOrDefault(t => t is { TypeKind: TypeKind.Class })
                 : type;
 
+        // Whether every value of `type` is a `baseType`, a type parameter through its constraints.
         private static bool DerivesFrom(ITypeSymbol type, ITypeSymbol baseType)
         {
+            if (type is ITypeParameterSymbol parameter)
+            {
+                return SymbolEqualityComparer.Default.Equals(type, baseType)
+                    || parameter.ConstraintTypes.Any(constraint => DerivesFrom(constraint, baseType));
+            }
+
             for (var current = type; current is not null; current = current.BaseType)
             {
                 if (SymbolEqualityComparer.Default.Equals(current, baseType))

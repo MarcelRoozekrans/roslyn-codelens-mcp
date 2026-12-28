@@ -90,7 +90,7 @@ internal sealed class MarkedDisposableCases
     // The word before the parameter list; a tuple return type has a parenthesis of its own.
     private static string MethodNameIn(string line)
     {
-        var match = Regex.Match(line, @" (\w+)(<\w+>)?\(", RegexOptions.None, TimeSpan.FromSeconds(1));
+        var match = Regex.Match(line, @" (\w+)(<[\w, ]+>)?\(", RegexOptions.None, TimeSpan.FromSeconds(1));
         Assert.True(match.Success, $"No method name in: {line}");
         return match.Groups[1].Value;
     }

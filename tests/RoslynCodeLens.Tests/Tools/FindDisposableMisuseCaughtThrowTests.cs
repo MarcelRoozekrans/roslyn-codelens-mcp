@@ -26,6 +26,8 @@ public class FindDisposableMisuseCaughtThrowTests
 
             private static bool Check() => DateTime.Now.Ticks % 2 == 0;
             private static void Log(Exception e) { }
+            private static Exception Other() => new IOException();
+            private static void Renew(ref Exception e) => e = new IOException();
 
             // ============ REPORTED ============
 
@@ -295,6 +297,136 @@ public class FindDisposableMisuseCaughtThrowTests
                 catch (IOException) { }
             }
 
+            // The catch variable no longer holds what the catch took.
+            public void ReplacedCatchVariableThrown()
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream(); // leak
+                        throw new InvalidOperationException();
+                    }
+                    catch (Exception e2)
+                    {
+                        e2 = Other();
+                        throw e2;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            public void CatchVariableReplacedByRefThrown()
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream(); // leak
+                        throw new InvalidOperationException();
+                    }
+                    catch (Exception e2)
+                    {
+                        Renew(ref e2);
+                        throw e2;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            public void CatchVariableReplacedInLambda()
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream(); // leak
+                        throw new InvalidOperationException();
+                    }
+                    catch (Exception e2)
+                    {
+                        Action renew = () => e2 = Other(); renew();
+                        throw e2;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            public void CatchVariableReplacedInLocalFunction()
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream(); // leak
+                        throw new InvalidOperationException();
+                    }
+                    catch (Exception e2)
+                    {
+                        Renew(); void Renew() => e2 = Other();
+                        throw e2;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            public void CatchVariableReplacedInTuple()
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream(); // leak
+                        throw new InvalidOperationException();
+                    }
+                    catch (Exception e2)
+                    {
+                        int n; (e2, n) = (Other(), 1); Log(e2);
+                        throw e2;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            public void CatchVariableReplacedThroughAlias()
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream(); // leak
+                        throw new InvalidOperationException();
+                    }
+                    catch (Exception e2)
+                    {
+                        ref var alias = ref e2; alias = Other();
+                        throw e2;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            public void CatchVariableOfFilteredCatchThrown()
+            {
+                Stream? s = null;
+                try
+                {
+                    try { Check(); }
+                    catch (IOException e2) when (Check())
+                    {
+                        s = new MemoryStream(); // leak
+                        throw e2;
+                    }
+                }
+                catch (IOException) { }
+            }
+
             public void NullThrownAndCaught()
             {
                 Stream? s = null;
@@ -466,6 +598,52 @@ public class FindDisposableMisuseCaughtThrowTests
                 catch (IOException) { }
             }
 
+            public void TypeParameterCaughtAsItself<T>(T e) where T : Exception
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream();
+                        throw e;
+                    }
+                    catch (T) { s!.Dispose(); }
+                }
+                catch (Exception) { }
+            }
+
+            public void TypeParameterCaughtAsItsConstraint<T, TBase>(T e) where T : TBase where TBase : Exception
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream();
+                        throw e;
+                    }
+                    catch (TBase) { s!.Dispose(); }
+                }
+                catch (Exception) { }
+            }
+
+            // What the inner catch let pass is no T.
+            public void SameTypeParameterCaughtOutside<T>(Exception e) where T : Exception
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream();
+                        throw e;
+                    }
+                    catch (T) { s!.Dispose(); }
+                }
+                catch (T) { }
+            }
+
             // `throw null` throws a NullReferenceException.
             public void NullThrownPastOtherCatch()
             {
@@ -554,6 +732,53 @@ public class FindDisposableMisuseCaughtThrowTests
                         catch (IOException) { s!.Dispose(); }
                     }
                     catch (Exception) { throw; }
+                }
+                catch (IOException) { }
+            }
+
+            // `throw e2;` of the catch variable throws what the catch took, as `throw;` does.
+            public void CatchVariableThrownPastOtherCatch(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        if (k) throw new InvalidOperationException();
+                        _f = s;
+                    }
+                    catch (Exception e2) { Log(e2); throw e2; }
+                }
+                catch (IOException) { }
+            }
+
+            public void CatchVariableThrownFromNestedCatch(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        if (k) throw new InvalidOperationException();
+                        _f = s;
+                    }
+                    catch (Exception e2)
+                    {
+                        try { throw new ArgumentException(); }
+                        catch (ArgumentException) { throw e2; }
+                    }
+                }
+                catch (ArgumentException) { }
+            }
+
+            public void AssignedInCatchThatThrowsItsVariable()
+            {
+                Stream? s = null;
+                try
+                {
+                    try { Check(); }
+                    catch (IOException) { }
+                    catch (Exception e2) { s = new MemoryStream(); throw e2; }
                 }
                 catch (IOException) { }
             }
