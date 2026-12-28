@@ -427,6 +427,43 @@ public class FindDisposableMisuseCaughtThrowTests
                 catch (IOException) { }
             }
 
+            public void TryCastThrown()
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream(); // leak
+                    throw (new FileNotFoundException() as IOException)!;
+                }
+                catch (IOException) { }
+            }
+
+            public void FailedTryCastCaught()
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream(); // leak
+                    throw (new IOException() as FileNotFoundException)!;
+                }
+                catch (NullReferenceException) { }
+            }
+
+            // The inner finally throws on one path only, so the return still gets past it.
+            public void AssignedInFinallyAfterFinallyThatMayThrow()
+            {
+                Stream? s = null;
+                try
+                {
+                    try { return; }
+                    finally { if (Check()) throw new IOException(); }
+                }
+                finally
+                {
+                    s = new MemoryStream(); // leak
+                }
+            }
+
             public void NullThrownAndCaught()
             {
                 Stream? s = null;
@@ -779,6 +816,93 @@ public class FindDisposableMisuseCaughtThrowTests
                     try { Check(); }
                     catch (IOException) { }
                     catch (Exception e2) { s = new MemoryStream(); throw e2; }
+                }
+                catch (IOException) { }
+            }
+
+            // The lambda and the tuple only read the variable, and the local function writes one of
+            // its own with the same name.
+            public void CatchVariableReadThenThrown(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        if (k) throw new InvalidOperationException();
+                        _f = s;
+                    }
+                    catch (Exception e2)
+                    {
+                        Func<string> message = () => e2.Message;
+                        var pair = (e2, message());
+                        Log(pair.e2);
+                        Fail();
+                        throw e2;
+                        static void Fail() { Exception e2 = Other(); e2 = Other(); Log(e2); }
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            // The inner finally always throws, so only its exception gets to the outer one.
+            public void AssignedInFinallyAfterReplacingFinally()
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        try { throw new IOException(); }
+                        finally { throw new InvalidOperationException(); }
+                    }
+                    finally { s = new MemoryStream(); }
+                }
+                catch (IOException) { }
+                catch (InvalidOperationException) { s!.Dispose(); }
+            }
+
+            // The return never gets past the inner finally.
+            public void AssignedInFinallyAfterThrowingFinally()
+            {
+                Stream? s = null;
+                try
+                {
+                    try { return; }
+                    finally { throw new IOException(); }
+                }
+                finally { s = new MemoryStream(); }
+            }
+
+            public void DefaultThrown()
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream();
+                    throw default(IOException)!;
+                }
+                catch (IOException) { }
+            }
+
+            public void CastNullThrown()
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream();
+                    throw (IOException)null!;
+                }
+                catch (IOException) { }
+            }
+
+            public void FailedTryCastThrown()
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream();
+                    throw (new IOException() as FileNotFoundException)!;
                 }
                 catch (IOException) { }
             }

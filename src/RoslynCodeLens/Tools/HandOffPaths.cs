@@ -66,7 +66,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                 g => g.OrderBy(m => m.Mark.Index).ThenBy(m => m.Position).Select(m => m.Mark).ToList());
         return new Search(
             graph, places ?? PlaceMap.Single(local), origin, marksByBlock, refills, FinalliesOutlivedBy(local, start), releasedAtExit,
-            semanticModel.Compilation.GetTypeByMetadataName("System.NullReferenceException"), budget).Worst();
+            semanticModel, budget).Worst();
     }
 
     // How many finally blocks around `start`, counted from the innermost, `local` is declared
@@ -310,7 +310,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         List<Located> refills,
         int outlivedFinallies,
         bool releasedAtExit,
-        ITypeSymbol? nullReference,
+        SemanticModel semanticModel,
         int budget)
     {
         private readonly Dictionary<(ControlFlowRegion Region, Holding Holding), HashSet<PathEnd>> _finallyEnds = [];
@@ -676,7 +676,8 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         // declared outside it: along each branch that runs the region, and into each catch of a
         // throw that runs it on the way. Which of them the path entered by is not known, so all
         // count, as both edges of a condition do. An entry by an exception that leaves the
-        // function, or that a call throws, has no outcome. A branch in dead code runs nothing,
+        // function, or that a call throws, has no outcome, and one through an inner finally that
+        // always throws never gets here, see MayComplete. A branch in dead code runs nothing,
         // unless the origin is in dead code itself: its value goes where that code would go.
         private IEnumerable<PathEnd> EndsAfterFinally(ControlFlowRegion region, bool transferred, Holding holding)
         {
@@ -687,13 +688,13 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                     IEnumerable<PathEnd> ends = [];
                     if (branch.Semantics is ControlFlowBranchSemantics.Regular or ControlFlowBranchSemantics.Return)
                     {
-                        if (branch.FinallyRegions.IndexOf(region) is >= 0 and var ran)
+                        if (branch.FinallyRegions.IndexOf(region) is >= 0 and var ran && MayComplete(branch.FinallyRegions.Take(ran)))
                             ends = EndsAt(branch, ran + 1, transferred, holding);
                     }
                     else if (branch.Semantics is ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow)
                     {
                         ends = RoutesOf(block, ThrownBy(block, branch.Semantics, caught: null), out _)
-                            .Where(route => route.Finallies.Contains(region))
+                            .Where(route => route.Finallies.Contains(region) && MayComplete(route.Finallies.TakeWhile(r => r != region)))
                             .SelectMany(route => EndsAt(route, route.Finallies.IndexOf(region) + 1, transferred, holding));
                     }
 
@@ -703,8 +704,16 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             }
         }
 
-        // What the throw at the end of `block` throws. `throw null` throws a
-        // NullReferenceException, and a cast does not change what a new object is. A `throw;`, or
+        // Whether a path through all of `regions` may come out at the end, for a value that is not
+        // created yet. A throw in them goes elsewhere, and may run the origin on its way there,
+        // which ends the walk as lost.
+        private bool MayComplete(IEnumerable<ControlFlowRegion> regions)
+            => ThroughFinallies(regions, transferred: false, holding: default)
+                .Any(end => end.Ending is Ending.None or Ending.Unmodelled);
+
+        // What the throw at the end of `block` throws. Throwing null, also as the result of an
+        // `as` that fails, throws a NullReferenceException, and a cast does not change what a new
+        // object is. A `throw;`, or
         // a throw of the variable of a catch, throws what that catch took: the exception the path
         // came in with, or, when the path started in the catch, something of the type it catches
         // that no catch before it takes. Any other value is taken for one of its type, not null.
@@ -719,13 +728,24 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             {
                 if (block.BranchValue is not { } value)
                     return new Thrown(Type: null, Exact: false);
-                if (IsNullLiteral(value))
-                    return new Thrown(nullReference, Exact: true);
 
                 var source = value;
+                var triedCasts = new List<ITypeSymbol>();
                 while (source is IConversionOperation { OperatorMethod: null } conversion)
+                {
+                    if (conversion is { IsTryCast: true, Type: { } target and not ITypeParameterSymbol })
+                        triedCasts.Add(target);
                     source = conversion.Operand;
-                if (source is IObjectCreationOperation)
+                }
+
+                var isNew = source is IObjectCreationOperation;
+                if (source.ConstantValue is { HasValue: true, Value: null }
+                    || isNew && triedCasts.Exists(target => !DerivesFrom(source.Type!, target)))
+                {
+                    return new Thrown(semanticModel.Compilation.GetTypeByMetadataName("System.NullReferenceException"), Exact: true);
+                }
+
+                if (isNew)
                     return new Thrown(source.Type, Exact: true);
 
                 var thrown = WithoutConversions(value);
@@ -767,41 +787,33 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         }
 
         // Whether the catch variable `variable` may hold something else than what the catch took:
-        // it is written after the catch stored the exception in it, passed by reference, or used
-        // in a lambda or local function, which could write it.
+        // its catch clause, with the lambdas and local functions in it, writes it or takes a
+        // reference to it.
         private bool IsReplaced(ILocalSymbol variable)
         {
             if (!_replaced.TryGetValue(variable, out var replaced))
             {
-                _replaced[variable] = replaced = graph.Blocks
-                    .SelectMany(OperationsOf)
-                    .SelectMany(o => o.DescendantsAndSelf())
-                    .Any(o => o switch
-                    {
-                        ILocalReferenceOperation read when SymbolEqualityComparer.Default.Equals(read.Local, variable) =>
-                            read.Parent is not IAssignmentOperation { Value: ICaughtExceptionOperation }
-                            && IsWriteOrReference(read),
-                        IFlowAnonymousFunctionOperation => UsesByName(o.Syntax, variable),
-                        _ => false,
-                    })
-                    || graph.LocalFunctions.Any(f => f.DeclaringSyntaxReferences.Any(r => UsesByName(r.GetSyntax(), variable)));
+                _replaced[variable] = replaced = !variable.DeclaringSyntaxReferences.All(declared =>
+                    declared.GetSyntax().FirstAncestorOrSelf<CatchClauseSyntax>() is { } clause
+                    && semanticModel.GetOperation(clause) is { } operation
+                    && !operation.Descendants().OfType<ILocalReferenceOperation>()
+                        .Any(read => SymbolEqualityComparer.Default.Equals(read.Local, variable) && IsWriteOrReference(read)));
             }
 
             return replaced;
         }
 
-        private static bool IsWriteOrReference(ILocalReferenceOperation read) => read.Parent switch
+        private static bool IsWriteOrReference(ILocalReferenceOperation read)
         {
-            IAssignmentOperation assignment => ReferenceEquals(assignment.Target, read) || assignment is ISimpleAssignmentOperation { IsRef: true },
-            IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } => true,
-            // An element of the left side of a deconstruction.
-            ITupleOperation => true,
-            _ => false,
-        };
+            if (read.Syntax.Parent is RefExpressionSyntax || read.Parent is IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out })
+                return true;
 
-        private static bool UsesByName(SyntaxNode function, ILocalSymbol variable)
-            => function.DescendantNodes().OfType<IdentifierNameSyntax>()
-                .Any(name => string.Equals(name.Identifier.ValueText, variable.Name, StringComparison.Ordinal));
+            // `(e, n) = (Other(), 1)` writes the elements of the tuple on its left side.
+            IOperation target = read;
+            while (target.Parent is ITupleOperation tuple)
+                target = tuple;
+            return target.Parent is IAssignmentOperation assignment && ReferenceEquals(assignment.Target, target);
+        }
 
         // A catch that may take a throw, or null for the way out of the function, what is known of
         // the exception there, and the finally regions that run before it, innermost first.
