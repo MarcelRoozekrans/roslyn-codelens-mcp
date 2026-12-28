@@ -64,7 +64,14 @@ public sealed class SolutionManager : IDisposable
         _loadFailureMessage = SolutionLoadFailure.Describe(solutionPath, loadException);
     }
 
+    /// <summary>The filter the solution was loaded with, or null for the whole solution.</summary>
+    internal ProjectFilter? Filter => _filter;
+
     public bool HasLoadFailure => _loadException != null;
+
+    /// <summary>True when the solution opened but its compilation failed, until a reload succeeds.</summary>
+    internal bool HasWarmupFailure => _warmupException != null;
+
     public string? LoadFailureMessage => _loadFailureMessage;
 
     public static async Task<SolutionManager> CreateAsync(string solutionPath, ProjectFilter? filter = null)
@@ -197,8 +204,12 @@ public sealed class SolutionManager : IDisposable
 
     public Task WaitForWarmupAsync()
     {
+        WarmupAwaitedForTest?.Invoke();
         return _warmupTask ?? Task.CompletedTask;
     }
+
+    /// <summary>Runs when a caller is about to wait for the warm-up, so a test can let it end only after that.</summary>
+    internal Action? WarmupAwaitedForTest { get; set; }
 
     public LoadedSolution GetLoadedSolution()
     {
@@ -560,7 +571,7 @@ public sealed class SolutionManager : IDisposable
         {
             throw new ProjectFilterException(
                 "the project filter this solution was loaded with no longer fits it. Call load_solution with a new " +
-                $"filter, or unload_solution and load it again without one. {ex.Message}", ex);
+                $"filter, or with wholeSolution: true to load every project. {ex.Message}", ex);
         }
     }
 
@@ -702,6 +713,18 @@ public sealed class SolutionManager : IDisposable
     /// </summary>
     internal Action<Workspace>? WorkspaceReopenedForTest { get; set; }
 
+    /// <summary>Has the manager warm up until <paramref name="until"/> ends, and then fail.</summary>
+    internal void FailWarmupForTest(Task until, Exception failure)
+    {
+        _warmupTask = FailAsync();
+
+        async Task FailAsync()
+        {
+            await until.ConfigureAwait(false);
+            FailWarmupForTest(failure);
+        }
+    }
+
     /// <summary>
     /// Leaves the manager as a warm-up that threw does: the failure on record and no tracker.
     /// </summary>
@@ -724,6 +747,19 @@ public sealed class SolutionManager : IDisposable
     public string? FileWatchFailure
     {
         get { lock (_lock) return _tracker?.WatchFailure; }
+    }
+
+    /// <summary>
+    /// Starts the file watchers again when they could not start before, and has the next query reload the solution,
+    /// because an edit made meanwhile reached no watcher. Does nothing while they run.
+    /// </summary>
+    internal void RetryWatching()
+    {
+        FileChangeTracker? tracker;
+        lock (_lock)
+            tracker = _tracker;
+        if (tracker is { IsWatching: false } && tracker.RetryWatching())
+            tracker.RequireFullReload();
     }
 
     public async Task<(int ProjectCount, TimeSpan Elapsed)> ForceReloadAsync()

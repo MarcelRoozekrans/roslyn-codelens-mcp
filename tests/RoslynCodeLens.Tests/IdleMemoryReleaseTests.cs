@@ -337,12 +337,11 @@ public class IdleMemoryReleaseTests(FilterableSolutionFixture fixture) : IClassF
         }, manager.GetLoadedSolution().Solution, [], []);
 
     [Fact]
-    public async Task LoadSolution_TwiceAtOnce_ReleasesTheOneThatIsDropped()
+    public async Task LoadSolution_TwiceAtOnce_ReleasesTheOneThatIsReplaced()
     {
         using var solutions = MultiSolutionManager.CreateEmpty();
         solutions.IdleRelease = CreateRelease();
 
-        // Opening a solution takes far longer than reaching it, so the second call starts before the first is done.
         await Task.WhenAll(
             solutions.LoadSolutionAsync(fixture.SolutionPath, Unrelated),
             solutions.LoadSolutionAsync(fixture.SolutionPath, Unrelated));

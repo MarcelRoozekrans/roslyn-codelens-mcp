@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using ModelContextProtocol.Server;
 using RoslynCodeLens.BackgroundTasks;
+using RoslynCodeLens.Models;
 
 namespace RoslynCodeLens.Tools;
 
@@ -18,17 +19,19 @@ public static class LoadSolutionTool
                  "A filter that matches NO project is an ERROR (the call fails) — it does NOT " +
                  "silently fall back to a full load; if unsure of exact names, do a no-filter load " +
                  "first and call list_solutions to discover them. If the same `path` is already loaded, " +
-                 "providing a new filter disposes the previous workspace (replace semantics). " +
+                 "providing a filter replaces it: the loaded solution keeps answering until the new load is ready, and stays when that " +
+                 "load fails. Both are in memory meanwhile. " +
                  "If you pass no filter for a solution that is already loaded, it simply activates it (~instant), with the filter it " +
-                 "was loaded with; rebuild_solution keeps that filter too. To get the whole solution, call unload_solution first. " +
+                 "was loaded with; rebuild_solution keeps that filter too. To get the whole solution, pass `wholeSolution: true`. " +
+                 "Loads of the same `path` run one after another in the order they were called, so the later call stays loaded; " +
+                 "a call without a filter and without `wholeSolution` does not wait when the solution is already loaded. " +
                  "New solutions take ~3 seconds to load and compile. " +
                  "For very large solutions (hundreds of projects) that take minutes to open, pass " +
                  "`background: true` to return a taskId immediately instead of blocking; wait on it with " +
                  "get_task_status and waitSeconds until it succeeds (its result carries the loaded/skipped counts). " +
                  "Unless `activate` is false, the new solution only becomes active once the background load finishes, so other " +
                  "tools keep working against the current solution meanwhile. " +
-                 "Pass `activate: false` to load without switching the active solution for other callers. " +
-                 "A filtered re-load of an already-loaded solution unloads it until the new load finishes.")]
+                 "Pass `activate: false` to load without switching the active solution for other callers.")]
     public static async Task<object> Execute(
         MultiSolutionManager manager,
         BackgroundTaskStore store,
@@ -36,7 +39,8 @@ public static class LoadSolutionTool
         [Description("Optional case-insensitive glob patterns against project file name without extension (e.g. 'MyApp.*')")] string[]? include = null,
         [Description("Optional exact project file names without extension; both arrays act as seeds for a transitive ProjectReference closure")] string[]? rootProjects = null,
         [Description("If true, load on a background task and return a taskId immediately (wait with get_task_status and waitSeconds) instead of blocking until the solution is ready. Default false.")] bool background = false,
-        [Description("If false, load without changing the active solution for other callers; pass the returned path as `solution` on later calls. Default true. When no solution is active, it becomes active anyway.")] bool activate = true)
+        [Description("If false, load without changing the active solution for other callers; pass the returned path as `solution` on later calls. Default true. When no solution is active, it becomes active anyway.")] bool activate = true,
+        [Description("If true, load every project, also when the solution is already loaded with a filter. Cannot be combined with include or rootProjects. Default false.")] bool wholeSolution = false)
     {
         // Validate up front in both modes so a bad path fails fast rather than
         // surfacing only when the caller polls the background task.
@@ -47,43 +51,26 @@ public static class LoadSolutionTool
             ? new ProjectFilter(include ?? Array.Empty<string>(), rootProjects ?? Array.Empty<string>())
             : null;
 
-        if (background)
-        {
-            return store.Start("load_solution", async _ =>
-            {
-                var loadedPath = await manager.LoadSolutionAsync(path, filter, activate).ConfigureAwait(false);
-                // Read once: each read retries a reload that keeps failing (#798).
-                var loaded = manager.Resolve(loadedPath).GetLoadedSolution();
-                var skippedProjects = loaded.SkippedProjects;
-                var degraded = loaded.LoadDiagnostics;
-                var projectCount = loaded.Solution.ProjectIds.Count;
-                return new
-                {
-                    path = loadedPath,
-                    loadedProjects = projectCount,
-                    skippedProjects = skippedProjects.Count,
-                    skipped = skippedProjects
-                        .Take(10)
-                        .Select(s => new { s.Name, s.Kind, s.Reason })
-                        .ToArray(),
-                    loadDiagnosticCount = degraded.Count,
-                    degraded = degraded.Take(10).ToArray(),
-                    fileWatchWarning = manager.GetFileWatchWarning(loadedPath),
-                };
-            });
-        }
+        if (wholeSolution && filter is not null)
+            throw new McpToolException(
+                ToolErrorCode.InvalidArgument,
+                "wholeSolution loads every project, so it cannot be combined with include or rootProjects.");
 
-        // Read the result from the solution just loaded, not from the active one: with
-        // activate: false, or a concurrent switch by another caller, those differ. Read it once: each read
-        // retries a reload that keeps failing (#798).
-        var normalised = await manager.LoadSolutionAsync(path, filter, activate).ConfigureAwait(false);
-        var loadedSolution = manager.Resolve(normalised).GetLoadedSolution();
+        // Called now also in the background, because this fixes its place among the loads of the same path.
+        var load = manager.LoadSolutionAsync(path, filter, activate, wholeSolution);
+
+        if (background)
+            return store.Start("load_solution", async _ => await DescribeForTaskAsync(load).ConfigureAwait(false));
+
+        // The result of this call, not the active solution or the one at its path: with activate: false, or a
+        // concurrent switch, load or rebuild by another caller, those differ.
+        var (normalised, loadedSolution, fileWatchWarning) = await load.ConfigureAwait(false);
         var skipped = loadedSolution.SkippedProjects;
         var degraded = loadedSolution.LoadDiagnostics;
         var loadedCount = loadedSolution.Solution.ProjectIds.Count;
 
         var degradedNote = DegradedNote(degraded);
-        degradedNote += manager.GetFileWatchWarning(normalised) is { } watchWarning ? $" ⚠ {watchWarning}" : "";
+        degradedNote += fileWatchWarning is null ? "" : $" ⚠ {fileWatchWarning}";
 
         if (skipped.Count == 0)
             return $"Loaded {loadedCount} project(s) from: {normalised}.{degradedNote}";
@@ -92,6 +79,27 @@ public static class LoadSolutionTool
         var ellipsis = skipped.Count > 10 ? $" and {skipped.Count - 10} more" : "";
         return $"Loaded {loadedCount} project(s) from: {normalised}; skipped {skipped.Count}: {summary}{ellipsis}. " +
                $"Call list_solutions for per-project reason details.{degradedNote}";
+    }
+
+    private static async Task<object?> DescribeForTaskAsync(Task<LoadResult> load)
+    {
+        var (loadedPath, loaded, fileWatchWarning) = await load.ConfigureAwait(false);
+        var skippedProjects = loaded.SkippedProjects;
+        var degraded = loaded.LoadDiagnostics;
+        var projectCount = loaded.Solution.ProjectIds.Count;
+        return new
+        {
+            path = loadedPath,
+            loadedProjects = projectCount,
+            skippedProjects = skippedProjects.Count,
+            skipped = skippedProjects
+                .Take(10)
+                .Select(s => new { s.Name, s.Kind, s.Reason })
+                .ToArray(),
+            loadDiagnosticCount = degraded.Count,
+            degraded = degraded.Take(10).ToArray(),
+            fileWatchWarning,
+        };
     }
 
     /// <summary>

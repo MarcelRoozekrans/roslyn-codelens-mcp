@@ -70,10 +70,8 @@ public class MultiSolutionManagerResolveTests
         Assert.Equal(BKey, MultiSolutionManager.NextActiveKey(null, BKey, activate: false));
 
     [Fact]
-    public async Task LoadSolutionAsync_FailedFilteredReload_LeavesNoDanglingActiveKey()
+    public async Task LoadSolutionAsync_FailedFilteredReload_KeepsTheActiveSolution()
     {
-        // A filtered re-load drops the old workspace before opening the new one. If the new one fails,
-        // the active key must not keep pointing at a solution that is no longer loaded.
         var dir = Directory.CreateTempSubdirectory("codelens-606-");
         try
         {
@@ -81,12 +79,12 @@ public class MultiSolutionManagerResolveTests
             await File.WriteAllTextAsync(bad, "not a solution file");
             using var multi = MultiSolutionManager.CreateForTesting(
                 new Dictionary<string, SolutionManager>(StringComparer.Ordinal) { [bad] = SolutionManager.CreateEmpty() }, bad);
+            var loaded = multi.Resolve(null);
 
             await Assert.ThrowsAsync<McpToolException>(() =>
                 multi.LoadSolutionAsync(bad, new ProjectFilter(["Anything"], []), activate: false));
 
-            var ex = Assert.Throws<McpToolException>(() => multi.Resolve(null));
-            Assert.StartsWith("No solution loaded", ex.Message, StringComparison.Ordinal);
+            Assert.Same(loaded, multi.Resolve(null));
         }
         finally
         {

@@ -27,21 +27,23 @@ public static class StartBackgroundTaskTool
                 new { allowedTools = BackgroundTaskAllowlist.AllowedTools.ToArray() });
         }
 
-        // Resolved now, not when the task runs: a later set_active_solution from another
-        // caller must not redirect a rebuild that was queued for this solution.
-        var sm = manager.Resolve(solution);
-
         return toolName switch
         {
-            "rebuild_solution" => store.Start("rebuild_solution",
-                async _ =>
-                {
-                    var (count, elapsed) = await sm.ForceReloadAsync().ConfigureAwait(false);
-                    return new { projectCount = count, elapsedMs = elapsed.TotalMilliseconds };
-                }),
+            "rebuild_solution" => StartRebuild(manager, store, solution),
             _ => throw new McpToolException(
                 ToolErrorCode.Internal,
                 $"Allowlist contains '{toolName}' but no dispatch case exists. Add a switch arm in StartBackgroundTaskTool."),
         };
+    }
+
+    private static BackgroundTaskInfo StartRebuild(MultiSolutionManager manager, BackgroundTaskStore store, string? solution)
+    {
+        // Called now, not when the task runs: that fixes which solution it is for and its place among the loads of it.
+        var rebuild = manager.RebuildAsync(solution);
+        return store.Start("rebuild_solution", async _ =>
+        {
+            var (count, elapsed) = await rebuild.ConfigureAwait(false);
+            return new { projectCount = count, elapsedMs = elapsed.TotalMilliseconds };
+        });
     }
 }

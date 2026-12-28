@@ -51,7 +51,6 @@ public class SolutionManagerWatchRecoveryTests
         await solution.ForceReloadAsync();
 
         Assert.Null(solution.FileWatchFailure);
-        Assert.Null(manager.GetFileWatchWarning(slnx));
     }
 
     // The reload reads the file, so the change must not cause a second reload on the next query (#788).

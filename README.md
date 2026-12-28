@@ -76,7 +76,7 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 - **change_signature** — Add, remove, and reorder the parameters of a method or constructor, a positional record's primary constructor included, and rewrite every call site; handles named/optional arguments, `params` and extension methods, reports the overrides and interface implementations it cascaded to, and warns about record properties, deconstructions and positional patterns the rewrite does not reach
 - **list_solutions** — List all loaded solutions and which one is currently active
 - **set_active_solution** — Switch the active solution by partial name (all subsequent tools operate on it)
-- **load_solution** — Load an additional .sln/.slnx at runtime and make it the active solution; pass `activate: false` to load it without switching
+- **load_solution** — Load an additional .sln/.slnx at runtime and make it the active solution; pass `activate: false` to load it without switching, or `include`/`rootProjects` to load only some projects. A new filter, or `wholeSolution: true` on a filtered load, replaces the loaded solution once the new one is ready
 - **unload_solution** — Unload a loaded solution to free memory
 - **rebuild_solution** — Force a full reload of the analyzed solution; a solution loaded with a project filter keeps it
 - **start_background_task** — Queue a long-running tool (currently `rebuild_solution`) to run in the background; returns a `taskId` to poll
@@ -289,7 +289,8 @@ When multiple solutions are loaded, use `list_solutions` to see what's available
 The active solution is shared by every caller. When several agents use one server, each on its own
 solution, pass `solution` on each call instead of switching. Every tool that works on a solution
 accepts it. It is matched by absolute path first, then by exact file name, then by a case-insensitive
-substring, the same way `set_active_solution` matches. A name that matches nothing fails with
+substring, the same way `set_active_solution` matches. An absolute path to a `.sln` or `.slnx` file only
+matches that file; on Linux its case counts. A name that matches nothing fails with
 `ProjectNotFound`, and a name that matches several fails with `AmbiguousMatch`. Neither falls back
 to the active solution.
 

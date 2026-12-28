@@ -36,9 +36,55 @@ public class SolutionMatcherTests
         Assert.Equal(ToolErrorCode.AmbiguousMatch, ex.Code);
     }
 
-    [Fact]
+    [CaseInsensitivePathsFact]
     public void Match_FullPathDifferentCase_Matches() =>
         Assert.Equal(A, SolutionMatcher.Match(Keys, A.ToUpperInvariant()));
+
+    [CaseSensitivePathsFact]
+    public void Match_FullPath_NeverMatchesOneThatDiffersOnlyInCase()
+    {
+        var other = Path.Combine(Path.GetDirectoryName(A)!, "a.sln");
+
+        Assert.Equal(A, SolutionMatcher.Match([other, A], A));
+        Assert.Equal(other, SolutionMatcher.Match([other, A], other));
+        Assert.Throws<McpToolException>(() => SolutionMatcher.Match([other], A));
+    }
+
+    [Fact]
+    public void Match_FullPathOfASolutionThatIsNotLoaded_IsNotFound()
+    {
+        // The path is part of the loaded one, which is another file.
+        var ex = Assert.Throws<McpToolException>(() => SolutionMatcher.Match([A + "x"], A));
+
+        Assert.Equal(ToolErrorCode.ProjectNotFound, ex.Code);
+
+        // An error names the other solutions by file name only. Their paths are for list_solutions.
+        Assert.Contains("Available: A.slnx", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(A + "x", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("list_solutions shows the full paths", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Match_FullPathOfAFolder_MatchesTheSolutionInIt() =>
+        Assert.Equal(Web, SolutionMatcher.Match(Keys, Path.GetDirectoryName(Web)!));
+
+    [Theory]
+    [InlineData("Foo.sln")]
+    [InlineData("Foo.slnx")]
+    public void Match_FullPathOfAFolderNamedLikeASolution_MatchesTheSolutionInIt(string folderName)
+    {
+        var folder = Path.Combine(Path.GetDirectoryName(Web)!, folderName);
+        var inFolder = Path.Combine(folder, "App.slnx");
+        var besideIt = folder + ".old.slnx";
+
+        Assert.Equal(inFolder, SolutionMatcher.Match([besideIt, inFolder], folder));
+        Assert.Equal(folder, SolutionMatcher.Match([inFolder, folder], folder));
+        Assert.Throws<McpToolException>(() => SolutionMatcher.Match([besideIt], folder));
+    }
+
+    [Fact]
+    public void Match_FullPathOfAFolderWithDotSegment_MatchesTheSolutionInIt() =>
+        Assert.Equal(Web, SolutionMatcher.Match(Keys, Path.Combine(Path.GetDirectoryName(Web)!, "..", "z")));
 
     [Fact]
     public void Match_FileName_WinsOverSubstring() =>
