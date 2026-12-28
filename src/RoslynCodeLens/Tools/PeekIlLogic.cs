@@ -82,14 +82,17 @@ public static class PeekIlLogic
         List<ISymbol> Find(string name, Func<ISymbol, bool> accept)
         {
             if (assembly != null)
-                return metadata.ResolveInEachAssembly(name, accept, static _ => true).Select(m => m.Member)
-                    .Where(m => assembly.Matches(m.ContainingAssembly)).Take(1).ToList();
+            {
+                // The assembly's own types first; only without one that has the member, the types that inherit from it.
+                var own = InScope(name, accept, type => assembly.Matches(type.ContainingAssembly));
+                return own.Count > 0 ? own : InScope(name, accept, type => InheritsFrom(type, assembly));
+            }
 
             var resolved = metadata.Resolve(name, accept)?.Symbol;
             if (resolved != null && resolved.Locations.Any(l => l.IsInSource))
                 return [resolved];
 
-            var inEach = metadata.ResolveInEachAssembly(name, accept, static a => a.GetMetadata() != null);
+            var inEach = metadata.ResolveInEachAssembly(name, accept, IsCompiled);
             var first = inEach.FirstOrDefault(m => resolved == null || SymbolEqualityComparer.Default.Equals(m.Member, resolved));
             if (first.Member == null)
                 return resolved == null ? [] : [resolved];
@@ -103,6 +106,25 @@ public static class PeekIlLogic
                 .Select(m => m.Member)
                 .ToList();
         }
+
+        List<ISymbol> InScope(string name, Func<ISymbol, bool> accept, Func<INamedTypeSymbol, bool> inScope)
+            => metadata.ResolveInEachAssembly(name, accept, inScope).Select(m => m.Member)
+                .Where(m => assembly!.Matches(m.ContainingAssembly)).Take(1).ToList();
+    }
+
+    private static bool IsCompiled(INamedTypeSymbol type) => type.ContainingAssembly?.GetMetadata() != null;
+
+    private static bool InheritsFrom(INamedTypeSymbol type, AssemblyRequest assembly)
+    {
+        if (type.TypeKind == TypeKind.Interface)
+            return type.AllInterfaces.Any(i => assembly.Matches(i.ContainingAssembly));
+
+        for (var current = type.BaseType; current != null; current = current.BaseType)
+        {
+            if (assembly.Matches(current.ContainingAssembly))
+                return true;
+        }
+        return false;
     }
 
     // The metadata resolver does not read a stack frame's parameters, nor type parameters without a parameter list.
@@ -132,15 +154,28 @@ public static class PeekIlLogic
         if (!metadata.HasAssembly(assembly))
             return metadata.NotReferenced(assembly, nameof(assembly));
 
-        var elsewhere = WithEitherReading(methodSymbol, request, (name, accept) => metadata
-                .ResolveInEachAssembly(name, accept, static a => a.GetMetadata() != null).Select(m => m.Member).ToList())
-            .Select(m => $"'{m.ContainingAssembly.Identity.GetDisplayName()}'")
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
+        var elsewhere = Elsewhere();
         return new ArgumentException(
             $"Symbol '{methodSymbol}' not found in assembly '{assembly}'. "
                 + (elsewhere.Count > 0 ? $"It is in {string.Join(", ", elsewhere)}." : hint),
             nameof(methodSymbol));
+
+        List<string> Elsewhere()
+        {
+            try
+            {
+                return WithEitherReading(methodSymbol, request, (name, accept) => metadata
+                        .ResolveInEachAssembly(name, accept, IsCompiled).Select(m => m.Member).ToList())
+                    .Select(m => $"'{m.ContainingAssembly.Identity.GetDisplayName()}'")
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+            }
+            catch (McpToolException)
+            {
+                // The request does not choose between the overloads of another assembly, which it did not ask for.
+                return [];
+            }
+        }
     }
 
     private static IMethodSymbol MethodOf(ISymbol resolved, string methodSymbol)
@@ -179,7 +214,7 @@ public static class PeekIlLogic
             .SelectMany(MembersOf);
 
         IEnumerable<ISymbol> MembersOf(INamedTypeSymbol type)
-            => (assembly == null ? metadata.InstancesInAllBuilds(type) : metadata.InstancesIn(type, assembly.Matches))
+            => (assembly == null ? metadata.InstancesInAllBuilds(type) : metadata.InstancesIn(type, t => assembly.Matches(t.ContainingAssembly)))
                 .SelectMany(instance => instance.GetMembers());
     }
 
@@ -192,9 +227,11 @@ public static class PeekIlLogic
             var described = LogicalMemberGroups.DescribeDeclarations(
                 overloads, resolver, symbol => MethodRequest.FullName((IMethodSymbol)symbol));
             var hints = new List<string>();
-            if (overloads.DistinctBy(o => MethodRequest.FullName((IMethodSymbol)o), StringComparer.Ordinal).Skip(1).Any())
+            var names = overloads.DistinctBy(o => MethodRequest.FullName((IMethodSymbol)o), StringComparer.Ordinal).Count();
+            if (names > 1)
                 hints.Add("Pass the full name of one of them, with its parameter types.");
-            if (overloads.DistinctBy(o => o.ContainingAssembly.Identity.Name, StringComparer.Ordinal).Skip(1).Any())
+            // Methods that share a full name are listed with their assembly.
+            if (names < overloads.Count)
                 hints.Add($"To choose between assemblies, pass one as 'assembly': {AssemblyRequest.Form}.");
             throw new McpToolException(ToolErrorCode.AmbiguousMatch,
                 $"'{methodSymbol}' matches several methods: {string.Join(", ", described)}. {string.Join(' ', hints)}",

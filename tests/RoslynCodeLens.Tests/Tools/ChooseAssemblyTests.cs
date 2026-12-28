@@ -31,11 +31,18 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                 public string Load(int id) => "Alpha1.Load(int)";
                 public string Load(string id) => "Alpha1.Load(string)";
                 public string Pair(One.Item item) => "Alpha1.Pair(One)";
+                public string Refs(ref int a, int b) => "Alpha1.Refs(ref int, int)";
+                public string Refs(int a, ref int b) => "Alpha1.Refs(int, ref int)";
                 public string Pair(Two.Item item) => "Alpha1.Pair(Two)";
                 public class Nested { public string Plain() => "Alpha1.Nested.Plain"; }
             }
             public class Box<T> { public string Get(T item) => "Alpha1.Box.Get"; }
-            public class Base { public string Shared() => "Alpha1.Shared"; }
+            public class Base
+            {
+                public string Shared() => "Alpha1.Shared";
+                public string Refs(ref int a, int b) => "Alpha1.Base.Refs(ref int, int)";
+                public string Refs(int a, ref int b) => "Alpha1.Base.Refs(int, ref int)";
+            }
             public class Derived : Base { public Derived(long id) { } }
             public struct Money { public int Amount; }
             public class Twice { public string Run() => "Alpha1.Twice.Run"; }
@@ -86,6 +93,7 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                 string IStore.Save(int id) => "Beta.IStore.Save";
                 public string Load(int id) => "Beta.Load(int)";
                 public int Count => 0;
+                public string Refs(int a, int b) => "Beta.Refs";
                 public class Nested { public string Plain() => "Beta.Nested.Plain"; }
             }
             public class Box<TItem> { public string Get(TItem item) => "Beta.Box.Get"; }
@@ -231,6 +239,31 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         var error = Assert.Throws<ArgumentException>(() => _libraries.Peek(symbol, assembly));
         Assert.Contains($"not found in assembly '{assembly}'", error.Message, StringComparison.Ordinal);
         Assert.Contains(elsewhere, error.Message, StringComparison.Ordinal);
+    }
+
+    // Alpha's overloads of Refs differ only in ref kinds, so this request cannot choose between them. Beta has just the one.
+    [Fact]
+    public void Peek_WithAnAssembly_IsNotStoppedByTheOverloadsOfAnother()
+        => Assert.Contains(
+            "ldstr \"Beta.Refs\"", _libraries.Peek("Lib.Store.Refs(int, int)", "Beta").Il, StringComparison.Ordinal);
+
+    [Fact]
+    public void Peek_MethodThatTheAssemblyLacks_IsNotFoundWhateverTheOverloadsOfAnother()
+    {
+        var error = Assert.Throws<ArgumentException>(() => _libraries.Peek("Lib.Base.Refs(int, int)", "Beta"));
+        Assert.Contains("not found in assembly 'Beta'", error.Message, StringComparison.Ordinal);
+    }
+
+    // Each candidate has a name of its own, so the names are what to choose by.
+    [Fact]
+    public void Peek_CandidatesWithDifferentNames_DoNotAskForAnAssembly()
+    {
+        var error = Assert.Throws<McpToolException>(() => _libraries.Peek("M:Lib.Box`1.Get(`0)"));
+        Assert.Contains("Lib.Box<T>.Get(T), Lib.Box<TItem>.Get(TItem)", error.Message, StringComparison.Ordinal);
+        Assert.Contains("full name", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("'assembly'", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Alpha1.Box.Get", _libraries.Peek("Lib.Box<T>.Get(T)").Il, StringComparison.Ordinal);
+        Assert.Contains("Beta.Box.Get", _libraries.Peek("Lib.Box<TItem>.Get(TItem)").Il, StringComparison.Ordinal);
     }
 
     [Fact]

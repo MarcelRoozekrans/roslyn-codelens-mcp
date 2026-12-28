@@ -88,9 +88,9 @@ public sealed class MetadataSymbolResolver
     /// </summary>
     /// <param name="name">The name, which can carry a signature.</param>
     /// <param name="accept">The members to consider.</param>
-    /// <param name="inAssembly">The assemblies to look for the type in.</param>
+    /// <param name="inScope">The types to look in. Overloads of any other type cannot make the request ambiguous.</param>
     internal IReadOnlyList<RequestedMember> ResolveInEachAssembly(
-        string name, Func<ISymbol, bool> accept, Func<IAssemblySymbol, bool> inAssembly)
+        string name, Func<ISymbol, bool> accept, Func<INamedTypeSymbol, bool> inScope)
     {
         var query = SignatureQuery.Parse(name);
         if (SplitMember(query.Name) is not var (typeName, memberName) || SplitMember(query.MetadataName) is not var (metadataName, _))
@@ -98,9 +98,9 @@ public sealed class MetadataSymbolResolver
 
         // The index does not hold a type under its metadata name, such as List`1 or Outer+Inner. Each assembly is asked for
         // that itself, because a compilation answers with none when two of its references declare the type.
-        return _source.FindNamedTypes(query, typeName).SelectMany(type => InstancesIn(type, inAssembly))
+        return _source.FindNamedTypes(query, typeName).SelectMany(type => InstancesIn(type, inScope))
             .Concat(ReferencedAssemblies().Select(assembly => assembly.GetTypeByMetadataName(metadataName)).OfType<INamedTypeSymbol>())
-            .Where(type => type.ContainingAssembly is { } assembly && inAssembly(assembly))
+            .Where(inScope)
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
             .Select(type => (Type: type, Member: FindMemberIncludingInherited(type, memberName, query, accept)))
             .Where(found => found.Member != null)
@@ -109,17 +109,17 @@ public sealed class MetadataSymbolResolver
     }
 
     /// <summary>
-    /// The instances of <paramref name="type"/> in the given assemblies, compiled ones first. Those include the compiled
+    /// The instances of <paramref name="type"/> that are in scope, compiled ones first. Those include the compiled
     /// copies of a loaded project, which the index leaves out because the project's own declarations are current.
     /// </summary>
-    internal IEnumerable<INamedTypeSymbol> InstancesIn(INamedTypeSymbol type, Func<IAssemblySymbol, bool> inAssembly)
+    internal IEnumerable<INamedTypeSymbol> InstancesIn(INamedTypeSymbol type, Func<INamedTypeSymbol, bool> inScope)
     {
         var metadataName = SymbolResolver.FullMetadataName(type);
         return InstancesInAllBuilds(type)
-            .Where(instance => instance.ContainingAssembly is { } assembly && inAssembly(assembly))
-            .Concat(ReferencedAssemblies().Where(inAssembly)
+            .Concat(ReferencedAssemblies()
                 .Select(assembly => assembly.GetTypeByMetadataName(metadataName)).OfType<INamedTypeSymbol>())
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .Where(inScope)
             .OrderBy(instance => instance.Locations.Any(l => l.IsInSource));
     }
 
