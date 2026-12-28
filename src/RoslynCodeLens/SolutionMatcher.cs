@@ -6,7 +6,7 @@ namespace RoslynCodeLens;
 /// Matches a caller-supplied solution name against the loaded solution keys. One rule for
 /// <c>set_active_solution</c>, <c>unload_solution</c> and every tool's <c>solution</c> argument.
 /// Tiers, first tier with any match wins: exact full path (fully qualified names only), exact file name, substring.
-/// A full path to a .sln or .slnx file means that file, compared as the file system does, and never another solution:
+/// A full path to a .sln or .slnx file means that file, compared as the file system does, or a folder of that name, and never another solution:
 /// App.sln is also a part of App.slnx, and on Linux app.sln is another file. The other tiers ignore case.
 /// A relative name is never resolved against the server's working directory: with one worktree per agent,
 /// <c>App.sln</c> would otherwise silently pick the checkout the server happened to start in. On Windows a
@@ -24,7 +24,13 @@ internal static class SolutionMatcher
             ? []
             : keys.Where(k => SolutionLoader.PathComparer.Equals(k, fullPath)).ToList();
 
-        if (!NamesSolutionFile(fullPath))
+        if (NamesSolutionFile(fullPath))
+        {
+            // A folder can have such a name too.
+            if (matches.Count == 0)
+                matches = keys.Where(k => IsInFolder(k, fullPath!)).ToList();
+        }
+        else
         {
             if (matches.Count == 0)
                 matches = keys.Where(k => string.Equals(Path.GetFileName(k), name, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -37,7 +43,7 @@ internal static class SolutionMatcher
         {
             // File names only: a caller that names one solution is not told where the others are.
             var available = keys.Select(k => Path.GetFileName(k)).ToArray();
-            var hint = NamesSolutionFile(fullPath) ? ". A full path only matches that file; list_solutions shows the full paths." : "";
+            var hint = NamesSolutionFile(fullPath) ? ". A full path to a solution file only matches that file; list_solutions shows the full paths." : "";
             throw new McpToolException(
                 ToolErrorCode.ProjectNotFound,
                 $"No solution matching '{name}'. Available: {string.Join(", ", available)}{hint}",
@@ -52,6 +58,11 @@ internal static class SolutionMatcher
 
         return matches[0];
     }
+
+    private static bool IsInFolder(string path, string folder) =>
+        path.Length > folder.Length
+        && path[folder.Length] == Path.DirectorySeparatorChar
+        && SolutionLoader.PathComparer.Equals(path[..folder.Length], folder);
 
     private static bool NamesSolutionFile(string? fullPath) =>
         Path.GetExtension(fullPath) is { } extension

@@ -204,8 +204,12 @@ public sealed class SolutionManager : IDisposable
 
     public Task WaitForWarmupAsync()
     {
+        WarmupAwaitedForTest?.Invoke();
         return _warmupTask ?? Task.CompletedTask;
     }
+
+    /// <summary>Runs when a caller is about to wait for the warm-up, so a test can let it end only after that.</summary>
+    internal Action? WarmupAwaitedForTest { get; set; }
 
     public LoadedSolution GetLoadedSolution()
     {

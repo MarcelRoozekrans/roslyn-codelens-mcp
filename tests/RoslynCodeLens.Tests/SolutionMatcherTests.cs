@@ -68,6 +68,20 @@ public class SolutionMatcherTests
     public void Match_FullPathOfAFolder_MatchesTheSolutionInIt() =>
         Assert.Equal(Web, SolutionMatcher.Match(Keys, Path.GetDirectoryName(Web)!));
 
+    [Theory]
+    [InlineData("Foo.sln")]
+    [InlineData("Foo.slnx")]
+    public void Match_FullPathOfAFolderNamedLikeASolution_MatchesTheSolutionInIt(string folderName)
+    {
+        var folder = Path.Combine(Path.GetDirectoryName(Web)!, folderName);
+        var inFolder = Path.Combine(folder, "App.slnx");
+        var besideIt = folder + ".old.slnx";
+
+        Assert.Equal(inFolder, SolutionMatcher.Match([besideIt, inFolder], folder));
+        Assert.Equal(folder, SolutionMatcher.Match([inFolder, folder], folder));
+        Assert.Throws<McpToolException>(() => SolutionMatcher.Match([besideIt], folder));
+    }
+
     [Fact]
     public void Match_FullPathOfAFolderWithDotSegment_MatchesTheSolutionInIt() =>
         Assert.Equal(Web, SolutionMatcher.Match(Keys, Path.Combine(Path.GetDirectoryName(Web)!, "..", "z")));

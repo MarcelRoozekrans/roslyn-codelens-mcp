@@ -502,6 +502,8 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         var starting = await SolutionManager.CreateAsync(_slnx);
         await starting.WaitForWarmupAsync();
         starting.FailWarmupForTest(compiled.Task, new InvalidOperationException("compilation failed"));
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        starting.WarmupAwaitedForTest = () => waiting.TrySetResult();
         using var manager = MultiSolutionManager.CreateForTesting(
             new Dictionary<string, SolutionManager>(StringComparer.Ordinal)
             {
@@ -511,7 +513,7 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         manager.OpenSolution = (_, _) => throw new IOException("cannot be opened");
 
         var load = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
-        await Task.Delay(200); // time to get it wrong; the outcome below does not depend on it
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(60));
         compiled.SetResult();
 
         await Assert.ThrowsAsync<IOException>(() => load);
