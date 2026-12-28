@@ -12,6 +12,9 @@ public sealed class FileChangeTracker : IDisposable
     private readonly HashSet<ProjectId> _staleProjects = new();
     private readonly HashSet<string> _changedDocumentPaths = new(SolutionLoader.PathComparer);
     private bool _requiresFullReload;
+
+    // False while the solution still loads: nothing tells yet which project a changed file belongs to.
+    private bool _mapped;
     private FileSystemWatcher[] _watchers;
     private string? _watchFailure;
     private bool _disposed;
@@ -32,17 +35,32 @@ public sealed class FileChangeTracker : IDisposable
     {
     }
 
+    /// <summary>
+    /// Watches a solution that has not been read yet, so a save made while it loads is not missed (#857). Changes wait
+    /// until <see cref="UpdateMappings"/> tells which projects there are.
+    /// </summary>
+    public FileChangeTracker(string solutionPath)
+        : this(solutionPath, static watcher => watcher.EnableRaisingEvents = true)
+    {
+    }
+
     /// <param name="startWatcher">Starts one configured watcher. Injected by tests, so they can simulate
     /// a host that has no file-watch handle left without using one.</param>
     /// <param name="debounce">How long to collect changes before classifying them, 200 ms by default. Injected by
     /// tests, so that a change stays pending until a query asks for it.</param>
     internal FileChangeTracker(
         LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null)
+        : this(solutionPath, startWatcher, debounce)
+    {
+        UpdateMappings(loaded);
+    }
+
+    /// <inheritdoc cref="FileChangeTracker(string)"/>
+    internal FileChangeTracker(string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null)
     {
         _debounce = debounce ?? TimeSpan.FromMilliseconds(200);
         _fileToProjects = new Dictionary<string, List<ProjectId>>(SolutionLoader.PathComparer);
         _reverseDeps = new Dictionary<ProjectId, List<ProjectId>>();
-        PopulateMappings(loaded);
 
         _solutionDir = Path.GetDirectoryName(Path.GetFullPath(solutionPath))!;
         _startWatcher = startWatcher;
@@ -59,6 +77,12 @@ public sealed class FileChangeTracker : IDisposable
     }
 
     public bool IsWatching => WatchFailure is null;
+
+    /// <summary>Whether the tracker knows the projects of the solution. Until then it only collects changes.</summary>
+    public bool IsMapped
+    {
+        get { lock (_lock) return _mapped; }
+    }
 
     /// <summary>
     /// Tries again to start the watchers when an earlier start failed, for example after the
@@ -306,6 +330,7 @@ public sealed class FileChangeTracker : IDisposable
             _fileToProjects.Clear();
             _reverseDeps.Clear();
             PopulateMappings(loaded);
+            _mapped = true;
         }
     }
 
@@ -420,7 +445,7 @@ public sealed class FileChangeTracker : IDisposable
     /// <summary>
     /// Classifies the changes that still wait for the debounce timer. A query calls this before it looks for stale
     /// projects, so a save made just before it counts (#788). An event the operating system has not delivered yet
-    /// is still missed.
+    /// is still missed. Does nothing while the solution loads: the changes keep waiting.
     /// </summary>
     public void ClassifyPendingChanges() => ProcessPendingChanges(null);
 
@@ -429,7 +454,7 @@ public sealed class FileChangeTracker : IDisposable
         HashSet<string> changes;
         lock (_lock)
         {
-            if (_disposed)
+            if (_disposed || !_mapped)
                 return;
             changes = new HashSet<string>(_pendingChanges, SolutionLoader.PathComparer);
             _pendingChanges.Clear();
