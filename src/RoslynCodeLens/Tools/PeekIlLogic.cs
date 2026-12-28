@@ -162,8 +162,7 @@ public static class PeekIlLogic
             .SelectMany(MembersOf);
 
         IEnumerable<ISymbol> MembersOf(INamedTypeSymbol type)
-            => metadata.InstancesInAllBuilds(type)
-                .Where(instance => assembly == null || assembly.Matches(instance.ContainingAssembly))
+            => (assembly == null ? metadata.InstancesInAllBuilds(type) : metadata.InstancesIn(type, assembly.Matches))
                 .SelectMany(instance => instance.GetMembers());
     }
 
@@ -198,6 +197,10 @@ public static class PeekIlLogic
         if (method.IsAbstract)
             throw new ArgumentException(
                 $"'{methodSymbol}' has no body (abstract member).", nameof(methodSymbol));
+
+        if (method.IsImplicitlyDeclared)
+            throw new ArgumentException(
+                $"'{methodSymbol}' has no body (a struct's implicit constructor is not in the assembly).", nameof(methodSymbol));
     }
 
     /// <summary>

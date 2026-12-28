@@ -34,7 +34,7 @@ To find available assembly names, call `get_nuget_dependencies`.
 
 `peek_il` disassembles a specific method to MSIL using [ICSharpCode.Decompiler](https://github.com/icsharpcode/ILSpy) (MIT license). Useful for understanding non-obvious behavior in third-party code.
 
-When several referenced assemblies declare the method, the call fails and lists them; pass one as `assembly`.
+When a method name with parameter types fits several referenced assemblies, the call fails and lists them; pass one as `assembly`. Without parameter types, the first overload is returned.
 
 The IL is always from the build the solution was loaded with. When a DLL was replaced since and that build can no longer be read, the call fails and asks for `rebuild_solution`.
 

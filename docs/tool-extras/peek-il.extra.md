@@ -25,7 +25,7 @@ The name can be the one a stack trace shows, the symbol `resolve_stack_trace` re
 
 For an ordinary method, a name without parameter types and type parameters returns the first overload.
 
-A name with parameter types, or a documentation comment id, that fits a method in more than one referenced assembly fails with `AmbiguousMatch` and lists the assemblies. Pass one of them as `assembly`. Without a version, `assembly` means the first referenced version that has the method; the response names the version that was read. The `Origin` of a result from another tool has the name and version to pass.
+A name with parameter types, or a documentation comment id, that fits a method in more than one referenced assembly fails with `AmbiguousMatch` and lists the assemblies. Pass one of them as `assembly`. Without a version, `assembly` means the first referenced version that has the method; the response names the version that was read. For a loaded project, `assembly` means a compiled copy that another project references. The `Origin` of a result from another tool has the name and version to pass.
 
 ## When to use
 

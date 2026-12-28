@@ -98,7 +98,7 @@ public sealed class MetadataSymbolResolver
 
         // The index does not hold a type under its metadata name, such as List`1 or Outer+Inner. Each assembly is asked for
         // that itself, because a compilation answers with none when two of its references declare the type.
-        return _source.FindNamedTypes(query, typeName).SelectMany(InstancesInAllBuilds)
+        return _source.FindNamedTypes(query, typeName).SelectMany(type => InstancesIn(type, inAssembly))
             .Concat(ReferencedAssemblies().Select(assembly => assembly.GetTypeByMetadataName(metadataName)).OfType<INamedTypeSymbol>())
             .Where(type => type.ContainingAssembly is { } assembly && inAssembly(assembly))
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
@@ -106,6 +106,21 @@ public sealed class MetadataSymbolResolver
             .Where(found => found.Member != null)
             .Select(found => new RequestedMember(found.Type, found.Member!))
             .ToList();
+    }
+
+    /// <summary>
+    /// The instances of <paramref name="type"/> in the given assemblies, compiled ones first. Those include the compiled
+    /// copies of a loaded project, which the index leaves out because the project's own declarations are current.
+    /// </summary>
+    internal IEnumerable<INamedTypeSymbol> InstancesIn(INamedTypeSymbol type, Func<IAssemblySymbol, bool> inAssembly)
+    {
+        var metadataName = SymbolResolver.FullMetadataName(type);
+        return InstancesInAllBuilds(type)
+            .Where(instance => instance.ContainingAssembly is { } assembly && inAssembly(assembly))
+            .Concat(ReferencedAssemblies().Where(inAssembly)
+                .Select(assembly => assembly.GetTypeByMetadataName(metadataName)).OfType<INamedTypeSymbol>())
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .OrderBy(instance => instance.Locations.Any(l => l.IsInSource));
     }
 
     /// <summary>

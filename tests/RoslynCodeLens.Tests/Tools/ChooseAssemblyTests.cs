@@ -37,6 +37,7 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
             public class Box<T> { public string Get(T item) => "Alpha1.Box.Get"; }
             public class Base { public string Shared() => "Alpha1.Shared"; }
             public class Derived : Base { public Derived(long id) { } }
+            public struct Money { public int Amount; }
             public class Twice { public string Run() => "Alpha1.Twice.Run"; }
             public class OldOnly { public string Run() => "Alpha1.OldOnly.Run"; }
         }
@@ -91,6 +92,14 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
             public class Base { public string Shared() => "Beta.Shared"; }
         }
         namespace Other { public class Twice { public string Run() => "Beta.Twice.Run"; } }
+        """;
+
+    private const string Copied = """
+        namespace Copy
+        {
+            public interface IRun { string Go(); }
+            public class Item : IRun { public string Run(int id) => "Compiled.Run"; string IRun.Go() => "Compiled.Go"; }
+        }
         """;
 
     private readonly Libraries _libraries;
@@ -158,6 +167,32 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
     {
         var error = Assert.Throws<ArgumentException>(() => _libraries.Peek(symbol, assembly));
         Assert.Contains($"not found in assembly '{assembly}'", error.Message, StringComparison.Ordinal);
+    }
+
+    // App3 references a compiled copy of the loaded project Copied, whose own declaration comes first in every other tool.
+    [Theory]
+    [InlineData("Copy.Item.Run(int)", "Compiled.Run")]
+    [InlineData("Item.Run(int)", "Compiled.Run")]
+    [InlineData("M:Copy.Item.Run(System.Int32)", "Compiled.Run")]
+    [InlineData("Copy.Item.Copy.IRun.Go()", "Compiled.Go")]
+    [InlineData("M:Copy.Item.Copy#IRun#Go", "Compiled.Go")]
+    public void Peek_CompiledCopyOfALoadedProject_IsReadWhenItsAssemblyIsPassed(string symbol, string body)
+    {
+        Assert.Contains($"ldstr \"{body}\"", _libraries.Peek(symbol, "Copied").Il, StringComparison.Ordinal);
+
+        var error = Assert.Throws<ArgumentException>(() => _libraries.Peek(symbol));
+        Assert.Contains("source symbol", error.Message, StringComparison.Ordinal);
+    }
+
+    // The compiler gives every struct a parameterless constructor, which the assembly does not contain.
+    [Theory]
+    [InlineData("Lib.Money..ctor()", null)]
+    [InlineData("M:Lib.Money.#ctor", null)]
+    [InlineData("Lib.Money..ctor()", "Alpha")]
+    public void Peek_ImplicitConstructorOfAStruct_HasNoBody(string symbol, string? assembly)
+    {
+        var error = Assert.Throws<ArgumentException>(() => _libraries.Peek(symbol, assembly));
+        Assert.Contains("has no body", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -285,6 +320,10 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
             var solution = new AdhocWorkspace().CurrentSolution;
             solution = AddProject(solution, "App1", alpha1, beta);
             solution = AddProject(solution, "App2", alpha2);
+            solution = AddProject(solution, "App3", Compile("Copied", Copied, "1"));
+            solution = AddProject(solution, "Copied");
+            solution = solution.AddDocument(
+                DocumentId.CreateNewId(solution.Projects.Single(p => p.Name is "Copied").Id), "Copied.cs", Copied, filePath: "Copied/Copied.cs");
             _loaded = new LoadedSolution
             {
                 Solution = solution,
