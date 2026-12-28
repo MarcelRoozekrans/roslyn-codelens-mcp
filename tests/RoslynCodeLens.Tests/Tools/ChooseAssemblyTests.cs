@@ -335,6 +335,19 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         Assert.Contains("It is in 'Theta,", error.Message, StringComparison.Ordinal);
     }
 
+    // A field and a nested type hide the methods of that name, so no assembly has them as members of Hiding.
+    [Theory]
+    [InlineData("Veto.Hiding.Name()", "Zeta")]
+    [InlineData("Veto.Hiding.Name()", "Theta")]
+    [InlineData("Veto.Hiding.Part()", "Zeta")]
+    [InlineData("Veto.Hiding.Part()", "Theta")]
+    public void Peek_MethodHiddenByAnotherKindOfMember_IsNotSaidToBeElsewhere(string symbol, string assembly)
+    {
+        var error = Assert.Throws<ArgumentException>(() => _libraries.Peek(symbol, assembly));
+        Assert.Contains($"not found in assembly '{assembly}'", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("It is in", error.Message, StringComparison.Ordinal);
+    }
+
     // The overloads that differ in ref kinds are generic, and the one without type parameters is preferred.
     [Fact]
     public void Peek_NonGenericMethod_IsNotStoppedByGenericOverloads()
@@ -495,7 +508,8 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
             solution = AddProject(
                 solution, "App4", deltaBase, epsilonBase, CompileLeaf("Delta", deltaBase, ""),
                 CompileLeaf("Epsilon", epsilonBase, "public new string Own() => \"Epsilon.Own\";"));
-            var zeta = Compile("Zeta", "namespace Veto { public class Root { public string Run(int a, int b) => \"Zeta.Run\"; } "
+            var zeta = Compile("Zeta", "namespace Veto { public class Root { public string Run(int a, int b) => \"Zeta.Run\"; "
+                + "public string Name() => \"Zeta.Name\"; public string Part() => \"Zeta.Part\"; } "
                 + "public class Maker { public string Make<T>() => \"Zeta.Make\"; "
                 + "public string Pick(int a, int b) => \"Zeta.Pick\"; "
                 + "public string Pick<T>(ref int a, int b) => null; public string Pick<T>(int a, ref int b) => null; } }", "1");
@@ -515,7 +529,7 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                             public string Run(ref int a, int b) => "Theta.Lone.Run(ref int, int)";
                             public string Run(int a, ref int b) => "Theta.Lone.Run(int, ref int)";
                         }
-                        public class Hiding : Root { public new string Run(int a, int b) => "Theta.Hiding.Run"; }
+                        public class Hiding : Root { public new string Run(int a, int b) => "Theta.Hiding.Run"; public new int Name; public new class Part { } }
                     }
                     """, "1", zeta));
             solution = AddProject(solution, "App6", CompileSwapper("1", "ref int a, int b"));

@@ -159,8 +159,9 @@ public static class PeekIlLogic
         if (!metadata.HasAssembly(assembly))
             return metadata.NotReferenced(assembly, nameof(assembly));
 
+        // Any assembly, but without the members that are hidden, because passing their assembly does not find them either.
         var members = WithEitherReading(methodSymbol, request, (name, accept) => metadata
-            .ResolveInEachAssembly(name, accept, IsCompiled).Select(m => m.Member).ToList());
+            .ResolveInEachAssembly(name, accept, IsCompiled, declaredIn: static _ => true).Select(m => m.Member).ToList());
         if (members.Count == 0)
             members.AddRange(SelectPerType(FindExplicitImplementations(resolver, metadata, request, IsCompiled), request, out _));
         var elsewhere = members
