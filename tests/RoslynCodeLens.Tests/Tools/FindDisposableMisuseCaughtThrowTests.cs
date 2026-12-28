@@ -20,6 +20,15 @@ public class FindDisposableMisuseCaughtThrowTests
             public Stream Inner { get; } = inner;
         }
 
+        public sealed class Renewer
+        {
+            public void Renew(ref Exception e) => e = new IOException();
+        }
+
+        public interface IMarker { }
+
+        public sealed class MarkedException : Exception, IMarker { }
+
         public class Cases
         {
             private Stream? _f;
@@ -297,6 +306,47 @@ public class FindDisposableMisuseCaughtThrowTests
                 catch (IOException) { }
             }
 
+            // A local that is no catch variable, in the method and in a catch.
+            public void LocalThrown()
+            {
+                Stream? s = null;
+                var error = new IOException();
+                try
+                {
+                    s = new MemoryStream(); // leak
+                    throw error;
+                }
+                catch (IOException) { }
+            }
+
+            public void LocalThrownInCatch()
+            {
+                Stream? s = null;
+                try
+                {
+                    try { Check(); }
+                    catch (InvalidOperationException e2)
+                    {
+                        s = new MemoryStream(); // leak
+                        var error = new IOException("", e2);
+                        throw error;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            // The object may be a T, or the conversion fails.
+            public void TryCastToTypeParameterThrown<T>() where T : Exception
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream(); // leak
+                    throw (new IOException() as T)!;
+                }
+                catch (IOException) { }
+            }
+
             // The catch variable no longer holds what the catch took.
             public void ReplacedCatchVariableThrown()
             {
@@ -410,6 +460,71 @@ public class FindDisposableMisuseCaughtThrowTests
                     }
                 }
                 catch (IOException) { }
+            }
+
+            public void CatchVariableReplacedByDynamicCall()
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream(); // leak
+                        throw new InvalidOperationException();
+                    }
+                    catch (Exception e2)
+                    {
+                        dynamic renewer = new Renewer(); renewer.Renew(ref e2);
+                        throw e2;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            public void CatchVariableReplacedThroughReadOnlyReference()
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream(); // leak
+                        throw new InvalidOperationException();
+                    }
+                    catch (Exception e2)
+                    {
+                        System.Runtime.CompilerServices.Unsafe.AsRef(in e2) = Other();
+                        throw e2;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            // The filter declares the variable, so it is not what the catch took.
+            public void FilterVariableThrown(Exception source)
+            {
+                Stream? s = null;
+                try
+                {
+                    try { Check(); }
+                    catch (ArgumentException) when (source is InvalidOperationException other)
+                    {
+                        s = new MemoryStream(); // leak
+                        throw other;
+                    }
+                }
+                catch (InvalidOperationException) { }
+            }
+
+            public void TryCastToInterfaceThrown()
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream(); // leak
+                    throw (Exception)(new MarkedException() as IMarker)!;
+                }
+                catch (MarkedException) { }
             }
 
             public void CatchVariableOfFilteredCatchThrown()
@@ -905,6 +1020,18 @@ public class FindDisposableMisuseCaughtThrowTests
                     throw (new IOException() as FileNotFoundException)!;
                 }
                 catch (IOException) { }
+            }
+
+            public void FilterVariableThrownPastOtherCatch(Exception source)
+            {
+                Stream? s = null;
+                try
+                {
+                    try { Check(); }
+                    catch (Exception) when (source is IOException other) { s = new MemoryStream(); throw other; }
+                }
+                catch (ArgumentException) { }
+                catch (IOException) { s!.Dispose(); }
             }
 
             // The nested catch does not change what the catch around it throws again.

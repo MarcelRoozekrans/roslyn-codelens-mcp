@@ -314,7 +314,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         int budget)
     {
         private readonly Dictionary<(ControlFlowRegion Region, Holding Holding), HashSet<PathEnd>> _finallyEnds = [];
-        private readonly Dictionary<ILocalSymbol, bool> _replaced = new(SymbolEqualityComparer.Default);
+        private readonly Dictionary<ILocalSymbol, bool> _unchanged = new(SymbolEqualityComparer.Default);
         private ILookup<CaptureId, IOperation>? _captures;
         private int _visits;
 
@@ -711,48 +711,22 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             => ThroughFinallies(regions, transferred: false, holding: default)
                 .Any(end => end.Ending is Ending.None or Ending.Unmodelled);
 
-        // What the throw at the end of `block` throws. Throwing null, also as the result of an
-        // `as` that fails, throws a NullReferenceException, and a cast does not change what a new
-        // object is. A `throw;`, or
-        // a throw of the variable of a catch, throws what that catch took: the exception the path
-        // came in with, or, when the path started in the catch, something of the type it catches
-        // that no catch before it takes. Any other value is taken for one of its type, not null.
+        // What the throw at the end of `block` throws. A `throw;`, or a throw of the variable of a
+        // catch, throws what that catch took: the exception the path came in with, or, when the
+        // path started in the catch, something of the type it catches that no catch before it
+        // takes. Any other value is taken for one of its type, not null, see NewlyThrown.
         private Thrown ThrownBy(BasicBlock block, ControlFlowBranchSemantics semantics, Caught? caught)
         {
-            ControlFlowRegion? handler;
-            if (semantics == ControlFlowBranchSemantics.Rethrow)
-            {
-                handler = CatchAround(block, variable: null);
-            }
-            else
-            {
-                if (block.BranchValue is not { } value)
-                    return new Thrown(Type: null, Exact: false);
+            // Only a `throw;` has no value.
+            var value = semantics == ControlFlowBranchSemantics.Throw ? block.BranchValue : null;
+            if (value is not null && NewlyThrown(value) is { } known)
+                return known;
 
-                var source = value;
-                var triedCasts = new List<ITypeSymbol>();
-                while (source is IConversionOperation { OperatorMethod: null } conversion)
-                {
-                    if (conversion is { IsTryCast: true, Type: { } target and not ITypeParameterSymbol })
-                        triedCasts.Add(target);
-                    source = conversion.Operand;
-                }
-
-                var isNew = source is IObjectCreationOperation;
-                if (source.ConstantValue is { HasValue: true, Value: null }
-                    || isNew && triedCasts.Exists(target => !DerivesFrom(source.Type!, target)))
-                {
-                    return new Thrown(semanticModel.Compilation.GetTypeByMetadataName("System.NullReferenceException"), Exact: true);
-                }
-
-                if (isNew)
-                    return new Thrown(source.Type, Exact: true);
-
-                var thrown = WithoutConversions(value);
-                handler = thrown is ILocalReferenceOperation { Local: var variable } ? CatchAround(block, variable) : null;
-                if (handler is null || IsReplaced(((ILocalReferenceOperation)thrown).Local))
-                    return new Thrown(thrown.Type, Exact: false);
-            }
+            var thrown = value is null ? null : WithoutConversions(value);
+            var variable = (thrown as ILocalReferenceOperation)?.Local;
+            var handler = value is null || variable is not null && HoldsWhatItsCatchTook(variable) ? CatchAround(block, variable) : null;
+            if (handler is null)
+                return new Thrown(thrown?.Type, Exact: false);
 
             for (; caught is not null; caught = caught.Outer)
             {
@@ -760,12 +734,35 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                     return caught.Exception;
             }
 
-            var clause = handler?.EnclosingRegion is { Kind: ControlFlowRegionKind.FilterAndHandler } filtered ? filtered : handler;
-            var passed = clause?.EnclosingRegion?.NestedRegions
+            var clause = handler.EnclosingRegion!.Kind == ControlFlowRegionKind.FilterAndHandler ? handler.EnclosingRegion : handler;
+            var passed = clause.EnclosingRegion!.NestedRegions
                 .TakeWhile(before => !ReferenceEquals(before, clause))
                 .Where(before => before.Kind == ControlFlowRegionKind.Catch)
                 .Aggregate((Passed?)null, (types, before) => new Passed(before.ExceptionType, types));
-            return new Thrown(handler?.ExceptionType, Exact: false, passed);
+            return new Thrown(handler.ExceptionType, Exact: false, passed);
+        }
+
+        // What `throw value` throws when `value` shows it, null otherwise. A cast does not change
+        // what a new object is, and throwing null, also as the result of an `as` that fails, throws
+        // a NullReferenceException.
+        private Thrown? NewlyThrown(IOperation value)
+        {
+            var tried = new List<ITypeSymbol?>();
+            while (value is IConversionOperation { OperatorMethod: null } conversion)
+            {
+                if (conversion.IsTryCast)
+                    tried.Add(conversion.Type);
+                value = conversion.Operand;
+            }
+
+            var created = (value as IObjectCreationOperation)?.Type;
+            if (value.ConstantValue is { HasValue: true, Value: null }
+                || created is not null && tried.Exists(type => type is { TypeKind: TypeKind.Class } && !DerivesFrom(created, type)))
+            {
+                return new Thrown(semanticModel.Compilation.GetTypeByMetadataName("System.NullReferenceException"), Exact: true);
+            }
+
+            return created is null ? null : new Thrown(created, Exact: true);
         }
 
         // The innermost catch around `block`, or with `variable` the one that declares it, null
@@ -786,27 +783,30 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             return null;
         }
 
-        // Whether the catch variable `variable` may hold something else than what the catch took:
-        // its catch clause, with the lambdas and local functions in it, writes it or takes a
-        // reference to it.
-        private bool IsReplaced(ILocalSymbol variable)
+        // Whether `variable` is the exception variable of a catch, not one its filter declares, and
+        // always holds what the catch took: nothing in the catch clause, with the lambdas and
+        // local functions in it, writes it or takes a reference to it.
+        private bool HoldsWhatItsCatchTook(ILocalSymbol variable)
         {
-            if (!_replaced.TryGetValue(variable, out var replaced))
-            {
-                _replaced[variable] = replaced = !variable.DeclaringSyntaxReferences.All(declared =>
-                    declared.GetSyntax().FirstAncestorOrSelf<CatchClauseSyntax>() is { } clause
-                    && semanticModel.GetOperation(clause) is { } operation
-                    && !operation.Descendants().OfType<ILocalReferenceOperation>()
-                        .Any(read => SymbolEqualityComparer.Default.Equals(read.Local, variable) && IsWriteOrReference(read)));
-            }
+            if (_unchanged.TryGetValue(variable, out var unchanged))
+                return unchanged;
 
-            return replaced;
+            unchanged = variable.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is CatchDeclarationSyntax { Parent: { } clause }
+                && !semanticModel.GetOperation(clause)!.Descendants().OfType<ILocalReferenceOperation>()
+                    .Any(read => SymbolEqualityComparer.Default.Equals(read.Local, variable) && IsWriteOrReference(read));
+            _unchanged[variable] = unchanged;
+            return unchanged;
         }
 
+        // A reference that only allows reading counts too, since `Unsafe.AsRef` makes it writable.
+        // A dynamic call shows its `ref` in the syntax only.
         private static bool IsWriteOrReference(ILocalReferenceOperation read)
         {
-            if (read.Syntax.Parent is RefExpressionSyntax || read.Parent is IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out })
+            if (read.Syntax.Parent is RefExpressionSyntax or ArgumentSyntax { RefKindKeyword.RawKind: not 0 }
+                || read.Parent is IArgumentOperation { Parameter.RefKind: not RefKind.None } or IAddressOfOperation)
+            {
                 return true;
+            }
 
             // `(e, n) = (Other(), 1)` writes the elements of the tuple on its left side.
             IOperation target = read;
