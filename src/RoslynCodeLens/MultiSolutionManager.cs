@@ -8,12 +8,13 @@ namespace RoslynCodeLens;
 
 public sealed class MultiSolutionManager : IDisposable
 {
+    // Keyed by path as the file system compares paths: App.sln and app.sln are two solutions on Linux.
     private readonly ConcurrentDictionary<string, SolutionManager> _managers;
     private string? _activeKey;
     private readonly Lock _lock = new();
 
     // The loads and rebuilds under way, by solution path. Guarded by _lock.
-    private readonly Dictionary<string, Line> _lines = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Line> _lines = new(SolutionLoader.PathComparer);
 
     /// <summary>
     /// The loads and rebuilds of one path, which run one after another in the order they were called. Unloading the
@@ -48,7 +49,7 @@ public sealed class MultiSolutionManager : IDisposable
         if (solutionPaths.Count == 0)
             return CreateEmpty();
 
-        var managers = new ConcurrentDictionary<string, SolutionManager>(StringComparer.OrdinalIgnoreCase);
+        var managers = new ConcurrentDictionary<string, SolutionManager>(SolutionLoader.PathComparer);
         string? firstSuccessfulKey = null;
         foreach (var path in solutionPaths)
         {
@@ -80,10 +81,10 @@ public sealed class MultiSolutionManager : IDisposable
     /// <summary>Builds a manager over already-created solutions, for tests that need no file watcher.</summary>
     internal static MultiSolutionManager CreateForTesting(
         IReadOnlyDictionary<string, SolutionManager> managers, string? activeKey) =>
-        new(new ConcurrentDictionary<string, SolutionManager>(managers, StringComparer.OrdinalIgnoreCase), activeKey);
+        new(new ConcurrentDictionary<string, SolutionManager>(managers, SolutionLoader.PathComparer), activeKey);
 
     public static MultiSolutionManager CreateEmpty() =>
-        new(new ConcurrentDictionary<string, SolutionManager>(StringComparer.OrdinalIgnoreCase), null);
+        new(new ConcurrentDictionary<string, SolutionManager>(SolutionLoader.PathComparer), null);
 
     private KeyValuePair<string, SolutionManager> ActiveEntry
     {
@@ -117,7 +118,7 @@ public sealed class MultiSolutionManager : IDisposable
             return ActiveEntry;
 
         // Match over one snapshot so the key and its manager come from the same moment.
-        var snapshot = _managers.ToArray().ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+        var snapshot = _managers.ToArray().ToDictionary(kv => kv.Key, kv => kv.Value, SolutionLoader.PathComparer);
         var key = SolutionMatcher.Match(snapshot.Keys, solution);
         return new(key, snapshot[key]);
     }
@@ -165,7 +166,7 @@ public sealed class MultiSolutionManager : IDisposable
                         status = "unknown";
                     }
                 }
-                return new SolutionInfo(kvp.Key, string.Equals(kvp.Key, activeKey, StringComparison.OrdinalIgnoreCase), projectCount, status, skipped,
+                return new SolutionInfo(kvp.Key, SolutionLoader.PathComparer.Equals(kvp.Key, activeKey), projectCount, status, skipped,
                     DescribeWatchFailure(m), loadDiagnostics);
             })
             .ToList();
@@ -183,9 +184,9 @@ public sealed class MultiSolutionManager : IDisposable
     }
 
     /// <summary>
-    /// Loads a solution at runtime. Returns its normalised path and what this call loaded or activated, which a later call
-    /// can replace. The active solution changes to it, unless <paramref name="activate"/> is false and there is an active
-    /// one, so a caller that passes <c>solution</c> per call does not switch it for everyone else.
+    /// Loads a solution at runtime. Returns what this call loaded or activated, which a later call can replace. The active
+    /// solution changes to it, unless <paramref name="activate"/> is false and there is an active one, so a caller that
+    /// passes <c>solution</c> per call does not switch it for everyone else.
     /// <para>
     /// For a path that is already loaded, a call without a filter only activates it, and so does
     /// <paramref name="wholeSolution"/> when it is loaded whole. A filter with seeds, or
@@ -193,11 +194,13 @@ public sealed class MultiSolutionManager : IDisposable
     /// solution answers until the replacement is ready and stays when that fails; both are in memory meanwhile (#796).
     /// </para>
     /// <para>
-    /// Takes its place in line before it returns, so of two loads of one path the later call stays loaded. Only
-    /// activating a loaded solution does not wait. A load that was called before the solution was unloaded fails.
+    /// Takes its place in line before it returns, so of two loads of one path the later call stays loaded. Only a call
+    /// without a filter and without <paramref name="wholeSolution"/> does not wait when the path is loaded. With
+    /// <paramref name="wholeSolution"/> it does, also when the whole solution is loaded now: a filtered load called
+    /// earlier could still replace that. A load that was called before the solution was unloaded fails.
     /// </para>
     /// </summary>
-    public Task<(string Path, SolutionManager Solution)> LoadSolutionAsync(
+    public Task<LoadResult> LoadSolutionAsync(
         string solutionPath, ProjectFilter? filter = null, bool activate = true, bool wholeSolution = false)
     {
         var path = Path.GetFullPath(solutionPath);
@@ -207,10 +210,9 @@ public sealed class MultiSolutionManager : IDisposable
             throw new ArgumentException("The whole solution has no filter.", nameof(filter));
 
         if (filter is null && !wholeSolution && TryActivate(path, wholeSolution: false, activate) is { } loaded)
-            return Task.FromResult((path, loaded));
+            return Task.Run(() => Describe(path, loaded)); // reading it can wait for its compilation
 
-        return InLineAsync(path, async line =>
-            (path, await LoadInTurnAsync(path, filter, activate, wholeSolution, line).ConfigureAwait(false)));
+        return InLineAsync(path, line => LoadInTurnAsync(path, filter, activate, wholeSolution, line));
     }
 
     /// <summary>
@@ -264,9 +266,9 @@ public sealed class MultiSolutionManager : IDisposable
             ThrowIfClosed(path, line);
             return result;
         }
-        catch (ObjectDisposedException)
+        catch
         {
-            // The unload disposed the solution that the call was working on.
+            // The unload disposed the solution that the call was working on, so its own error would mislead.
             ThrowIfClosed(path, line);
             throw;
         }
@@ -281,12 +283,13 @@ public sealed class MultiSolutionManager : IDisposable
         }
     }
 
-    private async Task<SolutionManager> LoadInTurnAsync(
+    private async Task<LoadResult> LoadInTurnAsync(
         string path, ProjectFilter? filter, bool activate, bool wholeSolution, Line line)
     {
-        if (filter is null && TryActivate(path, wholeSolution, activate) is { } loaded)
-            return loaded;
+        if (filter is null && TryActivate(path, wholeSolution, activate) is { } activated)
+            return Describe(path, activated);
 
+        LoadedSolution? loaded = null;
         var manager = await OpenAsync(path, filter).ConfigureAwait(false);
         try
         {
@@ -294,7 +297,7 @@ public sealed class MultiSolutionManager : IDisposable
             if (_managers.ContainsKey(path))
             {
                 await manager.WaitForWarmupAsync().ConfigureAwait(false);
-                _ = manager.GetLoadedSolution(); // throws when the warm-up failed
+                loaded = manager.GetLoadedSolution(); // throws when the warm-up failed
             }
             InstallAndDisposeReplaced(path, manager, activate, line);
         }
@@ -309,10 +312,14 @@ public sealed class MultiSolutionManager : IDisposable
         manager.RetryWatching();
 
         // A first load is in place as soon as it is open, but its turn ends when it has compiled, so the next in line
-        // sees whether that worked.
+        // sees whether that worked. A replacement was read before it was installed. Reading it again could reload it.
         await manager.WaitForWarmupAsync().ConfigureAwait(false);
-        return manager;
+        return new LoadResult(path, loaded ?? manager.GetLoadedSolution(), DescribeWatchFailure(manager));
     }
+
+    /// <summary>Reads the solution once: each read retries a reload that keeps failing (#798).</summary>
+    private static LoadResult Describe(string path, SolutionManager manager) =>
+        new(path, manager.GetLoadedSolution(), DescribeWatchFailure(manager));
 
     /// <summary>
     /// Activates the solution at <paramref name="path"/> and returns it, or returns null when there is none or, with
@@ -424,10 +431,10 @@ public sealed class MultiSolutionManager : IDisposable
 
             key = SolutionMatcher.Match(keysSnapshot, name);
 
-            if (string.Equals(_activeKey, key, StringComparison.OrdinalIgnoreCase))
+            if (SolutionLoader.PathComparer.Equals(_activeKey, key))
             {
                 var remaining = keysSnapshot
-                    .Where(k => !string.Equals(k, key, StringComparison.OrdinalIgnoreCase))
+                    .Where(k => !SolutionLoader.PathComparer.Equals(k, key))
                     .ToList();
                 _activeKey = remaining.Count > 0 ? remaining[0] : null;
             }

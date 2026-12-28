@@ -117,7 +117,7 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         Assert.Equal(AllProjects, ProjectNames(manager).Length);
     }
 
-    [Fact]
+    [CaseInsensitivePathsFact]
     public async Task ListSolutions_PathGivenInAnotherCase_StillMarksTheSolutionActive()
     {
         using var manager = MultiSolutionManager.CreateEmpty();
@@ -170,12 +170,12 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
 
         loads.LetGo(Unrelated);
         loads.LetGo(App);
-        var (_, first) = await earlier;
-        var (_, second) = await later;
+        var first = (await earlier).Loaded;
+        var second = (await later).Loaded;
 
         Assert.Equal([App, Unrelated], loads.Opened);
-        Assert.Same(App, first.Filter);
-        Assert.Same(second, manager.Resolve(null));
+        Assert.Equal(5, first.Compilations.Count);
+        Assert.Same(second, manager.Resolve(null).GetLoadedSolution());
         Assert.Equal(["Sample.Unrelated"], ProjectNames(manager));
         Assert.Single(manager.ListSolutions());
     }
@@ -205,7 +205,7 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
 
         loads.LetGo(null);
 
-        Assert.Same((await earlier).Solution, (await later).Solution);
+        Assert.Same((await earlier).Loaded, (await later).Loaded);
         Assert.Single(loads.Opened);
     }
 
@@ -225,7 +225,8 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
 
         var earlier = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
         var later = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
-        await Task.WhenAll(earlier, later);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => earlier);
+        await later;
 
         Assert.Equal(2, opened);
         Assert.Equal(AllProjects, ProjectNames(manager).Length);
@@ -235,14 +236,14 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
     public async Task LoadWithoutAFilter_WhileAReplacementLoads_ActivatesWithoutWaiting()
     {
         using var manager = MultiSolutionManager.CreateEmpty();
-        var (_, loaded) = await manager.LoadSolutionAsync(_slnx, Unrelated);
+        var loaded = (await manager.LoadSolutionAsync(_slnx, Unrelated)).Loaded;
         var loads = new HeldLoads(manager);
         var replacement = manager.LoadSolutionAsync(_slnx, App);
 
-        var activation = manager.LoadSolutionAsync(_slnx);
+        var activation = await manager.LoadSolutionAsync(_slnx).WaitAsync(TimeSpan.FromSeconds(60));
 
-        Assert.True(activation.IsCompletedSuccessfully);
-        Assert.Same(loaded, (await activation).Solution);
+        Assert.Same(loaded, activation.Loaded);
+        Assert.False(replacement.IsCompleted);
         loads.LetGo(App);
         await replacement;
     }
@@ -312,8 +313,8 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
     public async Task Unload_WhileARebuildRuns_FailsTheRebuild()
     {
         using var manager = MultiSolutionManager.CreateEmpty();
-        var (_, solution) = await manager.LoadSolutionAsync(_slnx, Unrelated);
-        solution.WorkspaceReopenedForTest = _ => manager.UnloadSolution(_slnx);
+        await manager.LoadSolutionAsync(_slnx, Unrelated);
+        manager.Resolve(null).WorkspaceReopenedForTest = _ => manager.UnloadSolution(_slnx);
 
         var error = await Assert.ThrowsAsync<McpToolException>(() => manager.RebuildAsync(_slnx));
 
@@ -347,7 +348,11 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         }
 
         Assert.Contains(background ? "\"projectCount\":5" : "5 project(s)", result, StringComparison.Ordinal);
-        Assert.Same((await replacement).Solution, manager.Resolve(null));
+
+        // The load reports what it loaded itself, not what the rebuild after it put in place.
+        var loaded = (await replacement).Loaded;
+        Assert.Equal(5, loaded.Compilations.Count);
+        Assert.NotEqual(loaded.Solution.Id, manager.Resolve(null).GetLoadedSolution().Solution.Id);
     }
 
     // The replacement starts its watchers while the old solution still holds its own, which can exhaust the host's limit.
@@ -356,30 +361,113 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
     {
         using var manager = MultiSolutionManager.CreateEmpty();
         await manager.LoadSolutionAsync(_slnx, Unrelated);
-        var starts = 0;
         var reloads = 0;
-        manager.OpenSolution = async (path, filter) =>
-        {
-            var solution = await SolutionManager.CreateAsync(path, filter);
-            await solution.WaitForWarmupAsync();
-            solution.AttachTrackerForTest(new FileChangeTracker(solution.GetLoadedSolution(), path, _ =>
-            {
-                if (++starts == 1)
-                    throw new IOException("no inotify instance left");
-            }));
-            Assert.NotNull(solution.FileWatchFailure);
-            solution.WorkspaceReopenedForTest = _ => reloads++;
-            return solution;
-        };
+        manager.OpenSolution = (path, filter) => OpenWithoutWatchHandlesAsync(path, filter, () => reloads++);
 
-        var (_, replacement) = await manager.LoadSolutionAsync(_slnx, App);
+        var result = await manager.LoadSolutionAsync(_slnx, App);
 
+        var replacement = manager.Resolve(null);
+        Assert.Null(result.FileWatchWarning);
         Assert.Null(replacement.FileWatchFailure);
 
         // An edit made before that reached no watcher, so the first query reads the files again, once.
         _ = replacement.GetLoadedSolution();
         _ = replacement.GetLoadedSolution();
         Assert.Equal(1, reloads);
+    }
+
+    // The reload that catches up on missed edits belongs to the next query. In the reply it would read the solution twice.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReplacementThatResumesWatching_IsNotReloadedForTheReply(bool background)
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        using var store = new BackgroundTaskStore();
+        await manager.LoadSolutionAsync(_slnx, Unrelated);
+        var reloads = 0;
+        manager.OpenSolution = (path, filter) => OpenWithoutWatchHandlesAsync(path, filter, () => reloads++);
+
+        var reply = await LoadSolutionTool.Execute(manager, store, _slnx, include: ["App.*"], background: background);
+        if (reply is BackgroundTaskInfo task)
+            await ResultAsync(store, task);
+
+        Assert.Equal(0, reloads);
+        Assert.Equal(5, ProjectNames(manager).Length);
+        Assert.Equal(1, reloads);
+    }
+
+    [CaseSensitivePathsFact]
+    public async Task SolutionsWhosePathsDifferOnlyInCase_AreLoadedSideBySide()
+    {
+        var other = Path.Combine(
+            Path.GetDirectoryName(_slnx)!, Path.GetFileName(_slnx).ToUpperInvariant().Replace(".SLNX", ".slnx", StringComparison.Ordinal));
+        Assert.NotEqual(_slnx, other);
+        File.Copy(_slnx, other);
+        try
+        {
+            using var manager = MultiSolutionManager.CreateEmpty();
+            await manager.LoadSolutionAsync(_slnx, Unrelated);
+            await manager.LoadSolutionAsync(other, App);
+
+            var listed = manager.ListSolutions();
+            Assert.Equal(1, Assert.Single(listed, s => string.Equals(s.Path, _slnx, StringComparison.Ordinal)).ProjectCount);
+            var active = Assert.Single(listed, s => s.IsActive);
+            Assert.Equal(other, active.Path);
+            Assert.Equal(5, active.ProjectCount);
+
+            manager.UnloadSolution(other);
+
+            Assert.Equal(_slnx, Assert.Single(manager.ListSolutions(), s => s.IsActive).Path);
+        }
+        finally
+        {
+            File.Delete(other);
+        }
+    }
+
+    // What the call was reading is gone, so its own error would send the caller the wrong way.
+    [Fact]
+    public async Task Unload_WhileAFirstLoadThatDidNotCompileEnds_ReportsTheUnload()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        manager.OpenSolution = async (path, filter) =>
+        {
+            var solution = await SolutionManager.CreateAsync(path, filter);
+            await solution.WaitForWarmupAsync();
+            var loaded = solution.GetLoadedSolution();
+            solution.FailWarmupForTest(new InvalidOperationException("compilation failed"));
+            var starts = 0;
+            solution.AttachTrackerForTest(new FileChangeTracker(loaded, path, _ =>
+            {
+                if (++starts == 1)
+                    throw new IOException("no inotify instance left");
+                if (starts == 2)
+                    manager.UnloadSolution(path);
+            }));
+            return solution;
+        };
+
+        var error = await Assert.ThrowsAsync<McpToolException>(() => manager.LoadSolutionAsync(_slnx));
+
+        Assert.Contains("was unloaded", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Opens a solution whose watchers do not start the first time, as when the host is out of watch handles.</summary>
+    private static async Task<SolutionManager> OpenWithoutWatchHandlesAsync(
+        string path, ProjectFilter? filter, Action reloaded)
+    {
+        var starts = 0;
+        var solution = await SolutionManager.CreateAsync(path, filter);
+        await solution.WaitForWarmupAsync();
+        solution.AttachTrackerForTest(new FileChangeTracker(solution.GetLoadedSolution(), path, _ =>
+        {
+            if (++starts == 1)
+                throw new IOException("no inotify instance left");
+        }));
+        Assert.NotNull(solution.FileWatchFailure);
+        solution.WorkspaceReopenedForTest = _ => reloaded();
+        return solution;
     }
 
     private static async Task<string> ResultAsync(BackgroundTaskStore store, BackgroundTaskInfo task)

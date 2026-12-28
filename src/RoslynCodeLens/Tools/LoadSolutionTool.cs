@@ -24,7 +24,7 @@ public static class LoadSolutionTool
                  "If you pass no filter for a solution that is already loaded, it simply activates it (~instant), with the filter it " +
                  "was loaded with; rebuild_solution keeps that filter too. To get the whole solution, pass `wholeSolution: true`. " +
                  "Loads of the same `path` run one after another in the order they were called, so the later call stays loaded; " +
-                 "a call that only activates does not wait. " +
+                 "a call without a filter and without `wholeSolution` does not wait when the solution is already loaded. " +
                  "New solutions take ~3 seconds to load and compile. " +
                  "For very large solutions (hundreds of projects) that take minutes to open, pass " +
                  "`background: true` to return a taskId immediately instead of blocking; wait on it with " +
@@ -62,17 +62,15 @@ public static class LoadSolutionTool
         if (background)
             return store.Start("load_solution", async _ => await DescribeForTaskAsync(load).ConfigureAwait(false));
 
-        // Read the result from what this call loaded, not from the active solution or by its path: with
-        // activate: false, or a concurrent switch or load by another caller, those differ. Read it once: each read
-        // retries a reload that keeps failing (#798).
-        var (normalised, loadedManager) = await load.ConfigureAwait(false);
-        var loadedSolution = loadedManager.GetLoadedSolution();
+        // The result of this call, not the active solution or the one at its path: with activate: false, or a
+        // concurrent switch, load or rebuild by another caller, those differ.
+        var (normalised, loadedSolution, fileWatchWarning) = await load.ConfigureAwait(false);
         var skipped = loadedSolution.SkippedProjects;
         var degraded = loadedSolution.LoadDiagnostics;
         var loadedCount = loadedSolution.Solution.ProjectIds.Count;
 
         var degradedNote = DegradedNote(degraded);
-        degradedNote += MultiSolutionManager.DescribeWatchFailure(loadedManager) is { } watchWarning ? $" ⚠ {watchWarning}" : "";
+        degradedNote += fileWatchWarning is null ? "" : $" ⚠ {fileWatchWarning}";
 
         if (skipped.Count == 0)
             return $"Loaded {loadedCount} project(s) from: {normalised}.{degradedNote}";
@@ -83,11 +81,9 @@ public static class LoadSolutionTool
                $"Call list_solutions for per-project reason details.{degradedNote}";
     }
 
-    private static async Task<object?> DescribeForTaskAsync(Task<(string Path, SolutionManager Solution)> load)
+    private static async Task<object?> DescribeForTaskAsync(Task<LoadResult> load)
     {
-        var (loadedPath, solution) = await load.ConfigureAwait(false);
-        // Read once: each read retries a reload that keeps failing (#798).
-        var loaded = solution.GetLoadedSolution();
+        var (loadedPath, loaded, fileWatchWarning) = await load.ConfigureAwait(false);
         var skippedProjects = loaded.SkippedProjects;
         var degraded = loaded.LoadDiagnostics;
         var projectCount = loaded.Solution.ProjectIds.Count;
@@ -102,7 +98,7 @@ public static class LoadSolutionTool
                 .ToArray(),
             loadDiagnosticCount = degraded.Count,
             degraded = degraded.Take(10).ToArray(),
-            fileWatchWarning = MultiSolutionManager.DescribeWatchFailure(solution),
+            fileWatchWarning,
         };
     }
 

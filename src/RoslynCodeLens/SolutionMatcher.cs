@@ -20,7 +20,11 @@ internal static class SolutionMatcher
         var fullPath = Path.IsPathFullyQualified(name) ? TryGetFullPath(name) : null;
         var matches = fullPath is null
             ? []
-            : keys.Where(k => string.Equals(k, fullPath, StringComparison.OrdinalIgnoreCase)).ToList();
+            : keys.Where(k => string.Equals(k, fullPath, StringComparison.Ordinal)).ToList();
+
+        // On Linux two solutions can differ only in case, so the exact path goes first.
+        if (matches.Count == 0 && fullPath is not null)
+            matches = keys.Where(k => string.Equals(k, fullPath, StringComparison.OrdinalIgnoreCase)).ToList();
 
         if (matches.Count == 0)
             matches = keys.Where(k => string.Equals(Path.GetFileName(k), name, StringComparison.OrdinalIgnoreCase)).ToList();

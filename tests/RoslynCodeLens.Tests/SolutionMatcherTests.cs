@@ -41,6 +41,15 @@ public class SolutionMatcherTests
         Assert.Equal(A, SolutionMatcher.Match(Keys, A.ToUpperInvariant()));
 
     [Fact]
+    public void Match_FullPath_WinsOverOneThatDiffersOnlyInCase()
+    {
+        var other = A.ToUpperInvariant();
+
+        Assert.Equal(A, SolutionMatcher.Match([other, A], A));
+        Assert.Equal(other, SolutionMatcher.Match([other, A], other));
+    }
+
+    [Fact]
     public void Match_FileName_WinsOverSubstring() =>
         Assert.Equal(A, SolutionMatcher.Match(Keys, "a.sln"));
 
