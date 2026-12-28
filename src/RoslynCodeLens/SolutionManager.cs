@@ -14,6 +14,7 @@ public sealed class SolutionManager : IDisposable
     private MetadataSymbolResolver _metadataResolver;
     private readonly string? _solutionPath;
     private FileChangeTracker? _tracker;
+    private Func<string, FileChangeTracker> _watch = static path => new FileChangeTracker(path);
     private readonly Lock _lock = new();
 
     // Serializes every operation that produces a new loaded solution — the watcher-driven
@@ -74,17 +75,30 @@ public sealed class SolutionManager : IDisposable
 
     public string? LoadFailureMessage => _loadFailureMessage;
 
-    public static async Task<SolutionManager> CreateAsync(string solutionPath, ProjectFilter? filter = null)
+    public static Task<SolutionManager> CreateAsync(string solutionPath, ProjectFilter? filter = null) =>
+        CreateAsync(solutionPath, filter, static path => new FileChangeTracker(path), new SolutionLoader().CompileAllParallelAsync);
+
+    /// <summary>
+    /// Opens the solution and compiles it in the background. Internal so a test can change files at a given moment of
+    /// the load: <paramref name="watch"/> starts the file watchers and <paramref name="compile"/> does the warm-up.
+    /// </summary>
+    internal static async Task<SolutionManager> CreateAsync(
+        string solutionPath, ProjectFilter? filter, Func<string, FileChangeTracker> watch,
+        Func<Solution, Task<ConcurrentDictionary<ProjectId, Compilation>>> compile)
     {
         var solutionLoader = new SolutionLoader();
         var analyzerLoader = new ShadowCopyAnalyzerAssemblyLoader(SharedCache);
+        FileChangeTracker? tracker = null;
         SolutionLoader.SolutionOpen open;
         try
         {
+            // Before the first file is read, so every save from then on reaches the tracker (#857).
+            tracker = watch(solutionPath);
             open = await solutionLoader.OpenAsync(solutionPath, filter, analyzerLoader).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
+            tracker?.Dispose();
             analyzerLoader.Dispose();
             await Console.Error.WriteLineAsync(
                 $"[roslyn-codelens] {SolutionLoadFailure.Describe(solutionPath, ex)}").ConfigureAwait(false);
@@ -102,7 +116,10 @@ public sealed class SolutionManager : IDisposable
         var manager = new SolutionManager(emptyLoaded, solutionPath, filter);
         manager._analyzerLoader = analyzerLoader;
         manager._workspace = open.Workspace;
-        manager._warmupTask = manager.WarmupAsync(solutionLoader.CompileAllParallelAsync, open.Solution, open.Skipped, open.LoadDiagnostics);
+        manager._watch = watch;
+        manager._tracker = tracker;
+        tracker.OnDllChanged = manager._peCache.Invalidate; // changes wait until warm-up maps the tracker
+        manager._warmupTask = manager.WarmupAsync(compile, open.Solution, open.Skipped, open.LoadDiagnostics);
         return manager;
     }
 
@@ -145,7 +162,7 @@ public sealed class SolutionManager : IDisposable
                 await Console.Error.WriteLineAsync("[roslyn-codelens] Solution unloaded during background compilation; result dropped.").ConfigureAwait(false);
                 return;
             }
-            EnsureTracker();
+            ApplyChangesOfTheLoad(newLoaded);
 
             var watchFailure = FileWatchFailure;
             if (watchFailure != null)
@@ -157,6 +174,7 @@ public sealed class SolutionManager : IDisposable
         catch (Exception ex)
         {
             _warmupException = ex;
+            ReleaseTracker();
             IdleRelease.Request();
             await Console.Error.WriteLineAsync($"[roslyn-codelens] Background compilation failed: {ex}").ConfigureAwait(false);
         }
@@ -183,9 +201,44 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
-    /// The tracker, created over the loaded state when there is none: by warm-up, or by the first reload after a
-    /// warm-up that failed. Returns null without a solution file, or once the manager is disposed, when nothing
-    /// would release the watchers.
+    /// Tells the tracker which projects were loaded, so what was saved since the load began goes stale and the next
+    /// query applies it. A save that the load already read costs that query only a comparison.
+    /// </summary>
+    private void ApplyChangesOfTheLoad(LoadedSolution loaded)
+    {
+        var tracker = CurrentTracker;
+        if (tracker == null)
+            return;
+        tracker.UpdateMappings(loaded);
+        tracker.ClassifyPendingChanges();
+    }
+
+    /// <summary>The tracker. Null without a solution file, after a load that failed, and after a warm-up that failed until
+    /// the first reload.</summary>
+    private FileChangeTracker? CurrentTracker
+    {
+        get { lock (_lock) return _tracker; }
+    }
+
+    /// <summary>
+    /// Stops watching after a warm-up that failed. The solution cannot answer queries, so it must not hold watch handles
+    /// that another one needs, or collect changes that only a full reload can apply.
+    /// </summary>
+    private void ReleaseTracker()
+    {
+        FileChangeTracker? tracker;
+        lock (_lock)
+        {
+            tracker = _tracker;
+            _tracker = null;
+        }
+        tracker?.Dispose();
+    }
+
+    /// <summary>
+    /// The tracker, created over the loaded state when there is none, for the first reload after a warm-up that failed.
+    /// It stays when that reload fails too, because it is what makes the next query try again.
+    /// Returns null without a solution file, or once the manager is disposed, when nothing would release the watchers.
     /// </summary>
     private FileChangeTracker? EnsureTracker()
     {
@@ -193,10 +246,9 @@ public sealed class SolutionManager : IDisposable
         {
             if (_tracker == null && _solutionPath != null && !_disposed)
             {
-                _tracker = new FileChangeTracker(_loaded, _solutionPath)
-                {
-                    OnDllChanged = path => _peCache.Invalidate(path)
-                };
+                _tracker = _watch(_solutionPath);
+                _tracker.OnDllChanged = _peCache.Invalidate;
+                _tracker.UpdateMappings(_loaded);
             }
             return _tracker;
         }
@@ -730,19 +782,13 @@ public sealed class SolutionManager : IDisposable
     /// </summary>
     internal void FailWarmupForTest(Exception failure)
     {
-        FileChangeTracker? previous;
-        lock (_lock)
-        {
-            previous = _tracker;
-            _tracker = null;
-            _warmupException = failure;
-        }
-        previous?.Dispose();
+        _warmupException = failure;
+        ReleaseTracker();
     }
 
     /// <summary>
-    /// Why this solution's files are not being watched, or <c>null</c> while they are or while no
-    /// tracker exists yet. See <see cref="FileChangeTracker.WatchFailure"/>.
+    /// Why this solution's files are not being watched, or <c>null</c> while they are or when it
+    /// has no tracker. See <see cref="FileChangeTracker.WatchFailure"/>.
     /// </summary>
     public string? FileWatchFailure
     {
@@ -755,9 +801,7 @@ public sealed class SolutionManager : IDisposable
     /// </summary>
     internal void RetryWatching()
     {
-        FileChangeTracker? tracker;
-        lock (_lock)
-            tracker = _tracker;
+        var tracker = CurrentTracker;
         if (tracker is { IsWatching: false } && tracker.RetryWatching())
             tracker.RequireFullReload();
     }
@@ -767,9 +811,9 @@ public sealed class SolutionManager : IDisposable
         if (_solutionPath == null)
             throw new InvalidOperationException("No solution path configured. Cannot reload.");
 
-        // Warm-up installs the first loaded state and the tracker. A reload that ran alongside it would
-        // read no tracker, so the tracker would keep the old project ids, and warm-up could swap its
-        // older state in over the reload's. A background rebuild_solution can start that early.
+        // Warm-up installs the first loaded state and maps the tracker to it. A reload that ran
+        // alongside it could be overwritten by that older state, in the solution and in the tracker. A
+        // background rebuild_solution can start that early.
         await WaitForWarmupAsync().ConfigureAwait(false);
 
         // Hold the rebuild gate for the whole reload: wait for any in-progress auto-rebuild to
