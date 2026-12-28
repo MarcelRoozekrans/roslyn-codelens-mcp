@@ -35,11 +35,12 @@ internal static class SolutionMatcher
 
         if (matches.Count == 0)
         {
-            // Whoever gave a full path needs the full paths to see the difference.
-            var available = fullPath is null ? keys.Select(k => Path.GetFileName(k)).ToArray() : keys.ToArray();
+            // File names only: a caller that names one solution is not told where the others are.
+            var available = keys.Select(k => Path.GetFileName(k)).ToArray();
+            var hint = NamesSolutionFile(fullPath) ? ". A full path only matches that file; list_solutions shows the full paths." : "";
             throw new McpToolException(
                 ToolErrorCode.ProjectNotFound,
-                $"No solution matching '{name}'. Available: {string.Join(", ", available)}",
+                $"No solution matching '{name}'. Available: {string.Join(", ", available)}{hint}",
                 new { name, available });
         }
 

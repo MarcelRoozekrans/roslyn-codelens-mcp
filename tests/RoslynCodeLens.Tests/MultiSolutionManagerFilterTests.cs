@@ -493,6 +493,50 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.LoadSolutionAsync(_slnx, App));
     }
 
+    // A solution named at startup is registered before it has compiled, so whether it is usable is not known yet.
+    [Fact]
+    public async Task WholeSolution_WhileTheStartupCompilationFails_DoesNotActivateTheFailedSolution()
+    {
+        const string healthy = "/x/Healthy.slnx";
+        var compiled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var starting = await SolutionManager.CreateAsync(_slnx);
+        await starting.WaitForWarmupAsync();
+        starting.FailWarmupForTest(compiled.Task, new InvalidOperationException("compilation failed"));
+        using var manager = MultiSolutionManager.CreateForTesting(
+            new Dictionary<string, SolutionManager>(StringComparer.Ordinal)
+            {
+                [healthy] = SolutionManager.CreateEmpty(),
+                [_slnx] = starting,
+            }, healthy);
+        manager.OpenSolution = (_, _) => throw new IOException("cannot be opened");
+
+        var load = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
+        await Task.Delay(200); // time to get it wrong; the outcome below does not depend on it
+        compiled.SetResult();
+
+        await Assert.ThrowsAsync<IOException>(() => load);
+        Assert.Equal(healthy, Assert.Single(manager.ListSolutions(), s => s.IsActive).Path);
+    }
+
+    [Fact]
+    public async Task Unload_WhileAWholeSolutionLoadWaitsForTheStartupCompilation_FailsTheLoad()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(_slnx);
+        var compiled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.Resolve(null).FailWarmupForTest(compiled.Task, new InvalidOperationException("compilation failed"));
+        var loads = new HeldLoads(manager);
+
+        var load = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
+        manager.UnloadSolution(_slnx);
+        compiled.SetResult();
+
+        var error = await Assert.ThrowsAsync<McpToolException>(() => load);
+        Assert.Contains("was unloaded", error.Message, StringComparison.Ordinal);
+        Assert.Empty(loads.Opened);
+        Assert.Empty(manager.ListSolutions());
+    }
+
     // By then the new solution is in place, so it must not be cleaned up in place of the old one.
     [Fact]
     public async Task Replacement_WhenCleaningUpTheOldSolutionFails_StaysLoaded()

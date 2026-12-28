@@ -322,6 +322,10 @@ public sealed class MultiSolutionManager : IDisposable
     private async Task<LoadResult> LoadInTurnAsync(
         string path, ProjectFilter? filter, bool activate, bool wholeSolution, Line line)
     {
+        // A solution named at startup is registered before it has compiled, and only then is it known to be usable.
+        if (wholeSolution)
+            await WaitForLoadedAsync(path).ConfigureAwait(false);
+
         if (filter is null && TryActivate(path, wholeSolution, activate, line) is { } activated)
             return Describe(path, activated);
 
@@ -352,6 +356,13 @@ public sealed class MultiSolutionManager : IDisposable
         await manager.WaitForWarmupAsync().ConfigureAwait(false);
         return new LoadResult(path, loaded ?? manager.GetLoadedSolution(), DescribeWatchFailure(manager));
     }
+
+    /// <summary>
+    /// Ends when the solution loaded at <paramref name="path"/>, if any, has compiled or failed to. A method of its own, so
+    /// the caller does not hold on to a solution it may replace.
+    /// </summary>
+    private Task WaitForLoadedAsync(string path) =>
+        _managers.TryGetValue(path, out var loaded) ? loaded.WaitForWarmupAsync() : Task.CompletedTask;
 
     /// <summary>Reads the solution once: each read retries a reload that keeps failing (#798).</summary>
     private static LoadResult Describe(string path, SolutionManager manager) =>

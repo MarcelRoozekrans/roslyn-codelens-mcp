@@ -57,7 +57,11 @@ public class SolutionMatcherTests
         var ex = Assert.Throws<McpToolException>(() => SolutionMatcher.Match([A + "x"], A));
 
         Assert.Equal(ToolErrorCode.ProjectNotFound, ex.Code);
-        Assert.Contains(A + "x", ex.Message, StringComparison.Ordinal);
+
+        // An error names the other solutions by file name only. Their paths are for list_solutions.
+        Assert.Contains("Available: A.slnx", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(A + "x", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("list_solutions shows the full paths", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

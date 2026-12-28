@@ -709,6 +709,18 @@ public sealed class SolutionManager : IDisposable
     /// </summary>
     internal Action<Workspace>? WorkspaceReopenedForTest { get; set; }
 
+    /// <summary>Has the manager warm up until <paramref name="until"/> ends, and then fail.</summary>
+    internal void FailWarmupForTest(Task until, Exception failure)
+    {
+        _warmupTask = FailAsync();
+
+        async Task FailAsync()
+        {
+            await until.ConfigureAwait(false);
+            FailWarmupForTest(failure);
+        }
+    }
+
     /// <summary>
     /// Leaves the manager as a warm-up that threw does: the failure on record and no tracker.
     /// </summary>
