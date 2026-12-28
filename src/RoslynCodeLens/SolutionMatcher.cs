@@ -30,7 +30,7 @@ internal static class SolutionMatcher
                 matches = keys.Where(k => string.Equals(Path.GetFileName(k), name, StringComparison.OrdinalIgnoreCase)).ToList();
 
             if (matches.Count == 0)
-                matches = keys.Where(k => k.Contains(name, StringComparison.OrdinalIgnoreCase)).ToList();
+                matches = keys.Where(k => k.Contains(fullPath ?? name, StringComparison.OrdinalIgnoreCase)).ToList();
         }
 
         if (matches.Count == 0)

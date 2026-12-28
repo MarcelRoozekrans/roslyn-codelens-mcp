@@ -65,6 +65,10 @@ public class SolutionMatcherTests
         Assert.Equal(Web, SolutionMatcher.Match(Keys, Path.GetDirectoryName(Web)!));
 
     [Fact]
+    public void Match_FullPathOfAFolderWithDotSegment_MatchesTheSolutionInIt() =>
+        Assert.Equal(Web, SolutionMatcher.Match(Keys, Path.Combine(Path.GetDirectoryName(Web)!, "..", "z")));
+
+    [Fact]
     public void Match_FileName_WinsOverSubstring() =>
         Assert.Equal(A, SolutionMatcher.Match(Keys, "a.sln"));
 

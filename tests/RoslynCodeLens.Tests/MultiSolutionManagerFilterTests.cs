@@ -493,6 +493,32 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.LoadSolutionAsync(_slnx, App));
     }
 
+    // By then the new solution is in place, so it must not be cleaned up in place of the old one.
+    [Fact]
+    public async Task Replacement_WhenCleaningUpTheOldSolutionFails_StaysLoaded()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(_slnx, Unrelated);
+        manager.IdleRelease = new IdleMemoryRelease(() => { }, TimeSpan.FromSeconds(1), new BrokenTimers());
+
+        var result = await manager.LoadSolutionAsync(_slnx, App);
+
+        Assert.Equal(5, result.Loaded.Compilations.Count);
+        await manager.Resolve(null).ForceReloadAsync();   // throws on a disposed manager
+    }
+
+    private sealed class BrokenTimers : TimeProvider
+    {
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) => new Broken();
+
+        private sealed class Broken : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new IOException("clean-up failed");
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
     /// <summary>Opens a solution whose watchers do not start the first time, as when the host is out of watch handles.</summary>
     private static async Task<SolutionManager> OpenWithoutWatchHandlesAsync(
         string path, ProjectFilter? filter, Action reloaded)

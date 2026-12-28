@@ -409,11 +409,19 @@ public sealed class MultiSolutionManager : IDisposable
             _activeKey = NextActiveKey(_activeKey, path, activate);
         }
 
-        // Outside the lock, to avoid blocking other callers.
-        if (replaced is not null)
+        if (replaced is null)
+            return;
+
+        // Outside the lock, to avoid blocking other callers. The load has succeeded by now, so a failure here must not
+        // fail it: the caller would dispose the solution that was just put in place.
+        try
         {
             replaced.Dispose();
             IdleRelease.Request();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[roslyn-codelens] Cleaning up the replaced solution failed: {ex}");
         }
     }
 
