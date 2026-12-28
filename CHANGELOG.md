@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.27.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.27.2...v2.27.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **find_unused_symbols:** follow uses of extension block members ([#854](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/854)) ([ade5c52](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/ade5c527bebf99169cd6c413f50d98576d59a146)), refs [#827](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/827)
+
 ## [2.27.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.27.1...v2.27.2) (2026-12-27)
 
 
