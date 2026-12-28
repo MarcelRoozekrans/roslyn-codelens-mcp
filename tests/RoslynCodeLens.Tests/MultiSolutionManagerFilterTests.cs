@@ -265,7 +265,7 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
 
     // An unload that was confirmed must not be undone by a load that was called before it.
     [Fact]
-    public async Task Unload_WhileAReplacementLoads_StaysUnloaded()
+    public async Task Unload_WhileAReplacementLoads_FailsTheCallsBeforeIt_ButNotTheOneAfter()
     {
         using var manager = MultiSolutionManager.CreateEmpty();
         await manager.LoadSolutionAsync(_slnx, Unrelated);
@@ -274,7 +274,13 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         var waiting = manager.LoadSolutionAsync(_slnx, wholeSolution: true);
         var rebuild = manager.RebuildAsync(_slnx);
 
+        await loads.StartedAsync(App);
         manager.UnloadSolution(_slnx);
+
+        // A call made after the unload does not wait for the ones before it.
+        loads.LetGo(Shared);
+        await manager.LoadSolutionAsync(_slnx, Shared);
+        Assert.False(running.IsCompleted);
         loads.LetGo(App);
 
         foreach (var call in new Task[] { running, waiting, rebuild })
@@ -282,12 +288,37 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
             var error = await Assert.ThrowsAsync<McpToolException>(() => call);
             Assert.Contains("was unloaded", error.Message, StringComparison.Ordinal);
         }
-        Assert.Empty(manager.ListSolutions());
-
-        // A call made after the unload is not affected.
-        loads.LetGo(Shared);
-        await manager.LoadSolutionAsync(_slnx, Shared);
         Assert.Equal(["Shared.Common"], ProjectNames(manager));
+        Assert.Equal([App, Shared], loads.Opened);
+    }
+
+    [Fact]
+    public async Task Unload_WhileAReplacementLoads_LeavesNothingLoaded()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(_slnx, Unrelated);
+        var loads = new HeldLoads(manager);
+        var running = manager.LoadSolutionAsync(_slnx, App);
+
+        await loads.StartedAsync(App);
+        manager.UnloadSolution(_slnx);
+        loads.LetGo(App);
+
+        await Assert.ThrowsAsync<McpToolException>(() => running);
+        Assert.Empty(manager.ListSolutions());
+    }
+
+    [Fact]
+    public async Task Unload_WhileARebuildRuns_FailsTheRebuild()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        var (_, solution) = await manager.LoadSolutionAsync(_slnx, Unrelated);
+        solution.WorkspaceReopenedForTest = _ => manager.UnloadSolution(_slnx);
+
+        var error = await Assert.ThrowsAsync<McpToolException>(() => manager.RebuildAsync(_slnx));
+
+        Assert.Contains("was unloaded", error.Message, StringComparison.Ordinal);
+        Assert.Empty(manager.ListSolutions());
     }
 
     [Theory]
@@ -326,6 +357,7 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         using var manager = MultiSolutionManager.CreateEmpty();
         await manager.LoadSolutionAsync(_slnx, Unrelated);
         var starts = 0;
+        var reloads = 0;
         manager.OpenSolution = async (path, filter) =>
         {
             var solution = await SolutionManager.CreateAsync(path, filter);
@@ -336,12 +368,18 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
                     throw new IOException("no inotify instance left");
             }));
             Assert.NotNull(solution.FileWatchFailure);
+            solution.WorkspaceReopenedForTest = _ => reloads++;
             return solution;
         };
 
         var (_, replacement) = await manager.LoadSolutionAsync(_slnx, App);
 
         Assert.Null(replacement.FileWatchFailure);
+
+        // An edit made before that reached no watcher, so the first query reads the files again, once.
+        _ = replacement.GetLoadedSolution();
+        _ = replacement.GetLoadedSolution();
+        Assert.Equal(1, reloads);
     }
 
     private static async Task<string> ResultAsync(BackgroundTaskStore store, BackgroundTaskInfo task)
@@ -367,11 +405,13 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
     {
         private static readonly ProjectFilter Whole = new([], []);
         private readonly ConcurrentDictionary<ProjectFilter, TaskCompletionSource> _held = new(ReferenceEqualityComparer.Instance);
+        private readonly ConcurrentDictionary<ProjectFilter, TaskCompletionSource> _started = new(ReferenceEqualityComparer.Instance);
         private readonly ConcurrentQueue<ProjectFilter?> _opened = new();
 
         public HeldLoads(MultiSolutionManager manager) => manager.OpenSolution = async (path, filter) =>
         {
             _opened.Enqueue(filter);
+            Started(filter).TrySetResult();
             await Hold(filter).Task;
             return await SolutionManager.CreateAsync(path, filter);
         };
@@ -380,7 +420,15 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
 
         public void LetGo(ProjectFilter? filter) => Hold(filter).TrySetResult();
 
-        private TaskCompletionSource Hold(ProjectFilter? filter) =>
-            _held.GetOrAdd(filter ?? Whole, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
+        /// <summary>Ends once the load with that filter has started to open the solution.</summary>
+        public Task StartedAsync(ProjectFilter? filter) => Started(filter).Task.WaitAsync(TimeSpan.FromSeconds(60));
+
+        private TaskCompletionSource Hold(ProjectFilter? filter) => Signal(_held, filter);
+
+        private TaskCompletionSource Started(ProjectFilter? filter) => Signal(_started, filter);
+
+        private static TaskCompletionSource Signal(
+            ConcurrentDictionary<ProjectFilter, TaskCompletionSource> signals, ProjectFilter? filter) =>
+            signals.GetOrAdd(filter ?? Whole, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
     }
 }

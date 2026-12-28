@@ -12,13 +12,20 @@ public sealed class MultiSolutionManager : IDisposable
     private string? _activeKey;
     private readonly Lock _lock = new();
 
-    // Loads and rebuilds of one path run one after another, in the order they were called: the end of the last one, by
-    // solution path. Guarded by _lock.
-    private readonly Dictionary<string, Task> _lastInLine = new(StringComparer.OrdinalIgnoreCase);
+    // The loads and rebuilds under way, by solution path. Guarded by _lock.
+    private readonly Dictionary<string, Line> _lines = new(StringComparer.OrdinalIgnoreCase);
 
-    // How often each path was unloaded, so a load or rebuild that was called before an unload does not undo it.
-    // Guarded by _lock.
-    private readonly Dictionary<string, int> _unloads = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// The loads and rebuilds of one path, which run one after another in the order they were called. Unloading the
+    /// solution closes its line: the calls in it fail, and a later load starts a line of its own without waiting for them.
+    /// </summary>
+    private sealed class Line
+    {
+        /// <summary>Ends when the last call in the line does.</summary>
+        public Task Last { get; set; } = Task.CompletedTask;
+
+        public bool IsClosed { get; set; }
+    }
 
     // Runs after an unload, once the unloaded manager is out of reach. Replaceable so a test can observe it
     // without forcing a collection.
@@ -202,8 +209,8 @@ public sealed class MultiSolutionManager : IDisposable
         if (filter is null && !wholeSolution && TryActivate(path, wholeSolution: false, activate) is { } loaded)
             return Task.FromResult((path, loaded));
 
-        return InLineAsync(path, async unloads =>
-            (path, await LoadInTurnAsync(path, filter, activate, wholeSolution, unloads).ConfigureAwait(false)));
+        return InLineAsync(path, async line =>
+            (path, await LoadInTurnAsync(path, filter, activate, wholeSolution, line).ConfigureAwait(false)));
     }
 
     /// <summary>
@@ -213,74 +220,83 @@ public sealed class MultiSolutionManager : IDisposable
     /// </summary>
     public Task<(int ProjectCount, TimeSpan Elapsed)> RebuildAsync(string? solution)
     {
-        var (path, _) = ResolveEntry(solution);
-        return InLineAsync(path, async unloads =>
+        // Under one lock, so no unload and new load can come between finding the solution and joining its line.
+        lock (_lock)
         {
-            SolutionManager? manager;
-            lock (_lock)
+            var path = ResolveEntry(solution).Key;
+            return InLineAsync(path, async line =>
             {
-                ThrowIfUnloaded(path, unloads);
-                // Also when it was unloaded between the match above and taking the place in line.
-                if (!_managers.TryGetValue(path, out manager))
-                    throw Unloaded(path);
-            }
-            manager.EnsureReloadable();
-            return await manager.ForceReloadAsync().ConfigureAwait(false);
-        });
+                SolutionManager manager;
+                lock (_lock)
+                {
+                    ThrowIfClosed(path, line);
+                    manager = _managers[path]; // only an unload removes it, and that closes the line
+                }
+                manager.EnsureReloadable();
+                return await manager.ForceReloadAsync().ConfigureAwait(false);
+            });
+        }
     }
 
     /// <summary>
-    /// Runs <paramref name="work"/> once everything called before it for this path has ended. Never runs it on the
-    /// caller's thread, so a background task can take its place in line before it starts.
+    /// Runs <paramref name="work"/> once everything called before it for this path has ended, and fails when the solution
+    /// was unloaded before it was done. Never runs it on the caller's thread, so a background task can take its place in
+    /// line before it starts.
     /// </summary>
-    private async Task<T> InLineAsync<T>(string path, Func<int, Task<T>> work)
+    private async Task<T> InLineAsync<T>(string path, Func<Line, Task<T>> work)
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task previous;
-        int unloads;
+        Line? line;
         lock (_lock)
         {
-            previous = _lastInLine.GetValueOrDefault(path, Task.CompletedTask);
-            _lastInLine[path] = done.Task;
-            unloads = _unloads.GetValueOrDefault(path);
+            if (!_lines.TryGetValue(path, out line))
+                _lines[path] = line = new Line();
+            previous = line.Last;
+            line.Last = done.Task;
         }
 
         try
         {
             await previous.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            return await work(unloads).ConfigureAwait(false);
+            ThrowIfClosed(path, line);
+            var result = await work(line).ConfigureAwait(false);
+            ThrowIfClosed(path, line);
+            return result;
+        }
+        catch (ObjectDisposedException)
+        {
+            // The unload disposed the solution that the call was working on.
+            ThrowIfClosed(path, line);
+            throw;
         }
         finally
         {
             lock (_lock)
             {
-                if (_lastInLine.GetValueOrDefault(path) == done.Task)
-                    _lastInLine.Remove(path);
+                if (line.Last == done.Task && _lines.GetValueOrDefault(path) == line)
+                    _lines.Remove(path);
             }
             done.SetResult();
         }
     }
 
     private async Task<SolutionManager> LoadInTurnAsync(
-        string path, ProjectFilter? filter, bool activate, bool wholeSolution, int unloads)
+        string path, ProjectFilter? filter, bool activate, bool wholeSolution, Line line)
     {
-        lock (_lock)
-        {
-            ThrowIfUnloaded(path, unloads);
-        }
         if (filter is null && TryActivate(path, wholeSolution, activate) is { } loaded)
             return loaded;
 
         var manager = await OpenAsync(path, filter).ConfigureAwait(false);
         try
         {
-            // Nothing else puts a solution in place at this path now, so only an unload can change the answer.
+            // Only an unload can change the answer, and then the installation fails.
             if (_managers.ContainsKey(path))
             {
                 await manager.WaitForWarmupAsync().ConfigureAwait(false);
                 _ = manager.GetLoadedSolution(); // throws when the warm-up failed
             }
-            InstallAndDisposeReplaced(path, manager, activate, unloads);
+            InstallAndDisposeReplaced(path, manager, activate, line);
         }
         catch
         {
@@ -295,10 +311,6 @@ public sealed class MultiSolutionManager : IDisposable
         // A first load is in place as soon as it is open, but its turn ends when it has compiled, so the next in line
         // sees whether that worked.
         await manager.WaitForWarmupAsync().ConfigureAwait(false);
-        lock (_lock)
-        {
-            ThrowIfUnloaded(path, unloads);
-        }
         return manager;
     }
 
@@ -321,11 +333,13 @@ public sealed class MultiSolutionManager : IDisposable
         }
     }
 
-    // Call with _lock held.
-    private void ThrowIfUnloaded(string path, int unloads)
+    private void ThrowIfClosed(string path, Line line)
     {
-        if (_unloads.GetValueOrDefault(path) != unloads)
-            throw Unloaded(path);
+        lock (_lock)
+        {
+            if (line.IsClosed)
+                throw Unloaded(path);
+        }
     }
 
     private static McpToolException Unloaded(string path) => new(
@@ -339,12 +353,12 @@ public sealed class MultiSolutionManager : IDisposable
     /// longer a live local when a collection runs after the load.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void InstallAndDisposeReplaced(string path, SolutionManager manager, bool activate, int unloads)
+    private void InstallAndDisposeReplaced(string path, SolutionManager manager, bool activate, Line line)
     {
         SolutionManager? replaced;
         lock (_lock)
         {
-            ThrowIfUnloaded(path, unloads);
+            ThrowIfClosed(path, line);
             _managers.TryGetValue(path, out replaced);
             _managers[path] = manager;
             _activeKey = NextActiveKey(_activeKey, path, activate);
@@ -421,7 +435,8 @@ public sealed class MultiSolutionManager : IDisposable
             if (_managers.TryRemove(key, out var manager))
             {
                 managerToDispose = manager;
-                _unloads[key] = _unloads.GetValueOrDefault(key) + 1;
+                if (_lines.Remove(key, out var line))
+                    line.IsClosed = true;
             }
         }
 
