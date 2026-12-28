@@ -295,6 +295,33 @@ public class FindDisposableMisuseCaughtThrowTests
                 catch (IOException) { }
             }
 
+            public void NullThrownAndCaught()
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream(); // leak
+                    throw null!;
+                }
+                catch (NullReferenceException) { }
+            }
+
+            // The cast of a variable says what it is, unlike its declared type.
+            public void CastVariableSurelyCaught(Exception e)
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        s = new MemoryStream(); // leak
+                        throw (IOException)e;
+                    }
+                    catch (IOException) { }
+                }
+                catch (Exception) { s!.Dispose(); }
+            }
+
             public void CaughtTypeParameter<T>() where T : Exception
             {
                 Stream? s = null;
@@ -439,6 +466,29 @@ public class FindDisposableMisuseCaughtThrowTests
                 catch (IOException) { }
             }
 
+            // `throw null` throws a NullReferenceException.
+            public void NullThrownPastOtherCatch()
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream();
+                    throw null!;
+                }
+                catch (IOException) { }
+            }
+
+            public void CastExceptionPastOtherCatch()
+            {
+                Stream? s = null;
+                try
+                {
+                    s = new MemoryStream();
+                    throw (Exception)new IOException();
+                }
+                catch (ArgumentException) { }
+            }
+
             public void ConstrainedTypeSurelyCaught<T>(T e) where T : IOException
             {
                 Stream? s = null;
@@ -485,6 +535,61 @@ public class FindDisposableMisuseCaughtThrowTests
                     catch (IOException) { s = null; throw; }
                 }
                 catch (ArgumentException) { s?.Dispose(); }
+            }
+
+            // What the innermost catch let pass is no IOException, also after the middle one threw
+            // it again.
+            public void RethrownPastTypeCaughtBefore(Exception e)
+            {
+                Stream? s = null;
+                try
+                {
+                    try
+                    {
+                        try
+                        {
+                            s = new MemoryStream();
+                            throw e;
+                        }
+                        catch (IOException) { s!.Dispose(); }
+                    }
+                    catch (Exception) { throw; }
+                }
+                catch (IOException) { }
+            }
+
+            // The nested catch does not change what the catch around it throws again.
+            public void RethrownPastOtherCatchAfterNestedCatch(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        if (k) throw new InvalidOperationException();
+                        _f = s;
+                    }
+                    catch (Exception)
+                    {
+                        try { throw new ArgumentException(); }
+                        catch (ArgumentException) { }
+                        throw;
+                    }
+                }
+                catch (IOException) { }
+            }
+
+            // The catch before it takes every IOException, so this one throws something else.
+            public void AssignedInCatchAfterCatchOfOuterType()
+            {
+                Stream? s = null;
+                try
+                {
+                    try { Check(); }
+                    catch (IOException) { }
+                    catch (Exception) { s = new MemoryStream(); throw; }
+                }
+                catch (IOException) { }
             }
 
             public void ClearedThenRethrown(bool k)
