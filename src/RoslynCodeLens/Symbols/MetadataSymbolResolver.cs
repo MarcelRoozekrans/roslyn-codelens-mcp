@@ -95,8 +95,10 @@ public sealed class MetadataSymbolResolver
     /// <param name="name">The name, which can carry a signature.</param>
     /// <param name="accept">The members to consider.</param>
     /// <param name="inScope">The types to look in.</param>
+    /// <param name="declaredIn">The assemblies whose members to consider, null for all. A type's member that is declared in
+    /// another assembly is passed over for one it inherits, unless it hides or overrides that one.</param>
     internal IReadOnlyList<RequestedMember> ResolveInEachAssembly(
-        string name, Func<ISymbol, bool> accept, Func<INamedTypeSymbol, bool> inScope)
+        string name, Func<ISymbol, bool> accept, Func<INamedTypeSymbol, bool> inScope, Func<IAssemblySymbol, bool>? declaredIn = null)
     {
         var query = SignatureQuery.Parse(name);
         if (SplitMember(query.Name) is not var (typeName, memberName) || SplitMember(query.MetadataName) is not var (metadataName, _))
@@ -109,7 +111,9 @@ public sealed class MetadataSymbolResolver
             .Where(inScope)
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
             .Select(type => (Type: type, Member: FindMemberIncludingInherited(
-                type, memberName, members => query.Select(members, out _), accept)))
+                type, memberName, members => query.Select(members, out _),
+                member => accept(member)
+                    && (declaredIn == null || (declaredIn(member.ContainingAssembly) && !IsHidden(member, type))))))
             .Where(found => found.Member != null)
             .Select(found => new RequestedMember(found.Type, found.Member!))
             .ToList();
@@ -181,13 +185,20 @@ public sealed class MetadataSymbolResolver
     /// </summary>
     private static List<ISymbol> MembersIn(INamedTypeSymbol type, string name)
     {
-        var found = (type.TypeKind == TypeKind.Interface ? type.AllInterfaces.Prepend(type) : BaseTypesAndSelf(type))
-            .SelectMany(level => level.GetMembers(name)
-                .Where(m => m is not INamedTypeSymbol
-                    && (m.DeclaredAccessibility != Accessibility.Private || ReferenceEquals(level, type))))
-            .ToList();
+        var found = VisibleMembersOfEachLevel(type, name).ToList();
         return found.Where(m => !found.Exists(other => Hides(other, m))).ToList();
     }
+
+    /// <summary>Whether a type nearer to <paramref name="type"/> overrides or hides its member <paramref name="member"/>.</summary>
+    private static bool IsHidden(ISymbol member, INamedTypeSymbol type)
+        => VisibleMembersOfEachLevel(type, member.Name).Any(other => Hides(other, member));
+
+    // Including the hidden ones, but not those that are private to a base type.
+    private static IEnumerable<ISymbol> VisibleMembersOfEachLevel(INamedTypeSymbol type, string name)
+        => (type.TypeKind == TypeKind.Interface ? type.AllInterfaces.Prepend(type) : BaseTypesAndSelf(type))
+            .SelectMany(level => level.GetMembers(name)
+                .Where(m => m is not INamedTypeSymbol
+                    && (m.DeclaredAccessibility != Accessibility.Private || ReferenceEquals(level, type))));
 
     private static IEnumerable<INamedTypeSymbol> BaseTypesAndSelf(INamedTypeSymbol type)
     {

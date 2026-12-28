@@ -108,6 +108,8 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         namespace Other { public class Twice { public string Run() => "Beta.Twice.Run"; } }
         """;
 
+    private const string Proxy = "namespace Proxy { public class Leaf : Lib.Base { } }";
+
     private const string Copied = """
         namespace Copy
         {
@@ -312,6 +314,32 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         Assert.Contains("Write ref, out or in", error.Message, StringComparison.Ordinal);
     }
 
+    // ProxyOne's Leaf inherits Skewed from Alpha 1 and ProxyTwo's from Alpha 2, which has a second one. As for Lib.Base
+    // itself, the first build is read.
+    [Fact]
+    public void Peek_MethodInheritedFromTwoBuilds_ReadsTheFirst()
+        => Assert.Contains(
+            "ldstr \"Alpha1.Skewed\"", _libraries.Peek("Proxy.Leaf.Skewed(int, int)").Il, StringComparison.Ordinal);
+
+    // Lone declares overloads of Run that do not hide the one of Zeta.
+    [Fact]
+    public void Peek_InheritedMethod_IsNotStoppedByTheOverloadsOfItsOwnType()
+        => Assert.Contains(
+            "ldstr \"Zeta.Run\"", _libraries.Peek("Veto.Lone.Run(int, int)", "Zeta").Il, StringComparison.Ordinal);
+
+    // Hiding.Run is Theta's: the Run of Zeta is not a member of it.
+    [Fact]
+    public void Peek_HiddenMethod_IsNotFoundInTheAssemblyOfTheBaseType()
+    {
+        var error = Assert.Throws<ArgumentException>(() => _libraries.Peek("Veto.Hiding.Run(int, int)", "Zeta"));
+        Assert.Contains("It is in 'Theta,", error.Message, StringComparison.Ordinal);
+    }
+
+    // The overloads that differ in ref kinds are generic, and the one without type parameters is preferred.
+    [Fact]
+    public void Peek_NonGenericMethod_IsNotStoppedByGenericOverloads()
+        => Assert.Contains("ldstr \"Zeta.Pick\"", _libraries.Peek("Veto.Maker.Pick(int, int)").Il, StringComparison.Ordinal);
+
     // Make() is preferred to Make<T>() within a type. Between assemblies, that is not the request's choice.
     [Fact]
     public void Peek_GenericAndNonGenericMethodOfTwoAssemblies_ListsBoth()
@@ -459,8 +487,8 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
             var beta = Compile("Beta", Beta, "1");
 
             var solution = new AdhocWorkspace().CurrentSolution;
-            solution = AddProject(solution, "App1", alpha1, beta);
-            solution = AddProject(solution, "App2", alpha2);
+            solution = AddProject(solution, "App1", alpha1, beta, Compile("ProxyOne", Proxy, "1", alpha1));
+            solution = AddProject(solution, "App2", alpha2, Compile("ProxyTwo", Proxy, "1", alpha2));
             solution = AddProject(solution, "App3", Compile("Copied", Copied, "1"));
             var deltaBase = CompileRoot("DeltaBase");
             var epsilonBase = CompileRoot("EpsilonBase");
@@ -468,7 +496,9 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                 solution, "App4", deltaBase, epsilonBase, CompileLeaf("Delta", deltaBase, ""),
                 CompileLeaf("Epsilon", epsilonBase, "public new string Own() => \"Epsilon.Own\";"));
             var zeta = Compile("Zeta", "namespace Veto { public class Root { public string Run(int a, int b) => \"Zeta.Run\"; } "
-                + "public class Maker { public string Make<T>() => \"Zeta.Make\"; } }", "1");
+                + "public class Maker { public string Make<T>() => \"Zeta.Make\"; "
+                + "public string Pick(int a, int b) => \"Zeta.Pick\"; "
+                + "public string Pick<T>(ref int a, int b) => null; public string Pick<T>(int a, ref int b) => null; } }", "1");
             solution = AddProject(
                 solution, "App5", zeta, Compile("Eta", "namespace Veto { public class Leaf : Root { } "
                     + "public class Maker { public string Make() => \"Eta.Make\"; } }", "1", zeta),
@@ -480,6 +510,12 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                             public string Run(ref int a, int b) => "Theta.Run(ref int, int)";
                             public string Run(int a, ref int b) => "Theta.Run(int, ref int)";
                         }
+                        public class Lone : Root
+                        {
+                            public string Run(ref int a, int b) => "Theta.Lone.Run(ref int, int)";
+                            public string Run(int a, ref int b) => "Theta.Lone.Run(int, ref int)";
+                        }
+                        public class Hiding : Root { public new string Run(int a, int b) => "Theta.Hiding.Run"; }
                     }
                     """, "1", zeta));
             solution = AddProject(solution, "App6", CompileSwapper("1", "ref int a, int b"));

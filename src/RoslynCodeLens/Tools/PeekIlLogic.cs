@@ -54,7 +54,9 @@ public static class PeekIlLogic
             // The resolver returns the first overload that fits; a request that states a signature means one of them.
             if (request.HasSignature)
                 method = SingleOverload(
-                    named.SelectMany(m => m.ContainingType.GetMembers(m.Name)), request, resolver, methodSymbol);
+                    OneBuildPerType(
+                        SelectPerType(named.SelectMany(m => m.ContainingType.GetMembers(m.Name)), request, out _), resolver),
+                    request, resolver, methodSymbol);
         }
         else
         {
@@ -112,8 +114,7 @@ public static class PeekIlLogic
         }
 
         List<ISymbol> InScope(string name, Func<ISymbol, bool> accept, Func<INamedTypeSymbol, bool> inScope)
-            => metadata.ResolveInEachAssembly(name, accept, inScope).Select(m => m.Member)
-                .Where(m => assembly!.Matches(m.ContainingAssembly)).Take(1).ToList();
+            => metadata.ResolveInEachAssembly(name, accept, inScope, assembly!.Matches).Select(m => m.Member).Take(1).ToList();
     }
 
     private static bool IsCompiled(INamedTypeSymbol type) => type.ContainingAssembly?.GetMetadata() != null;

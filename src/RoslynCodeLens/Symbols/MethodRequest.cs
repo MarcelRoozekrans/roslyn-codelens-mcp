@@ -118,6 +118,11 @@ internal sealed partial class MethodRequest
             return selected;
 
         var nonGeneric = selected.Where(m => m.Arity == 0).ToList();
-        return nonGeneric.Count > 0 ? nonGeneric : selected;
+        if (nonGeneric.Count == 0)
+            return selected;
+
+        // The generic overloads are out, and so is an ambiguity between them.
+        _signature.Select(nonGeneric, out ambiguity);
+        return nonGeneric;
     }
 }
