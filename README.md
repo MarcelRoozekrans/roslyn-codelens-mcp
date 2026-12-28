@@ -68,8 +68,8 @@ A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/marcel
 - **get_project_health** — Composite audit aggregating 7 quality dimensions per project (complexity, large classes, naming, unused symbols, reflection, async violations, disposable misuse) with counts and top-N hotspots inline, one row per project, including a multi-targeted one
 - **get_source_generators** — List source generators and their output per project
 - **get_generated_code** — Inspect generated source code from source generators
-- **inspect_external_assembly** — Browse types, members, and XML docs from closed-source NuGet packages and referenced assemblies
-- **peek_il** — Decompile any method to ilasm-style IL bytecode from closed-source or generated assemblies
+- **inspect_external_assembly** — Browse types, members, and XML docs from closed-source NuGet packages and referenced assemblies, in the version you name when several are referenced
+- **peek_il** — Decompile any method to ilasm-style IL bytecode from closed-source or generated assemblies; `assembly` chooses between assemblies that declare the same method
 - **get_code_actions** — Discover available refactorings and fixes at any position (extract method, rename, inline variable, and more)
 - **apply_code_action** — Execute any Roslyn refactoring by title, with preview mode (returns a diff before writing to disk); refuses to apply when the solution loaded degraded, unless `force` is true
 - **rename_symbol** — Solution-wide safe rename of a type or member via Roslyn's Renamer, with preview mode, conflict reporting, and a freshness check against on-disk edits

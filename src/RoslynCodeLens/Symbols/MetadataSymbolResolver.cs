@@ -6,13 +6,14 @@ namespace RoslynCodeLens.Symbols;
 
 public sealed class MetadataSymbolResolver
 {
-    private readonly LoadedSolution _loaded;
     private readonly SymbolResolver _source;
+    // In the order of the index, so that which of several versions a name means does not change with every load.
+    private readonly List<Compilation> _compilations;
 
     public MetadataSymbolResolver(LoadedSolution loaded, SymbolResolver source)
     {
-        _loaded = loaded;
         _source = source;
+        _compilations = SymbolResolver.CompilationsInStableOrder(loaded);
     }
 
     /// <summary>
@@ -20,14 +21,18 @@ public sealed class MetadataSymbolResolver
     /// <paramref name="accept"/> rejects is skipped, so a later member of the same name, such as an overload of
     /// another arity in the base chain, can still match.
     /// </summary>
-    public ResolvedSymbol? Resolve(string name, Func<ISymbol, bool>? accept = null)
+    /// <param name="name">The name, which can carry a signature.</param>
+    /// <param name="accept">The symbols to consider. Defaults to all.</param>
+    /// <param name="firstOfAmbiguous">Whether overloads that differ only in ref kinds the name leaves out give the first of
+    /// them, for a caller that still chooses the type. By default they are an error.</param>
+    public ResolvedSymbol? Resolve(string name, Func<ISymbol, bool>? accept = null, bool firstOfAmbiguous = false)
     {
         accept ??= static _ => true;
         // 1. Source first — matches how the compilation binds. The source resolver's
         //    indexes are built from Compilation.GlobalNamespace, which is a merged view
         //    including referenced metadata, so a hit here may still be a metadata symbol;
         //    ToOrigin inspects Locations to classify accurately.
-        var sourceMatches = _source.FindSymbols(name).Where(accept).ToList();
+        var sourceMatches = (firstOfAmbiguous ? _source.FindSymbols(name, out _) : _source.FindSymbols(name)).Where(accept).ToList();
         foreach (var match in sourceMatches)
         {
             if (match.Locations.Any(l => l.IsInSource))
@@ -46,35 +51,95 @@ public sealed class MetadataSymbolResolver
         // A parameter list or documentation id selects the overload (SignatureQuery); the lookup uses the bare name.
         var query = SignatureQuery.Parse(name);
         var lookupName = query.MetadataName;
-        foreach (var compilation in _loaded.Compilations.Values)
+        foreach (var compilation in _compilations)
         {
             var type = compilation.GetTypeByMetadataName(lookupName);
             if (type != null && type.Locations.All(l => !l.IsInSource) && query.Matches(type) && accept(type))
                 return new ResolvedSymbol(type, ToOrigin(type));
 
-            var lastDot = lookupName.LastIndexOf('.');
-            if (lastDot <= 0)
+            if (SplitMember(lookupName) is not var (typeName, memberName))
                 continue;
-
-            var typeName = lookupName[..lastDot];
-            var memberName = lookupName[(lastDot + 1)..];
-            if (typeName.EndsWith('.') && memberName == "ctor")
-            {
-                typeName = typeName[..^1];
-                memberName = WellKnownMemberNames.InstanceConstructorName;
-            }
 
             var container = compilation.GetTypeByMetadataName(typeName);
             if (container == null || container.Locations.Any(l => l.IsInSource))
                 continue;
 
-            var member = FindMemberIncludingInherited(container, memberName, query, accept);
-            if (member != null)
-                return new ResolvedSymbol(member, ToOrigin(member));
+            var members = FindMembersIncludingInherited(
+                container, memberName, accept, found => firstOfAmbiguous ? query.Select(found, out _) : query.Select(found));
+            if (members.Count > 0)
+                return new ResolvedSymbol(members[0], ToOrigin(members[0]));
         }
 
         return null;
     }
+
+    /// <summary>"Ns.Type.Member" and "Ns.Type..ctor" as the type and the member; null for a name without a type.</summary>
+    private static (string TypeName, string MemberName)? SplitMember(string name)
+    {
+        var lastDot = name.LastIndexOf('.');
+        if (lastDot <= 0)
+            return null;
+
+        var typeName = name[..lastDot];
+        var memberName = name[(lastDot + 1)..];
+        return typeName.EndsWith('.') && memberName is "ctor"
+            ? (typeName[..^1], WellKnownMemberNames.InstanceConstructorName)
+            : (typeName, memberName);
+    }
+
+    /// <summary>
+    /// The members "Type.Member" names in each assembly, and each build of one, that declares the type: every overload that
+    /// fits, of the type itself or else of the nearest type it inherits from that has one. Where the name fits overloads it
+    /// cannot choose between, they are all included, because the caller can still leave out the type.
+    /// </summary>
+    /// <param name="name">The name, which can carry a signature.</param>
+    /// <param name="accept">The members to consider.</param>
+    /// <param name="inScope">The types to look in.</param>
+    /// <param name="declaredIn">The assemblies whose members to consider. A type's member that is declared in another
+    /// assembly is passed over for one it inherits, unless it hides or overrides that one. Null for the first member that
+    /// fits, even if a member that does not fit hides it.</param>
+    internal IReadOnlyList<RequestedOverloads> ResolveInEachAssembly(
+        string name, Func<ISymbol, bool> accept, Func<INamedTypeSymbol, bool> inScope, Func<IAssemblySymbol, bool>? declaredIn = null)
+    {
+        var query = SignatureQuery.Parse(name);
+        if (SplitMember(query.Name) is not var (typeName, memberName) || SplitMember(query.MetadataName) is not var (metadataName, _))
+            return [];
+
+        // The index does not hold a type under its metadata name, such as List`1 or Outer+Inner. Each assembly is asked for
+        // that itself, because a compilation answers with none when two of its references declare the type.
+        return _source.FindNamedTypes(query, typeName).SelectMany(type => InstancesIn(type, inScope))
+            .Concat(ReferencedAssemblies().Select(assembly => assembly.GetTypeByMetadataName(metadataName)).OfType<INamedTypeSymbol>())
+            .Where(inScope)
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .Select(type => new RequestedOverloads(type, FindMembersIncludingInherited(
+                type, memberName,
+                member => accept(member)
+                    && (declaredIn == null || (declaredIn(member.ContainingAssembly) && !IsHidden(member, type))),
+                members => query.Select(members, out _))))
+            .Where(found => found.Members.Count > 0)
+            .ToList();
+    }
+
+    /// <summary>
+    /// The instances of <paramref name="type"/> that are in scope, compiled ones first. Those include the compiled
+    /// copies of a loaded project, which the index leaves out because the project's own declarations are current.
+    /// </summary>
+    internal IEnumerable<INamedTypeSymbol> InstancesIn(INamedTypeSymbol type, Func<INamedTypeSymbol, bool> inScope)
+    {
+        var metadataName = SymbolResolver.FullMetadataName(type);
+        return InstancesInAllBuilds(type)
+            .Concat(ReferencedAssemblies()
+                .Select(assembly => assembly.GetTypeByMetadataName(metadataName)).OfType<INamedTypeSymbol>())
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .Where(inScope)
+            .OrderBy(instance => instance.Locations.Any(l => l.IsInSource));
+    }
+
+    /// <summary>
+    /// <paramref name="type"/> and its instances in other assemblies, target frameworks and referenced builds.
+    /// </summary>
+    internal IEnumerable<INamedTypeSymbol> InstancesInAllBuilds(INamedTypeSymbol type)
+        => _source.GetAllInstances(type).Concat(_source.GetOtherBuilds(type));
 
     /// <summary>
     /// Every member "Type.Member" names, whether the type declares or inherits it, in each instance of the type.
@@ -95,7 +160,7 @@ public sealed class MetadataSymbolResolver
             types = types.Union(FindTypesByMetadataName(query.MetadataName), _source.TypeComparer).ToList();
 
         return types
-            .SelectMany(type => _source.GetAllInstances(type).Concat(_source.GetOtherBuilds(type)))
+            .SelectMany(InstancesInAllBuilds)
             // A documentation id names the declaring type, and spells the member in its own way: Item for an indexer,
             // Demo#IWorker#Run for an explicit implementation.
             .SelectMany(t => query
@@ -111,7 +176,7 @@ public sealed class MetadataSymbolResolver
     private IEnumerable<INamedTypeSymbol> FindTypesByMetadataName(string name)
     {
         var typeName = name[..name.LastIndexOf('.')];
-        return _loaded.Compilations.Values.Select(c => c.GetTypeByMetadataName(typeName)).OfType<INamedTypeSymbol>()
+        return _compilations.Select(c => c.GetTypeByMetadataName(typeName)).OfType<INamedTypeSymbol>()
             .Select(_source.GetIndexed);
     }
 
@@ -121,13 +186,19 @@ public sealed class MetadataSymbolResolver
     /// </summary>
     private static List<ISymbol> MembersIn(INamedTypeSymbol type, string name)
     {
-        var found = (type.TypeKind == TypeKind.Interface ? type.AllInterfaces.Prepend(type) : BaseTypesAndSelf(type))
-            .SelectMany(level => level.GetMembers(name)
-                .Where(m => m is not INamedTypeSymbol
-                    && (m.DeclaredAccessibility != Accessibility.Private || ReferenceEquals(level, type))))
-            .ToList();
-        return found.Where(m => !found.Exists(other => Hides(other, m))).ToList();
+        var found = VisibleMembersOfEachLevel(type, name).ToList();
+        return found.Where(m => m is not INamedTypeSymbol && !found.Exists(other => Hides(other, m))).ToList();
     }
+
+    /// <summary>Whether a type nearer to <paramref name="type"/> overrides or hides its member <paramref name="member"/>.</summary>
+    private static bool IsHidden(ISymbol member, INamedTypeSymbol type)
+        => VisibleMembersOfEachLevel(type, member.Name).Any(other => Hides(other, member));
+
+    // Including the hidden ones and nested types, which hide members too, but not those that are private to a base type.
+    private static IEnumerable<ISymbol> VisibleMembersOfEachLevel(INamedTypeSymbol type, string name)
+        => (type.TypeKind == TypeKind.Interface ? type.AllInterfaces.Prepend(type) : BaseTypesAndSelf(type))
+            .SelectMany(level => level.GetMembers(name)
+                .Where(m => m.DeclaredAccessibility != Accessibility.Private || ReferenceEquals(level, type)));
 
     private static IEnumerable<INamedTypeSymbol> BaseTypesAndSelf(INamedTypeSymbol type)
     {
@@ -147,9 +218,10 @@ public sealed class MetadataSymbolResolver
         if (MemberImplementations.OverriddenMembers(member).Contains(inherited, SymbolEqualityComparer.Default))
             return true;
 
-        // Methods and indexers hide by signature; every other member hides by name.
+        // Methods and indexers hide by signature; every other member hides by name, a nested type by name and arity.
         return (member, inherited) switch
         {
+            (INamedTypeSymbol nested, _) => nested.Arity == ((inherited as IMethodSymbol)?.Arity ?? 0),
             (IMethodSymbol method, IMethodSymbol other) => method.Arity == other.Arity
                 && HaveSameTypes(method.Parameters, WithTypeParametersOf(other, method).Parameters),
             (IPropertySymbol { IsIndexer: true } indexer, IPropertySymbol { IsIndexer: true } other)
@@ -174,68 +246,57 @@ public sealed class MetadataSymbolResolver
         => parameter.RefKind == RefKind.RefReadOnlyParameter ? RefKind.In : parameter.RefKind;
 
     /// <summary>
-    /// The first member of <paramref name="container"/> or the types it inherits from with the name and the signature
-    /// <paramref name="query"/> asks for, that <paramref name="accept"/> takes.
+    /// The members of that name which <paramref name="accept"/> takes and <paramref name="select"/> then selects by
+    /// signature, of <paramref name="container"/> or else of the first type it inherits from that has one.
     /// </summary>
-    private static ISymbol? FindMemberIncludingInherited(
-        INamedTypeSymbol container, string memberName, SignatureQuery query, Func<ISymbol, bool> accept)
+    private static IReadOnlyList<ISymbol> FindMembersIncludingInherited(
+        INamedTypeSymbol container, string memberName, Func<ISymbol, bool> accept,
+        Func<IEnumerable<ISymbol>, IReadOnlyList<ISymbol>> select)
     {
-        var direct = query.Select(container.GetMembers(memberName)).FirstOrDefault(accept);
-        if (direct != null)
-            return direct;
-
-        // Constructors are not inherited.
-        if (string.Equals(memberName, WellKnownMemberNames.InstanceConstructorName, StringComparison.Ordinal))
-            return null;
-
         // For interfaces, search AllInterfaces for the member. For classes/structs,
         // walk the base chain. Matches how the compiler resolves member-access on
         // the static type.
-        if (container.TypeKind == TypeKind.Interface)
-        {
-            foreach (var iface in container.AllInterfaces)
-            {
-                var member = query.Select(iface.GetMembers(memberName)).FirstOrDefault(accept);
-                if (member != null)
-                    return member;
-            }
-        }
-        else
-        {
-            var current = container.BaseType;
-            while (current != null)
-            {
-                var member = query.Select(current.GetMembers(memberName)).FirstOrDefault(accept);
-                if (member != null)
-                    return member;
-                current = current.BaseType;
-            }
-        }
+        var levels = container.TypeKind == TypeKind.Interface ? container.AllInterfaces.Prepend(container) : BaseTypesAndSelf(container);
 
-        return null;
+        // Constructors are not inherited.
+        if (string.Equals(memberName, WellKnownMemberNames.InstanceConstructorName, StringComparison.Ordinal))
+            levels = [container];
+
+        return levels
+            .Select(level => select(level.GetMembers(memberName).Where(accept)))
+            .FirstOrDefault(members => members.Count > 0) ?? [];
     }
 
+    /// <summary>The referenced assemblies, one per identity.</summary>
     public IEnumerable<IAssemblySymbol> EnumerateMetadataAssemblies()
-    {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var compilation in _loaded.Compilations.Values)
-        {
-            foreach (var asm in compilation.SourceModule.ReferencedAssemblySymbols)
-            {
-                if (seen.Add(asm.Identity.GetDisplayName()))
-                    yield return asm;
-            }
-        }
-    }
+        => ReferencedAssemblies().DistinctBy(assembly => assembly.Identity.GetDisplayName(), StringComparer.Ordinal);
 
-    public IAssemblySymbol? FindAssembly(string assemblyName)
+    // Each build of an assembly and, where projects bind its references differently, each project's symbol for it.
+    private IEnumerable<IAssemblySymbol> ReferencedAssemblies()
+        => _compilations.SelectMany(compilation => compilation.SourceModule.ReferencedAssemblySymbols)
+            .Distinct<IAssemblySymbol>(SymbolEqualityComparer.Default);
+
+    /// <summary>The first referenced assembly that <paramref name="request"/> names.</summary>
+    /// <exception cref="ArgumentException">No project references such an assembly.</exception>
+    internal IAssemblySymbol FindAssembly(AssemblyRequest request, string parameterName)
+        => ReferencedAssemblies().FirstOrDefault(request.Matches) ?? throw NotReferenced(request, parameterName);
+
+    /// <summary>Whether <paramref name="request"/> names a referenced assembly or that of a loaded project.</summary>
+    internal bool HasAssembly(AssemblyRequest request)
+        => _compilations.Exists(compilation => request.Matches(compilation.Assembly)) || ReferencedAssemblies().Any(request.Matches);
+
+    internal ArgumentException NotReferenced(AssemblyRequest request, string parameterName)
     {
-        foreach (var asm in EnumerateMetadataAssemblies())
-        {
-            if (string.Equals(asm.Identity.Name, assemblyName, StringComparison.OrdinalIgnoreCase))
-                return asm;
-        }
-        return null;
+        var sameName = EnumerateMetadataAssemblies()
+            .Where(assembly => string.Equals(assembly.Identity.Name, request.Name, StringComparison.OrdinalIgnoreCase))
+            .Select(assembly => $"'{assembly.Identity.GetDisplayName()}'")
+            .ToList();
+        return new ArgumentException(
+            $"Assembly '{request}' is not referenced by any project in the solution. "
+                + (sameName.Count > 0
+                    ? $"Referenced under that name: {string.Join(", ", sameName)}."
+                    : "Use get_nuget_dependencies to list referenced assemblies."),
+            parameterName);
     }
 
     public static SymbolOrigin ToOrigin(ISymbol symbol)

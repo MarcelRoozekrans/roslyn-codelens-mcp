@@ -145,14 +145,18 @@ internal static class LogicalMemberGroups
     /// <param name="declarations">Distinct declarations, as returned by <see cref="DistinctDeclarations"/>.</param>
     /// <param name="resolver">The resolver that names the declaring projects.</param>
     /// <param name="nameOf">The name a tool reads back for a declaration. Defaults to its display string.</param>
+    /// <param name="alwaysWithOrigin">Whether a declaration with a name of its own is followed by its origin too.</param>
     /// <returns>One entry per declaration, in ordinal order.</returns>
     public static IReadOnlyList<string> DescribeDeclarations(
-        IReadOnlyList<ISymbol> declarations, SymbolResolver resolver, Func<ISymbol, string>? nameOf = null)
+        IReadOnlyList<ISymbol> declarations, SymbolResolver resolver, Func<ISymbol, string>? nameOf = null,
+        bool alwaysWithOrigin = false)
     {
         nameOf ??= declaration => declaration.ToDisplayString();
         return declarations
             .GroupBy(nameOf, StringComparer.Ordinal)
-            .SelectMany(same => same.Skip(1).Any() ? same.Select(d => $"{same.Key} ({Origin([d], resolver)})") : [same.Key])
+            .SelectMany(same => alwaysWithOrigin || same.Skip(1).Any()
+                ? same.Select(d => $"{same.Key} ({Origin([d], resolver)})")
+                : [same.Key])
             .Order(StringComparer.Ordinal)
             .ToList();
     }

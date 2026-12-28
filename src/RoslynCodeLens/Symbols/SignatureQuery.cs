@@ -132,6 +132,21 @@ public sealed partial class SignatureQuery
     /// </exception>
     public IReadOnlyList<T> Select<T>(IEnumerable<T> candidates, bool ofOneType = false) where T : ISymbol
     {
+        var matches = Select(candidates, out var ambiguity, ofOneType);
+        return ambiguity == null ? matches : throw ambiguity;
+    }
+
+    /// <summary>
+    /// As <see cref="Select{T}(IEnumerable{T}, bool)"/>, but overloads the request cannot choose between are all selected,
+    /// for a caller that still has to choose the type or the build they come from.
+    /// </summary>
+    /// <param name="candidates">The members or types to select from.</param>
+    /// <param name="ambiguity">The error for those overloads, null when there are none.</param>
+    /// <param name="ofOneType">Whether the candidates are the members of one type, inherited ones included.</param>
+    public IReadOnlyList<T> Select<T>(IEnumerable<T> candidates, out McpToolException? ambiguity, bool ofOneType = false)
+        where T : ISymbol
+    {
+        ambiguity = null;
         var matches = candidates.Where(c => Matches(c)).ToList();
         if (_parameters == null || matches.Count < 2)
             return matches;
@@ -151,7 +166,7 @@ public sealed partial class SignatureQuery
             {
                 var signatures = group.Select(m => m.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat))
                     .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-                throw new McpToolException(ToolErrorCode.AmbiguousMatch,
+                ambiguity ??= new McpToolException(ToolErrorCode.AmbiguousMatch,
                     $"'{Text}' matches overloads that differ only in ref kinds: {string.Join(", ", signatures)}. "
                         + "Write ref, out or in on the parameters to select one.",
                     new { overloads = signatures });

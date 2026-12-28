@@ -12,11 +12,7 @@ public static class InspectExternalAssemblyLogic
         string mode,
         string? namespaceFilter)
     {
-        var assembly = metadata.FindAssembly(assemblyName)
-            ?? throw new ArgumentException(
-                $"Assembly '{assemblyName}' is not referenced by any project in the solution. " +
-                "Use get_nuget_dependencies to list referenced assemblies.",
-                nameof(assemblyName));
+        var assembly = metadata.FindAssembly(AssemblyRequest.Parse(assemblyName, nameof(assemblyName)), nameof(assemblyName));
 
         return mode switch
         {

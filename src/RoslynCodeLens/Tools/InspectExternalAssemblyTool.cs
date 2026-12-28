@@ -11,7 +11,7 @@ public static class InspectExternalAssemblyTool
      Description("Inspect a referenced closed-source assembly. mode='summary' returns namespaces + type counts; mode='namespace' returns public types and members for the given namespace.")]
     public static ExternalAssemblyOverview Execute(
         MultiSolutionManager manager,
-        [Description("Assembly name, e.g. 'Newtonsoft.Json' or 'Microsoft.Extensions.DependencyInjection.Abstractions'")] string assemblyName,
+        [Description("Assembly name, e.g. 'Newtonsoft.Json' or 'Microsoft.Extensions.DependencyInjection.Abstractions'. Add the version when several are referenced: 'Newtonsoft.Json, Version=13.0.0.0'")] string assemblyName,
         [Description("'summary' (default) or 'namespace'")] string mode = "summary",
         [Description("Required when mode='namespace'")] string? namespaceFilter = null,
         [Description(SolutionArgument.Description)] string? solution = null)
