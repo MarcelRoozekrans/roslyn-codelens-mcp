@@ -107,6 +107,23 @@ public sealed class ChangeDuringLoadTests : IDisposable
         Assert.Equal(0, _reloads);
     }
 
+    // It cannot answer queries, so it must not hold watch handles that another solution needs, or collect changes.
+    [Fact]
+    public async Task FailedWarmup_StopsTheWatchers_UntilARebuildStartsNewOnes()
+    {
+        using var manager = await LoadAsync(compiled: () => throw new InvalidOperationException("compilation failed"));
+        await manager.WaitForWarmupAsync();
+        var first = _tracker!;
+
+        Assert.True(manager.HasWarmupFailure);
+        Assert.False(first.RetryWatching()); // true while it watches, false once disposed
+
+        await manager.ForceReloadAsync();
+
+        Assert.NotSame(first, _tracker);
+        Assert.True(_tracker!.RetryWatching());
+    }
+
     // The rebuild reads the project file, so the change must not cause a second reload on the next query.
     [Fact]
     public async Task RebuildAfterAFailedWarmup_CoversAChangeMadeDuringIt()

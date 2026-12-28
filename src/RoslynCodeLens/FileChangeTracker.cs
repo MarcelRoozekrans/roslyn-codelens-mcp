@@ -78,12 +78,6 @@ public sealed class FileChangeTracker : IDisposable
 
     public bool IsWatching => WatchFailure is null;
 
-    /// <summary>Whether the tracker knows the projects of the solution. Until then it only collects changes.</summary>
-    public bool IsMapped
-    {
-        get { lock (_lock) return _mapped; }
-    }
-
     /// <summary>
     /// Tries again to start the watchers when an earlier start failed, for example after the
     /// inotify limit was raised. Does nothing while the tracker is watching. Returns whether it is

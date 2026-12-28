@@ -148,7 +148,7 @@ public class SolutionManagerReloadFilterTests(FilterableSolutionFixture fixture)
         var before = manager.GetLoadedSolution().Solution;
         Assert.Equal(2, before.ProjectIds.Count);
 
-        // Warm-up tells the tracker which projects there are, so after a failed one the reload has to.
+        // A failed warm-up releases the tracker, so the reload has to start a new one.
         manager.SimulateFileChangeForTest(solution.ProjectFile("Kept"));
 
         Assert.NotEqual(before.Id, manager.GetLoadedSolution().Solution.Id);

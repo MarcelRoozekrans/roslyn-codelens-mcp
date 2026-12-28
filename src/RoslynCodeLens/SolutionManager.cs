@@ -14,6 +14,7 @@ public sealed class SolutionManager : IDisposable
     private MetadataSymbolResolver _metadataResolver;
     private readonly string? _solutionPath;
     private FileChangeTracker? _tracker;
+    private Func<string, FileChangeTracker> _watch = static path => new FileChangeTracker(path);
     private readonly Lock _lock = new();
 
     // Serializes every operation that produces a new loaded solution — the watcher-driven
@@ -115,6 +116,7 @@ public sealed class SolutionManager : IDisposable
         var manager = new SolutionManager(emptyLoaded, solutionPath, filter);
         manager._analyzerLoader = analyzerLoader;
         manager._workspace = open.Workspace;
+        manager._watch = watch;
         manager._tracker = tracker;
         tracker.OnDllChanged = manager._peCache.Invalidate; // changes wait until warm-up maps the tracker
         manager._warmupTask = manager.WarmupAsync(compile, open.Solution, open.Skipped, open.LoadDiagnostics);
@@ -172,6 +174,7 @@ public sealed class SolutionManager : IDisposable
         catch (Exception ex)
         {
             _warmupException = ex;
+            ReleaseTracker();
             IdleRelease.Request();
             await Console.Error.WriteLineAsync($"[roslyn-codelens] Background compilation failed: {ex}").ConfigureAwait(false);
         }
@@ -210,10 +213,45 @@ public sealed class SolutionManager : IDisposable
         tracker.ClassifyPendingChanges();
     }
 
-    /// <summary>The tracker, or null without a solution file and after a load that failed.</summary>
+    /// <summary>The tracker. Null without a solution file, after a load that failed, and after a warm-up that failed until
+    /// the first reload.</summary>
     private FileChangeTracker? CurrentTracker
     {
         get { lock (_lock) return _tracker; }
+    }
+
+    /// <summary>
+    /// Stops watching after a warm-up that failed. The solution cannot answer queries, so it must not hold watch handles
+    /// that another one needs, or collect changes that only a full reload can apply.
+    /// </summary>
+    private void ReleaseTracker()
+    {
+        FileChangeTracker? tracker;
+        lock (_lock)
+        {
+            tracker = _tracker;
+            _tracker = null;
+        }
+        tracker?.Dispose();
+    }
+
+    /// <summary>
+    /// The tracker, created over the loaded state when there is none, for the first reload after a warm-up that failed.
+    /// It stays when that reload fails too, because it is what makes the next query try again.
+    /// Returns null without a solution file, or once the manager is disposed, when nothing would release the watchers.
+    /// </summary>
+    private FileChangeTracker? EnsureTracker()
+    {
+        lock (_lock)
+        {
+            if (_tracker == null && _solutionPath != null && !_disposed)
+            {
+                _tracker = _watch(_solutionPath);
+                _tracker.OnDllChanged = _peCache.Invalidate;
+                _tracker.UpdateMappings(_loaded);
+            }
+            return _tracker;
+        }
     }
 
     public Task WaitForWarmupAsync()
@@ -740,18 +778,12 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
-    /// Leaves the manager as a warm-up that threw does: the failure on record and a tracker that knows no projects.
+    /// Leaves the manager as a warm-up that threw does: the failure on record and no tracker.
     /// </summary>
     internal void FailWarmupForTest(Exception failure)
     {
-        FileChangeTracker? previous;
-        lock (_lock)
-        {
-            previous = _tracker;
-            _tracker = _solutionPath == null || _disposed ? null : new FileChangeTracker(_solutionPath);
-            _warmupException = failure;
-        }
-        previous?.Dispose();
+        _warmupException = failure;
+        ReleaseTracker();
     }
 
     /// <summary>
@@ -809,7 +841,7 @@ public sealed class SolutionManager : IDisposable
     internal async Task<(int ProjectCount, TimeSpan Elapsed)> ReloadAndSwapAsync()
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var tracker = CurrentTracker;
+        var tracker = EnsureTracker();
 
         // An explicit rebuild is what the file-watch warning points the caller to, so it is also where
         // watching resumes once the host has a watch handle free again (#671). Started before the
@@ -820,9 +852,6 @@ public sealed class SolutionManager : IDisposable
 
         // Everything stale so far is covered by the reload below. Taken now rather than cleared after
         // the swap, so changes made while the reload runs stay stale; put back if the reload fails.
-        // After a warm-up that failed the changes still wait for the projects.
-        if (tracker is { IsMapped: false })
-            tracker.UpdateMappings(_loaded);
         tracker?.ClassifyPendingChanges();
         var staleBefore = tracker?.DrainStale();
         try
