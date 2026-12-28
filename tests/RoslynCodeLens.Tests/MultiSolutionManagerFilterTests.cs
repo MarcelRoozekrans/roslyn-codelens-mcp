@@ -417,6 +417,7 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
             Assert.Equal(5, active.ProjectCount);
 
             manager.UnloadSolution(other);
+            Assert.Throws<McpToolException>(() => manager.UnloadSolution(other));
 
             Assert.Equal(_slnx, Assert.Single(manager.ListSolutions(), s => s.IsActive).Path);
         }
@@ -451,6 +452,45 @@ public class MultiSolutionManagerFilterTests : IClassFixture<FilterableSolutionF
         var error = await Assert.ThrowsAsync<McpToolException>(() => manager.LoadSolutionAsync(_slnx));
 
         Assert.Contains("was unloaded", error.Message, StringComparison.Ordinal);
+    }
+
+    // Activating does not wait in line, but the unload still ends it.
+    [Fact]
+    public async Task Unload_WhileAnActivationReadsTheSolution_FailsTheActivation()
+    {
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(_slnx, Unrelated);
+        manager.OpenSolution = (path, filter) =>
+            OpenWithoutWatchHandlesAsync(path, filter, () => manager.UnloadSolution(path));
+        await manager.LoadSolutionAsync(_slnx, App);
+
+        // Its read is the first one after watching resumed, so it reloads the solution, and that unloads it.
+        var error = await Assert.ThrowsAsync<McpToolException>(() => manager.LoadSolutionAsync(_slnx));
+
+        Assert.Contains("was unloaded", error.Message, StringComparison.Ordinal);
+        Assert.Empty(manager.ListSolutions());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Dispose_WhileALoadRuns_DisposesWhatItOpened(bool alreadyLoaded)
+    {
+        var manager = MultiSolutionManager.CreateEmpty();
+        if (alreadyLoaded)
+            await manager.LoadSolutionAsync(_slnx, Unrelated);
+        SolutionManager? opened = null;
+        manager.OpenSolution = async (path, filter) =>
+        {
+            opened = await SolutionManager.CreateAsync(path, filter);
+            manager.Dispose();
+            return opened;
+        };
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.LoadSolutionAsync(_slnx, App));
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => opened!.ForceReloadAsync());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.LoadSolutionAsync(_slnx, App));
     }
 
     /// <summary>Opens a solution whose watchers do not start the first time, as when the host is out of watch handles.</summary>

@@ -13,12 +13,14 @@ public sealed class MultiSolutionManager : IDisposable
     private string? _activeKey;
     private readonly Lock _lock = new();
 
-    // The loads and rebuilds under way, by solution path. Guarded by _lock.
+    // The line of each path that is loaded or has a load under way. Made when first needed. Guarded by _lock.
     private readonly Dictionary<string, Line> _lines = new(SolutionLoader.PathComparer);
 
     /// <summary>
-    /// The loads and rebuilds of one path, which run one after another in the order they were called. Unloading the
-    /// solution closes its line: the calls in it fail, and a later load starts a line of its own without waiting for them.
+    /// The calls for one path. Loads and rebuilds run one after another in the order they were called; a call that only
+    /// activates does not wait, but belongs to the line too. Unloading the solution closes its line: the calls in it fail,
+    /// and a later load starts a line of its own without waiting for them. Whatever changes the registry for a call checks
+    /// under the same lock that its line is open.
     /// </summary>
     private sealed class Line
     {
@@ -27,6 +29,9 @@ public sealed class MultiSolutionManager : IDisposable
 
         public bool IsClosed { get; set; }
     }
+
+    // Guarded by _lock.
+    private bool _disposed;
 
     // Runs after an unload, once the unloaded manager is out of reach. Replaceable so a test can observe it
     // without forcing a collection.
@@ -178,9 +183,13 @@ public sealed class MultiSolutionManager : IDisposable
 
     public string SetActiveSolution(string name)
     {
-        var key = SolutionMatcher.Match(_managers.Keys.ToList(), name);
-        lock (_lock) { _activeKey = key; }
-        return key;
+        // Under one lock, so no unload can come between finding the solution and making it active.
+        lock (_lock)
+        {
+            var key = SolutionMatcher.Match(_managers.Keys.ToList(), name);
+            _activeKey = key;
+            return key;
+        }
     }
 
     /// <summary>
@@ -209,8 +218,20 @@ public sealed class MultiSolutionManager : IDisposable
         if (wholeSolution && filter is not null)
             throw new ArgumentException("The whole solution has no filter.", nameof(filter));
 
-        if (filter is null && !wholeSolution && TryActivate(path, wholeSolution: false, activate) is { } loaded)
-            return Task.Run(() => Describe(path, loaded)); // reading it can wait for its compilation
+        if (filter is null && !wholeSolution)
+        {
+            lock (_lock)
+            {
+                if (_managers.ContainsKey(path))
+                {
+                    var line = LineOf(path);
+                    var loaded = TryActivate(path, wholeSolution: false, activate, line)!;
+
+                    // Not on this thread: reading it can wait for its compilation.
+                    return Task.Run(() => WhileOpenAsync(path, line, () => Task.FromResult(Describe(path, loaded))));
+                }
+            }
+        }
 
         return InLineAsync(path, line => LoadInTurnAsync(path, filter, activate, wholeSolution, line));
     }
@@ -249,11 +270,10 @@ public sealed class MultiSolutionManager : IDisposable
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task previous;
-        Line? line;
+        Line line;
         lock (_lock)
         {
-            if (!_lines.TryGetValue(path, out line))
-                _lines[path] = line = new Line();
+            line = LineOf(path);
             previous = line.Last;
             line.Last = done.Task;
         }
@@ -261,32 +281,48 @@ public sealed class MultiSolutionManager : IDisposable
         try
         {
             await previous.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            ThrowIfClosed(path, line);
-            var result = await work(line).ConfigureAwait(false);
-            ThrowIfClosed(path, line);
-            return result;
-        }
-        catch
-        {
-            // The unload disposed the solution that the call was working on, so its own error would mislead.
-            ThrowIfClosed(path, line);
-            throw;
+            return await WhileOpenAsync(path, line, () => work(line)).ConfigureAwait(false);
         }
         finally
         {
             lock (_lock)
             {
-                if (line.Last == done.Task && _lines.GetValueOrDefault(path) == line)
+                // The line of a loaded solution stays, so an unload can close it for a call that only activates.
+                if (line.Last == done.Task && !_managers.ContainsKey(path) && _lines.GetValueOrDefault(path) == line)
                     _lines.Remove(path);
             }
             done.SetResult();
         }
     }
 
+    /// <summary>Runs <paramref name="work"/> and fails when the line was closed before it was done.</summary>
+    private async Task<T> WhileOpenAsync<T>(string path, Line line, Func<Task<T>> work)
+    {
+        try
+        {
+            ThrowIfClosed(path, line);
+            return await work().ConfigureAwait(false);
+        }
+        finally
+        {
+            // Also when the work failed: the unload disposed the solution it was using, so its own error would mislead.
+            ThrowIfClosed(path, line);
+        }
+    }
+
+    /// <summary>The open line of a path. Called under <see cref="_lock"/>.</summary>
+    private Line LineOf(string path)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!_lines.TryGetValue(path, out var line))
+            _lines[path] = line = new Line();
+        return line;
+    }
+
     private async Task<LoadResult> LoadInTurnAsync(
         string path, ProjectFilter? filter, bool activate, bool wholeSolution, Line line)
     {
-        if (filter is null && TryActivate(path, wholeSolution, activate) is { } activated)
+        if (filter is null && TryActivate(path, wholeSolution, activate, line) is { } activated)
             return Describe(path, activated);
 
         LoadedSolution? loaded = null;
@@ -325,10 +361,11 @@ public sealed class MultiSolutionManager : IDisposable
     /// Activates the solution at <paramref name="path"/> and returns it, or returns null when there is none or, with
     /// <paramref name="wholeSolution"/>, when it is not the whole solution in a usable state.
     /// </summary>
-    private SolutionManager? TryActivate(string path, bool wholeSolution, bool activate)
+    private SolutionManager? TryActivate(string path, bool wholeSolution, bool activate, Line line)
     {
         lock (_lock)
         {
+            ThrowIfClosed(path, line);
             if (!_managers.TryGetValue(path, out var loaded)
                 || (wholeSolution && loaded is not { Filter: null, HasLoadFailure: false, HasWarmupFailure: false }))
             {
@@ -344,6 +381,7 @@ public sealed class MultiSolutionManager : IDisposable
     {
         lock (_lock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (line.IsClosed)
                 throw Unloaded(path);
         }
@@ -453,6 +491,10 @@ public sealed class MultiSolutionManager : IDisposable
 
     public void Dispose()
     {
+        // From here on every call fails, so a load that is still running disposes what it opened.
+        lock (_lock)
+            _disposed = true;
+
         foreach (var m in _managers.Values)
             m.Dispose();
     }
