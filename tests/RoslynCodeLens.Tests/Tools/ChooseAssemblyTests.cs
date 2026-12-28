@@ -231,6 +231,20 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         }
     }
 
+    // Inh.Mixed inherits Own in Delta and declares it in Epsilon. Epsilon's full name is the request itself, so only its
+    // assembly chooses it.
+    [Fact]
+    public void Peek_CandidateNamedLikeTheRequest_ListsTheAssemblyThatChoosesIt()
+    {
+        var error = Assert.Throws<McpToolException>(() => _libraries.Peek("Inh.Mixed.Own()"));
+
+        Assert.Contains(
+            "Inh.Mixed.Own() (assembly Epsilon), Inh.Root.Own() (assembly DeltaBase)", error.Message, StringComparison.Ordinal);
+        Assert.Contains("'assembly'", error.Message, StringComparison.Ordinal);
+        Assert.Contains("ldstr \"Epsilon.Own\"", _libraries.Peek("Inh.Mixed.Own()", "Epsilon").Il, StringComparison.Ordinal);
+        Assert.Contains("ldstr \"DeltaBase.Own\"", _libraries.Peek("Inh.Mixed.Own()", "DeltaBase").Il, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("Inh.Leaf.Shared()", "Delta", "It is in 'DeltaBase, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null'")]
     [InlineData("Lib.Store.Load(String id)", "Beta", "It is in 'Alpha, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null', 'Alpha, Version=2.0.0.0")]
@@ -254,14 +268,15 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         Assert.Contains("not found in assembly 'Beta'", error.Message, StringComparison.Ordinal);
     }
 
-    // Each candidate has a name of its own, so the names are what to choose by.
+    // Each candidate has a name of its own, so either the name or the assembly chooses one.
     [Fact]
-    public void Peek_CandidatesWithDifferentNames_DoNotAskForAnAssembly()
+    public void Peek_CandidatesWithDifferentNames_ListTheirAssemblies()
     {
         var error = Assert.Throws<McpToolException>(() => _libraries.Peek("M:Lib.Box`1.Get(`0)"));
-        Assert.Contains("Lib.Box<T>.Get(T), Lib.Box<TItem>.Get(TItem)", error.Message, StringComparison.Ordinal);
+        Assert.Contains(
+            "Lib.Box<T>.Get(T) (assembly Alpha), Lib.Box<TItem>.Get(TItem) (assembly Beta)", error.Message, StringComparison.Ordinal);
         Assert.Contains("full name", error.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("'assembly'", error.Message, StringComparison.Ordinal);
+        Assert.Contains("'assembly'", error.Message, StringComparison.Ordinal);
         Assert.Contains("Alpha1.Box.Get", _libraries.Peek("Lib.Box<T>.Get(T)").Il, StringComparison.Ordinal);
         Assert.Contains("Beta.Box.Get", _libraries.Peek("Lib.Box<TItem>.Get(TItem)").Il, StringComparison.Ordinal);
     }
@@ -388,7 +403,8 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
             var deltaBase = CompileRoot("DeltaBase");
             var epsilonBase = CompileRoot("EpsilonBase");
             solution = AddProject(
-                solution, "App4", deltaBase, epsilonBase, CompileLeaf("Delta", deltaBase), CompileLeaf("Epsilon", epsilonBase));
+                solution, "App4", deltaBase, epsilonBase, CompileLeaf("Delta", deltaBase, ""),
+                CompileLeaf("Epsilon", epsilonBase, "public new string Own() => \"Epsilon.Own\";"));
             solution = AddProject(solution, "Copied");
             solution = solution.AddDocument(
                 DocumentId.CreateNewId(solution.Projects.Single(p => p.Name is "Copied").Id), "Copied.cs", Copied, filePath: "Copied/Copied.cs");
@@ -428,10 +444,11 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         }
 
         private MetadataReference CompileRoot(string name)
-            => Compile(name, $"namespace Inh {{ public class Root {{ public string Shared() => \"{name}.Shared\"; }} }}", "1");
+            => Compile(name, $"namespace Inh {{ public class Root {{ public string Shared() => \"{name}.Shared\"; public string Own() => \"{name}.Own\"; }} }}", "1");
 
-        private MetadataReference CompileLeaf(string name, MetadataReference root)
-            => Compile(name, "namespace Inh { public class Leaf : Root { } }", "1", root);
+        private MetadataReference CompileLeaf(string name, MetadataReference root, string mixedMembers)
+            => Compile(
+                name, $"namespace Inh {{ public class Leaf : Root {{ }} public class Mixed : Root {{ {mixedMembers} }} }}", "1", root);
 
         private MetadataReference Compile(string name, string source, string version, params MetadataReference[] references)
         {

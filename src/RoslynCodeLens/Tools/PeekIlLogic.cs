@@ -224,14 +224,16 @@ public static class PeekIlLogic
         var overloads = LogicalMemberGroups.DistinctOverloads(candidates, resolver);
         if (overloads.Count > 1)
         {
+            // A full name can be the request itself, and then only the assembly chooses that candidate. So each is listed
+            // with its assembly when they are in several.
+            var severalAssemblies = overloads.DistinctBy(o => o.ContainingAssembly.Identity.Name, StringComparer.Ordinal).Skip(1).Any();
             var described = LogicalMemberGroups.DescribeDeclarations(
-                overloads, resolver, symbol => MethodRequest.FullName((IMethodSymbol)symbol));
+                overloads, resolver, symbol => MethodRequest.FullName((IMethodSymbol)symbol), severalAssemblies);
             var hints = new List<string>();
-            var names = overloads.DistinctBy(o => MethodRequest.FullName((IMethodSymbol)o), StringComparer.Ordinal).Count();
-            if (names > 1)
+            var severalNames = overloads.DistinctBy(o => MethodRequest.FullName((IMethodSymbol)o), StringComparer.Ordinal).Skip(1).Any();
+            if (severalNames)
                 hints.Add("Pass the full name of one of them, with its parameter types.");
-            // Methods that share a full name are listed with their assembly.
-            if (names < overloads.Count)
+            if (severalAssemblies || !severalNames)
                 hints.Add($"To choose between assemblies, pass one as 'assembly': {AssemblyRequest.Form}.");
             throw new McpToolException(ToolErrorCode.AmbiguousMatch,
                 $"'{methodSymbol}' matches several methods: {string.Join(", ", described)}. {string.Join(' ', hints)}",
