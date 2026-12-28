@@ -15,52 +15,53 @@ public static class PeekIlLogic
         SymbolResolver resolver,
         MetadataSymbolResolver metadata,
         IlDisassemblerAdapter disassembler,
-        string methodSymbol)
+        string methodSymbol,
+        string? assembly = null)
     {
-        var method = ResolveMethod(resolver, metadata, methodSymbol);
+        var assemblyRequest = assembly == null ? null : AssemblyRequest.Parse(assembly, nameof(assembly));
+        var method = ResolveMethod(resolver, metadata, methodSymbol, assemblyRequest);
 
-        var assembly = method.ContainingAssembly
+        var declaring = method.ContainingAssembly
             ?? throw new ArgumentException($"Could not determine containing assembly for '{methodSymbol}'.", nameof(methodSymbol));
 
-        var assemblyPath = FindAssemblyPath(loaded, assembly)
+        var assemblyPath = FindAssemblyPath(loaded, declaring)
             ?? throw new ArgumentException(
-                $"Could not locate on-disk path for assembly '{assembly.Identity.Name}'.", nameof(methodSymbol));
+                $"Could not locate on-disk path for assembly '{declaring.Identity.Name}'.", nameof(methodSymbol));
 
-        var file = OpenLoadedBuild(method, disassembler.Cache, assemblyPath);
-        var ilText = IlDisassemblerAdapter.DisassembleMethod(file, method.OriginalDefinition.MetadataToken);
+        using var lease = OpenLoadedBuild(method, disassembler.Cache, assemblyPath);
+        var ilText = IlDisassemblerAdapter.DisassembleMethod(lease.File, method.OriginalDefinition.MetadataToken);
 
         return new IlPeekResult(
             MethodRequest.FullName(method),
-            assembly.Identity.Name,
-            assembly.Identity.Version.ToString(),
+            declaring.Identity.Name,
+            declaring.Identity.Version.ToString(),
             ilText);
     }
 
     private static IMethodSymbol ResolveMethod(
         SymbolResolver resolver,
         MetadataSymbolResolver metadata,
-        string methodSymbol)
+        string methodSymbol,
+        AssemblyRequest? assembly)
     {
         var request = MethodRequest.Parse(methodSymbol);
-        var resolved = metadata.Resolve(methodSymbol);
-        // The metadata resolver does not read a stack frame's parameters, nor type parameters without a parameter list.
-        if (resolved == null && request.HasSignature && !request.IsDocumentationId)
-            resolved = metadata.Resolve(request.Name, symbol => request.Select([symbol]).Count > 0);
+        var named = FindNamed(resolver, metadata, methodSymbol, request, assembly);
 
         IMethodSymbol method;
-        if (resolved != null)
+        if (named.Count > 0)
         {
-            method = MethodOf(resolved, methodSymbol);
+            method = MethodOf(named[0], methodSymbol);
             // The resolver returns the first overload that fits; a request that states a signature means one of them.
             if (request.HasSignature)
-                method = SingleOverload(request.Select(method.ContainingType.GetMembers(method.Name)), resolver, methodSymbol);
+                method = SingleOverload(
+                    named.SelectMany(m => request.Select(m.ContainingType.GetMembers(m.Name))).ToList(), resolver, methodSymbol);
         }
         else
         {
-            var found = request.Select(FindExplicitImplementations(resolver, request));
+            var found = OneBuildPerType(
+                request.Select(FindExplicitImplementations(resolver, metadata, request, assembly)), resolver);
             if (found.Count == 0)
-                throw new ArgumentException(
-                    $"Symbol '{methodSymbol}' not found. Pass a fully-qualified method name with parameter types.", nameof(methodSymbol));
+                throw NotFound(metadata, methodSymbol, assembly);
             method = SingleOverload(found, resolver, methodSymbol);
         }
 
@@ -68,13 +69,70 @@ public static class PeekIlLogic
         return method;
     }
 
-    private static IMethodSymbol MethodOf(ResolvedSymbol resolved, string methodSymbol)
+    /// <summary>
+    /// The member the request names in each assembly that declares its type, which only a source declaration precedes. One
+    /// build stands for an assembly, the first that has the member; with <paramref name="assembly"/> that is the only one.
+    /// </summary>
+    private static List<ISymbol> FindNamed(
+        SymbolResolver resolver, MetadataSymbolResolver metadata, string methodSymbol, MethodRequest request, AssemblyRequest? assembly)
     {
-        if (!string.Equals(resolved.Origin.Kind, "metadata", StringComparison.Ordinal))
+        var named = Find(methodSymbol, static _ => true);
+        // The metadata resolver does not read a stack frame's parameters, nor type parameters without a parameter list.
+        return named.Count == 0 && request.HasSignature && !request.IsDocumentationId
+            ? Find(request.Name, symbol => request.Select([symbol]).Count > 0)
+            : named;
+
+        List<ISymbol> Find(string name, Func<ISymbol, bool> accept)
+        {
+            if (assembly != null)
+                return metadata.ResolveInEachAssembly(name, accept, assembly.Matches).Take(1).Select(m => m.Member).ToList();
+
+            var resolved = metadata.Resolve(name, accept)?.Symbol;
+            if (resolved != null && resolved.Locations.Any(l => l.IsInSource))
+                return [resolved];
+
+            var inEach = metadata.ResolveInEachAssembly(name, accept, static a => a.GetMetadata() != null);
+            var first = inEach.FirstOrDefault(m => resolved == null || SymbolEqualityComparer.Default.Equals(m.Member, resolved));
+            if (first.Member == null)
+                return resolved == null ? [] : [resolved];
+
+            // A simple name also fits types of other namespaces, which are not the type that was found.
+            var typeName = SymbolResolver.FullMetadataName(first.Type);
+            return inEach
+                .Where(m => string.Equals(SymbolResolver.FullMetadataName(m.Type), typeName, StringComparison.Ordinal))
+                .Prepend(first)
+                .DistinctBy(m => m.Type, resolver.TypeComparer)
+                .Select(m => m.Member)
+                .ToList();
+        }
+    }
+
+    // The builds of an assembly can declare different overloads. Those of one build are the choices.
+    private static List<IMethodSymbol> OneBuildPerType(List<IMethodSymbol> methods, SymbolResolver resolver)
+        => methods
+            .GroupBy(m => m.ContainingType, resolver.TypeComparer)
+            .SelectMany(type => type.Where(
+                m => SymbolEqualityComparer.Default.Equals(m.ContainingAssembly, type.First().ContainingAssembly)))
+            .ToList();
+
+    private static ArgumentException NotFound(MetadataSymbolResolver metadata, string methodSymbol, AssemblyRequest? assembly)
+    {
+        if (assembly != null && !metadata.HasAssembly(assembly))
+            return metadata.NotReferenced(assembly, nameof(assembly));
+
+        return new ArgumentException(
+            $"Symbol '{methodSymbol}' not found{(assembly == null ? "" : $" in assembly '{assembly}'")}. "
+                + "Pass a fully-qualified method name with parameter types.",
+            nameof(methodSymbol));
+    }
+
+    private static IMethodSymbol MethodOf(ISymbol resolved, string methodSymbol)
+    {
+        if (resolved.Locations.Any(l => l.IsInSource))
             throw new ArgumentException(
                 $"'{methodSymbol}' is a source symbol. Use go_to_definition to navigate to source.", nameof(methodSymbol));
 
-        return resolved.Symbol as IMethodSymbol
+        return resolved as IMethodSymbol
             ?? throw new ArgumentException(
                 $"'{methodSymbol}' is not a method. peek_il only works on methods.", nameof(methodSymbol));
     }
@@ -84,7 +142,8 @@ public static class PeekIlLogic
     /// <c>System.Collections.Generic.List`1.System.Collections.IList.Add</c>. For a documentation id, which writes that
     /// name's dots as '#' so that its last dot does end the containing type, all members of the type.
     /// </summary>
-    private static IEnumerable<ISymbol> FindExplicitImplementations(SymbolResolver resolver, MethodRequest request)
+    private static IEnumerable<ISymbol> FindExplicitImplementations(
+        SymbolResolver resolver, MetadataSymbolResolver metadata, MethodRequest request, AssemblyRequest? assembly)
     {
         if (!request.IsDocumentationId)
         {
@@ -92,7 +151,7 @@ public static class PeekIlLogic
             var arities = request.Name.AsSpan().IndexOfAny('`', '<') < 0
                 ? null
                 : ExplicitImplementationLookup.BacktickArities(TypeNameNormalizer.StripInstantiations(request.Name));
-            return ExplicitImplementationLookup.Find(resolver, TypeNameNormalizer.Normalize(request.Name), arities, [], isRequest: true);
+            return ExplicitImplementationLookup.Find(resolver, TypeNameNormalizer.Normalize(request.Name), arities, [], isRequest: true, MembersOf);
         }
 
         var lastDot = request.Name.LastIndexOf('.');
@@ -100,7 +159,12 @@ public static class PeekIlLogic
             return [];
         var typeName = request.Name[..lastDot];
         return ExplicitImplementationLookup.FindTypes(resolver, TypeNameNormalizer.Normalize(typeName), typeName).Types
-            .SelectMany(type => resolver.GetMembersOfAllInstances(type));
+            .SelectMany(MembersOf);
+
+        IEnumerable<ISymbol> MembersOf(INamedTypeSymbol type)
+            => metadata.InstancesInAllBuilds(type)
+                .Where(instance => assembly == null || assembly.Matches(instance.ContainingAssembly))
+                .SelectMany(instance => instance.GetMembers());
     }
 
     private static IMethodSymbol SingleOverload(
@@ -111,9 +175,13 @@ public static class PeekIlLogic
         {
             var described = LogicalMemberGroups.DescribeDeclarations(
                 overloads, resolver, symbol => MethodRequest.FullName((IMethodSymbol)symbol));
+            var hints = new List<string>();
+            if (overloads.DistinctBy(o => MethodRequest.FullName((IMethodSymbol)o), StringComparer.Ordinal).Skip(1).Any())
+                hints.Add("Pass the full name of one of them, with its parameter types.");
+            if (overloads.DistinctBy(o => o.ContainingAssembly.Identity.Name, StringComparer.Ordinal).Skip(1).Any())
+                hints.Add($"To choose between assemblies, pass one as 'assembly': {AssemblyRequest.Form}.");
             throw new McpToolException(ToolErrorCode.AmbiguousMatch,
-                $"'{methodSymbol}' matches several methods: {string.Join(", ", described)}. "
-                    + "Pass the full name of one of them, with its parameter types.",
+                $"'{methodSymbol}' matches several methods: {string.Join(", ", described)}. {string.Join(' ', hints)}",
                 new { candidates = described });
         }
 
@@ -137,7 +205,7 @@ public static class PeekIlLogic
     /// in its own build, and the file can have been replaced since. The cache tells builds apart by timestamp, which a
     /// replaced file can share, so a cached build that does not match is read again.
     /// </summary>
-    private static PEFile OpenLoadedBuild(IMethodSymbol method, PEFileCache cache, string assemblyPath)
+    private static PEFileLease OpenLoadedBuild(IMethodSymbol method, PEFileCache cache, string assemblyPath)
     {
         var loaded = method.ContainingModule.GetMetadata()?.GetModuleVersionId();
         if (TryOpen() is { } cached)
@@ -153,17 +221,28 @@ public static class PeekIlLogic
             new { assemblyPath });
 
         // Null for another build, and for a file that is gone or cut short, as a build in progress leaves it.
-        PEFile? TryOpen()
+        PEFileLease? TryOpen()
         {
+            PEFileLease? lease = null;
             try
             {
-                var file = cache.Get(assemblyPath);
-                return file.Metadata.GetGuid(file.Metadata.GetModuleDefinition().Mvid) == loaded ? file : null;
+                lease = cache.Open(assemblyPath);
+                var reader = lease.File.Metadata;
+                if (reader.GetGuid(reader.GetModuleDefinition().Mvid) != loaded)
+                    return null;
+
+                var opened = lease;
+                lease = null;
+                return opened;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or BadImageFormatException
                 or MetadataFileNotSupportedException)
             {
                 return null;
+            }
+            finally
+            {
+                lease?.Dispose();
             }
         }
     }

@@ -1,0 +1,334 @@
+using System.Collections.Concurrent;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using RoslynCodeLens.Metadata;
+using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
+using RoslynCodeLens.Tests.Fixtures;
+using RoslynCodeLens.Tools;
+
+namespace RoslynCodeLens.Tests.Tools;
+
+/// <summary>
+/// peek_il and inspect_external_assembly where a name alone does not say which assembly is meant (#801): Alpha and Beta
+/// declare the same type, and two projects reference different versions of Alpha. Each method body loads a string of its
+/// own, so a test sees which one was read.
+/// </summary>
+public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libraries>
+{
+    private const string Alpha1 = """
+        [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+        namespace Lib
+        {
+            public interface IStore { string Save(int id); }
+            public interface IRepo<T> { string Get(); }
+            public class Store : IStore, IRepo<int>
+            {
+                public Store(int id) { System.GC.KeepAlive("Alpha1.ctor"); }
+                string IRepo<int>.Get() => "Alpha1.IRepo<int>.Get";
+                public string Grown(One.Item item) => "Alpha1.Grown(One)";
+                string IStore.Save(int id) => "Alpha1.IStore.Save";
+                public string Load(int id) => "Alpha1.Load(int)";
+                public string Load(string id) => "Alpha1.Load(string)";
+                public string Pair(One.Item item) => "Alpha1.Pair(One)";
+                public string Pair(Two.Item item) => "Alpha1.Pair(Two)";
+                public class Nested { public string Plain() => "Alpha1.Nested.Plain"; }
+            }
+            public class Box<T> { public string Get(T item) => "Alpha1.Box.Get"; }
+            public class Base { public string Shared() => "Alpha1.Shared"; }
+            public class Derived : Base { public Derived(long id) { } }
+            public class Twice { public string Run() => "Alpha1.Twice.Run"; }
+            public class OldOnly { public string Run() => "Alpha1.OldOnly.Run"; }
+        }
+        namespace One { public class Item { } }
+        namespace Two { public class Item { } }
+        """;
+
+    private const string Alpha2 = """
+        [assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
+        namespace Lib
+        {
+            public interface IStore { string Save(int id); }
+            public interface IAudit { string Audit(); }
+            public interface IRepo<T> { string Get(); }
+            public class Store : IStore, IAudit, IRepo<int>, IRepo<string>
+            {
+                string IRepo<int>.Get() => "Alpha2.IRepo<int>.Get";
+                string IRepo<string>.Get() => "Alpha2.IRepo<string>.Get";
+                public string Grown(One.Item item) => "Alpha2.Grown(One)";
+                public string Grown(Two.Item item) => "Alpha2.Grown(Two)";
+                public Store(int id) { System.GC.KeepAlive("Alpha2.ctor"); }
+                string IStore.Save(int id) => "Alpha2.IStore.Save";
+                string IAudit.Audit() => "Alpha2.IAudit.Audit";
+                public string Load(int id) => "Alpha2.Load(int)";
+                public string Load(string id) => "Alpha2.Load(string)";
+                public string Added() => "Alpha2.Added";
+                public class Nested { public string Plain() => "Alpha2.Nested.Plain"; }
+            }
+            public class Box<T> { public string Get(T item) => "Alpha2.Box.Get"; }
+            public class Base { public string Shared() => "Alpha2.Shared"; }
+            public class Derived : Base { public Derived(long id) { } }
+        }
+        namespace One { public class Item { } }
+        namespace Two { public class Item { } }
+        namespace NewOnly { public class Extra { public string Run() => "Alpha2.Extra.Run"; } }
+        """;
+
+    private const string Beta = """
+        [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+        namespace Lib
+        {
+            public interface IStore { string Save(int id); }
+            public class Store : IStore
+            {
+                public Store(int id) { System.GC.KeepAlive("Beta.ctor"); }
+                string IStore.Save(int id) => "Beta.IStore.Save";
+                public string Load(int id) => "Beta.Load(int)";
+                public int Count => 0;
+                public class Nested { public string Plain() => "Beta.Nested.Plain"; }
+            }
+            public class Box<TItem> { public string Get(TItem item) => "Beta.Box.Get"; }
+            public class Base { public string Shared() => "Beta.Shared"; }
+        }
+        namespace Other { public class Twice { public string Run() => "Beta.Twice.Run"; } }
+        """;
+
+    private readonly Libraries _libraries;
+
+    public ChooseAssemblyTests(Libraries libraries) => _libraries = libraries;
+
+    [Theory]
+    // An ordinary method, in each form of its name.
+    [InlineData("Lib.Store.Load(int)", "Alpha", "Alpha1.Load(int)")]
+    [InlineData("Lib.Store.Load(int)", "Beta", "Beta.Load(int)")]
+    [InlineData("Lib.Store.Load(int)", "beta", "Beta.Load(int)")]
+    [InlineData("Lib.Store.Load", "Beta", "Beta.Load(int)")]
+    [InlineData("Lib.Store.Load(Int32 id)", "Beta", "Beta.Load(int)")]
+    [InlineData("Store.Load(int)", "Beta", "Beta.Load(int)")]
+    [InlineData("M:Lib.Store.Load(System.Int32)", "Beta", "Beta.Load(int)")]
+    // Constructors, nested and generic types.
+    [InlineData("Lib.Store..ctor(int)", "Beta", "Beta.ctor")]
+    [InlineData("M:Lib.Store.#ctor(System.Int32)", "Beta", "Beta.ctor")]
+    [InlineData("Lib.Store+Nested.Plain()", "Beta", "Beta.Nested.Plain")]
+    [InlineData("Lib.Store.Nested.Plain()", "Beta", "Beta.Nested.Plain")]
+    [InlineData("Lib.Box<TItem>.Get(TItem)", "Beta", "Beta.Box.Get")]
+    [InlineData("Lib.Box.Get(TItem)", "Beta", "Beta.Box.Get")]
+    [InlineData("Lib.Box`1.Get(TItem)", "Beta", "Beta.Box.Get")]
+    [InlineData("M:Lib.Box`1.Get(`0)", "Beta", "Beta.Box.Get")]
+    // An explicit interface implementation.
+    [InlineData("Lib.Store.Lib.IStore.Save(int)", "Alpha", "Alpha1.IStore.Save")]
+    [InlineData("Lib.Store.Lib.IStore.Save(int)", "Beta", "Beta.IStore.Save")]
+    [InlineData("M:Lib.Store.Lib#IStore#Save(System.Int32)", "Beta", "Beta.IStore.Save")]
+    // A version.
+    [InlineData("Lib.Store.Load(int)", "Alpha, Version=1.0.0.0", "Alpha1.Load(int)")]
+    [InlineData("Lib.Store.Load(int)", "Alpha, Version=2.0.0.0", "Alpha2.Load(int)")]
+    [InlineData("Lib.Store.Load(int)", "Alpha, Version=2.0", "Alpha2.Load(int)")]
+    [InlineData("Lib.Store.Load(int)", " alpha ,version=2.0.0.0 ", "Alpha2.Load(int)")]
+    [InlineData("Lib.Store.Load(int)", "Alpha, Version=2.0.0.0, Culture=neutral, PublicKeyToken=null", "Alpha2.Load(int)")]
+    [InlineData("Lib.Store.Load(string)", "Alpha, Version=2.0.0.0", "Alpha2.Load(string)")]
+    [InlineData("M:Lib.Store.Load(System.String)", "Alpha, Version=2.0.0.0", "Alpha2.Load(string)")]
+    [InlineData("Lib.Store..ctor(int)", "Alpha, Version=2.0.0.0", "Alpha2.ctor")]
+    [InlineData("Lib.Store+Nested.Plain()", "Alpha, Version=2.0.0.0", "Alpha2.Nested.Plain")]
+    [InlineData("Lib.Box`1.Get(T)", "Alpha, Version=2.0.0.0", "Alpha2.Box.Get")]
+    [InlineData("Lib.Derived.Shared()", "Alpha, Version=2.0.0.0", "Alpha2.Shared")]
+    [InlineData("Lib.Store.Lib.IStore.Save(int)", "Alpha, Version=2.0.0.0", "Alpha2.IStore.Save")]
+    [InlineData("M:Lib.Store.Lib#IStore#Save(System.Int32)", "Alpha, Version=2.0.0.0", "Alpha2.IStore.Save")]
+    // What only the newer version has, with the version and without.
+    [InlineData("Lib.Store.Added()", "Alpha, Version=2.0.0.0", "Alpha2.Added")]
+    [InlineData("Lib.Store.Added()", "Alpha", "Alpha2.Added")]
+    [InlineData("Lib.Store.Lib.IAudit.Audit()", "Alpha, Version=2.0.0.0", "Alpha2.IAudit.Audit")]
+    [InlineData("Lib.Store.Lib.IAudit.Audit()", "Alpha", "Alpha2.IAudit.Audit")]
+    [InlineData("NewOnly.Extra.Run()", "Alpha", "Alpha2.Extra.Run")]
+    public void Peek_WithAnAssembly_ReadsThatAssembly(string symbol, string assembly, string body)
+    {
+        var result = _libraries.Peek(symbol, assembly);
+        Assert.Contains($"ldstr \"{body}\"", result.Il, StringComparison.Ordinal);
+        Assert.StartsWith(result.AssemblyName, assembly.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("Lib.Store.Added()", "Alpha, Version=1.0.0.0")]
+    [InlineData("Lib.Store.Added()", "Beta")]
+    [InlineData("Lib.Store.Load(string)", "Beta")]
+    [InlineData("Lib.Store.Lib.IAudit.Audit()", "Beta")]
+    [InlineData("Lib.OldOnly.Run()", "Alpha, Version=2.0.0.0")]
+    // A constructor is not inherited.
+    [InlineData("Lib.Derived..ctor()", "Alpha")]
+    public void Peek_MethodThatTheAssemblyLacks_NamesTheAssembly(string symbol, string assembly)
+    {
+        var error = Assert.Throws<ArgumentException>(() => _libraries.Peek(symbol, assembly));
+        Assert.Contains($"not found in assembly '{assembly}'", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Peek_PropertyOfTheAssembly_IsNotAMethod()
+    {
+        var error = Assert.Throws<ArgumentException>(() => _libraries.Peek("Lib.Store.Count", "Beta"));
+        Assert.Contains("not a method", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Peek_AssemblyOfALoadedProject_IsReportedAsSource()
+    {
+        var error = Assert.Throws<ArgumentException>(() => _libraries.Peek("App.Program.Main()", "App1"));
+        Assert.Contains("source symbol", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Lib.Store.Lib.IStore.Save(int)", "Lib.Store.Lib.IStore.Save(int)")]
+    [InlineData("Lib.Store.Load(int)", "Lib.Store.Load(int)")]
+    [InlineData("Lib.Store.Load(Int32 id)", "Lib.Store.Load(int)")]
+    [InlineData("M:Lib.Store.Load(System.Int32)", "Lib.Store.Load(int)")]
+    [InlineData("Lib.Store..ctor(int)", "Lib.Store..ctor(int)")]
+    [InlineData("Lib.Store+Nested.Plain()", "Lib.Store.Nested.Plain()")]
+    public void Peek_MethodOfTwoAssemblies_SaysHowToChoose(string symbol, string listed)
+    {
+        var error = Assert.Throws<McpToolException>(() => _libraries.Peek(symbol));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        Assert.Contains($"{listed} (assembly Alpha), {listed} (assembly Beta)", error.Message, StringComparison.Ordinal);
+        Assert.Contains("'assembly'", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Version=1.2.3.0", error.Message, StringComparison.Ordinal);
+    }
+
+    // The type parameter has another name in each assembly, and so has the type's display name.
+    [Fact]
+    public void Peek_GenericTypeOfTwoAssemblies_IsAmbiguous()
+        => Assert.Equal(
+            ToolErrorCode.AmbiguousMatch,
+            Assert.Throws<McpToolException>(() => _libraries.Peek("M:Lib.Box`1.Get(`0)")).Code);
+
+    [Theory]
+    [InlineData("Lib.Store.Pair(Item item)", "Alpha")]
+    [InlineData("Lib.Store.Pair(Item item)", null)]
+    [InlineData("Lib.Store.Grown(Item item)", "Alpha, Version=2.0.0.0")]
+    [InlineData("Lib.Store.Lib.IRepo.Get", "Alpha, Version=2.0.0.0")]
+    public void Peek_OverloadsOfOneAssembly_DoNotAskForAnAssembly(string symbol, string? assembly)
+    {
+        var error = Assert.Throws<McpToolException>(() => _libraries.Peek(symbol, assembly));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        Assert.DoesNotContain("'assembly'", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    // Two versions of one assembly are not two assemblies: the first one that has the method is read.
+    [InlineData("Lib.Store.Load(string)", "Alpha1.Load(string)")]
+    [InlineData("Lib.Store.Added()", "Alpha2.Added")]
+    [InlineData("Lib.Store.Lib.IAudit.Audit()", "Alpha2.IAudit.Audit")]
+    // Its overloads are the choices, not those that another version adds.
+    [InlineData("Lib.Store.Grown(Item item)", "Alpha1.Grown(One)")]
+    [InlineData("Lib.Store.Lib.IRepo.Get", "Alpha1.IRepo<int>.Get")]
+    // Beta declares Base too, but not the type that is named.
+    [InlineData("Lib.Derived.Shared()", "Alpha1.Shared")]
+    // Without a signature the first overload is meant.
+    [InlineData("Lib.Store.Load", "Alpha1.Load(int)")]
+    // Another namespace's type of that simple name is another method.
+    [InlineData("Twice.Run()", "Alpha1.Twice.Run")]
+    public void Peek_WithoutAnAssembly_ReadsTheOnlyOneThatIsNamed(string symbol, string body)
+        => Assert.Contains($"ldstr \"{body}\"", _libraries.Peek(symbol).Il, StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("Alpha", "1.0.0.0")]
+    [InlineData("Alpha, Version=1.0.0.0", "1.0.0.0")]
+    [InlineData("Alpha, Version=2.0.0.0", "2.0.0.0")]
+    [InlineData("alpha, Version=2.0.0.0, Culture=neutral, PublicKeyToken=null", "2.0.0.0")]
+    public void Inspect_WithAVersion_ReadsThatVersion(string assembly, string version)
+    {
+        var overview = _libraries.Inspect(assembly);
+        Assert.Equal(("Alpha", version), (overview.Name, overview.Version));
+        Assert.Equal(
+            version is "2.0.0.0", overview.NamespaceTree.Any(n => string.Equals(n.Namespace, "NewOnly", StringComparison.Ordinal)));
+    }
+
+    public static TheoryData<string, string> UnusableAssemblies => new()
+    {
+        { "Alpha, Version=3.0.0.0", "Alpha, Version=2.0.0.0, Culture=neutral, PublicKeyToken=null" },
+        { "Alpha, Version=1.0.0.0, PublicKeyToken=b77a5c561934e089", "Alpha, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null" },
+        { "Alpha, Version=1.0.0.0, Culture=nl", "Alpha, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null" },
+        { "Gamma", "not referenced by any project" },
+        { "Gamma, Version=1.0.0.0", "not referenced by any project" },
+        // Not in the accepted form. A misspelled part must not be ignored: the answer would be of another version.
+        { "Alpha, Version=latest", "Name, Version=1.2.3.0" },
+        { "Alpha, Version=", "Name, Version=1.2.3.0" },
+        { "Alpha, Verison=2.0.0.0", "Name, Version=1.2.3.0" },
+        { "Alpha, 2.0.0.0", "Name, Version=1.2.3.0" },
+        { "", "Name, Version=1.2.3.0" },
+        { "  ", "Name, Version=1.2.3.0" },
+    };
+
+    [Theory]
+    [MemberData(nameof(UnusableAssemblies))]
+    public void AssemblyThatSelectsNone_SaysWhy(string assembly, string reason)
+    {
+        Assert.Contains(
+            reason, Assert.Throws<ArgumentException>(() => _libraries.Inspect(assembly)).Message, StringComparison.Ordinal);
+        Assert.Contains(
+            reason,
+            Assert.Throws<ArgumentException>(() => _libraries.Peek("Lib.Store.Load(int)", assembly)).Message,
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>The libraries compiled to files, since the IL is read from disk, and the projects that reference them.</summary>
+    public sealed class Libraries : IDisposable
+    {
+        private readonly string _directory = Directory.CreateTempSubdirectory("choose-assembly-").FullName;
+        private readonly PEFileCache _peCache = new();
+        private readonly LoadedSolution _loaded;
+        private readonly SymbolResolver _resolver;
+        private readonly MetadataSymbolResolver _metadata;
+
+        public Libraries()
+        {
+            var alpha1 = Compile("Alpha", Alpha1, "1");
+            var alpha2 = Compile("Alpha", Alpha2, "2");
+            var beta = Compile("Beta", Beta, "1");
+
+            var solution = new AdhocWorkspace().CurrentSolution;
+            solution = AddProject(solution, "App1", alpha1, beta);
+            solution = AddProject(solution, "App2", alpha2);
+            _loaded = new LoadedSolution
+            {
+                Solution = solution,
+                Compilations = new ConcurrentDictionary<ProjectId, Compilation>(solution.Projects.Select(
+                    p => KeyValuePair.Create(p.Id, p.GetCompilationAsync().GetAwaiter().GetResult()!))),
+            };
+            _resolver = new SymbolResolver(_loaded);
+            _metadata = new MetadataSymbolResolver(_loaded, _resolver);
+        }
+
+        public IlPeekResult Peek(string symbol, string? assembly = null)
+            => PeekIlLogic.Execute(_loaded, _resolver, _metadata, new IlDisassemblerAdapter(_peCache), symbol, assembly);
+
+        public ExternalAssemblyOverview Inspect(string assembly)
+            => InspectExternalAssemblyLogic.Execute(_metadata, assembly, "summary", null);
+
+        public void Dispose()
+        {
+            _peCache.Dispose();
+            Directory.Delete(_directory, recursive: true);
+        }
+
+        private static Solution AddProject(Solution solution, string name, params MetadataReference[] references)
+        {
+            var id = ProjectId.CreateNewId();
+            return solution
+                .AddProject(ProjectInfo
+                    .Create(id, VersionStamp.Create(), name, name, LanguageNames.CSharp, filePath: $"{name}/{name}.csproj",
+                        compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                    .WithMetadataReferences([TestReferences.CoreLib, .. references]))
+                .AddDocument(
+                    DocumentId.CreateNewId(id), "Program.cs", "namespace App { public class Program { public static void Main() { } } }",
+                    filePath: $"{name}/Program.cs");
+        }
+
+        private MetadataReference Compile(string name, string source, string version)
+        {
+            var path = Path.Combine(Directory.CreateDirectory(Path.Combine(_directory, version)).FullName, $"{name}.dll");
+            var emitted = CSharpCompilation
+                .Create(name, [CSharpSyntaxTree.ParseText(source)], [TestReferences.CoreLib],
+                    new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                .Emit(path);
+            Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics.Select(d => d.ToString())));
+            return MetadataReference.CreateFromImage(File.ReadAllBytes(path), filePath: path);
+        }
+    }
+}
