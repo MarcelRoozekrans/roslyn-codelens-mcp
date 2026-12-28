@@ -105,10 +105,13 @@ internal sealed partial class MethodRequest
     /// The methods of <paramref name="candidates"/> with the requested signature. "Save()" also fits Save&lt;T&gt;(),
     /// but where a non-generic Save() exists it is the one written.
     /// </summary>
-    public List<IMethodSymbol> Select(IEnumerable<ISymbol> candidates)
+    /// <param name="candidates">The members to select from.</param>
+    /// <param name="ambiguity">The error for overloads that differ only in ref kinds the request leaves out, which are all
+    /// selected. Null when there are none.</param>
+    public List<IMethodSymbol> Select(IEnumerable<ISymbol> candidates, out McpToolException? ambiguity)
     {
         var methods = candidates.OfType<IMethodSymbol>().Where(m => Arity == null || m.Arity == Arity).ToList();
-        var selected = _signature.Select(methods).ToList();
+        var selected = _signature.Select(methods, out ambiguity).ToList();
         if (selected.Count == 0 && _frameParameters != null)
             selected = methods.Where(m => _frameParameters.Matches(m, compareNamespaces: true)).ToList();
         if (Arity != null || !_hasParameterList)

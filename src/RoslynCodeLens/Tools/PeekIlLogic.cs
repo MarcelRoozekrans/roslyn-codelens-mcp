@@ -54,15 +54,19 @@ public static class PeekIlLogic
             // The resolver returns the first overload that fits; a request that states a signature means one of them.
             if (request.HasSignature)
                 method = SingleOverload(
-                    named.SelectMany(m => request.Select(m.ContainingType.GetMembers(m.Name))).ToList(), resolver, methodSymbol);
+                    named.SelectMany(m => m.ContainingType.GetMembers(m.Name)), request, resolver, methodSymbol);
         }
         else
         {
             var found = OneBuildPerType(
-                request.Select(FindExplicitImplementations(resolver, metadata, request, assembly)), resolver);
+                SelectPerType(
+                    FindExplicitImplementations(
+                        resolver, metadata, request, assembly == null ? null : type => assembly.Matches(type.ContainingAssembly)),
+                    request, out _),
+                resolver);
             if (found.Count == 0)
-                throw NotFound(metadata, methodSymbol, request, assembly);
-            method = SingleOverload(found, resolver, methodSymbol);
+                throw NotFound(resolver, metadata, methodSymbol, request, assembly);
+            method = SingleOverload(found, request, resolver, methodSymbol);
         }
 
         ValidateMethodBody(method, methodSymbol);
@@ -88,7 +92,7 @@ public static class PeekIlLogic
                 return own.Count > 0 ? own : InScope(name, accept, type => InheritsFrom(type, assembly));
             }
 
-            var resolved = metadata.Resolve(name, accept)?.Symbol;
+            var resolved = metadata.Resolve(name, accept, firstOfAmbiguous: true)?.Symbol;
             if (resolved != null && resolved.Locations.Any(l => l.IsInSource))
                 return [resolved];
 
@@ -133,7 +137,7 @@ public static class PeekIlLogic
     {
         var named = find(methodSymbol, static _ => true);
         return named.Count == 0 && request.HasSignature && !request.IsDocumentationId
-            ? find(request.Name, symbol => request.Select([symbol]).Count > 0)
+            ? find(request.Name, symbol => request.Select([symbol], out _).Count > 0)
             : named;
     }
 
@@ -146,7 +150,7 @@ public static class PeekIlLogic
             .ToList();
 
     private static ArgumentException NotFound(
-        MetadataSymbolResolver metadata, string methodSymbol, MethodRequest request, AssemblyRequest? assembly)
+        SymbolResolver resolver, MetadataSymbolResolver metadata, string methodSymbol, MethodRequest request, AssemblyRequest? assembly)
     {
         const string hint = "Pass a fully-qualified method name with parameter types.";
         if (assembly == null)
@@ -154,28 +158,18 @@ public static class PeekIlLogic
         if (!metadata.HasAssembly(assembly))
             return metadata.NotReferenced(assembly, nameof(assembly));
 
-        var elsewhere = Elsewhere();
+        var members = WithEitherReading(methodSymbol, request, (name, accept) => metadata
+            .ResolveInEachAssembly(name, accept, IsCompiled).Select(m => m.Member).ToList());
+        if (members.Count == 0)
+            members.AddRange(SelectPerType(FindExplicitImplementations(resolver, metadata, request, IsCompiled), request, out _));
+        var elsewhere = members
+            .Select(m => $"'{m.ContainingAssembly.Identity.GetDisplayName()}'")
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
         return new ArgumentException(
             $"Symbol '{methodSymbol}' not found in assembly '{assembly}'. "
                 + (elsewhere.Count > 0 ? $"It is in {string.Join(", ", elsewhere)}." : hint),
             nameof(methodSymbol));
-
-        List<string> Elsewhere()
-        {
-            try
-            {
-                return WithEitherReading(methodSymbol, request, (name, accept) => metadata
-                        .ResolveInEachAssembly(name, accept, IsCompiled).Select(m => m.Member).ToList())
-                    .Select(m => $"'{m.ContainingAssembly.Identity.GetDisplayName()}'")
-                    .Distinct(StringComparer.Ordinal)
-                    .ToList();
-            }
-            catch (McpToolException)
-            {
-                // The request does not choose between the overloads of another assembly, which it did not ask for.
-                return [];
-            }
-        }
     }
 
     private static IMethodSymbol MethodOf(ISymbol resolved, string methodSymbol)
@@ -193,9 +187,10 @@ public static class PeekIlLogic
     /// The explicit interface implementations of the requested name, whose member name is itself qualified:
     /// <c>System.Collections.Generic.List`1.System.Collections.IList.Add</c>. For a documentation id, which writes that
     /// name's dots as '#' so that its last dot does end the containing type, all members of the type.
+    /// <paramref name="inScope"/> limits the types to look in, and adds the compiled copies of loaded projects.
     /// </summary>
     private static IEnumerable<ISymbol> FindExplicitImplementations(
-        SymbolResolver resolver, MetadataSymbolResolver metadata, MethodRequest request, AssemblyRequest? assembly)
+        SymbolResolver resolver, MetadataSymbolResolver metadata, MethodRequest request, Func<INamedTypeSymbol, bool>? inScope)
     {
         if (!request.IsDocumentationId)
         {
@@ -214,14 +209,36 @@ public static class PeekIlLogic
             .SelectMany(MembersOf);
 
         IEnumerable<ISymbol> MembersOf(INamedTypeSymbol type)
-            => (assembly == null ? metadata.InstancesInAllBuilds(type) : metadata.InstancesIn(type, t => assembly.Matches(t.ContainingAssembly)))
+            => (inScope == null ? metadata.InstancesInAllBuilds(type) : metadata.InstancesIn(type, inScope))
                 .SelectMany(instance => instance.GetMembers());
     }
 
-    private static IMethodSymbol SingleOverload(
-        IReadOnlyList<ISymbol> candidates, SymbolResolver resolver, string methodSymbol)
+    /// <summary>
+    /// The methods the signature fits in each type. Preferring one overload to another, as Save() to Save&lt;T&gt;(), is a
+    /// choice within a type: between types or builds it would choose the assembly.
+    /// </summary>
+    private static List<IMethodSymbol> SelectPerType(
+        IEnumerable<ISymbol> candidates, MethodRequest request, out McpToolException? ambiguity)
     {
-        var overloads = LogicalMemberGroups.DistinctOverloads(candidates, resolver);
+        ambiguity = null;
+        var selected = new List<IMethodSymbol>();
+        foreach (var type in candidates.GroupBy<ISymbol, ISymbol>(m => m.ContainingType, SymbolEqualityComparer.Default))
+        {
+            selected.AddRange(request.Select(type, out var ofType));
+            ambiguity ??= ofType;
+        }
+        return selected;
+    }
+
+    private static IMethodSymbol SingleOverload(
+        IEnumerable<ISymbol> candidates, MethodRequest request, SymbolResolver resolver, string methodSymbol)
+    {
+        var selected = SelectPerType(candidates, request, out var ambiguity);
+        // Ref kinds choose between the overloads of one type. Between types, the error below lists what to choose from.
+        if (ambiguity != null && !selected.DistinctBy(m => m.ContainingType, resolver.TypeComparer).Skip(1).Any())
+            throw ambiguity;
+
+        var overloads = LogicalMemberGroups.DistinctOverloads(selected, resolver);
         if (overloads.Count > 1)
         {
             // A full name can be the request itself, and then only the assembly chooses that candidate. So each is listed

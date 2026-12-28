@@ -42,6 +42,7 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                 public string Shared() => "Alpha1.Shared";
                 public string Refs(ref int a, int b) => "Alpha1.Base.Refs(ref int, int)";
                 public string Refs(int a, ref int b) => "Alpha1.Base.Refs(int, ref int)";
+                public string Skewed(ref int a, int b) => "Alpha1.Skewed";
             }
             public class Derived : Base { public Derived(long id) { } }
             public struct Money { public int Amount; }
@@ -74,7 +75,12 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                 public class Nested { public string Plain() => "Alpha2.Nested.Plain"; }
             }
             public class Box<T> { public string Get(T item) => "Alpha2.Box.Get"; }
-            public class Base { public string Shared() => "Alpha2.Shared"; }
+            public class Base
+            {
+                public string Shared() => "Alpha2.Shared";
+                public string Skewed(ref int a, int b) => "Alpha2.Skewed(ref int, int)";
+                public string Skewed(int a, ref int b) => "Alpha2.Skewed(int, ref int)";
+            }
             public class Derived : Base { public Derived(long id) { } }
         }
         namespace One { public class Item { } }
@@ -248,6 +254,8 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
     [Theory]
     [InlineData("Inh.Leaf.Shared()", "Delta", "It is in 'DeltaBase, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null'")]
     [InlineData("Lib.Store.Load(String id)", "Beta", "It is in 'Alpha, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null', 'Alpha, Version=2.0.0.0")]
+    [InlineData("Lib.Store.Lib.IAudit.Audit()", "Beta", "It is in 'Alpha, Version=2.0.0.0, Culture=neutral, PublicKeyToken=null'.")]
+    [InlineData("M:Lib.Store.Lib#IAudit#Audit", "Beta", "It is in 'Alpha, Version=2.0.0.0, Culture=neutral, PublicKeyToken=null'.")]
     public void Peek_MethodThatTheAssemblyLacks_SaysWhereItIs(string symbol, string assembly, string elsewhere)
     {
         var error = Assert.Throws<ArgumentException>(() => _libraries.Peek(symbol, assembly));
@@ -261,11 +269,65 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
         => Assert.Contains(
             "ldstr \"Beta.Refs\"", _libraries.Peek("Lib.Store.Refs(int, int)", "Beta").Il, StringComparison.Ordinal);
 
+    // Theta's Leaf declares overloads of Run that this request cannot choose between. Eta's inherits the one of Zeta.
+    [Fact]
+    public void Peek_InheritedMethod_IsNotStoppedByTheOverloadsOfAnotherTypeThatInheritsIt()
+        => Assert.Contains(
+            "ldstr \"Zeta.Run\"", _libraries.Peek("Veto.Leaf.Run(int, int)", "Zeta").Il, StringComparison.Ordinal);
+
+    // Alpha 1 has one Skewed and is read. The two of Alpha 2 differ only in ref kinds.
+    [Theory]
+    [InlineData("Lib.Base.Skewed(int, int)", null)]
+    [InlineData("Lib.Base.Skewed(int, int)", "Alpha")]
+    [InlineData("Lib.Derived.Skewed(int, int)", null)]
+    [InlineData("Lib.Derived.Skewed(int, int)", "Alpha")]
+    public void Peek_MethodOfTheFirstBuild_IsNotStoppedByTheOverloadsOfALaterOne(string symbol, string? assembly)
+        => Assert.Contains("ldstr \"Alpha1.Skewed\"", _libraries.Peek(symbol, assembly).Il, StringComparison.Ordinal);
+
     [Fact]
     public void Peek_MethodThatTheAssemblyLacks_IsNotFoundWhateverTheOverloadsOfAnother()
     {
         var error = Assert.Throws<ArgumentException>(() => _libraries.Peek("Lib.Base.Refs(int, int)", "Beta"));
-        Assert.Contains("not found in assembly 'Beta'", error.Message, StringComparison.Ordinal);
+        Assert.Contains("not found in assembly 'Beta'. It is in 'Alpha, Version=1.0.0.0,", error.Message, StringComparison.Ordinal);
+    }
+
+    // The same for explicit implementations: Kappa 1 has one Swap, Kappa 2 two that differ only in ref kinds.
+    [Theory]
+    [InlineData("Refs.Swapper.Refs.ISwap.Swap(int, int)", null)]
+    [InlineData("Refs.Swapper.Refs.ISwap.Swap(int, int)", "Kappa")]
+    [InlineData("Refs.Swapper.Refs.ISwap.Swap(ref int, int)", "Kappa, Version=1.0.0.0")]
+    public void Peek_ExplicitImplementationOfTheFirstBuild_IsNotStoppedByTheOverloadsOfALaterOne(string symbol, string? assembly)
+        => Assert.Contains("ldstr \"Kappa1.Swap\"", _libraries.Peek(symbol, assembly).Il, StringComparison.Ordinal);
+
+    // The chosen build itself has both overloads, so the request has to say which.
+    [Theory]
+    [InlineData("Refs.Swapper.Refs.ISwap.Swap(int, int)", "Kappa, Version=2.0.0.0")]
+    [InlineData("Lib.Base.Skewed(int, int)", "Alpha, Version=2.0.0.0")]
+    [InlineData("Lib.Derived.Skewed(int, int)", "Alpha, Version=2.0.0.0")]
+    [InlineData("Veto.Leaf.Run(int, int)", "Theta")]
+    public void Peek_OverloadsOfTheChosenBuildThatDifferInRefKinds_AsksForThem(string symbol, string assembly)
+    {
+        var error = Assert.Throws<McpToolException>(() => _libraries.Peek(symbol, assembly));
+        Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
+        Assert.Contains("Write ref, out or in", error.Message, StringComparison.Ordinal);
+    }
+
+    // Make() is preferred to Make<T>() within a type. Between assemblies, that is not the request's choice.
+    [Fact]
+    public void Peek_GenericAndNonGenericMethodOfTwoAssemblies_ListsBoth()
+    {
+        var error = Assert.Throws<McpToolException>(() => _libraries.Peek("Veto.Maker.Make()"));
+        Assert.Contains(
+            "Veto.Maker.Make() (assembly Eta), Veto.Maker.Make<T>() (assembly Zeta)", error.Message, StringComparison.Ordinal);
+    }
+
+    // Without an assembly, Zeta's Run and both of Theta fit. Ref kinds alone would not reach Zeta's.
+    [Fact]
+    public void Peek_OverloadsOfOneOfTwoAssembliesThatDifferInRefKinds_ListsEveryCandidate()
+    {
+        var error = Assert.Throws<McpToolException>(() => _libraries.Peek("Veto.Leaf.Run(int, int)"));
+        Assert.Contains("Veto.Leaf.Run(int, ref int) (assembly Theta), Veto.Leaf.Run(ref int, int) (assembly Theta), "
+            + "Veto.Root.Run(int, int) (assembly Zeta)", error.Message, StringComparison.Ordinal);
     }
 
     // Each candidate has a name of its own, so either the name or the assembly chooses one.
@@ -405,6 +467,23 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
             solution = AddProject(
                 solution, "App4", deltaBase, epsilonBase, CompileLeaf("Delta", deltaBase, ""),
                 CompileLeaf("Epsilon", epsilonBase, "public new string Own() => \"Epsilon.Own\";"));
+            var zeta = Compile("Zeta", "namespace Veto { public class Root { public string Run(int a, int b) => \"Zeta.Run\"; } "
+                + "public class Maker { public string Make<T>() => \"Zeta.Make\"; } }", "1");
+            solution = AddProject(
+                solution, "App5", zeta, Compile("Eta", "namespace Veto { public class Leaf : Root { } "
+                    + "public class Maker { public string Make() => \"Eta.Make\"; } }", "1", zeta),
+                Compile("Theta", """
+                    namespace Veto
+                    {
+                        public class Leaf : Root
+                        {
+                            public string Run(ref int a, int b) => "Theta.Run(ref int, int)";
+                            public string Run(int a, ref int b) => "Theta.Run(int, ref int)";
+                        }
+                    }
+                    """, "1", zeta));
+            solution = AddProject(solution, "App6", CompileSwapper("1", "ref int a, int b"));
+            solution = AddProject(solution, "App7", CompileSwapper("2", "ref int a, int b", "int a, ref int b"));
             solution = AddProject(solution, "Copied");
             solution = solution.AddDocument(
                 DocumentId.CreateNewId(solution.Projects.Single(p => p.Name is "Copied").Id), "Copied.cs", Copied, filePath: "Copied/Copied.cs");
@@ -442,6 +521,19 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
                     DocumentId.CreateNewId(id), "Program.cs", "namespace App { public class Program { public static void Main() { } } }",
                     filePath: $"{name}/Program.cs");
         }
+
+        private MetadataReference CompileSwapper(string version, params string[] overloads)
+            => Compile("Kappa", $$"""
+                [assembly: System.Reflection.AssemblyVersion("{{version}}.0.0.0")]
+                namespace Refs
+                {
+                    public interface ISwap { {{string.Concat(overloads.Select(o => $"string Swap({o}); "))}} }
+                    public class Swapper : ISwap
+                    {
+                        {{string.Concat(overloads.Select(o => $"string ISwap.Swap({o}) => \"Kappa{version}.Swap\"; "))}}
+                    }
+                }
+                """, version);
 
         private MetadataReference CompileRoot(string name)
             => Compile(name, $"namespace Inh {{ public class Root {{ public string Shared() => \"{name}.Shared\"; public string Own() => \"{name}.Own\"; }} }}", "1");

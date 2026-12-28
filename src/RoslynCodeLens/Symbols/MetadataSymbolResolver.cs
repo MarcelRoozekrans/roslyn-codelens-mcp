@@ -21,14 +21,18 @@ public sealed class MetadataSymbolResolver
     /// <paramref name="accept"/> rejects is skipped, so a later member of the same name, such as an overload of
     /// another arity in the base chain, can still match.
     /// </summary>
-    public ResolvedSymbol? Resolve(string name, Func<ISymbol, bool>? accept = null)
+    /// <param name="name">The name, which can carry a signature.</param>
+    /// <param name="accept">The symbols to consider. Defaults to all.</param>
+    /// <param name="firstOfAmbiguous">Whether overloads that differ only in ref kinds the name leaves out give the first of
+    /// them, for a caller that still chooses the type. By default they are an error.</param>
+    public ResolvedSymbol? Resolve(string name, Func<ISymbol, bool>? accept = null, bool firstOfAmbiguous = false)
     {
         accept ??= static _ => true;
         // 1. Source first — matches how the compilation binds. The source resolver's
         //    indexes are built from Compilation.GlobalNamespace, which is a merged view
         //    including referenced metadata, so a hit here may still be a metadata symbol;
         //    ToOrigin inspects Locations to classify accurately.
-        var sourceMatches = _source.FindSymbols(name).Where(accept).ToList();
+        var sourceMatches = (firstOfAmbiguous ? _source.FindSymbols(name, out _) : _source.FindSymbols(name)).Where(accept).ToList();
         foreach (var match in sourceMatches)
         {
             if (match.Locations.Any(l => l.IsInSource))
@@ -60,7 +64,8 @@ public sealed class MetadataSymbolResolver
             if (container == null || container.Locations.Any(l => l.IsInSource))
                 continue;
 
-            var member = FindMemberIncludingInherited(container, memberName, query, accept);
+            var member = FindMemberIncludingInherited(
+                container, memberName, members => firstOfAmbiguous ? query.Select(members, out _) : query.Select(members), accept);
             if (member != null)
                 return new ResolvedSymbol(member, ToOrigin(member));
         }
@@ -84,11 +89,12 @@ public sealed class MetadataSymbolResolver
 
     /// <summary>
     /// The member "Type.Member" names in each assembly, and each build of one, that declares the type. As
-    /// <see cref="Resolve"/>, it gives one overload of each, and one that the type inherits if it declares none.
+    /// <see cref="Resolve"/>, it gives one overload of each, and one that the type inherits if it declares none. Where the
+    /// name fits overloads it cannot choose between, that is the first of them: the caller can still leave out the type.
     /// </summary>
     /// <param name="name">The name, which can carry a signature.</param>
     /// <param name="accept">The members to consider.</param>
-    /// <param name="inScope">The types to look in. Overloads of any other type cannot make the request ambiguous.</param>
+    /// <param name="inScope">The types to look in.</param>
     internal IReadOnlyList<RequestedMember> ResolveInEachAssembly(
         string name, Func<ISymbol, bool> accept, Func<INamedTypeSymbol, bool> inScope)
     {
@@ -102,7 +108,8 @@ public sealed class MetadataSymbolResolver
             .Concat(ReferencedAssemblies().Select(assembly => assembly.GetTypeByMetadataName(metadataName)).OfType<INamedTypeSymbol>())
             .Where(inScope)
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
-            .Select(type => (Type: type, Member: FindMemberIncludingInherited(type, memberName, query, accept)))
+            .Select(type => (Type: type, Member: FindMemberIncludingInherited(
+                type, memberName, members => query.Select(members, out _), accept)))
             .Where(found => found.Member != null)
             .Select(found => new RequestedMember(found.Type, found.Member!))
             .ToList();
@@ -227,13 +234,13 @@ public sealed class MetadataSymbolResolver
         => parameter.RefKind == RefKind.RefReadOnlyParameter ? RefKind.In : parameter.RefKind;
 
     /// <summary>
-    /// The first member of <paramref name="container"/> or the types it inherits from with the name and the signature
-    /// <paramref name="query"/> asks for, that <paramref name="accept"/> takes.
+    /// The first member of that name of <paramref name="container"/> or the types it inherits from that
+    /// <paramref name="select"/> selects by signature and <paramref name="accept"/> takes.
     /// </summary>
     private static ISymbol? FindMemberIncludingInherited(
-        INamedTypeSymbol container, string memberName, SignatureQuery query, Func<ISymbol, bool> accept)
+        INamedTypeSymbol container, string memberName, Func<IEnumerable<ISymbol>, IReadOnlyList<ISymbol>> select, Func<ISymbol, bool> accept)
     {
-        var direct = query.Select(container.GetMembers(memberName)).FirstOrDefault(accept);
+        var direct = select(container.GetMembers(memberName)).FirstOrDefault(accept);
         if (direct != null)
             return direct;
 
@@ -248,7 +255,7 @@ public sealed class MetadataSymbolResolver
         {
             foreach (var iface in container.AllInterfaces)
             {
-                var member = query.Select(iface.GetMembers(memberName)).FirstOrDefault(accept);
+                var member = select(iface.GetMembers(memberName)).FirstOrDefault(accept);
                 if (member != null)
                     return member;
             }
@@ -258,7 +265,7 @@ public sealed class MetadataSymbolResolver
             var current = container.BaseType;
             while (current != null)
             {
-                var member = query.Select(current.GetMembers(memberName)).FirstOrDefault(accept);
+                var member = select(current.GetMembers(memberName)).FirstOrDefault(accept);
                 if (member != null)
                     return member;
                 current = current.BaseType;

@@ -842,13 +842,23 @@ public partial class SymbolResolver
     /// </summary>
     public IReadOnlyList<ISymbol> FindSymbols(string symbol)
     {
+        var symbols = FindSymbols(symbol, out var ambiguity);
+        return ambiguity == null ? symbols : throw ambiguity;
+    }
+
+    /// <summary>
+    /// As <see cref="FindSymbols(string)"/>, but overloads that differ only in ref kinds the request leaves out are all
+    /// returned, with the error for them in <paramref name="ambiguity"/>.
+    /// </summary>
+    internal IReadOnlyList<ISymbol> FindSymbols(string symbol, out McpToolException? ambiguity)
+    {
         var query = SignatureQuery.Parse(symbol);
 
-        var types = query.Select(FindNamedTypes(query, query.Name));
+        var types = query.Select(FindNamedTypes(query, query.Name), out ambiguity);
         if (types.Count > 0)
             return types.Cast<ISymbol>().ToList();
 
-        return query.Select(FindMembersByName(query));
+        return query.Select(FindMembersByName(query), out ambiguity);
     }
 
     public IReadOnlyDictionary<string, List<INamedTypeSymbol>> TypesBySimpleName => _typesBySimpleName;
