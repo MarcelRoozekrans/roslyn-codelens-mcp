@@ -307,11 +307,12 @@ public sealed class ChooseAssemblyTests : IClassFixture<ChooseAssemblyTests.Libr
     [InlineData("Lib.Base.Skewed(int, int)", "Alpha, Version=2.0.0.0")]
     [InlineData("Lib.Derived.Skewed(int, int)", "Alpha, Version=2.0.0.0")]
     [InlineData("Veto.Leaf.Run(int, int)", "Theta")]
-    public void Peek_OverloadsOfTheChosenBuildThatDifferInRefKinds_AsksForThem(string symbol, string assembly)
+    public void Peek_OverloadsOfTheChosenBuildThatDifferInRefKinds_ListsBoth(string symbol, string assembly)
     {
         var error = Assert.Throws<McpToolException>(() => _libraries.Peek(symbol, assembly));
         Assert.Equal(ToolErrorCode.AmbiguousMatch, error.Code);
-        Assert.Contains("Write ref, out or in", error.Message, StringComparison.Ordinal);
+        Assert.Contains("(ref int, int)", error.Message, StringComparison.Ordinal);
+        Assert.Contains("(int, ref int)", error.Message, StringComparison.Ordinal);
     }
 
     // ProxyOne's Leaf inherits Skewed from Alpha 1 and ProxyTwo's from Alpha 2, which has a second one. As for Lib.Base

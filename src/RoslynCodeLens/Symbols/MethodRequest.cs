@@ -102,27 +102,37 @@ internal sealed partial class MethodRequest
     private static partial Regex BracketBeforeParameterList();
 
     /// <summary>
-    /// The methods of <paramref name="candidates"/> with the requested signature. "Save()" also fits Save&lt;T&gt;(),
-    /// but where a non-generic Save() exists it is the one written.
+    /// The methods of <paramref name="candidates"/> with the requested signature, in either way to write it. A request can
+    /// leave out type parameters and ref kinds: "Save()" also fits Save&lt;T&gt;(), and "Run(int)" fits Run(ref int). An
+    /// overload is not selected when another one fits with less left out, so "Save()" means the non-generic one where that
+    /// exists. For Run&lt;T&gt;(int) and Run(ref int) the request leaves out something else each time, and both are selected.
     /// </summary>
-    /// <param name="candidates">The members to select from.</param>
-    /// <param name="ambiguity">The error for overloads that differ only in ref kinds the request leaves out, which are all
-    /// selected. Null when there are none.</param>
-    public List<IMethodSymbol> Select(IEnumerable<ISymbol> candidates, out McpToolException? ambiguity)
+    public List<IMethodSymbol> Select(IEnumerable<ISymbol> candidates)
     {
         var methods = candidates.OfType<IMethodSymbol>().Where(m => Arity == null || m.Arity == Arity).ToList();
-        var selected = _signature.Select(methods, out ambiguity).ToList();
-        if (selected.Count == 0 && _frameParameters != null)
-            selected = methods.Where(m => _frameParameters.Matches(m, compareNamespaces: true)).ToList();
-        if (Arity != null || !_hasParameterList)
-            return selected;
+        var unmarked = _signature.UnmarkedParameters;
+        var fitting = methods.Where(m => _signature.Matches(m)).ToList();
+        if (fitting.Count == 0 && _frameParameters != null)
+        {
+            unmarked = _frameParameters.UnmarkedParameters;
+            fitting = methods
+                .Where(m => _frameParameters.Matches(m, compareNamespaces: true, unmarkedFitsAnyRefKind: true)).ToList();
+        }
 
+        if (!_hasParameterList)
+            return fitting;
+
+        var selected = SignatureQuery.PreferByValue(fitting, unmarked, out _);
         var nonGeneric = selected.Where(m => m.Arity == 0).ToList();
-        if (nonGeneric.Count == 0)
-            return selected;
+        if (Arity != null || nonGeneric.Count == 0)
+            return [.. selected];
 
-        // The generic overloads are out, and so is an ambiguity between them.
-        _signature.Select(nonGeneric, out ambiguity);
-        return nonGeneric;
+        return [.. nonGeneric, .. selected.Where(
+            m => m.Arity > 0 && !nonGeneric.Exists(other => LeavesOutNoOtherRefKind(other, m, unmarked)))];
     }
+
+    /// <summary>Whether <paramref name="method"/> takes by value each unmarked parameter that <paramref name="other"/> does.</summary>
+    private static bool LeavesOutNoOtherRefKind(IMethodSymbol method, IMethodSymbol other, IReadOnlyList<bool> unmarked)
+        => !unmarked.Where((isUnmarked, i) => isUnmarked
+            && method.Parameters[i].RefKind != RefKind.None && other.Parameters[i].RefKind == RefKind.None).Any();
 }

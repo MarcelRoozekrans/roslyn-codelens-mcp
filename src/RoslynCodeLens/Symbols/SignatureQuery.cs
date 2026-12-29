@@ -146,30 +146,59 @@ public sealed partial class SignatureQuery
     public IReadOnlyList<T> Select<T>(IEnumerable<T> candidates, out McpToolException? ambiguity, bool ofOneType = false)
         where T : ISymbol
     {
-        ambiguity = null;
         var matches = candidates.Where(c => Matches(c)).ToList();
-        if (_parameters == null || matches.Count < 2)
+        ambiguity = null;
+        if (_parameters == null)
+            return matches;
+
+        var selected = PreferByValue(matches, UnmarkedParameters, out var undecided, ofOneType);
+        if (undecided.Count > 0)
+        {
+            ambiguity = new McpToolException(ToolErrorCode.AmbiguousMatch,
+                $"'{Text}' matches overloads that differ only in ref kinds: {string.Join(", ", undecided)}. "
+                    + "Write ref, out or in on the parameters to select one.",
+                new { overloads = undecided });
+        }
+
+        return selected;
+    }
+
+    /// <summary>For each parameter, whether it is written without a ref kind. Empty without a parameter list.</summary>
+    internal IReadOnlyList<bool> UnmarkedParameters => _parameters?.Select(p => p.RefKind == null).ToList() ?? [];
+
+    /// <summary>
+    /// <paramref name="matches"/>, which fit a request, without the overloads that <see cref="Select{T}(IEnumerable{T}, bool)"/>
+    /// drops for one that takes the unmarked parameters by value.
+    /// </summary>
+    /// <param name="matches">The members or types that fit, methods with as many parameters as the request.</param>
+    /// <param name="unmarked">For each parameter, whether the request leaves out its ref kind.</param>
+    /// <param name="undecided">The signatures of the first overloads that differ only in ref kinds and are all kept, empty
+    /// when there are none.</param>
+    /// <param name="ofOneType">Whether the matches are the members of one type, inherited ones included.</param>
+    internal static IReadOnlyList<T> PreferByValue<T>(
+        IReadOnlyList<T> matches, IReadOnlyList<bool> unmarked, out IReadOnlyList<string> undecided, bool ofOneType = false)
+        where T : ISymbol
+    {
+        undecided = [];
+        if (matches.Count < 2)
             return matches;
 
         var dropped = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
-        foreach (var overloads in matches.OfType<IMethodSymbol>().GroupBy(m => m, new OverloadComparer(this, ofOneType)))
+        foreach (var overloads in matches.OfType<IMethodSymbol>().GroupBy(m => m, new OverloadComparer(unmarked, ofOneType)))
         {
             var group = overloads.ToList();
-            var byValue = group.Where(TakesUnmarkedParametersByValue).ToList();
+            var byValue = group.Where(m => TakesUnmarkedParametersByValue(m, unmarked)).ToList();
             if (byValue.Count > 0)
             {
                 dropped.UnionWith(group.Except(byValue, SymbolEqualityComparer.Default).Cast<IMethodSymbol>());
                 continue;
             }
 
-            if (group.Select(UnmarkedRefKinds).Distinct(StringComparer.Ordinal).Skip(1).Any())
+            if (undecided.Count == 0
+                && group.Select(m => UnmarkedRefKinds(m, unmarked)).Distinct(StringComparer.Ordinal).Skip(1).Any())
             {
-                var signatures = group.Select(m => m.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat))
+                undecided = group.Select(m => m.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat))
                     .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-                ambiguity ??= new McpToolException(ToolErrorCode.AmbiguousMatch,
-                    $"'{Text}' matches overloads that differ only in ref kinds: {string.Join(", ", signatures)}. "
-                        + "Write ref, out or in on the parameters to select one.",
-                    new { overloads = signatures });
             }
         }
 
@@ -182,7 +211,7 @@ public sealed partial class SignatureQuery
     /// same-named types from different assemblies stay apart wherever they occur in a type. A method's own type
     /// parameters are lined up by position.
     /// </summary>
-    private sealed class OverloadComparer(SignatureQuery query, bool ofOneType) : IEqualityComparer<IMethodSymbol>
+    private sealed class OverloadComparer(IReadOnlyList<bool> unmarked, bool ofOneType) : IEqualityComparer<IMethodSymbol>
     {
         public bool Equals(IMethodSymbol? x, IMethodSymbol? y)
         {
@@ -202,7 +231,7 @@ public sealed partial class SignatureQuery
             for (var i = 0; i < left.Parameters.Length; i++)
             {
                 var (a, b) = (left.Parameters[i], right.Parameters[i]);
-                if (query._parameters![i].RefKind != null && a.RefKind != b.RefKind)
+                if (!unmarked[i] && a.RefKind != b.RefKind)
                     return false;
                 if (!SymbolEqualityComparer.Default.Equals(a.Type, b.Type))
                     return false;
@@ -218,19 +247,11 @@ public sealed partial class SignatureQuery
             obj.Parameters.Length);
     }
 
-    private string UnmarkedRefKinds(IMethodSymbol method)
-        => string.Join(",", _parameters!.Select((p, i) => p.RefKind == null ? method.Parameters[i].RefKind.ToString() : ""));
+    private static string UnmarkedRefKinds(IMethodSymbol method, IReadOnlyList<bool> unmarked)
+        => string.Join(",", unmarked.Select((isUnmarked, i) => isUnmarked ? method.Parameters[i].RefKind.ToString() : ""));
 
-    private bool TakesUnmarkedParametersByValue(IMethodSymbol method)
-    {
-        for (var i = 0; i < _parameters!.Count; i++)
-        {
-            if (_parameters[i].RefKind == null && method.Parameters[i].RefKind != RefKind.None)
-                return false;
-        }
-
-        return true;
-    }
+    private static bool TakesUnmarkedParametersByValue(IMethodSymbol method, IReadOnlyList<bool> unmarked)
+        => !unmarked.Where((isUnmarked, i) => isUnmarked && method.Parameters[i].RefKind != RefKind.None).Any();
 
     /// <summary>Whether <paramref name="symbol"/> has the requested signature; always true without one.</summary>
     public bool Matches(ISymbol symbol)

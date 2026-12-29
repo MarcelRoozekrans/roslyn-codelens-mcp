@@ -47,6 +47,34 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
                 public Wrap(ref readonly Item item, int count) { }
                 public string this[Item item] { get => "Wrap.get"; }
             }
+            public class Passing
+            {
+                public string Run<T>(int a) => "Run<T>(int)";
+                public string Run(ref int a) => "Run(ref int)";
+                public string Pair<T>(int a, ref int b) => "Pair<T>(int, ref int)";
+                public string Pair(ref int a, int b) => "Pair(ref int, int)";
+                public string Three<T>(int a) => "Three<T>(int)";
+                public string Three(ref int a) => "Three(ref int)";
+                public string Three(int a) => "Three(int)";
+                public string Kind<T>(out int a) { a = 0; return "Kind<T>(out int)"; }
+                public string Kind(ref int a) => "Kind(ref int)";
+                public string Both<T>(int a, ref int b) => "Both<T>(int, ref int)";
+                public string Both(int a, ref int b) => "Both(int, ref int)";
+                public string Value(int a) => "Value(int)";
+                public string Value(ref int a) => "Value(ref int)";
+                public string Only(ref int a) => "Only(ref int)";
+                public string Swap(ref int a, int b) => "Swap(ref int, int)";
+                public string Swap(int a, ref int b) => "Swap(int, ref int)";
+                public string Swap<T>(int a, int b) => "Swap<T>(int, int)";
+                public string Many<T>(ref int a, int b) => "Many<T>(ref int, int)";
+                public string Many<T>(int a, ref int b) => "Many<T>(int, ref int)";
+                public string Many<T, U>(int a, int b) => "Many<T, U>(int, int)";
+                public string Drop(ref int a, int b) => "Drop(ref int, int)";
+                public string Drop(int a, ref int b) => "Drop(int, ref int)";
+                public string Drop<T>(ref int a, ref int b) => "Drop<T>(ref int, ref int)";
+                public string In(in int a) => "In(in int)";
+                public string ReadOnly(ref readonly int a) => "ReadOnly(ref readonly int)";
+            }
             public class Loose { }
             public class LooseHolder { public string Take(Loose item) => "Take(Lib.Loose)"; }
             public class LooseTaker { public string Take(global::Loose item) => "Take(global::Loose)"; }
@@ -285,6 +313,25 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         Assert.Equal(listed.Count, listed.Select(name => _library.Peek(name).Il).Distinct(StringComparer.Ordinal).Count());
     }
 
+    // Without type parameters and ref kinds the request leaves something out for each of them (#866).
+    [Theory]
+    [InlineData("Lib.Passing.Run(int)", "Lib.Passing.Run<T>(int)", "Lib.Passing.Run(ref int)")]
+    [InlineData("Lib.Passing.Run(Int32 a)", "Lib.Passing.Run<T>(int)", "Lib.Passing.Run(ref int)")]
+    [InlineData("Lib.Passing.Run(int a)", "Lib.Passing.Run<T>(int)", "Lib.Passing.Run(ref int)")]
+    [InlineData("Lib.Passing.Pair(int, int)", "Lib.Passing.Pair<T>(int, ref int)", "Lib.Passing.Pair(ref int, int)")]
+    [InlineData("Lib.Passing.Pair(Int32 a, Int32 b)", "Lib.Passing.Pair<T>(int, ref int)", "Lib.Passing.Pair(ref int, int)")]
+    [InlineData("Lib.Passing.Swap(int, int)", "Lib.Passing.Swap<T>(int, int)", "Lib.Passing.Swap(ref int, int)", "Lib.Passing.Swap(int, ref int)")]
+    [InlineData("Lib.Passing.Swap(Int32 a, Int32 b)", "Lib.Passing.Swap<T>(int, int)", "Lib.Passing.Swap(ref int, int)", "Lib.Passing.Swap(int, ref int)")]
+    // Only generic overloads fit, and not all of them differ in ref kinds alone.
+    [InlineData("Lib.Passing.Many(int, int)", "Lib.Passing.Many<T>(ref int, int)", "Lib.Passing.Many<T>(int, ref int)", "Lib.Passing.Many<T, U>(int, int)")]
+    [InlineData("Lib.Passing.Many(Int32 a, Int32 b)", "Lib.Passing.Many<T>(ref int, int)", "Lib.Passing.Many<T>(int, ref int)", "Lib.Passing.Many<T, U>(int, int)")]
+    [InlineData("Lib.Passing.Many<T>(int, int)", "Lib.Passing.Many<T>(ref int, int)", "Lib.Passing.Many<T>(int, ref int)")]
+    // The generic one leaves out more than each of the others.
+    [InlineData("Lib.Passing.Drop(int, int)", "Lib.Passing.Drop(ref int, int)", "Lib.Passing.Drop(int, ref int)")]
+    [InlineData("Lib.Passing.Drop(Int32 a, Int32 b)", "Lib.Passing.Drop(ref int, int)", "Lib.Passing.Drop(int, ref int)")]
+    public void RequestThatFitsNoOverloadExactly_ListsThoseThatFit(string symbol, params string[] candidates)
+        => NameThatFitsSeveral_ListsNamesThatCanBeRead(symbol, candidates);
+
     // resolve_stack_trace does not list choices, so it holds a frame to other rules than peek_il does a request.
     [Theory]
     [InlineData("at Lib.Store.Lib.IRepo.Get(Int32 id)", "unresolved")]
@@ -331,6 +378,28 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     [InlineData("Lib.Store.Echo<List<Lib.Item>>(List<Item> value)", "Echo<T>")]
     [InlineData("Lib.Store.Make[Boolean](Boolean value)", "Make<T>(T)")]
     [InlineData("Lib.Store.Make[T](T value)", "Make<T>(T)")]
+    // Overloads that differ in type parameters and ref kinds, with what tells them apart.
+    [InlineData("Lib.Passing.Run<T>(int)", "Run<T>(int)")]
+    [InlineData("Lib.Passing.Run[T](Int32 a)", "Run<T>(int)")]
+    [InlineData("Lib.Passing.Run(ref int)", "Run(ref int)")]
+    [InlineData("Lib.Passing.Run(ref int a)", "Run(ref int)")]
+    [InlineData("Lib.Passing.Run(Int32& a)", "Run(ref int)")]
+    [InlineData("Lib.Passing.Pair(Int32 a, Int32& b)", "Pair<T>(int, ref int)")]
+    [InlineData("Lib.Passing.Pair(ref int, int)", "Pair(ref int, int)")]
+    // One overload leaves out less than each other one.
+    [InlineData("Lib.Passing.Three(int)", "Three(int)")]
+    [InlineData("Lib.Passing.Three(Int32 a)", "Three(int)")]
+    [InlineData("Lib.Passing.Kind(int)", "Kind(ref int)")]
+    [InlineData("Lib.Passing.Kind(Int32 a)", "Kind(ref int)")]
+    [InlineData("Lib.Passing.Both(int, int)", "Both(int, ref int)")]
+    [InlineData("Lib.Passing.Both(Int32 a, Int32 b)", "Both(int, ref int)")]
+    [InlineData("Lib.Passing.Value(int)", "Value(int)")]
+    [InlineData("Lib.Passing.Value(Int32 a)", "Value(int)")]
+    // The ref kind may be left out where there is no other overload.
+    [InlineData("Lib.Passing.Only(int)", "Only(ref int)")]
+    [InlineData("Lib.Passing.Only(Int32 a)", "Only(ref int)")]
+    [InlineData("Lib.Passing.In(Int32 a)", "In(in int)")]
+    [InlineData("Lib.Passing.ReadOnly(Int32 a)", "ReadOnly(ref readonly int)")]
     [InlineData("Lib.IDefaulted.Plain()", "IDefaulted.Plain")]
     public void OrdinaryMethod_ReturnsItsOwnIl(string symbol, string body)
         => Assert.Contains($"ldstr \"{body}\"", _library.Peek(symbol).Il, StringComparison.Ordinal);
