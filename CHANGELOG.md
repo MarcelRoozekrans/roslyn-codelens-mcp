@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.29.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.28.1...v2.29.0) (2026-12-28)
+
+
+### Features
+
+* **peek_il:** choose the assembly and its version ([#863](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/863)) ([8420d09](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/8420d0936b63ae94db67201bb1476abd390ab9e2)), refs [#801](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/801) [#802](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/802)
+
 ## [2.28.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.28.0...v2.28.1) (2026-12-28)
 
 
