@@ -108,6 +108,8 @@ public class NestedTypeNameTests
     [InlineData("Kw<@class, V>.Kw", "N.Kw<@class, V>")]
     [InlineData("Kw<class,V>.Kw", "N.Kw<@class, V>")]
     [InlineData("N.Kw<@class,V>.Kw", "N.Kw<@class, V>")]
+    [InlineData("Kw<@class,V>.Kw<class, V>", "N.Kw<@class, V>")]
+    [InlineData("N.Kw<class, V>.Kw<@class,V>", "N.Kw<@class, V>")]
     public void GetOverloads_FindsTheType(string name, string type)
         => Assert.Equal(type, GetOverloadsLogic.Execute(_resolver, _metadata, name).ContainingType);
 
@@ -140,6 +142,8 @@ public class NestedTypeNameTests
     [InlineData("Outer.Box<int>.Box")]
     [InlineData("N.Outer.Box<int>.Box")]
     [InlineData("Box<int>..ctor")]
+    [InlineData("Box<int>.Box<int>")]
+    [InlineData("Box<T>.Box<U>")]
     public void ConstructorOfOtherTypeArguments_IsNotFound(string name)
     {
         Assert.Empty(GetOverloadsLogic.Execute(_resolver, _metadata, name).Overloads);
@@ -211,6 +215,38 @@ public class NestedTypeNameTests
 
         Assert.Equal([0, 1], GetOverloadsLogic.Execute(resolver, metadata, name).Overloads.Select(o => o.Parameters.Count));
     }
+
+    // The framework that stands for the type has no Run, and each of the others has one of its own.
+    [Fact]
+    public void GetOverloads_MethodOfTheOtherFrameworksOnly_GivesThoseOfAll()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Lib", [("net8.0", ["OLD"]), ("net9.0", ["MIDDLE"]), ("net10.0", [])],
+            ("Lib/Outer.cs", """
+                namespace N;
+                public class Outer
+                {
+                    public class Inner
+                    {
+                #if OLD
+                        public void Run(int old) { }
+                #elif MIDDLE
+                        public void Run(string middle) { }
+                #endif
+                    }
+                }
+                """));
+
+        var result = GetOverloadsLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), "Outer.Inner.Run");
+
+        Assert.Equal(["old", "middle"], result.Overloads.SelectMany(o => o.Parameters).Select(p => p.Name));
+    }
+
+    [Theory]
+    [InlineData("Outer.Inner.@Go", 1)]
+    [InlineData("N.@Outer.Inner.@Inner", 1)]
+    public void GetOverloads_EscapedMember_IsFound(string name, int count)
+        => Assert.Equal(count, GetOverloadsLogic.Execute(_resolver, _metadata, name).Overloads.Count);
 
     [Theory]
     [InlineData("Outer.Inner.Inner", new[] { "public Inner() { }", "public Inner(int modern) { }", "static Inner() { }" })]

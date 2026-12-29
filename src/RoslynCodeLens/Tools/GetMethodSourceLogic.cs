@@ -76,12 +76,13 @@ public static class GetMethodSourceLogic
     }
 
     /// <summary>
-    /// Indexers are named "this[]" in the symbol table; the natural "Type.this" spelling is accepted too.
+    /// The name in the spelling of <see cref="NameSpelling"/>. Indexers are named "this[]" in the symbol table; the
+    /// natural "Type.this" spelling is accepted too.
     /// </summary>
     /// <param name="requested">The name as the caller passed it.</param>
     /// <returns>The name to look up.</returns>
     private static string ToLookupName(string requested)
-        => requested.EndsWith(".this", StringComparison.Ordinal) ? requested + "[]" : requested;
+        => NameSpelling.Normalize(requested.EndsWith(".this", StringComparison.Ordinal) ? requested + "[]" : requested);
 
     /// <summary>
     /// Resolves a name the way a request reads it: "Ns.Type.Type" (last segment equal to the type's simple name) asks

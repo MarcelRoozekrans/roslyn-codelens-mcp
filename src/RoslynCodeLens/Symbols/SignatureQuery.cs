@@ -57,8 +57,8 @@ public sealed partial class SignatureQuery
         string name, IReadOnlyList<RequestedParameter>? parameters, int? typeParameterCount, string? documentationId,
         string? metadataName = null)
     {
-        Name = name;
-        MetadataName = metadataName ?? name;
+        Name = NameSpelling.Normalize(name);
+        MetadataName = metadataName ?? Name;
         Text = name;
         _parameters = parameters;
         _typeParameterCount = typeParameterCount;
@@ -67,7 +67,8 @@ public sealed partial class SignatureQuery
 
     /// <summary>
     /// The name to look up, without a documentation id prefix, parameter list or method type parameters. A
-    /// documentation id's constructor name <c>#ctor</c> becomes <c>.ctor</c>, as in <c>Demo.Widget..ctor</c>.
+    /// documentation id's constructor name <c>#ctor</c> becomes <c>.ctor</c>, as in <c>Demo.Widget..ctor</c>. It has no
+    /// <c>@</c> and no optional spaces, whatever the request has.
     /// </summary>
     /// <remarks>
     /// A documentation id's generic arity markers are removed, since the source indexes hold <c>Demo.Box</c> and

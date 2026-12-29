@@ -213,6 +213,51 @@ public class SymbolResolverTests : IAsyncLifetime
         Assert.Empty(resolver.FindNamedTypes(name));
     }
 
+    // The index and a request each write a name in one way, so every way to write it finds the same symbol.
+    [Theory]
+    [InlineData("N.@event.Outer.Inner")]
+    [InlineData("N.event.Outer.Inner")]
+    [InlineData("N.event.@Outer.Inner")]
+    [InlineData("N.@event.Outer.Inner.@do")]
+    [InlineData("N.event.Outer.Inner.do")]
+    [InlineData("Outer.Inner.@do")]
+    [InlineData("Outer.Inner.@do(int)")]
+    [InlineData("N.event.Pair<K,@in>")]
+    [InlineData("N.event.Pair<K, in>")]
+    [InlineData("N.@event.Pair< K , @in >")]
+    [InlineData("N.event.Pair<K,in>.Put")]
+    [InlineData("N.event.Pair.Put")]
+    [InlineData("@event.@event")]
+    public void FindSymbols_EscapedNameOrOtherSpacing_IsFound(string name)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Names.cs", """
+            namespace N.@event
+            {
+                public class Outer { public class Inner { public void @do(int value) { } } }
+                public class Pair<K, @in> { public void Put() { } }
+                public class @event { public int Size; public @event() { } public class Part { } }
+            }
+            """));
+
+        if (string.Equals(name, "@event.@event", StringComparison.Ordinal))
+            Assert.Single(resolver.FindConstructors(SignatureQuery.Parse(name)));
+        else
+            Assert.Single(resolver.FindSymbols(name));
+    }
+
+    [Theory]
+    [InlineData("N.@@event.Outer")]
+    [InlineData("N.event@.Outer")]
+    [InlineData("N.event.Pa ir")]
+    [InlineData("N.event.Pair<K in>")]
+    public void FindSymbols_NameThatIsNoIdentifier_IsNotFound(string name)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Names.cs", "namespace N.@event { public class Outer { } public class Pair<K, @in> { } }"));
+
+        Assert.Empty(resolver.FindSymbols(name));
+    }
+
     [Theory]
     [InlineData("Outer.Inner.Go", "N.Outer.Inner.Go()")]
     [InlineData("Outer.Inner.Go()", "N.Outer.Inner.Go()")]

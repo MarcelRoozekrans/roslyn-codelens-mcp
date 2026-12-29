@@ -79,12 +79,12 @@ public class SignatureQueryParseTests
     [InlineData("Modifiers.(int)")]
     [InlineData("Box<Item(int)")]
     [InlineData("Box<(int, int)")]
-    public void TextWithoutAParameterList_IsLookedUpAsWritten(string symbol)
+    public void TextWithoutAParameterList_IsLookedUpWhole(string symbol)
     {
         var query = SignatureQuery.Parse(symbol);
 
         Assert.False(query.HasSignature);
-        Assert.Equal(symbol, query.Name);
+        Assert.Equal(NameSpelling.Normalize(symbol), query.Name);
     }
 
     [Fact]

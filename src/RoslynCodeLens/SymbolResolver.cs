@@ -238,7 +238,7 @@ public partial class SymbolResolver
         foreach (ref readonly var type in CollectionsMarshal.AsSpan(allTypes))
         {
             // Two projects may declare the same full name; both types stay reachable under it.
-            var fullName = type.ToDisplayString();
+            var fullName = NameSpelling.Normalize(type.ToDisplayString());
             if (!byFull.TryGetValue(fullName, out var fullList))
             {
                 fullList = new List<INamedTypeSymbol>();
@@ -250,7 +250,7 @@ public partial class SymbolResolver
             // so the documented qualified form "Data.Repository" misses byFull. Index
             // them under the arity-stripped name too; multiple arities share a key and
             // surface as multiple matches for the caller's ambiguity handling.
-            var strippedName = type.ToDisplayString(StrippedGenericsFormat);
+            var strippedName = NameSpelling.Normalize(type.ToDisplayString(StrippedGenericsFormat));
             if (!string.Equals(strippedName, fullName, StringComparison.Ordinal))
             {
                 if (!byStripped.TryGetValue(strippedName, out var strippedList))
@@ -569,8 +569,9 @@ public partial class SymbolResolver
     /// </summary>
     public IReadOnlyList<INamedTypeSymbol> FindNamedTypes(string symbol)
     {
-        var types = FindIndexedTypes(symbol);
-        return types.Count > 0 ? types : FindTypesAsDeclared(symbol);
+        var name = NameSpelling.Normalize(symbol);
+        var types = FindIndexedTypes(name);
+        return types.Count > 0 ? types : FindTypesAsDeclared(name);
     }
 
     // The types whose full name this is, or the end of it from the type itself or a containing type on. Neither index has
@@ -587,21 +588,17 @@ public partial class SymbolResolver
     {
         for (var current = type; current != null; current = current.ContainingType)
         {
-            var withoutTypeParameters = TypeArgumentLists.Strip(name);
-            if (withoutTypeParameters.Length < name.Length)
+            if (current.Arity > 0)
             {
-                if (!AreTypeParametersOf(current, name[withoutTypeParameters.Length..]))
-                    return false;
-
-                name = withoutTypeParameters;
+                var typeParameters = $"<{string.Join(',', current.TypeParameters.Select(p => p.Name))}>";
+                if (name.EndsWith(typeParameters, StringComparison.Ordinal))
+                    name = name[..^typeParameters.Length];
             }
 
             if (!name.EndsWith(current.Name, StringComparison.Ordinal))
                 return false;
 
             name = name[..^current.Name.Length];
-            if (name.EndsWith("@", StringComparison.Ordinal))
-                name = name[..^1];
             if (name.IsEmpty)
                 return true;
             if (name[^1] != '.')
@@ -611,22 +608,10 @@ public partial class SymbolResolver
         }
 
         return type.ContainingNamespace is { IsGlobalNamespace: false } ns
-            && name.SequenceEqual(ns.ToDisplayString());
+            && name.SequenceEqual(NameSpelling.Normalize(ns.ToDisplayString()));
     }
 
-    // Whether a list such as "<K, V>" has the names of the type's own type parameters. The space after a comma and the "@"
-    // of an escaped name may be left out.
-    private static bool AreTypeParametersOf(INamedTypeSymbol type, ReadOnlySpan<char> list)
-    {
-        var names = list[1..^1].ToString().Split(',');
-        return names.Length == type.Arity && type.TypeParameters.Zip(names).All(pair =>
-        {
-            var name = pair.Second.AsSpan().Trim();
-            return (name.StartsWith("@", StringComparison.Ordinal) ? name[1..] : name).SequenceEqual(pair.First.Name);
-        });
-    }
-
-    // The types whose simple or full name this is.
+    // The types whose simple or full name this is, in the spelling of NameSpelling.
     private IReadOnlyList<INamedTypeSymbol> FindIndexedTypes(string symbol)
     {
         if (symbol.Contains('.', StringComparison.Ordinal))
@@ -641,8 +626,7 @@ public partial class SymbolResolver
                 : [];
         }
 
-        // "@class" is the type that is called class.
-        return _typesBySimpleName.TryGetValue(symbol.StartsWith('@') ? symbol[1..] : symbol, out var list)
+        return _typesBySimpleName.TryGetValue(symbol, out var list)
             ? list
             : [];
     }
@@ -729,6 +713,7 @@ public partial class SymbolResolver
     /// </summary>
     internal static string? GetConstructorTypeName(string symbol)
     {
+        symbol = NameSpelling.Normalize(symbol);
         if (symbol.EndsWith(ConstructorRequestSuffix, StringComparison.Ordinal))
         {
             var typeName = symbol[..^ConstructorRequestSuffix.Length];
@@ -764,7 +749,7 @@ public partial class SymbolResolver
     public IReadOnlyList<IEventSymbol> FindEvents(string symbol)
     {
         var results = new List<IEventSymbol>();
-        var parts = symbol.Split('.');
+        var parts = NameSpelling.Normalize(symbol).Split('.');
         if (parts.Length < 2) return results;
 
         var typeName = string.Join('.', parts[..^1]);
