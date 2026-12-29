@@ -142,7 +142,7 @@ public static class GetMethodSourceLogic
         var results = new List<ISymbol>();
         foreach (var type in resolver.FindNamedTypes(typeName))
         {
-            foreach (var member in type.GetMembers())
+            foreach (var member in resolver.GetMembersOfAllInstances(type))
             {
                 if (member.Name.EndsWith(memberSuffix, StringComparison.Ordinal))
                     results.Add(member);
@@ -175,7 +175,9 @@ public static class GetMethodSourceLogic
         SymbolResolver resolver, string requested, INamedTypeSymbol type)
     {
         var emitted = false;
-        foreach (var ctor in type.InstanceConstructors.Concat(type.StaticConstructors))
+        var constructors = resolver.GetMembersOfAllInstances(type, WellKnownMemberNames.InstanceConstructorName)
+            .Concat(resolver.GetMembersOfAllInstances(type, WellKnownMemberNames.StaticConstructorName));
+        foreach (var ctor in constructors)
         {
             // Only source-backed constructors: implicit default (and other
             // compiler-generated) ctors have no declaration to show — skip them

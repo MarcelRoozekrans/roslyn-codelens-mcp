@@ -160,6 +160,9 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Inner.Deep", "N.Outer.Inner.Deep")]
     [InlineData("Outer.Box", "N.Outer.Box<T>")]
     [InlineData("Outer.Box<T>", "N.Outer.Box<T>")]
+    [InlineData("Box<T>", "N.Outer.Box<T>")]
+    [InlineData("Generic<K>", "N.Generic<K>")]
+    [InlineData("Map<in,V>", "N.Map<@in, V>")]
     [InlineData("Generic<K>.Item<V>", "N.Generic<K>.Item<V>")]
     [InlineData("Generic.Item", "N.Generic<K>.Item<V>")]
     [InlineData("Generic<K>.Item", "N.Generic<K>.Item<V>")]
@@ -186,6 +189,9 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Missing.Inner")]
     [InlineData("Outer.Missing")]
     [InlineData("Outer.Box<int>")]
+    [InlineData("Box<int>")]
+    [InlineData("Other<T>")]
+    [InlineData(".Outer")]
     [InlineData("Outer.Box<T, U>")]
     [InlineData("Outer.Box<>")]
     [InlineData("Outer.Box>")]
@@ -214,6 +220,7 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Outer.Box.Put", "N.Outer.Box<T>.Put()")]
     [InlineData("Outer.Box<T>.Put", "N.Outer.Box<T>.Put()")]
     [InlineData("Generic<K>.Item<V>.Take", "N.Generic<K>.Item<V>.Take()")]
+    [InlineData("Box<T>.Put", "N.Outer.Box<T>.Put()")]
     public void FindMembers_OfANestedTypeWithoutTheNamespace_AreFound(string name, string expected)
     {
         var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
@@ -305,17 +312,33 @@ public class SymbolResolverTests : IAsyncLifetime
             resolver.FindMembers("Outer.Inner.Go").Select(m => m.ToDisplayString()).Order(StringComparer.Ordinal));
     }
 
-    [Fact]
-    public void FindSymbols_NestedTypeAndAMemberOfTheSameName_GivesBoth()
+    [Theory]
+    [InlineData("", "Worker.Status")]
+    [InlineData("<T>", "Worker.Status")]
+    [InlineData("<T>", "Worker<T>.Status")]
+    public void FindSymbols_NestedTypeAndAMemberOfTheSameName_GivesBoth(string typeParameters, string name)
     {
-        var (_, resolver) = RenameTestWorkspace.Create(("Status.cs", """
-            namespace A { public class Worker { public enum Status { None } } }
-            namespace B { public class Worker { public int Status { get; } } }
+        var (_, resolver) = RenameTestWorkspace.Create(("Status.cs", $$"""
+            namespace A { public class Worker{{typeParameters}} { public enum Status { None } } }
+            namespace B { public class Worker{{typeParameters}} { public int Status { get; } } }
             """));
 
         Assert.Equal(
-            ["A.Worker.Status", "B.Worker.Status"],
-            resolver.FindSymbols("Worker.Status").Select(s => s.ToDisplayString()).Order(StringComparer.Ordinal));
+            [$"A.Worker{typeParameters}.Status", $"B.Worker{typeParameters}.Status"],
+            resolver.FindSymbols(name).Select(s => s.ToDisplayString()).Order(StringComparer.Ordinal));
+    }
+
+    // Only a tool that can write the constructor holds the type parameters to the declaration.
+    [Fact]
+    public void FindConstructorTypes_SimpleGenericName_IsReadByArityUnlessAsDeclared()
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Box.cs", """
+            namespace A { public class Box<T> { } }
+            namespace B { public class Box<U> { } }
+            """));
+
+        Assert.Equal(2, resolver.FindConstructorTypes("Box<T>").Count);
+        Assert.Equal("A.Box<T>", Assert.Single(resolver.FindConstructorTypes("Box<T>", asDeclared: true)).ToDisplayString());
     }
 
     [Fact]

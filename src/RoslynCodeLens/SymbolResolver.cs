@@ -564,23 +564,21 @@ public partial class SymbolResolver
     /// <summary>
     /// The types a name refers to. A full name can match several types when projects declare the same name;
     /// they are returned ordered by the path of their project file. Any other name can still name a nested type by its
-    /// containing types, "Outer.Inner" for <c>Ns.Outer.Inner</c>. Each type in that name has its type parameters as
+    /// containing types, "Outer.Inner" for <c>Ns.Outer.Inner</c>, and "Box&lt;T&gt;" names <c>Ns.Box&lt;T&gt;</c>. Each type in that name has its type parameters as
     /// declared, or none, and an escaped name may be written with or without its "@".
     /// </summary>
     public IReadOnlyList<INamedTypeSymbol> FindNamedTypes(string symbol)
     {
         var types = FindIndexedTypes(symbol);
-        return types.Count > 0 ? types : FindNestedTypes(symbol);
+        return types.Count > 0 ? types : FindTypesAsDeclared(symbol);
     }
 
-    // The nested types whose full name this is, or the end of it from a containing type on.
-    private IReadOnlyList<INamedTypeSymbol> FindNestedTypes(string symbol)
+    // The types whose full name this is, or the end of it from the type itself or a containing type on. Neither index has
+    // a name such as "Outer.Inner" or "Box<T>".
+    private IReadOnlyList<INamedTypeSymbol> FindTypesAsDeclared(string symbol)
     {
         var name = TypeArgumentLists.Strip(symbol);
-        var lastDot = name.LastIndexOf('.');
-        return lastDot <= 0
-            ? []
-            : FindIndexedTypes(name[(lastDot + 1)..]).Where(type => IsNamedAsDeclared(type, symbol)).ToList();
+        return FindIndexedTypes(name[(name.LastIndexOf('.') + 1)..]).Where(type => IsNamedAsDeclared(type, symbol)).ToList();
     }
 
     // Whether the name is the type's own, or that from a containing type or the namespace on. Each type in it has its
@@ -697,8 +695,8 @@ public partial class SymbolResolver
     }
 
     /// <summary>
-    /// The types a constructor request names. The simple-name index holds generic types without their type parameters,
-    /// so a simple generic name ("Box&lt;T&gt;") is looked up as "Box" and kept to the types of the same arity.
+    /// The types a constructor request names. A simple generic name takes any type arguments: "Box&lt;int&gt;" names every
+    /// Box with one type parameter.
     /// </summary>
     /// <param name="typeName">The type part of the request.</param>
     /// <param name="asDeclared">Whether the type parameters have to be those of the declaration, for a tool that can write
@@ -716,15 +714,12 @@ public partial class SymbolResolver
                 .ToList();
         }
 
-        var types = FindNamedTypes(typeName);
         var stripped = TypeArgumentLists.Strip(typeName);
-        if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal) || stripped.Contains('.'))
-            return types;
+        if (asDeclared || stripped.Length == typeName.Length || stripped.Contains('.'))
+            return FindNamedTypes(typeName);
 
         var arity = TypeArgumentLists.Count(typeName[stripped.Length..]);
-        return FindNamedTypes(stripped)
-            .Where(t => t.Arity == arity && (!asDeclared || IsNamedAsDeclared(t, typeName)))
-            .ToList();
+        return FindNamedTypes(stripped).Where(t => t.Arity == arity).ToList();
     }
 
     /// <summary>
@@ -756,7 +751,6 @@ public partial class SymbolResolver
     private static bool RepeatsTypeParameters(string typePart, string memberPart)
         => memberPart.EndsWith('>') && (string.Equals(typePart, memberPart, StringComparison.Ordinal)
             || (typePart.EndsWith(memberPart, StringComparison.Ordinal) && typePart[^(memberPart.Length + 1)] is '.' or '+'));
-
 
     /// <summary>
     /// The instance constructors of a type, merged over its instances and target-framework counterparts: a

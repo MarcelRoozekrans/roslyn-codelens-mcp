@@ -169,6 +169,64 @@ public class NestedTypeNameTests
         Assert.All(GetMethodSourceLogic.Execute(resolver, metadata, item.Candidates!), i => Assert.Equal("ok", i.Status));
     }
 
+    // Each framework declares members the other one lacks, so neither build of the type has them all.
+    private static (SymbolResolver Resolver, MetadataSymbolResolver Metadata) CreateMultiTargeted()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Lib", [("net8.0", []), ("net10.0", ["MODERN"])],
+            ("Lib/Outer.cs", """
+                namespace N;
+                public interface IOld { void Old(); }
+                public interface INew { void New(); }
+                public class Outer
+                {
+                #if MODERN
+                    public class Inner : INew
+                    {
+                        static Inner() { }
+                        public Inner(int modern) { }
+                        public void Go(int modern) { }
+                        void INew.New() { }
+                    }
+                #else
+                    public class Inner : IOld
+                    {
+                        public Inner() { }
+                        public void Go() { }
+                        void IOld.Old() { }
+                    }
+                #endif
+                }
+                """));
+        return (resolver, new MetadataSymbolResolver(loaded, resolver));
+    }
+
+    [Theory]
+    [InlineData("Outer.Inner.Inner")]
+    [InlineData("N.Outer.Inner..ctor")]
+    [InlineData("Outer.Inner.Go")]
+    public void GetOverloads_OfAMultiTargetedType_MergesTheFrameworks(string name)
+    {
+        var (resolver, metadata) = CreateMultiTargeted();
+
+        Assert.Equal([0, 1], GetOverloadsLogic.Execute(resolver, metadata, name).Overloads.Select(o => o.Parameters.Count));
+    }
+
+    [Theory]
+    [InlineData("Outer.Inner.Inner", new[] { "public Inner() { }", "public Inner(int modern) { }", "static Inner() { }" })]
+    [InlineData("Outer.Inner.Go", new[] { "public void Go() { }", "public void Go(int modern) { }" })]
+    [InlineData("Outer.Inner.Old", new[] { "void IOld.Old() { }" })]
+    [InlineData("Outer.Inner.New", new[] { "void INew.New() { }" })]
+    public void GetMethodSource_OfAMultiTargetedType_MergesTheFrameworks(string name, string[] sources)
+    {
+        var (resolver, metadata) = CreateMultiTargeted();
+
+        var items = GetMethodSourceLogic.Execute(resolver, metadata, [name]);
+
+        Assert.All(items, i => Assert.Equal("ok", i.Status));
+        Assert.Equal(sources, items.Select(i => i.Source!.Trim()).Order(StringComparer.Ordinal));
+    }
+
     [Theory]
     [InlineData("Outer.Inner.Inner", "Inner")]
     [InlineData("Outer.Inner..ctor", "Inner")]
