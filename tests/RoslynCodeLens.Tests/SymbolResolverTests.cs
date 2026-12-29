@@ -199,6 +199,7 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData(".Generic<K>.Item")]
     [InlineData("Outer.")]
     [InlineData(".Inner")]
+    [InlineData(".Inner.Deep")]
     public void FindNamedTypes_TypeThatIsNotNestedInTheNamedOne_IsNotFound(string name)
     {
         var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
