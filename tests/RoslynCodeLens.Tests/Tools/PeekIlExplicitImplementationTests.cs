@@ -420,7 +420,7 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         Assert.Contains("rebuild_solution", error.Message, StringComparison.Ordinal);
     }
 
-    [NonWindowsFact]
+    [ReplaceOpenFileFact]
     public void AssemblyReplacedAfterItWasRead_IsNotReadAgain()
     {
         using var library = new Library();
@@ -432,7 +432,7 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
         Assert.Contains("rebuild_solution", error.Message, StringComparison.Ordinal);
     }
 
-    [NonWindowsFact]
+    [ReplaceOpenFileFact]
     public void AssemblyReplacedWithTheSameTimestamp_IsReadAfterAReload()
     {
         using var library = new Library();
@@ -488,15 +488,6 @@ public sealed class PeekIlExplicitImplementationTests : IClassFixture<PeekIlExpl
     {
         var error = Assert.Throws<ArgumentException>(() => _library.Peek("App.Store.App.IStore.Insert()"));
         Assert.Contains("source symbol", error.Message, StringComparison.Ordinal);
-    }
-
-    private sealed class NonWindowsFactAttribute : FactAttribute
-    {
-        public NonWindowsFactAttribute()
-        {
-            if (OperatingSystem.IsWindows())
-                Skip = "An open assembly cannot be replaced on Windows.";
-        }
     }
 
     /// <summary>The library compiled to a file, since the IL is read from disk, and a project that references it.</summary>
