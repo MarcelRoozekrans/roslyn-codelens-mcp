@@ -12,17 +12,18 @@ public static class GetSymbolContextLogic
         MetadataSymbolResolver metadata,
         string symbol)
     {
+        var unreliable = DegradedLoadNotice.ForLookup(loaded.LoadDiagnostics);
         var types = resolver.FindNamedTypes(symbol);
         var target = types.FirstOrDefault(t => t.Locations.Any(l => l.IsInSource));
         if (target != null)
-            return BuildContext(resolver, target, MetadataSymbolResolver.SourceOrigin);
+            return BuildContext(resolver, target, MetadataSymbolResolver.SourceOrigin) with { Unreliable = unreliable };
 
         // No source-defined type with this name — try the metadata fallback.
         var resolved = metadata.Resolve(symbol);
         if (resolved?.Symbol is INamedTypeSymbol metadataType)
-            return BuildMetadataContext(metadataType, resolved.Origin);
+            return BuildMetadataContext(metadataType, resolved.Origin) with { Unreliable = unreliable };
 
-        throw new McpToolException(ToolErrorCode.SymbolNotFound, $"Symbol '{symbol}' not found.", new { symbol });
+        throw DegradedLoadNotice.SymbolNotFound(symbol, loaded.LoadDiagnostics);
     }
 
     private static SymbolContext BuildContext(SymbolResolver resolver, INamedTypeSymbol target, SymbolOrigin origin)

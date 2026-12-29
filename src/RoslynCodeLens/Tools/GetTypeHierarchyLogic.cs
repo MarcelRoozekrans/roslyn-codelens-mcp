@@ -11,10 +11,12 @@ public static class GetTypeHierarchyLogic
     /// both source-defined and metadata types. Derived types are source-only — the
     /// server cannot enumerate all derivations across the ecosystem, so implementors
     /// of a metadata interface will only be listed when they live in the loaded
-    /// solution's source.
+    /// solution's source. With <paramref name="loadDiagnostics"/>, the result and the not-found error say that the
+    /// solution loaded degraded (<see cref="DegradedLoadNotice"/>).
     /// </summary>
     public static TypeHierarchy Execute(
-        SymbolResolver resolver, MetadataSymbolResolver metadata, string symbol)
+        SymbolResolver resolver, MetadataSymbolResolver metadata, string symbol,
+        IReadOnlyList<string>? loadDiagnostics = null)
     {
         INamedTypeSymbol? target = null;
         SymbolOrigin origin = MetadataSymbolResolver.SourceOrigin;
@@ -32,13 +34,14 @@ public static class GetTypeHierarchyLogic
         }
 
         if (target == null)
-            throw new McpToolException(ToolErrorCode.SymbolNotFound, $"Symbol '{symbol}' not found.", new { symbol });
+            throw DegradedLoadNotice.SymbolNotFound(symbol, loadDiagnostics ?? []);
 
         var bases = CollectBaseTypes(target, resolver);
         var interfaces = CollectInterfaces(target, resolver);
         var derived = CollectDerivedTypes(target, resolver);
 
-        return new TypeHierarchy(bases, interfaces, derived, Origin: origin);
+        return new TypeHierarchy(
+            bases, interfaces, derived, Origin: origin, Unreliable: DegradedLoadNotice.ForLookup(loadDiagnostics ?? []));
     }
 
     private static List<SymbolLocation> CollectBaseTypes(INamedTypeSymbol target, SymbolResolver resolver)

@@ -11,7 +11,8 @@ public static class GoToDefinitionTool
 
     [McpServerTool(Name = "go_to_definition", ReadOnly = true),
      Description("Find the source file and line where a symbol is defined. " +
-                 "Returns an envelope with items, totalCount, truncated, and limit.")]
+                 "Returns an envelope with items, totalCount, truncated, limit, and a summary that is null unless the solution " +
+                 "loaded degraded or its last reload failed: then it has `unreliable`, and results may be incomplete or out of date.")]
     public static ToolListResult<SymbolLocation> Execute(
         MultiSolutionManager manager,
         [Description("Symbol name: simple type (MyClass), fully qualified (Namespace.MyClass), or member (MyClass.DoWork)")] string symbol,
@@ -24,7 +25,10 @@ public static class GoToDefinitionTool
         var raw = GoToDefinitionLogic.Execute(context.Resolver, context.Metadata, symbol);
 
         var sorted = Sort(raw);
-        return ToolListResult.Create(sorted, limit ?? DefaultLimit);
+        var summary = DegradedLoadNotice.ForLookup(context.Loaded.LoadDiagnostics) is { } unreliable
+            ? new { unreliable }
+            : null;
+        return ToolListResult.Create(sorted, limit ?? DefaultLimit, summary);
     }
 
     internal static IReadOnlyList<SymbolLocation> Sort(IReadOnlyList<SymbolLocation> items)
