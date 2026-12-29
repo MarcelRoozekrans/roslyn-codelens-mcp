@@ -147,7 +147,7 @@ public class SymbolResolverTests : IAsyncLifetime
             }
             public class Generic<K> { public class Item<V> { public void Take() { } } }
             public class Other { public class Inner { public void Go() { } } }
-            public class Map<@in, V> { public class Entry<@out> { } }
+            public class Map<@in, V> { public Map(V value) { } public class Entry<@out> { } }
             public class @class { public class @event { public void Go() { } } }
         }
         public class Global { public class Part<P> { } }
@@ -297,12 +297,14 @@ public class SymbolResolverTests : IAsyncLifetime
         Assert.Empty(resolver.FindMembers(name + ".Go"));
     }
 
-    [Fact]
-    public void FindEvents_OfANestedTypeWithoutTheNamespace_AreFound()
+    [Theory]
+    [InlineData("Outer.Inner.Changed")]
+    [InlineData("@Outer.Inner.@Changed")]
+    public void FindEvents_OfANestedTypeWithoutTheNamespace_AreFound(string name)
     {
         var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
 
-        Assert.Equal("N.Outer.Inner.Changed", Assert.Single(resolver.FindEvents("Outer.Inner.Changed")).ToDisplayString());
+        Assert.Equal("N.Outer.Inner.Changed", Assert.Single(resolver.FindEvents(name)).ToDisplayString());
     }
 
     [Theory]
@@ -314,6 +316,8 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Outer.Box<T>.Box<T>", "N.Outer.Box<T>.Box(T)")]
     [InlineData("Box<T>.Box<T>", "N.Outer.Box<T>.Box(T)")]
     [InlineData("Box<int>.Box", "N.Outer.Box<T>.Box(T)")]
+    [InlineData("Map<@in, V>.Map", "N.Map<@in, V>.Map(V)")]
+    [InlineData("Map<in,V>.@Map(V)", "N.Map<@in, V>.Map(V)")]
     public void FindConstructors_OfANestedTypeWithoutTheNamespace_AreFound(string name, string expected)
     {
         var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
