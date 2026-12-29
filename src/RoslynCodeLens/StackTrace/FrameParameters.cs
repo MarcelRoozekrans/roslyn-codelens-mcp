@@ -46,6 +46,9 @@ internal sealed class FrameParameters
     /// <summary>The number of parameters the frame lists.</summary>
     public int Count => _types.Count;
 
+    /// <summary>For each parameter, whether it is written without a marker for passing by reference.</summary>
+    public IReadOnlyList<bool> UnmarkedParameters => _passing.Select(p => p == Passing.Value).ToList();
+
     /// <summary>Whether there are parameters and each is written with its name, "Int32 id", as a frame does.</summary>
     public bool AreAllNamed { get; }
 
@@ -66,7 +69,9 @@ internal sealed class FrameParameters
     /// passed the way the frame says.</summary>
     /// <param name="method">The method to compare.</param>
     /// <param name="compareNamespaces">Whether a type written with more than its simple name must be the type of that name.</param>
-    public bool Matches(IMethodSymbol method, bool compareNamespaces = false)
+    /// <param name="unmarkedFitsAnyRefKind">Whether a parameter without a marker, "Int32 x", also fits one that is passed
+    /// by reference. The runtime always writes the marker, but a person who types a request can leave it out.</param>
+    public bool Matches(IMethodSymbol method, bool compareNamespaces = false, bool unmarkedFitsAnyRefKind = false)
     {
         // Type arguments of another count than the method's type parameters bind none of them.
         var bindings = _methodTypeArguments is { } written && written.Count == method.Arity ? written : null;
@@ -74,7 +79,7 @@ internal sealed class FrameParameters
             return false;
         for (var i = 0; i < _passing.Count; i++)
         {
-            if (!Fits(_passing[i], method.Parameters[i].RefKind))
+            if (!Fits(_passing[i], method.Parameters[i].RefKind) && !(unmarkedFitsAnyRefKind && _passing[i] == Passing.Value))
                 return false;
         }
         return true;

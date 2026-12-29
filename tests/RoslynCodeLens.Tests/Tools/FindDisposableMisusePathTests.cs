@@ -1203,8 +1203,7 @@ public class FindDisposableMisusePathTests
                 }
             }
 
-            // Control, a known limit: the throw runs a finally before its catch, so the search
-            // falls back to the source order.
+            // Control: the finally on the way to the catch clears the local, so the catch rethrows.
             public void StoredOrReplacedThenThrowThroughFinally(bool keep)
             {
                 Stream? s = new MemoryStream();
@@ -1232,7 +1231,7 @@ public class FindDisposableMisusePathTests
                 }
             }
 
-            // Control, a known limit: a rethrow falls back to the source order.
+            // Control: the rethrown exception is not one the outer catch takes, so it escapes.
             public void StoredOrClearedThenRethrownPastOtherCatch(bool keep)
             {
                 Stream? s = new MemoryStream();

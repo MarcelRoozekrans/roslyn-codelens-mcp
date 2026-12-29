@@ -490,7 +490,7 @@ public class HandOffPathsTests
                 var items = new[] { s };
                 s = null!;
                 items = null!;
-                try { if (k) throw new InvalidOperationException(); } catch (InvalidOperationException) { return; }
+                try { if (k) throw new InvalidOperationException(); } catch (InvalidOperationException) when (_f is null) { return; }
                 _items = items;
             }
 
@@ -809,8 +809,8 @@ public class HandOffPathsTests
         Assert.Null(new HandOffPaths(model, budget: 2).WorstPath(local, declarator, marks));
     }
 
-    // A throw in the finally while the local still holds the value is an exception path, which
-    // the search does not follow; the other path stores.
+    // A throw in the finally that nothing in the method catches has no outcome; the other path
+    // stores.
     [Fact]
     public void ThrowInFinallyBeforeStore_IsReleased()
         => Assert.Equal(PathOutcome.Released, Outcome("ThrowInFinallyBeforeStore", ("_f = s", PathMarkKind.FullRelease)));
@@ -955,11 +955,11 @@ public class HandOffPathsTests
         Assert.Equal(PathOutcome.Transferred, HolderOutcome("StoredOrWrappedThenStored", [], [1], marks));
     }
 
-    // While the copy `t` holds the value, a throw is an exception path with no outcome. Once
-    // every holder is cleared, the throw follows the catch, which returns and loses the value.
+    // The throw follows the catch, which returns and loses the value, whether the copy `t` still
+    // holds it or every holder is cleared.
     [Fact]
-    public void ThrowWhileCopyHolds_HasNoOutcome()
-        => Assert.Equal(PathOutcome.Released, ThrowOutcome("ClearedWhileCopyHoldsThenCaughtThrow"));
+    public void ThrowWhileCopyHolds_FollowsCatch()
+        => Assert.Equal(PathOutcome.Leaked, ThrowOutcome("ClearedWhileCopyHoldsThenCaughtThrow"));
 
     [Fact]
     public void ThrowAfterEveryHolderCleared_FollowsCatch()
@@ -981,11 +981,12 @@ public class HandOffPathsTests
     }
 
     // Places: 0 is `s`, 1 the array object, 2 the local `items`, which reaches the value only
-    // through the object. An array no local refers to does not reach the value, so a throw
-    // follows the catch. The store requires only the object, so that the path without the throw
-    // releases and only the throw rule can make the outcome Leaked.
+    // through the object. An array no local refers to does not reach the value, so the throw
+    // into a catch with a filter, which is not followed, is unmodelled; while `items` refers to
+    // it, the throw has no outcome. The store requires only the object, so that the path without
+    // the throw releases and only the throw rule can decide.
     [Fact]
-    public void ObjectPlaceAloneDoesNotReach() => Assert.Equal(PathOutcome.Leaked, ObjectPlaceOutcome(localCleared: true));
+    public void ObjectPlaceAloneDoesNotReach() => Assert.Null(ObjectPlaceOutcome(localCleared: true));
 
     [Fact]
     public void ObjectPlaceWithItsLocal_Reaches() => Assert.Equal(PathOutcome.Released, ObjectPlaceOutcome(localCleared: false));

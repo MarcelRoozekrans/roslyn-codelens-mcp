@@ -55,7 +55,7 @@ public static class PeekIlLogic
             if (request.HasSignature)
                 method = SingleOverload(
                     OneBuildPerType(
-                        SelectPerType(named, request, out _), resolver),
+                        SelectPerType(named, request), resolver),
                     request, resolver, methodSymbol);
         }
         else
@@ -64,7 +64,7 @@ public static class PeekIlLogic
                 SelectPerType(
                     FindExplicitImplementations(
                         resolver, metadata, request, assembly == null ? null : type => assembly.Matches(type.ContainingAssembly)),
-                    request, out _),
+                    request),
                 resolver);
             if (found.Count == 0)
                 throw NotFound(resolver, metadata, methodSymbol, request, assembly);
@@ -139,7 +139,7 @@ public static class PeekIlLogic
     {
         var named = find(methodSymbol, static _ => true);
         return named.Count == 0 && request.HasSignature && !request.IsDocumentationId
-            ? find(request.Name, symbol => request.Select([symbol], out _).Count > 0)
+            ? find(request.Name, symbol => request.Select([symbol]).Count > 0)
             : named;
     }
 
@@ -164,7 +164,7 @@ public static class PeekIlLogic
         var members = WithEitherReading(methodSymbol, request, (name, accept) => metadata
             .ResolveInEachAssembly(name, accept, IsCompiled, declaredIn: static _ => true).SelectMany(m => m.Members).ToList());
         if (members.Count == 0)
-            members.AddRange(SelectPerType(FindExplicitImplementations(resolver, metadata, request, IsCompiled), request, out _));
+            members.AddRange(SelectPerType(FindExplicitImplementations(resolver, metadata, request, IsCompiled), request));
         var elsewhere = members
             .Select(m => $"'{m.ContainingAssembly.Identity.GetDisplayName()}'")
             .Distinct(StringComparer.Ordinal)
@@ -220,28 +220,16 @@ public static class PeekIlLogic
     /// The methods the signature fits in each type. Preferring one overload to another, as Save() to Save&lt;T&gt;(), is a
     /// choice within a type: between types or builds it would choose the assembly.
     /// </summary>
-    private static List<IMethodSymbol> SelectPerType(
-        IEnumerable<ISymbol> candidates, MethodRequest request, out McpToolException? ambiguity)
-    {
-        ambiguity = null;
-        var selected = new List<IMethodSymbol>();
-        foreach (var type in candidates.GroupBy<ISymbol, ISymbol>(m => m.ContainingType, SymbolEqualityComparer.Default))
-        {
-            selected.AddRange(request.Select(type, out var ofType));
-            ambiguity ??= ofType;
-        }
-        return selected;
-    }
+    private static List<IMethodSymbol> SelectPerType(IEnumerable<ISymbol> candidates, MethodRequest request)
+        => candidates
+            .GroupBy<ISymbol, ISymbol>(m => m.ContainingType, SymbolEqualityComparer.Default)
+            .SelectMany(request.Select)
+            .ToList();
 
     private static IMethodSymbol SingleOverload(
         IEnumerable<ISymbol> candidates, MethodRequest request, SymbolResolver resolver, string methodSymbol)
     {
-        var selected = SelectPerType(candidates, request, out var ambiguity);
-        // Ref kinds choose between the overloads of one type. Between types, the error below lists what to choose from.
-        if (ambiguity != null && !selected.DistinctBy(m => m.ContainingType, resolver.TypeComparer).Skip(1).Any())
-            throw ambiguity;
-
-        var overloads = LogicalMemberGroups.DistinctOverloads(selected, resolver);
+        var overloads = LogicalMemberGroups.DistinctOverloads(SelectPerType(candidates, request), resolver);
         if (overloads.Count > 1)
         {
             // A full name can be the request itself, and then only the assembly chooses that candidate. So each is listed

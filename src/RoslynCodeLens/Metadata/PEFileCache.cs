@@ -30,6 +30,7 @@ public sealed class PEFileCache : IDisposable
 
         // Read outside the lock, which the file watcher waits for.
         var opened = new Entry(stamp, ReadFile(path));
+        FileReadForTest?.Invoke();
         lock (_lock)
         {
             if (_disposed)
@@ -38,17 +39,10 @@ public sealed class PEFileCache : IDisposable
                 throw new ObjectDisposedException(nameof(PEFileCache));
             }
 
+            // Also when another call stored a file with the same timestamp meanwhile: that can be an older build, which a
+            // slower call read before the file was replaced (#864).
             if (_entries.TryGetValue(path, out var current))
-            {
-                // Another call read the same file meanwhile.
-                if (current.Timestamp == stamp)
-                {
-                    opened.File.Dispose();
-                    return Lease(current);
-                }
-
                 Release(current);
-            }
 
             _entries[path] = opened;
             return Lease(opened);
@@ -77,6 +71,9 @@ public sealed class PEFileCache : IDisposable
             _entries.Clear();
         }
     }
+
+    /// <summary>Runs when a call has read a file and not stored it yet, so a test can let other calls run in between.</summary>
+    internal Action? FileReadForTest { get; set; }
 
     private PEFileLease Lease(Entry entry)
     {
