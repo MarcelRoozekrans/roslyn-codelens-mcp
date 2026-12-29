@@ -64,7 +64,9 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             .ToDictionary(
                 g => g.Key,
                 g => g.OrderBy(m => m.Mark.Index).ThenBy(m => m.Position).Select(m => m.Mark).ToList());
-        return new Search(graph, places ?? PlaceMap.Single(local), origin, marksByBlock, refills, FinalliesOutlivedBy(local, start), releasedAtExit, budget).Worst();
+        return new Search(
+            graph, places ?? PlaceMap.Single(local), origin, marksByBlock, refills, FinalliesOutlivedBy(local, start), releasedAtExit,
+            semanticModel, budget).Worst();
     }
 
     // How many finally blocks around `start`, counted from the innermost, `local` is declared
@@ -308,9 +310,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         List<Located> refills,
         int outlivedFinallies,
         bool releasedAtExit,
+        SemanticModel semanticModel,
         int budget)
     {
         private readonly Dictionary<(ControlFlowRegion Region, Holding Holding), HashSet<PathEnd>> _finallyEnds = [];
+        private readonly Dictionary<ILocalSymbol, bool> _unchanged = new(SymbolEqualityComparer.Default);
         private ILookup<CaptureId, IOperation>? _captures;
         private int _visits;
 
@@ -318,11 +322,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         private bool Exhausted() => ++_visits > budget;
 
         // The worst outcome over the paths from just after the origin, or null when a path takes
-        // a branch the search does not model. A path that ends in a throw has no outcome, so a
-        // local whose every path throws is released. The verdict does not depend on the order
-        // the paths are walked in: a path that loses the value without a wrapper hand-off is a
-        // leak whatever the other paths do, so it decides at once. Otherwise an unmodelled path
-        // gives null, and only then do transferred and released paths count.
+        // a branch the search does not model. A path whose throw leaves the function has no
+        // outcome, so a local whose every path does that is released. The verdict does not depend
+        // on the order the paths are walked in: a path that loses the value without a wrapper
+        // hand-off is a leak whatever the other paths do, so it decides at once. Otherwise an
+        // unmodelled path gives null, and only then do transferred and released paths count.
         public PathOutcome? Worst()
         {
             var worst = PathOutcome.Released;
@@ -356,9 +360,10 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                             break;
                         case Ending.Lost:
                             return PathOutcome.Leaked;
-                        case Ending.None when end.Destination is { } successor
-                                              && visited.Add((successor.Ordinal, end.Transferred, end.Holding)):
-                            pending.Push((successor, 0, end.Transferred, end.Holding));
+                        case Ending.None or Ending.Caught when end.Destination is { } successor:
+                            var entered = Entering(successor, end.Holding);
+                            if (visited.Add((successor.Ordinal, end.Transferred, entered)))
+                                pending.Push((successor, 0, end.Transferred, entered));
                             break;
                     }
                 }
@@ -367,25 +372,55 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             return unmodelled ? null : worst;
         }
 
-        // How a path ends, or with None and a destination, where it goes on, whether it has
-        // passed a wrapper hand-off by then, and which places hold the value.
+        // How a path ends, or with None or Caught and a destination, where it goes on, whether it
+        // has passed a wrapper hand-off by then, and which places hold the value. Caught is a throw
+        // that goes on in a catch, and so past the end of any finally between them.
         private readonly record struct PathEnd(
             Ending Ending, bool Transferred, Holding Holding = default, BasicBlock? Destination = null);
 
-        private enum Ending { None, Released, Lost, Unmodelled }
+        private enum Ending { None, Caught, Released, Lost, Unmodelled }
 
         // Which places hold the value on a path, as masks over place indexes: `Held`, the places
         // that hold it; `Wrapped`, those of them that hold a wrapper of it, as `s` after
         // `s = new BufferedStream(s)`; `KnownNull`, the places whose local is known to be null
         // after a write of a null constant; `References`, a mask over references instead, those
         // that stand, see ReferenceChange. One to an object that does not hold the value is
-        // never set: it says nothing, and would only multiply the states.
+        // never set: it says nothing, and would only multiply the states. `Caught` is what the
+        // catch the path is in took, for a `throw;` there, see ThrownBy.
         [StructLayout(LayoutKind.Auto)]
-        private readonly record struct Holding(ulong Held, ulong Wrapped, ulong KnownNull, ulong References);
+        private readonly record struct Holding(ulong Held, ulong Wrapped, ulong KnownNull, ulong References, Caught? Caught = null);
+
+        // `Outer` is what the next catch around `By` took, when the path went through that one too.
+        private sealed record Caught(ControlFlowRegion By, Thrown Exception, Caught? Outer);
+
+        // The type of a thrown exception, null when unknown. With `Exact` it is the type of the
+        // object itself, as in `throw new IOException()`, and otherwise the object may also be of
+        // a type derived from it. It is of none of the types in `Passed`, those of the catches it
+        // went past, and also of each type in `Taken`: a catch for a type parameter that took it
+        // says more than `Type` can.
+        private sealed record Thrown(ITypeSymbol? Type, bool Exact, Types? Passed = null, Types? Taken = null);
+
+        // A linked record, because states are compared by value.
+        private sealed record Types(ITypeSymbol? Type, Types? Before);
+
+        // `holding` for a path that goes on in `block`.
+        private static Holding Entering(BasicBlock block, in Holding holding)
+            => holding with { Caught = CaughtAround(block, holding.Caught) };
+
+        // What a catch took no longer matters outside that catch.
+        private static Caught? CaughtAround(BasicBlock block, Caught? caught)
+        {
+            while (caught is not null && !IsIn(caught.By, block))
+                caught = caught.Outer;
+            return caught;
+        }
+
+        private static bool IsIn(ControlFlowRegion region, BasicBlock block)
+            => region.FirstBlockOrdinal <= block.Ordinal && block.Ordinal <= region.LastBlockOrdinal;
 
         // Whether the value reaches the path: some local place holds it together with every
         // place it needs, see PlaceMap.Reaches. A path the value no longer reaches cannot release
-        // it any more, so its throws follow the catches and its normal end is a loss.
+        // it any more, so its normal end is a loss.
         private bool Reaches(in Holding holding)
         {
             foreach (var needed in places.Reaches)
@@ -559,13 +594,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             return holding with { References = standing };
         }
 
-        // How the paths that leave `block` end, one or more per branch taken. A throw ends the
-        // path with no outcome, because exception paths are not followed. Once the value no
-        // longer reaches the path, see Reaches, though, a throw that a catch in this function may take goes on in
-        // that catch, see HandlersOf, where the loss counts if the catch completes normally, and
-        // a throw whose route HandlersOf does not model is unmodelled. A
-        // branch that leaves a try region first runs its finally regions, see ThroughFinallies;
-        // the paths that come out of them go on to the branch's destination.
+        // How the paths that leave `block` end, one or more per branch taken. A throw goes on in
+        // each catch in this function that may take it, and one that leaves the function has no
+        // outcome, see ThrowEnds. A branch that leaves a try region first runs its finally
+        // regions, see ThroughFinallies; the paths that come out of them go on to the branch's
+        // destination. An exception that a call throws is not followed.
         private List<PathEnd> BranchEnds(BasicBlock block, bool transferred, in Holding holding)
         {
             var ends = new List<PathEnd>();
@@ -573,19 +606,10 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             {
                 switch (branch.Semantics)
                 {
-                    case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
-                        when !Reaches(holding):
-                        if (HandlersOf(block, branch.Semantics) is not { } handlers)
-                        {
-                            ends.Add(new PathEnd(Ending.Unmodelled, transferred, holding));
-                            continue;
-                        }
-
-                        foreach (var handler in handlers)
-                            ends.Add(new PathEnd(Ending.None, transferred, holding, graph.Blocks[handler.FirstBlockOrdinal]));
+                    case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow:
+                        ends.AddRange(ThrowEnds(block, branch.Semantics, transferred, holding));
                         continue;
-                    case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
-                        or ControlFlowBranchSemantics.ProgramTermination:
+                    case ControlFlowBranchSemantics.ProgramTermination:
                         continue;
                     case ControlFlowBranchSemantics.StructuredExceptionHandling when FinallyAroundOriginEndingAt(block) is var (region, depth):
                         if (depth < outlivedFinallies)
@@ -611,84 +635,321 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         // The paths that take `branch`, through the finally regions it runs after the first
         // `ranFinallies`, to its destination.
         private IEnumerable<PathEnd> EndsAt(ControlFlowBranch branch, int ranFinallies, bool transferred, Holding holding)
-            => ThroughFinallies(branch, transferred, holding, ranFinallies).Select(end =>
+            => ThroughFinallies(branch.FinallyRegions.Skip(ranFinallies), transferred, holding).Select(end =>
                 end.Ending != Ending.None ? end
                 : branch.Destination is { } destination ? end with { Destination = destination }
                 : end with { Ending = Ending.Unmodelled });
 
+        // The paths a throw at the end of `block` takes, one or more per catch that may take it.
+        // Where the search does not know every such catch, see RoutesOf, a value still held gets
+        // no outcome there, so that nothing is reported on a guess, and one already lost is
+        // unmodelled.
+        private IEnumerable<PathEnd> ThrowEnds(
+            BasicBlock block, ControlFlowBranchSemantics semantics, bool transferred, Holding holding)
+        {
+            var thrown = ThrownBy(block, semantics, holding.Caught);
+            var routes = RoutesOf(block, thrown, out var beforeFilter);
+            var ends = routes.SelectMany(route => EndsAt(route, ranFinallies: 0, transferred, holding));
+            return beforeFilter is null || Reaches(holding) ? ends : ends.Append(new PathEnd(Ending.Unmodelled, transferred, holding));
+        }
+
+        // The paths that take `route`, through the finally regions it runs after the first
+        // `ranFinallies`, into its catch. Without a catch the exception leaves the function, which
+        // has no outcome, so only a path that ends in one of the finally regions counts: one that
+        // throws there replaces the exception, and a catch may take the new one.
+        private IEnumerable<PathEnd> EndsAt(Route route, int ranFinallies, bool transferred, Holding holding)
+        {
+            var ends = ThroughFinallies(route.Finallies.Skip(ranFinallies), transferred, holding);
+            if (route.Catch is not { } handler)
+                return ends.Where(end => end.Ending != Ending.None);
+
+            var entry = graph.Blocks[handler.FirstBlockOrdinal];
+            return ends.Select(end =>
+                end.Ending != Ending.None ? end
+                : new PathEnd(
+                    Ending.Caught,
+                    end.Transferred,
+                    end.Holding with { Caught = new Caught(handler, route.Exception, CaughtAround(entry, end.Holding.Caught)) },
+                    entry));
+        }
+
         // How the paths go on after the finally `region` that holds the origin, for a local
-        // declared outside it: along each branch that runs the region. Which of them the path
-        // entered by is not known, so all count, as both edges of a condition do. An entry by an
-        // exception goes on to a throw, which has no outcome. A branch in dead code runs nothing,
+        // declared outside it: along each branch that runs the region, and into each catch of a
+        // throw that runs it on the way. Which of them the path entered by is not known, so all
+        // count, as both edges of a condition do. An entry by an exception that leaves the
+        // function, or that a call throws, has no outcome, and one through an inner finally that
+        // always throws never gets here, see MayComplete. A branch in dead code runs nothing,
         // unless the origin is in dead code itself: its value goes where that code would go.
         private IEnumerable<PathEnd> EndsAfterFinally(ControlFlowRegion region, bool transferred, Holding holding)
-            => graph.Blocks
-                .Where(b => b.IsReachable || !graph.Blocks[origin.Block].IsReachable)
-                .SelectMany(b => new[] { b.ConditionalSuccessor, b.FallThroughSuccessor })
-                .OfType<ControlFlowBranch>()
-                .Where(b => b.Semantics is ControlFlowBranchSemantics.Regular or ControlFlowBranchSemantics.Return
-                            && b.FinallyRegions.Contains(region))
-                .SelectMany(b => EndsAt(b, b.FinallyRegions.IndexOf(region) + 1, transferred, holding));
-
-        // The catch regions in this function that may take what `block` throws, or null when the
-        // route to them is not modelled. Only a plain throw caught by the catches of the
-        // innermost try around it that has a catch able to take it is followed: a catch may
-        // take it when its type is a base of the thrown type or derives from it. None of them,
-        // when no catch in the function can take it, so it leaves the method.
-        //
-        // Known limit: these exception shapes are not modelled, so the search falls back to the
-        // source order for the local: a rethrow, whose type the search does not carry; a route
-        // that runs a finally before the catch, whose writes the search does not carry into the
-        // catch; a try whose catches include one with a filter; and a throw that an inner catch
-        // may take but may also let pass to an outer catch in the function. A try none of whose
-        // catches can take the throw is passed over, so the throw goes on to the next try out.
-        private static List<ControlFlowRegion>? HandlersOf(BasicBlock block, ControlFlowBranchSemantics semantics)
         {
-            if (semantics != ControlFlowBranchSemantics.Throw || block.BranchValue is not { } value)
-                return null;
+            foreach (var block in graph.Blocks.Where(b => b.IsReachable || !graph.Blocks[origin.Block].IsReachable))
+            {
+                foreach (var branch in new[] { block.ConditionalSuccessor, block.FallThroughSuccessor }.OfType<ControlFlowBranch>())
+                {
+                    IEnumerable<PathEnd> ends = [];
+                    if (branch.Semantics is ControlFlowBranchSemantics.Regular or ControlFlowBranchSemantics.Return)
+                    {
+                        if (branch.FinallyRegions.IndexOf(region) is >= 0 and var ran && MayComplete(branch.FinallyRegions.Take(ran)))
+                            ends = EndsAt(branch, ran + 1, transferred, holding);
+                    }
+                    else if (branch.Semantics is ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow)
+                    {
+                        ends = RoutesOf(block, ThrownBy(block, branch.Semantics, caught: null), out var beforeFilter)
+                            .Where(route => Runs(route.Finallies))
+                            .SelectMany(route => EndsAt(route, route.Finallies.IndexOf(region) + 1, transferred, holding));
+                        // As in ThrowEnds.
+                        if (beforeFilter is not null && !Reaches(holding) && Runs(beforeFilter))
+                            ends = ends.Append(new PathEnd(Ending.Unmodelled, transferred, holding));
+                    }
 
-            var thrown = WithoutConversions(value).Type;
-            var throughFinally = false;
-            List<ControlFlowRegion>? handlers = null;
+                    foreach (var end in ends)
+                        yield return end;
+                }
+            }
+
+            bool Runs(List<ControlFlowRegion> finallies)
+                => finallies.Contains(region) && MayComplete(finallies.TakeWhile(r => r != region));
+        }
+
+        // Whether a path through all of `regions` may come out at the end, for a value that is not
+        // created yet. A throw in them goes elsewhere, and may run the origin on its way there,
+        // which ends the walk as lost.
+        private bool MayComplete(IEnumerable<ControlFlowRegion> regions)
+            => ThroughFinallies(regions, transferred: false, holding: default)
+                .Any(end => end.Ending is Ending.None or Ending.Unmodelled);
+
+        // What the throw at the end of `block` throws. A `throw;`, or a throw of the variable of a
+        // catch, throws what that catch took: the exception the path came in with, or, when the
+        // path started in the catch, something of the type it catches that no catch before it
+        // takes. For any other value see ValueThrown.
+        private Thrown ThrownBy(BasicBlock block, ControlFlowBranchSemantics semantics, Caught? caught)
+        {
+            // Only a `throw;` has no value.
+            ILocalSymbol? variable = null;
+            var value = semantics == ControlFlowBranchSemantics.Throw ? ValueThrown(block.BranchValue!, out variable) : null;
+            var handler = value is null || variable is not null && HoldsWhatItsCatchTook(variable) ? CatchAround(block, variable) : null;
+            if (handler is null)
+                return value ?? new Thrown(null, Exact: false);
+
+            for (; caught is not null; caught = caught.Outer)
+            {
+                if (ReferenceEquals(caught.By, handler))
+                    return caught.Exception;
+            }
+
+            var clause = handler.EnclosingRegion!.Kind == ControlFlowRegionKind.FilterAndHandler ? handler.EnclosingRegion : handler;
+            var passed = clause.EnclosingRegion!.NestedRegions
+                .TakeWhile(before => !ReferenceEquals(before, clause))
+                .Where(before => before.Kind == ControlFlowRegionKind.Catch)
+                .Aggregate((Types?)null, (types, before) => new Types(before.ExceptionType, types));
+            return new Thrown(handler.ExceptionType, Exact: false, passed);
+        }
+
+        // What `throw value` throws, following the casts around the value from the inside out. A
+        // new object keeps its exact type through them, or fails one to a type it cannot be of, see
+        // MayBe: an `as` then gives null, any other cast throws an InvalidCastException. Throwing
+        // null throws a NullReferenceException. Any other value is taken for one of its type, not
+        // null, and a cast that narrows the type succeeds. `variable` is the local that is thrown,
+        // when no cast narrows it.
+        private Thrown ValueThrown(IOperation value, out ILocalSymbol? variable)
+        {
+            var casts = new Stack<IConversionOperation>();
+            while (value is IConversionOperation { OperatorMethod: null } cast)
+            {
+                casts.Push(cast);
+                value = cast.Operand;
+            }
+
+            variable = (value as ILocalReferenceOperation)?.Local;
+            var isNull = value.ConstantValue is { HasValue: true, Value: null };
+            var isNew = value is IObjectCreationOperation;
+            var type = value.Type;
+            foreach (var cast in casts)
+            {
+                if (isNull || DerivesFrom(type!, cast.Type!))
+                    continue;
+
+                if (!isNew)
+                {
+                    type = cast.Type;
+                    variable = null;
+                }
+                else if (!MayBe(type!, cast.Type!))
+                {
+                    if (!cast.IsTryCast)
+                        return Known("System.InvalidCastException");
+                    isNull = true;
+                }
+            }
+
+            return isNull ? Known("System.NullReferenceException") : new Thrown(type, Exact: isNew);
+
+            Thrown Known(string name) => new(semanticModel.Compilation.GetTypeByMetadataName(name), Exact: true);
+        }
+
+        // Whether an object of exactly the type `created` may be a `target`. For a type parameter it
+        // has to meet the constraints. A generic type that mentions a type parameter may be the one
+        // `created` derives from or implements, as `IComparable<T>` is for some `T`.
+        private bool MayBe(ITypeSymbol created, ITypeSymbol target)
+        {
+            if (target is ITypeParameterSymbol parameter)
+                return parameter.ConstraintTypes.All(constraint => MayBe(created, constraint));
+            return semanticModel.Compilation.ClassifyCommonConversion(created, target).IsImplicit
+                || (MentionsTypeParameter(target) || MentionsTypeParameter(created))
+                    && (created.AllInterfaces.Any(IsSameGeneric) || BaseTypesOf(created).Any(IsSameGeneric));
+
+            bool IsSameGeneric(ITypeSymbol type)
+                => SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, target.OriginalDefinition);
+        }
+
+        private static IEnumerable<ITypeSymbol> BaseTypesOf(ITypeSymbol type)
+        {
+            for (var current = type; current is not null; current = current.BaseType)
+                yield return current;
+        }
+
+        private static bool MentionsTypeParameter(ITypeSymbol type) => type switch
+        {
+            ITypeParameterSymbol => true,
+            IArrayTypeSymbol array => MentionsTypeParameter(array.ElementType),
+            INamedTypeSymbol named => named.TypeArguments.Any(MentionsTypeParameter)
+                || named.ContainingType is { } outer && MentionsTypeParameter(outer),
+            _ => false,
+        };
+
+        // The innermost catch around `block`, or with `variable` the one that declares it, null
+        // when none does. A catch with a filter declares it around both.
+        private static ControlFlowRegion? CatchAround(BasicBlock block, ILocalSymbol? variable)
+        {
+            ControlFlowRegion? inner = null;
+            for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
+            {
+                if (region.Kind == ControlFlowRegionKind.Catch)
+                    inner = region;
+                else if (region.Kind != ControlFlowRegionKind.FilterAndHandler)
+                    continue;
+                if (variable is null || region.Locals.Contains(variable, SymbolEqualityComparer.Default))
+                    return inner;
+            }
+
+            return null;
+        }
+
+        // Whether `variable` is the exception variable of a catch, not one its filter declares, and
+        // always holds what the catch took: nothing in the filter and the block of the catch, with
+        // the lambdas and local functions in them, writes it or takes a reference to it. A write
+        // through a reference made from a read-only one, as `Unsafe.AsRef(in e)` makes, is not seen.
+        private bool HoldsWhatItsCatchTook(ILocalSymbol variable)
+        {
+            if (_unchanged.TryGetValue(variable, out var unchanged))
+                return unchanged;
+
+            unchanged = variable.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is CatchDeclarationSyntax { Parent: CatchClauseSyntax clause }
+                && !IsWritten(semanticModel.AnalyzeDataFlow(clause.Block))
+                && (clause.Filter is null || !IsWritten(semanticModel.AnalyzeDataFlow(clause.Filter.FilterExpression)));
+            _unchanged[variable] = unchanged;
+            return unchanged;
+
+            bool IsWritten(DataFlowAnalysis? flow)
+                => flow is not { Succeeded: true } || flow.WrittenInside.Contains(variable, SymbolEqualityComparer.Default);
+        }
+
+        // A catch that may take a throw, or null for the way out of the function, what is known of
+        // the exception there, and the finally regions that run before it, innermost first.
+        private sealed record Route(ControlFlowRegion? Catch, Thrown Exception, List<ControlFlowRegion> Finallies);
+
+        // The routes `thrown` may take from `block`: into the catches of each try around it, from
+        // the inside out and in the order they are tried, up to the first that surely takes it,
+        // and otherwise out of the function. A catch further out for a type that one before it
+        // takes gets nothing.
+        //
+        // Known limit: a filter runs before the catch and before any finally on the way, and what
+        // it does is not followed, so the routes end at the first catch with a filter that may take
+        // the throw. `beforeFilter` is then the finally regions inside it, and null otherwise.
+        private static List<Route> RoutesOf(BasicBlock block, Thrown thrown, out List<ControlFlowRegion>? beforeFilter)
+        {
+            beforeFilter = null;
+            var routes = new List<Route>();
+            var finallies = new List<ControlFlowRegion>();
             for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
             {
                 if (region is not { Kind: ControlFlowRegionKind.Try, EnclosingRegion: { } parent })
                     continue;
                 if (parent.Kind == ControlFlowRegionKind.TryAndFinally)
                 {
-                    throughFinally = true;
+                    finallies.Add(parent.NestedRegions.Single(r => r.Kind == ControlFlowRegionKind.Finally));
                     continue;
                 }
 
-                if (parent.Kind != ControlFlowRegionKind.TryAndCatch)
-                    continue;
-
-                // A catch further out may take what the inner catches let pass.
-                if (handlers is { Count: > 0 }
-                    || throughFinally
-                    || parent.NestedRegions.Any(r => r.Kind == ControlFlowRegionKind.FilterAndHandler))
-                {
-                    return null;
-                }
-
-                // Catches are tried in declaration order, so none after the first that surely
-                // takes the throw can see it.
-                handlers = [];
                 foreach (var handler in parent.NestedRegions)
                 {
-                    if (handler.Kind != ControlFlowRegionKind.Catch || !MayCatch(handler.ExceptionType, thrown))
+                    if (handler.Kind is not (ControlFlowRegionKind.Catch or ControlFlowRegionKind.FilterAndHandler)
+                        || !MayCatch(handler.ExceptionType, thrown)
+                        || HasPassed(handler.ExceptionType, thrown))
+                    {
                         continue;
-                    handlers.Add(handler);
-                    if (SurelyCatches(handler.ExceptionType, thrown))
-                        return handlers;
+                    }
+
+                    if (handler.Kind == ControlFlowRegionKind.FilterAndHandler)
+                    {
+                        beforeFilter = finallies;
+                        return routes;
+                    }
+
+                    var sure = SurelyCatches(handler.ExceptionType, thrown);
+                    routes.Add(new Route(handler, sure ? thrown : TakenBy(handler.ExceptionType!, thrown), [.. finallies]));
+                    if (sure)
+                        return routes;
+                    thrown = thrown with { Passed = new Types(handler.ExceptionType, thrown.Passed) };
                 }
             }
 
-            return handlers ?? [];
+            routes.Add(new Route(Catch: null, thrown, finallies));
+            return routes;
         }
 
-        private static bool MayCatch(ITypeSymbol? caught, ITypeSymbol? thrown)
-            => caught is null || thrown is null || DerivesFrom(thrown, caught) || DerivesFrom(caught, thrown);
+        // What is known of `thrown` in a catch for `caught` that need not have taken it. Its type
+        // narrows to that of the catch, unless the class a type parameter stands for adds nothing.
+        private static Thrown TakenBy(ITypeSymbol caught, Thrown thrown)
+        {
+            var from = ClassOf(thrown.Type);
+            return ClassOf(caught) is { } type && (from is null || !DerivesFrom(from, type))
+                ? thrown with { Type = caught, Taken = new Types(thrown.Type, thrown.Taken) }
+                : thrown with { Taken = new Types(caught, thrown.Taken) };
+        }
+
+        // Whether a catch that `thrown` went past would have taken anything of the type `caught`.
+        private static bool HasPassed(ITypeSymbol? caught, Thrown thrown)
+        {
+            for (var passed = thrown.Passed; passed is not null; passed = passed.Before)
+            {
+                if (SurelyCatches(passed.Type, caught))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool MayCatch(ITypeSymbol? caught, Thrown thrown)
+        {
+            if (ClassOf(caught) is not { } type || ClassOf(thrown.Type) is not { } from || DerivesFrom(from, type))
+                return true;
+            // An object of exactly the thrown type is no instance of a type derived from it.
+            return !thrown.Exact && DerivesFrom(type, from);
+        }
+
+        private static bool SurelyCatches(ITypeSymbol? caught, Thrown thrown)
+        {
+            if (SurelyCatches(caught, thrown.Type))
+                return true;
+            for (var taken = thrown.Taken; taken is not null; taken = taken.Before)
+            {
+                if (SurelyCatches(caught, taken.Type))
+                    return true;
+            }
+
+            return false;
+        }
 
         private static bool SurelyCatches(ITypeSymbol? caught, ITypeSymbol? thrown)
             => caught is null
@@ -696,8 +957,22 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                || caught is { Name: "Exception", ContainingNamespace: { Name: "System", ContainingNamespace.IsGlobalNamespace: true } }
                || thrown is not null && DerivesFrom(thrown, caught);
 
+        // The class every value of `type` is an instance of: for a type parameter the class it is
+        // constrained to, directly or through another type parameter, or null when there is none.
+        private static ITypeSymbol? ClassOf(ITypeSymbol? type)
+            => type is ITypeParameterSymbol parameter
+                ? parameter.ConstraintTypes.Select(ClassOf).FirstOrDefault(t => t is { TypeKind: TypeKind.Class })
+                : type;
+
+        // Whether every value of `type` is a `baseType`, a type parameter through its constraints.
         private static bool DerivesFrom(ITypeSymbol type, ITypeSymbol baseType)
         {
+            if (type is ITypeParameterSymbol parameter)
+            {
+                return SymbolEqualityComparer.Default.Equals(type, baseType)
+                    || parameter.ConstraintTypes.Any(constraint => DerivesFrom(constraint, baseType));
+            }
+
             for (var current = type; current is not null; current = current.BaseType)
             {
                 if (SymbolEqualityComparer.Default.Equals(current, baseType))
@@ -734,16 +1009,16 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             return (region, depth);
         }
 
-        // The paths through the finally regions `branch` runs, innermost first and without the
-        // first `ranFinallies`, for a path that enters them with `transferred` and `holding`. A
-        // path through a finally is walked like any other: a full release ends it as released, a
-        // Set or Clear changes the holders, and a wrapper hand-off sets the transferred flag. A
-        // path that comes out of the last region ends with None.
-        private HashSet<PathEnd> ThroughFinallies(ControlFlowBranch branch, bool transferred, in Holding holding, int ranFinallies = 0)
+        // The paths through the finally `regions`, innermost first, for a path that enters them
+        // with `transferred` and `holding`. A path through a finally is walked like any other: a
+        // full release ends it as released, a Set or Clear changes the holders, and a wrapper
+        // hand-off sets the transferred flag. A path that comes out of the last region ends with
+        // None, and one that a throw in a region takes to a catch outside it with Caught.
+        private HashSet<PathEnd> ThroughFinallies(IEnumerable<ControlFlowRegion> regions, bool transferred, in Holding holding)
         {
             var going = new HashSet<(bool Transferred, Holding Holding)> { (transferred, holding) };
             var ends = new HashSet<PathEnd>();
-            foreach (var region in branch.FinallyRegions.Skip(ranFinallies))
+            foreach (var region in regions)
             {
                 var next = new HashSet<(bool Transferred, Holding Holding)>();
                 foreach (var entered in going)
@@ -768,10 +1043,9 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
         // How the paths through one finally region end for a path that enters it without a
         // wrapper hand-off and with `entry` as its holding. Cached, because every branch that
-        // leaves the same try runs the same region. A throw the value no longer reaches that a catch inside
-        // the region takes goes on in that catch. One that a catch outside the region takes
-        // leaves the finally for a path the search cannot follow from here, and is lost: no
-        // place reaches the value any more, whatever the catch does.
+        // leaves the same try runs the same region. A throw goes on in each catch that may take
+        // it, see ThrowEnds: one inside the region is walked here, and one outside leaves the
+        // region, and the regions after it, with Caught.
         private HashSet<PathEnd> FinallyEnds(ControlFlowRegion region, in Holding entry)
         {
             if (_finallyEnds.TryGetValue((region, entry), out var known))
@@ -798,39 +1072,42 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
                 foreach (var branch in BranchesTaken(block, holding))
                 {
+                    IEnumerable<PathEnd> branchEnds;
                     switch (branch.Semantics)
                     {
-                        case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
-                            when !Reaches(holding):
-                            ThrowInFinally(region, block, branch.Semantics, (transferred, holding), ends, visited, pending);
-                            continue;
-                        case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow
-                            or ControlFlowBranchSemantics.ProgramTermination:
+                        case ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow:
+                            branchEnds = ThrowEnds(block, branch.Semantics, transferred, holding);
+                            break;
+                        case ControlFlowBranchSemantics.ProgramTermination:
                             continue;
                         case ControlFlowBranchSemantics.StructuredExceptionHandling:
                             // The end of the region: the path goes on after the finally.
                             ends.Add(new PathEnd(Ending.None, transferred, holding));
                             continue;
-                        case not ControlFlowBranchSemantics.Regular:
+                        case ControlFlowBranchSemantics.Regular:
+                            branchEnds = EndsAt(branch, ranFinallies: 0, transferred, holding);
+                            break;
+                        default:
                             ends.Add(new PathEnd(Ending.Unmodelled, transferred, holding));
                             continue;
                     }
 
-                    foreach (var end in ThroughFinallies(branch, transferred, holding))
+                    foreach (var end in branchEnds)
                     {
-                        if (end.Ending != Ending.None)
+                        if (end.Destination is not { } destination)
                         {
                             ends.Add(end);
                         }
-                        else if (branch.Destination is not { } destination
-                                 || destination.Ordinal < region.FirstBlockOrdinal
-                                 || destination.Ordinal > region.LastBlockOrdinal)
+                        else if (IsIn(region, destination))
                         {
-                            ends.Add(end with { Ending = Ending.Unmodelled });
+                            var entered = Entering(destination, end.Holding);
+                            if (visited.Add((destination.Ordinal, end.Transferred, entered)))
+                                pending.Push((destination, end.Transferred, entered));
                         }
-                        else if (visited.Add((destination.Ordinal, end.Transferred, end.Holding)))
+                        else
                         {
-                            pending.Push((destination, end.Transferred, end.Holding));
+                            // Only a throw can leave a finally.
+                            ends.Add(end.Ending == Ending.Caught ? end : end with { Ending = Ending.Unmodelled, Destination = null });
                         }
                     }
                 }
@@ -838,33 +1115,6 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
             _finallyEnds[(region, entry)] = ends;
             return ends;
-        }
-
-        // Follows a throw the value no longer reaches inside the finally `region` into each catch that may take
-        // it: one inside the region goes on there, and one outside loses the value. A route that
-        // HandlersOf does not model is unmodelled.
-        private void ThrowInFinally(
-            ControlFlowRegion region,
-            BasicBlock block,
-            ControlFlowBranchSemantics semantics,
-            (bool Transferred, Holding Holding) state,
-            HashSet<PathEnd> ends,
-            HashSet<(int Block, bool Transferred, Holding Holding)> visited,
-            Stack<(BasicBlock Block, bool Transferred, Holding Holding)> pending)
-        {
-            if (HandlersOf(block, semantics) is not { } handlers)
-            {
-                ends.Add(new PathEnd(Ending.Unmodelled, state.Transferred, state.Holding));
-                return;
-            }
-
-            foreach (var handler in handlers)
-            {
-                if (handler.FirstBlockOrdinal < region.FirstBlockOrdinal || handler.FirstBlockOrdinal > region.LastBlockOrdinal)
-                    ends.Add(new PathEnd(Ending.Lost, state.Transferred, state.Holding));
-                else if (visited.Add((handler.FirstBlockOrdinal, state.Transferred, state.Holding)))
-                    pending.Push((graph.Blocks[handler.FirstBlockOrdinal], state.Transferred, state.Holding));
-            }
         }
 
         // The branches a path out of `block` can take. A null test of a local whose place holds

@@ -36,6 +36,9 @@ public static class FindDisposableMisuseTool
         "tuple deconstruction, is judged on its own and reported at the assignment; there a " +
         "disposal in any block counts on the paths that pass it, and `s ??= new X()` and " +
         "`(s, t) = Make()` are not judged. " +
+        "A throw that a catch in the same method may take goes on in that catch, so a value " +
+        "still held there and never released is reported; an exception that leaves the method, " +
+        "that a call throws or that a catch with a filter may take is not followed. " +
         "A local read from a field, property, element or parameter is not reported, nor one " +
         "taken out of such a location by Interlocked.Exchange/CompareExchange, or stored into " +
         "one that outlives the method by Interlocked.Exchange, or by a CompareExchange of the " +

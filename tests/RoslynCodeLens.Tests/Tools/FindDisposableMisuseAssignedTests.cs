@@ -1,17 +1,10 @@
-using System.Text.RegularExpressions;
-using Microsoft.CodeAnalysis;
-using RoslynCodeLens.Models;
-using RoslynCodeLens.Symbols;
-using RoslynCodeLens.Tools;
 using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests.Tools;
 
 /// <summary>
 /// Issue 740: a value the method creates and assigns to an existing local is judged on its own and
-/// reported at the assignment. In <see cref="Source"/> a line ending in <c>// leak</c> must be
-/// reported as not disposed, one ending in <c>// leak twice</c> for two values, and one ending in
-/// <c>// handed</c> as transferred; every other line of a case must not be reported.
+/// reported at the assignment. <see cref="MarkedDisposableCases"/> explains the markers.
 /// </summary>
 public class FindDisposableMisuseAssignedTests
 {
@@ -929,94 +922,24 @@ public class FindDisposableMisuseAssignedTests
         }
         """;
 
-    private static readonly Lazy<(LoadedSolution Loaded, FindDisposableMisuseResult Result)> Analysis = new(() =>
-    {
-        var loaded = Load(Source);
-        return (loaded, FindDisposableMisuseLogic.Execute(loaded, new SymbolResolver(loaded)));
-    });
-
-    // The framework closure of the test host holds xunit, which would make the project a test
-    // project, and the tool skips those. Only the BCL is kept.
-    private static LoadedSolution Load(string source)
-    {
-        var loaded = RenameTestWorkspace.Create(
-            RenameTestWorkspaceOptions.FrameworkReferences, ("Assigned.cs", source)).Loaded;
-        var project = loaded.Solution.Projects.Single();
-        var bcl = project.MetadataReferences.Where(r =>
-        {
-            var name = Path.GetFileNameWithoutExtension(((PortableExecutableReference)r).FilePath!);
-            return name.StartsWith("System", StringComparison.Ordinal) || name is "mscorlib" or "netstandard";
-        });
-        var solution = project.WithMetadataReferences(bcl).Solution;
-        var compilations = new System.Collections.Concurrent.ConcurrentDictionary<ProjectId, Compilation>();
-        compilations[project.Id] = solution.GetProject(project.Id)!.GetCompilationAsync().GetAwaiter().GetResult()!;
-        return new LoadedSolution { Solution = solution, Compilations = compilations };
-    }
+    private static readonly MarkedDisposableCases Marked = new(Source);
 
     [Fact]
-    public void SourceCompiles()
-        => Assert.Empty(Analysis.Value.Loaded.Compilations.Values
-            .SelectMany(c => c.GetDiagnostics())
-            .Where(d => d.Severity == DiagnosticSeverity.Error)
-            .Select(d => d.ToString()));
+    public void SourceCompiles() => Assert.Empty(Marked.CompileErrors());
 
-    public static TheoryData<string> CaseNames()
-    {
-        var names = new TheoryData<string>();
-        foreach (var name in ExpectedByCase().Keys)
-            names.Add(name);
-        return names;
-    }
+    public static TheoryData<string> CaseNames() => new(Marked.Names);
 
     [Theory]
     [MemberData(nameof(CaseNames))]
     public void ReportsExactlyTheMarkedLines(string method)
-    {
-        var actual = Analysis.Value.Result.Violations
-            .Where(v => string.Equals(v.ContainingMethod, $"Cases.{method}", StringComparison.Ordinal))
-            .OrderBy(v => v.Line)
-            .Select(v => $"{v.Line}: {v.Pattern} {v.Severity}")
-            .ToList();
-
-        Assert.Equal(ExpectedByCase()[method], actual);
-    }
+        => Assert.Equal(Marked.Expected(method), Marked.Actual(method));
 
     [Fact]
     public void Violation_ShowsTheAssignment()
     {
-        var hit = Assert.Single(Analysis.Value.Result.Violations,
+        var hit = Assert.Single(Marked.Violations,
             v => string.Equals(v.ContainingMethod, "Cases.ReplacedAfterStore", StringComparison.Ordinal));
 
         Assert.Equal("s = new MemoryStream()", hit.Snippet);
-    }
-
-    // The marked lines of each public method of `Cases`, in source order.
-    private static Dictionary<string, List<string>> ExpectedByCase()
-    {
-        var cases = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        var lines = Source.Split('\n');
-        List<string>? current = null;
-        for (var i = Array.FindIndex(lines, l => l.Contains("class Cases", StringComparison.Ordinal)); i < lines.Length; i++)
-        {
-            var line = lines[i].TrimEnd();
-            if (line.StartsWith("    public ", StringComparison.Ordinal))
-                cases.Add(MethodNameIn(line), current = []);
-            else if (line.EndsWith("// leak", StringComparison.Ordinal))
-                current!.Add($"{i + 1}: DisposableNotDisposed Warning");
-            else if (line.EndsWith("// leak twice", StringComparison.Ordinal))
-                current!.AddRange(Enumerable.Repeat($"{i + 1}: DisposableNotDisposed Warning", 2));
-            else if (line.EndsWith("// handed", StringComparison.Ordinal))
-                current!.Add($"{i + 1}: OwnershipTransferred Info");
-        }
-
-        return cases;
-    }
-
-    // The word before the parameter list; a tuple return type has a parenthesis of its own.
-    private static string MethodNameIn(string line)
-    {
-        var match = Regex.Match(line, @" \w+\(", RegexOptions.None, TimeSpan.FromSeconds(1));
-        Assert.True(match.Success, $"No method name in: {line}");
-        return match.Value.Trim(' ', '(');
     }
 }
