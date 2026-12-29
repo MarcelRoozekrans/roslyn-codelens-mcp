@@ -93,10 +93,13 @@ public sealed class PEFileCacheTests : IDisposable
         var older = ModuleVersion(_path);
         using var olderRead = new ManualResetEventSlim();
         using var storeOlder = new ManualResetEventSlim();
+        // The hooks do not throw, which would leave the file that was just read open. Their results are checked below.
+        var waitedForNewer = false;
+        var olderStoredFirst = false;
         _cache.FileReadForTest = () =>
         {
             olderRead.Set();
-            Assert.True(storeOlder.Wait(timeout));
+            waitedForNewer = storeOlder.Wait(timeout);
         };
         var slower = Task.Run(() => _cache.Open(_path));
         try
@@ -110,15 +113,17 @@ public sealed class PEFileCacheTests : IDisposable
             _cache.FileReadForTest = () =>
             {
                 storeOlder.Set();
-                Assert.True(slower.Wait(timeout));
+                olderStoredFirst = Task.WaitAny([slower], timeout) == 0;
             };
             using var reread = _cache.Open(_path);
             _cache.FileReadForTest = null;
 
+            Assert.True(olderStoredFirst);
             Assert.Equal(newer, ModuleVersion(reread));
             AssertReadable(reread);
             // The slower call still reads the file that was replaced in the cache.
             var replaced = await slower;
+            Assert.True(waitedForNewer);
             Assert.Equal(older, ModuleVersion(replaced));
             AssertReadable(replaced);
             using var next = _cache.Open(_path);
