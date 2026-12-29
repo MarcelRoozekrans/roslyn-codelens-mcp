@@ -941,6 +941,120 @@ public class FindDisposableMisuseCaughtThrowTests
                 catch (IOException) { }
             }
 
+            public void NewObjectCastBackMissesSibling(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (IOException)(Exception)new FileNotFoundException();
+                    _f = s;
+                }
+                catch (DirectoryNotFoundException) { }
+            }
+
+            public void NewObjectCastBackKeepsItsType(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (IOException)(Exception)new FileNotFoundException();
+                    _f = s;
+                }
+                catch (FileNotFoundException) { }
+            }
+
+            public void NewObjectAsItsTypeIsNotNull(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw ((Exception)new IOException() as IOException)!;
+                    _f = s;
+                }
+                catch (NullReferenceException) { }
+            }
+
+            public void NewObjectAsItsTypeKeepsItsType(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw ((Exception)new IOException() as IOException)!;
+                    _f = s;
+                }
+                catch (IOException) { }
+            }
+
+            public void NewObjectAsItsTypeMissesDerived(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw ((Exception)new IOException() as IOException)!;
+                    _f = s;
+                }
+                catch (FileNotFoundException) { }
+            }
+
+            public void FailedAsThenCastThrowsNull(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (Exception)(new IOException() as FileNotFoundException)!;
+                    _f = s;
+                }
+                catch (NullReferenceException) { }
+            }
+
+            public void FailedAsThenCastMissesItsType(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (Exception)(new IOException() as FileNotFoundException)!;
+                    _f = s;
+                }
+                catch (IOException) { }
+            }
+
+            public void FailedCastThrowsInvalidCast(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (FileNotFoundException)(Exception)new IOException();
+                    _f = s;
+                }
+                catch (InvalidCastException) { }
+            }
+
+            public void FailedCastMissesItsTarget(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (FileNotFoundException)(Exception)new IOException();
+                    _f = s;
+                }
+                catch (FileNotFoundException) { }
+            }
+
+            public void CatchVariableCastBackKeepsWhatWasThrown(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        if (k) throw new FileNotFoundException();
+                        _f = s;
+                    }
+                    catch (IOException e2) { throw (IOException)(Exception)e2; }
+                }
+                catch (DirectoryNotFoundException) { }
+            }
+
             public void CatchVariableThrownAsBaseType(bool k)
             {
                 Stream s = new MemoryStream();

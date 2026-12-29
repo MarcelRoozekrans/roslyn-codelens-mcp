@@ -714,21 +714,15 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         // What the throw at the end of `block` throws. A `throw;`, or a throw of the variable of a
         // catch, throws what that catch took: the exception the path came in with, or, when the
         // path started in the catch, something of the type it catches that no catch before it
-        // takes. Throwing null throws a NullReferenceException. Any other value is taken for one of
-        // its type, not null.
+        // takes. For any other value see ValueThrown.
         private Thrown ThrownBy(BasicBlock block, ControlFlowBranchSemantics semantics, Caught? caught)
         {
             // Only a `throw;` has no value.
-            var value = semantics == ControlFlowBranchSemantics.Throw ? WithoutUpcasts(block.BranchValue!) : null;
-            if (value is IObjectCreationOperation)
-                return new Thrown(value.Type, Exact: true);
-            if (value is not null && IsNull(value))
-                return new Thrown(semanticModel.Compilation.GetTypeByMetadataName("System.NullReferenceException"), Exact: true);
-
-            var variable = (value as ILocalReferenceOperation)?.Local;
+            ILocalSymbol? variable = null;
+            var value = semantics == ControlFlowBranchSemantics.Throw ? ValueThrown(block.BranchValue!, out variable) : null;
             var handler = value is null || variable is not null && HoldsWhatItsCatchTook(variable) ? CatchAround(block, variable) : null;
             if (handler is null)
-                return new Thrown(value?.Type, Exact: false);
+                return value ?? new Thrown(null, Exact: false);
 
             for (; caught is not null; caught = caught.Outer)
             {
@@ -744,26 +738,47 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             return new Thrown(handler.ExceptionType, Exact: false, passed);
         }
 
-        // Strips the conversions that always give the same object, those to a base class and those
-        // of the null literal, which has no type. Another cast says something about the object, so
-        // it stays.
-        private static IOperation WithoutUpcasts(IOperation value)
+        // What `throw value` throws, following the casts around the value from the inside out. A
+        // new object keeps its exact type through them, or fails one to a class it does not derive
+        // from: an `as` then gives null, any other cast throws an InvalidCastException. Throwing
+        // null throws a NullReferenceException. Any other value is taken for one of its type, not
+        // null, and a cast that narrows the type succeeds. `variable` is the local that is thrown,
+        // when no cast narrows it.
+        private Thrown ValueThrown(IOperation value, out ILocalSymbol? variable)
         {
-            while (value is IConversionOperation { OperatorMethod: null, Type: { } type } conversion
-                   && (conversion.Operand.Type is not { } from || DerivesFrom(from, type)))
+            var casts = new Stack<IConversionOperation>();
+            while (value is IConversionOperation { OperatorMethod: null } cast)
             {
-                value = conversion.Operand;
+                casts.Push(cast);
+                value = cast.Operand;
             }
 
-            return value;
-        }
+            variable = (value as ILocalReferenceOperation)?.Local;
+            var isNull = value.ConstantValue is { HasValue: true, Value: null };
+            var isNew = value is IObjectCreationOperation;
+            var type = value.Type;
+            foreach (var cast in casts)
+            {
+                if (isNull || DerivesFrom(type!, cast.Type!))
+                    continue;
 
-        // Whether `value` is known to be null: a null constant, or an `as` of a new object to a
-        // class it does not derive from.
-        private static bool IsNull(IOperation value)
-            => value.ConstantValue is { HasValue: true, Value: null }
-               || value is IConversionOperation { IsTryCast: true, Type.TypeKind: TypeKind.Class } conversion
-                  && WithoutUpcasts(conversion.Operand) is IObjectCreationOperation;
+                if (!isNew)
+                {
+                    type = cast.Type;
+                    variable = null;
+                }
+                else if (cast.Type!.TypeKind == TypeKind.Class)
+                {
+                    if (!cast.IsTryCast)
+                        return Known("System.InvalidCastException");
+                    isNull = true;
+                }
+            }
+
+            return isNull ? Known("System.NullReferenceException") : new Thrown(type, Exact: isNew);
+
+            Thrown Known(string name) => new(semanticModel.Compilation.GetTypeByMetadataName(name), Exact: true);
+        }
 
         // The innermost catch around `block`, or with `variable` the one that declares it, null
         // when none does. A catch with a filter declares it around both.
