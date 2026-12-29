@@ -145,6 +145,7 @@ public class SymbolResolverTests : IAsyncLifetime
                 }
                 public class Box<T> { public Box(T value) { } public void Put() { } }
             }
+            public class Generic<K> { public class Item<V> { public void Take() { } } }
             public class Other { public class Inner { public void Go() { } } }
         }
         """;
@@ -155,6 +156,12 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Outer.Inner.Deep", "N.Outer.Inner.Deep")]
     [InlineData("Inner.Deep", "N.Outer.Inner.Deep")]
     [InlineData("Outer.Box", "N.Outer.Box<T>")]
+    [InlineData("Outer.Box<T>", "N.Outer.Box<T>")]
+    [InlineData("Generic<K>.Item<V>", "N.Generic<K>.Item<V>")]
+    [InlineData("Generic.Item", "N.Generic<K>.Item<V>")]
+    [InlineData("Generic<K>.Item", "N.Generic<K>.Item<V>")]
+    [InlineData("Generic.Item<V>", "N.Generic<K>.Item<V>")]
+    [InlineData("N.Generic<K>.Item", "N.Generic<K>.Item<V>")]
     [InlineData("Other.Inner", "N.Other.Inner")]
     public void FindNamedTypes_NestedTypeWithoutTheNamespace_IsFound(string name, string expected)
     {
@@ -168,6 +175,12 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Other.Box")]
     [InlineData("Missing.Inner")]
     [InlineData("Outer.Missing")]
+    [InlineData("Outer.Box<int>")]
+    [InlineData("Outer.Box<T, U>")]
+    [InlineData("uter.Inner")]
+    [InlineData("M.Outer.Inner")]
+    [InlineData("N.N.Generic<K>.Item")]
+    [InlineData(".Generic<K>.Item")]
     [InlineData("Outer.")]
     [InlineData(".Inner")]
     public void FindNamedTypes_TypeThatIsNotNestedInTheNamedOne_IsNotFound(string name)
@@ -182,6 +195,8 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Outer.Inner.Go()", "N.Outer.Inner.Go()")]
     [InlineData("Outer.Inner.Deep.Dive", "N.Outer.Inner.Deep.Dive()")]
     [InlineData("Outer.Box.Put", "N.Outer.Box<T>.Put()")]
+    [InlineData("Outer.Box<T>.Put", "N.Outer.Box<T>.Put()")]
+    [InlineData("Generic<K>.Item<V>.Take", "N.Generic<K>.Item<V>.Take()")]
     public void FindMembers_OfANestedTypeWithoutTheNamespace_AreFound(string name, string expected)
     {
         var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
@@ -189,6 +204,28 @@ public class SymbolResolverTests : IAsyncLifetime
         Assert.Equal(expected, Assert.Single(resolver.FindMembers(name)).ToDisplayString());
         Assert.Equal(expected, Assert.Single(resolver.FindMethods(name)).ToDisplayString());
         Assert.Equal(expected, Assert.Single(resolver.FindSymbols(name)).ToDisplayString());
+    }
+
+    [Theory]
+    [InlineData("Outer.Inner", "N.Outer.Inner")]
+    [InlineData("Outer.Box", "N.Outer.Box<T>")]
+    [InlineData("Outer.Box<T>", "N.Outer.Box<T>")]
+    public void FindSymbols_NestedTypeWithoutTheNamespace_IsFound(string name, string expected)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+
+        Assert.Equal(expected, Assert.Single(resolver.FindSymbols(name)).ToDisplayString());
+    }
+
+    // A lookup that takes the name apart one segment at a time by calling itself would exhaust the stack here.
+    [Fact]
+    public void FindNamedTypes_NameWithVeryManySegments_IsNotFound()
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+        var name = string.Concat(Enumerable.Repeat("Outer.", 200_000)) + "Inner";
+
+        Assert.Empty(resolver.FindNamedTypes(name));
+        Assert.Empty(resolver.FindMembers(name + ".Go"));
     }
 
     [Fact]

@@ -27,7 +27,9 @@ public class NestedTypeNameTests
                         public event System.Action? Changed;
                         public virtual void Go() { }
                     }
+                    public class Box<T> { public Box(T value) { } }
                 }
+                public class Pair<K> { public class Item<V> { public Item(K key) { } } }
                 public class Derived : Outer.Inner
                 {
                     public Derived() : base(1) { }
@@ -93,16 +95,65 @@ public class NestedTypeNameTests
         => Assert.Single(FindEventSubscribersLogic.Execute(_loaded, _resolver, _metadata, "Outer.Inner.Changed"));
 
     [Theory]
-    [InlineData("Outer.Inner.Go")]
-    [InlineData("Outer.Inner.Inner")]
-    public void GetOverloads_FindsTheType(string name)
-        => Assert.Equal("N.Outer.Inner", GetOverloadsLogic.Execute(_resolver, _metadata, name).ContainingType);
+    [InlineData("Outer.Inner.Go", "N.Outer.Inner")]
+    [InlineData("Outer.Inner.Inner", "N.Outer.Inner")]
+    [InlineData("Outer.Inner..ctor", "N.Outer.Inner")]
+    [InlineData("Outer.Box.Box", "N.Outer.Box<T>")]
+    [InlineData("Outer.Box<T>.Box", "N.Outer.Box<T>")]
+    [InlineData("N.Outer.Box<T>.Box", "N.Outer.Box<T>")]
+    [InlineData("Box<T>.Box", "N.Outer.Box<T>")]
+    public void GetOverloads_FindsTheType(string name, string type)
+        => Assert.Equal(type, GetOverloadsLogic.Execute(_resolver, _metadata, name).ContainingType);
 
     [Theory]
-    [InlineData("Outer.Inner.Go")]
-    [InlineData("Outer.Inner.Inner")]
-    public void GetMethodSource_FindsTheMember(string name)
-        => Assert.Equal("ok", Assert.Single(GetMethodSourceLogic.Execute(_resolver, _metadata, [name])).Status);
+    [InlineData("Outer.Inner.Go", "Go()")]
+    [InlineData("Outer.Inner.Inner", "Inner(int value)")]
+    [InlineData("Outer.Inner..ctor", "Inner(int value)")]
+    [InlineData("Outer.Box.Box", "Box(T value)")]
+    [InlineData("Outer.Box<T>.Box", "Box(T value)")]
+    [InlineData("N.Outer.Box<T>.Box", "Box(T value)")]
+    [InlineData("Box<T>.Box", "Box(T value)")]
+    [InlineData("N.Outer.Box<T>.Box<T>", "Box(T value)")]
+    [InlineData("N.Pair<K>.Item.Item", "Item(K key)")]
+    public void GetMethodSource_FindsTheMember(string name, string declaration)
+    {
+        var item = Assert.Single(GetMethodSourceLogic.Execute(_resolver, _metadata, [name]));
+
+        Assert.Equal("ok", item.Status);
+        Assert.Contains(declaration, item.Source, StringComparison.Ordinal);
+    }
+
+    // Each candidate has to work as the next request.
+    [Fact]
+    public void GetMethodSource_AmbiguousGenericConstructor_NamesCandidatesThatResolve()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Box.cs", """
+            namespace A { public class Box<T> { public Box(T a) { } } }
+            namespace B { public class Box<T> { public Box(T b) { } } }
+            """));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var item = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Box.Box"]));
+
+        Assert.Equal("ambiguous", item.Status);
+        Assert.Equal(["A.Box<T>.Box<T>", "B.Box<T>.Box<T>"], item.Candidates!.Order(StringComparer.Ordinal));
+        Assert.All(GetMethodSourceLogic.Execute(resolver, metadata, item.Candidates!), i => Assert.Equal("ok", i.Status));
+    }
+
+    [Theory]
+    [InlineData("Outer.Inner.Inner", "Inner")]
+    [InlineData("Outer.Inner..ctor", "Inner")]
+    [InlineData("Outer.Box.Box", "Box")]
+    [InlineData("Outer.Box<T>.Box", "Box")]
+    [InlineData("N.Outer.Box<T>.Box", "Box")]
+    [InlineData("Box<T>.Box", "Box")]
+    public void ChangeSignature_FindsTheConstructor(string name, string type)
+    {
+        var constructor = ChangeSignatureLogic.ResolveMethod(_resolver, name);
+
+        Assert.Equal(Microsoft.CodeAnalysis.MethodKind.Constructor, constructor.MethodKind);
+        Assert.Equal(type, constructor.ContainingType.Name);
+    }
 
     [Fact]
     public void GetTypeHierarchy_FindsTheType()

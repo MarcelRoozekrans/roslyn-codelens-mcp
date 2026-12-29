@@ -563,25 +563,49 @@ public partial class SymbolResolver
 
     /// <summary>
     /// The types a name refers to. A full name can match several types when projects declare the same name;
-    /// they are returned ordered by the path of their project file. A name that is no simple or full name can still name
-    /// a nested type by its containing types, "Outer.Inner" for <c>Ns.Outer.Inner</c>.
+    /// they are returned ordered by the path of their project file. Any other name can still name a nested type by its
+    /// containing types, "Outer.Inner" for <c>Ns.Outer.Inner</c>.
     /// </summary>
     public IReadOnlyList<INamedTypeSymbol> FindNamedTypes(string symbol)
         => FindIndexedTypes(symbol) is { Count: > 0 } types ? types : FindNestedTypes(symbol);
 
-    // "Outer.Inner": the types called Inner that a type called Outer contains.
+    // The nested types whose full name this is, or the end of it from a containing type on.
     private IReadOnlyList<INamedTypeSymbol> FindNestedTypes(string symbol)
     {
-        var lastDot = symbol.LastIndexOf('.');
-        if (lastDot <= 0)
-            return [];
-
-        var containing = FindNamedTypes(symbol[..lastDot]);
-        return containing.Count == 0
+        var name = TypeArgumentLists.Strip(symbol);
+        var lastDot = name.LastIndexOf('.');
+        return lastDot <= 0
             ? []
-            : FindIndexedTypes(symbol[(lastDot + 1)..])
-                .Where(type => type.ContainingType is { } outer && containing.Contains(outer, _typeComparer))
-                .ToList();
+            : FindIndexedTypes(name[(lastDot + 1)..]).Where(type => IsNamedByContainingTypes(type, symbol)).ToList();
+    }
+
+    // Each type of the name has its type parameters as declared, or none: "Outer.Box<int>" names no type, as
+    // "Ns.Outer.Box<int>" does not.
+    private static bool IsNamedByContainingTypes(INamedTypeSymbol type, ReadOnlySpan<char> name)
+    {
+        for (var current = type; current != null; current = current.ContainingType)
+        {
+            if (current.Arity > 0)
+            {
+                var typeParameters = $"<{string.Join(", ", current.TypeParameters.Select(p => p.Name))}>";
+                if (name.EndsWith(typeParameters, StringComparison.Ordinal))
+                    name = name[..^typeParameters.Length];
+            }
+
+            if (!name.EndsWith(current.Name, StringComparison.Ordinal))
+                return false;
+
+            name = name[..^current.Name.Length];
+            if (name.IsEmpty)
+                return true;
+            if (name[^1] != '.')
+                return false;
+
+            name = name[..^1];
+        }
+
+        return type.ContainingNamespace is { IsGlobalNamespace: false } ns
+            && name.SequenceEqual(ns.ToDisplayString());
     }
 
     // The types whose simple or full name this is.
@@ -655,7 +679,7 @@ public partial class SymbolResolver
     /// The types a constructor request names. The simple-name index holds generic types without their type parameters,
     /// so a simple generic name ("Box&lt;T&gt;") is looked up as "Box" and kept to the types of the same arity.
     /// </summary>
-    private IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(string typeName)
+    internal IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(string typeName)
     {
         // As metadata spells it: "Ns.Outer`1+Box`1".
         if (typeName.AsSpan().ContainsAny('`', '+'))
@@ -670,18 +694,17 @@ public partial class SymbolResolver
 
         var types = FindNamedTypes(typeName);
         var stripped = TypeArgumentLists.Strip(typeName);
-        if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal))
+        if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal) || stripped.Contains('.'))
             return types;
 
         var arity = TypeArgumentLists.Count(typeName[stripped.Length..]);
-        // A full name is indexed with its type parameters, so "Ns.Box<U>" does not name Ns.Box<T>.
-        var named = stripped.Contains('.', StringComparison.Ordinal) ? FindNestedTypes(stripped) : FindNamedTypes(stripped);
-        return named.Where(t => t.Arity == arity).ToList();
+        return FindNamedTypes(stripped).Where(t => t.Arity == arity).ToList();
     }
 
     /// <summary>
     /// The type part of a constructor request ("Ns.Type.Type" or "Ns.Type..ctor"), or null for any other name. A
-    /// generic type may be named with its type parameters, "Ns.Box&lt;T&gt;.Box", or its arity, "Ns.Box`1.Box".
+    /// generic type may be named with its type parameters, "Ns.Box&lt;T&gt;.Box", or its arity, "Ns.Box`1.Box". The type
+    /// parameters may be repeated, "Ns.Box&lt;T&gt;.Box&lt;T&gt;", which is how the candidates of an ambiguous request are listed.
     /// </summary>
     internal static string? GetConstructorTypeName(string symbol)
     {
@@ -698,8 +721,15 @@ public partial class SymbolResolver
         var typePart = symbol[..lastDot];
         var memberPart = symbol[(lastDot + 1)..];
         var typeSimpleName = StripArity(TypeArgumentLists.Strip(typePart).Split('.', '+')[^1]);
-        return string.Equals(typeSimpleName, memberPart, StringComparison.Ordinal) ? typePart : null;
+        return string.Equals(typeSimpleName, memberPart, StringComparison.Ordinal) || RepeatsTypeParameters(typePart, memberPart)
+            ? typePart
+            : null;
     }
+
+    // "Ns.Box<T>" and "Box<T>".
+    private static bool RepeatsTypeParameters(string typePart, string memberPart)
+        => memberPart.EndsWith('>') && (string.Equals(typePart, memberPart, StringComparison.Ordinal)
+            || (typePart.EndsWith(memberPart, StringComparison.Ordinal) && typePart[^(memberPart.Length + 1)] is '.' or '+'));
 
 
     /// <summary>
@@ -883,7 +913,11 @@ public partial class SymbolResolver
         if (types.Count > 0)
             return types.Cast<ISymbol>().ToList();
 
-        return query.Select(FindMembersByName(query), out ambiguity);
+        var members = query.Select(FindMembersByName(query), out ambiguity);
+        // With its type parameters, "Outer.Box<T>", a nested type is not a member name.
+        return members.Count > 0
+            ? members
+            : query.Select(FindNamedTypes(query, query.Name)).Cast<ISymbol>().ToList();
     }
 
     public IReadOnlyDictionary<string, List<INamedTypeSymbol>> TypesBySimpleName => _typesBySimpleName;

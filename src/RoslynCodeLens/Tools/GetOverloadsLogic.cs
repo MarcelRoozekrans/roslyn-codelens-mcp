@@ -41,27 +41,24 @@ public static class GetOverloadsLogic
     private static (INamedTypeSymbol? Type, string Name) ResolveContainingTypeAndName(
         SymbolResolver resolver, MetadataSymbolResolver metadata, string symbol)
     {
-        var parts = symbol.Split('.');
-        if (parts.Length < 2) return (null, string.Empty);
+        var lastDot = symbol.LastIndexOf('.');
+        if (lastDot < 0) return (null, string.Empty);
 
-        var lastSegment = parts[^1];
-        var typeName = string.Join('.', parts[..^1]);
-        var typeNameLastSegment = parts[^2];
-
-        // Constructor case: Type.Type → resolve as ".ctor" on Type.
+        // Constructor case: Type.Type or Type..ctor → resolve as ".ctor" on Type.
         // Known ambiguities (rare in practice; not handled here):
         //   - Nested type sharing the outer's name (`Foo.Foo` could mean nested-type lookup).
         //   - Namespace named like a type (`MyApp.MyApp`) — interpreted as ctor; falls through
         //     to empty result if no such ctor exists.
         // Ordinary self-named static methods aren't reachable via this heuristic; they'd
         // need to be queried with the containing type's parent qualifier.
-        var isConstructor = string.Equals(lastSegment, typeNameLastSegment, StringComparison.Ordinal);
-        var methodName = isConstructor ? ".ctor" : lastSegment;
+        var constructorType = SymbolResolver.GetConstructorTypeName(symbol);
+        var isConstructor = constructorType != null;
+        var methodName = isConstructor ? ".ctor" : symbol[(lastDot + 1)..];
 
         // 1) Source path: SymbolResolver.FindMethods works for ordinary methods. For
         //    constructors, walk types directly because FindMethods uses the literal
         //    segment as the member name.
-        if (!isConstructor)
+        if (constructorType == null)
         {
             var methods = resolver.FindMethods(symbol);
             if (methods.Count > 0)
@@ -69,7 +66,7 @@ public static class GetOverloadsLogic
         }
         else
         {
-            foreach (var type in resolver.FindNamedTypes(typeName))
+            foreach (var type in resolver.FindConstructorTypes(constructorType))
                 if (type.GetMembers(".ctor").OfType<IMethodSymbol>().Any())
                     return (type, methodName);
         }

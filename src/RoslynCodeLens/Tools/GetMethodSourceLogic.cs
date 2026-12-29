@@ -95,16 +95,10 @@ public static class GetMethodSourceLogic
     {
         // The constructor form must be checked first: constructors are named ".ctor"/".cctor", so the member index never
         // matches them under the type's name.
-        var lastDot = lookup.LastIndexOf('.');
-        if (lastDot > 0)
+        if (SymbolResolver.GetConstructorTypeName(lookup) is { } typeName
+            && resolver.FindConstructorTypes(typeName) is { Count: > 0 } types)
         {
-            var typePart = lookup[..lastDot];
-            if (string.Equals(typePart.Split('.')[^1], lookup[(lastDot + 1)..], StringComparison.Ordinal))
-            {
-                var types = resolver.FindSymbols(typePart).OfType<INamedTypeSymbol>().ToList<ISymbol>();
-                if (types.Count > 0)
-                    return (types, true);
-            }
+            return (types, true);
         }
 
         var matches = resolver.FindSymbols(lookup);

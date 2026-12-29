@@ -195,16 +195,10 @@ public static class ChangeSignatureLogic
     /// </summary>
     private static List<INamedTypeSymbol>? TryResolveConstructorForm(SymbolResolver resolver, string method)
     {
-        var lastDot = method.LastIndexOf('.');
-        if (lastDot <= 0)
+        if (SymbolResolver.GetConstructorTypeName(method) is not { } typeName)
             return null;
 
-        var typePart = method[..lastDot];
-        var memberPart = method[(lastDot + 1)..];
-        if (!string.Equals(typePart.Split('.')[^1], memberPart, StringComparison.Ordinal))
-            return null;
-
-        var types = resolver.FindNamedTypes(typePart);
+        var types = resolver.FindConstructorTypes(typeName);
         if (types.Count == 0)
             return null;
 
