@@ -794,14 +794,9 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         {
             if (target is ITypeParameterSymbol parameter)
                 return parameter.ConstraintTypes.All(constraint => MayBe(created, constraint));
-            if (target.TypeKind is not (TypeKind.Class or TypeKind.Interface)
-                || semanticModel.Compilation.ClassifyCommonConversion(created, target).IsImplicit)
-            {
-                return true;
-            }
-
-            return (MentionsTypeParameter(target) || MentionsTypeParameter(created))
-                && (created.AllInterfaces.Any(IsSameGeneric) || BaseTypesOf(created).Any(IsSameGeneric));
+            return semanticModel.Compilation.ClassifyCommonConversion(created, target).IsImplicit
+                || (MentionsTypeParameter(target) || MentionsTypeParameter(created))
+                    && (created.AllInterfaces.Any(IsSameGeneric) || BaseTypesOf(created).Any(IsSameGeneric));
 
             bool IsSameGeneric(ITypeSymbol type)
                 => SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, target.OriginalDefinition);

@@ -36,6 +36,13 @@ public class FindDisposableMisuseCaughtThrowTests
 
         public class UnmarkedException : Exception { }
 
+        public class CodedException<TCode> : Exception { }
+
+        public class NumberedException : CodedException<int>, IComparable<int[]>
+        {
+            public int CompareTo(int[]? other) => 0;
+        }
+
         public class ComparedException : Exception, IComparable<ComparedException>
         {
             public int CompareTo(ComparedException? other) => 0;
@@ -1313,6 +1320,81 @@ public class FindDisposableMisuseCaughtThrowTests
                     _f = s;
                 }
                 catch (ComparedException) { }
+            }
+
+            public void CastToGenericBaseClassMaySucceed<T>(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (CodedException<T>)(Exception)new NumberedException();
+                    _f = s;
+                }
+                catch (NumberedException) { }
+            }
+
+            public void CastToOtherGenericBaseClassFails<T>(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (CodedException<T>)(Exception)new UnmarkedException();
+                    _f = s;
+                }
+                catch (UnmarkedException) { }
+            }
+
+            public void CastOfNewGenericObjectMaySucceed<T>(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (CodedException<int>)(Exception)new CodedException<T>();
+                    _f = s;
+                }
+                catch (CodedException<T>) { }
+            }
+
+            public void CastToInterfaceOfArrayMaySucceed<T>(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (Exception)(IComparable<T[]>)new NumberedException();
+                    _f = s;
+                }
+                catch (NumberedException) { }
+            }
+
+            public void CastThroughDynamicKeepsItsType<T>(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (Exception)(dynamic)new IOException();
+                    _f = s;
+                }
+                catch (IOException) { }
+            }
+
+            public void CatchVariableThrownInTwoPlaces(bool k, bool other)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        if (k) throw new FileNotFoundException();
+                        _f = s;
+                    }
+                    catch (IOException e2)
+                    {
+                        if (other) throw e2;
+                        Check();
+                        throw e2;
+                    }
+                }
+                catch (DirectoryNotFoundException) { }
             }
 
             public void CatchVariableThrownAsBaseType(bool k)
