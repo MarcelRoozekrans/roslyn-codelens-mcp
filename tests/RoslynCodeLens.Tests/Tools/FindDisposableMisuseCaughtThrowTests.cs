@@ -25,6 +25,13 @@ public class FindDisposableMisuseCaughtThrowTests
             public void Renew(ref Exception e) => e = new IOException();
         }
 
+        public class CountedException : Exception
+        {
+            public static CountedException operator ++(CountedException e) => new LateException();
+        }
+
+        public sealed class LateException : CountedException { }
+
         public interface IMarker { }
 
         public sealed class MarkedException : Exception, IMarker { }
@@ -36,6 +43,8 @@ public class FindDisposableMisuseCaughtThrowTests
             private static bool Check() => DateTime.Now.Ticks % 2 == 0;
             private static void Log(Exception e) { }
             private static Exception Other() => new IOException();
+
+            private static bool Replace(out Exception e) { e = Other(); return true; }
             private static void Renew(ref Exception e) => e = new IOException();
 
             // ============ REPORTED ============
@@ -481,7 +490,7 @@ public class FindDisposableMisuseCaughtThrowTests
                 catch (IOException) { }
             }
 
-            public void CatchVariableReplacedThroughReadOnlyReference()
+            public void CatchVariableIncremented()
             {
                 Stream? s = null;
                 try
@@ -489,15 +498,43 @@ public class FindDisposableMisuseCaughtThrowTests
                     try
                     {
                         s = new MemoryStream(); // leak
-                        throw new InvalidOperationException();
+                        throw new CountedException();
                     }
-                    catch (Exception e2)
+                    catch (CountedException e2) { e2++; throw e2; }
+                }
+                catch (LateException) { }
+            }
+
+            public void CatchVariableReplacedInFilter(bool k)
+            {
+                try
+                {
+                    try { Check(); }
+                    catch (ArgumentException) { }
+                    catch (Exception e2) when ((e2 = Other()) != null)
                     {
-                        System.Runtime.CompilerServices.Unsafe.AsRef(in e2) = Other();
-                        throw e2;
+                        Stream s = new MemoryStream(); // leak
+                        if (k) throw e2;
+                        _f = s;
                     }
                 }
-                catch (IOException) { }
+                catch (ArgumentException) { }
+            }
+
+            public void CatchVariableReplacedThroughOutInFilter(bool k)
+            {
+                try
+                {
+                    try { Check(); }
+                    catch (ArgumentException) { }
+                    catch (Exception e2) when (Replace(out e2))
+                    {
+                        Stream s = new MemoryStream(); // leak
+                        if (k) throw e2;
+                        _f = s;
+                    }
+                }
+                catch (ArgumentException) { }
             }
 
             // The filter declares the variable, so it is not what the catch took.
@@ -902,6 +939,21 @@ public class FindDisposableMisuseCaughtThrowTests
                     catch (Exception e2) { Log(e2); throw e2; }
                 }
                 catch (IOException) { }
+            }
+
+            public void CatchVariableThrownAsBaseType(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        if (k) throw new IOException();
+                        _f = s;
+                    }
+                    catch (IOException e2) { throw (Exception)e2; }
+                }
+                catch (ArgumentException) { }
             }
 
             public void CatchVariableThrownFromNestedCatch(bool k)
