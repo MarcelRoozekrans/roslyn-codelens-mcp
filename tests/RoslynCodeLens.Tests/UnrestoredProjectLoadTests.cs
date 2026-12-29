@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.CodeAnalysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
@@ -15,8 +16,12 @@ public sealed class UnrestoredProjectLoadTests : IDisposable
 
     private string SolutionPath => Path.Combine(_directory, "Demo.slnx");
 
+    // A manager made with CreateFromLoaded does not own the workspace, so the test class disposes it.
+    private Workspace? _unrestoredWorkspace;
+
     public void Dispose()
     {
+        _unrestoredWorkspace?.Dispose();
         Directory.Delete(_directory, recursive: true);
         File.Delete(FixtureRestore.LockPath(SolutionPath));
     }
@@ -216,6 +221,7 @@ public sealed class UnrestoredProjectLoadTests : IDisposable
             Path.Combine(_directory, "Demo", "Resolver.cs"),
             "namespace Demo; public class Resolver : Newtonsoft.Json.Serialization.DefaultContractResolver { }");
         var loaded = await new SolutionLoader().LoadAsync(SolutionPath);
+        _unrestoredWorkspace = loaded.Solution.Workspace;
         return MultiSolutionManager.CreateForTesting(
             new Dictionary<string, SolutionManager>(StringComparer.Ordinal) { [SolutionPath] = SolutionManager.CreateFromLoaded(loaded) },
             SolutionPath);
