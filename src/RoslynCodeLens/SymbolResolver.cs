@@ -563,9 +563,29 @@ public partial class SymbolResolver
 
     /// <summary>
     /// The types a name refers to. A full name can match several types when projects declare the same name;
-    /// they are returned ordered by the path of their project file.
+    /// they are returned ordered by the path of their project file. A name that is no simple or full name can still name
+    /// a nested type by its containing types, "Outer.Inner" for <c>Ns.Outer.Inner</c>.
     /// </summary>
     public IReadOnlyList<INamedTypeSymbol> FindNamedTypes(string symbol)
+        => FindIndexedTypes(symbol) is { Count: > 0 } types ? types : FindNestedTypes(symbol);
+
+    // "Outer.Inner": the types called Inner that a type called Outer contains.
+    private IReadOnlyList<INamedTypeSymbol> FindNestedTypes(string symbol)
+    {
+        var lastDot = symbol.LastIndexOf('.');
+        if (lastDot <= 0)
+            return [];
+
+        var containing = FindNamedTypes(symbol[..lastDot]);
+        return containing.Count == 0
+            ? []
+            : FindIndexedTypes(symbol[(lastDot + 1)..])
+                .Where(type => type.ContainingType is { } outer && containing.Contains(outer, _typeComparer))
+                .ToList();
+    }
+
+    // The types whose simple or full name this is.
+    private IReadOnlyList<INamedTypeSymbol> FindIndexedTypes(string symbol)
     {
         if (symbol.Contains('.', StringComparison.Ordinal))
         {
@@ -650,11 +670,13 @@ public partial class SymbolResolver
 
         var types = FindNamedTypes(typeName);
         var stripped = TypeArgumentLists.Strip(typeName);
-        if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal) || stripped.Contains('.'))
+        if (types.Count > 0 || string.Equals(stripped, typeName, StringComparison.Ordinal))
             return types;
 
         var arity = TypeArgumentLists.Count(typeName[stripped.Length..]);
-        return FindNamedTypes(stripped).Where(t => t.Arity == arity).ToList();
+        // A full name is indexed with its type parameters, so "Ns.Box<U>" does not name Ns.Box<T>.
+        var named = stripped.Contains('.', StringComparison.Ordinal) ? FindNestedTypes(stripped) : FindNamedTypes(stripped);
+        return named.Where(t => t.Arity == arity).ToList();
     }
 
     /// <summary>
@@ -854,7 +876,10 @@ public partial class SymbolResolver
     {
         var query = SignatureQuery.Parse(symbol);
 
-        var types = query.Select(FindNamedTypes(query, query.Name), out ambiguity);
+        // A nested type named by its containing types is also a member of them. The member lookup finds it, together with
+        // the members of that name in other types.
+        var types = query.Select(
+            query.IsDocumentationId ? FindTypesOfAnyArity(query.Name) : FindIndexedTypes(query.Name), out ambiguity);
         if (types.Count > 0)
             return types.Cast<ISymbol>().ToList();
 
