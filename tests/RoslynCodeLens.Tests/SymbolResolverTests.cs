@@ -147,7 +147,9 @@ public class SymbolResolverTests : IAsyncLifetime
             }
             public class Generic<K> { public class Item<V> { public void Take() { } } }
             public class Other { public class Inner { public void Go() { } } }
+            public class @class { public class @event { public void Go() { } } }
         }
+        public class Global { public class Part<P> { } }
         """;
 
     // Two types are called Inner, so a request that lost its outer type would find both (#821).
@@ -162,6 +164,11 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Generic<K>.Item", "N.Generic<K>.Item<V>")]
     [InlineData("Generic.Item<V>", "N.Generic<K>.Item<V>")]
     [InlineData("N.Generic<K>.Item", "N.Generic<K>.Item<V>")]
+    [InlineData("@class.@event", "N.@class.@event")]
+    [InlineData("class.event", "N.@class.@event")]
+    [InlineData("@class.event", "N.@class.@event")]
+    [InlineData("@event", "N.@class.@event")]
+    [InlineData("Global.Part", "Global.Part<P>")]
     [InlineData("Other.Inner", "N.Other.Inner")]
     public void FindNamedTypes_NestedTypeWithoutTheNamespace_IsFound(string name, string expected)
     {
@@ -178,6 +185,9 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Outer.Box<int>")]
     [InlineData("Outer.Box<T, U>")]
     [InlineData("uter.Inner")]
+    [InlineData("XOuter.Inner")]
+    [InlineData("@@class.@event")]
+    [InlineData("N.Global.Part")]
     [InlineData("M.Outer.Inner")]
     [InlineData("N.N.Generic<K>.Item")]
     [InlineData(".Generic<K>.Item")]
@@ -242,6 +252,9 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Outer.Inner.Inner(int)", "N.Outer.Inner.Inner(int)")]
     [InlineData("Outer.Box.Box", "N.Outer.Box<T>.Box(T)")]
     [InlineData("Outer.Box<T>.Box", "N.Outer.Box<T>.Box(T)")]
+    [InlineData("Outer.Box<T>.Box<T>", "N.Outer.Box<T>.Box(T)")]
+    [InlineData("Box<T>.Box<T>", "N.Outer.Box<T>.Box(T)")]
+    [InlineData("Box<int>.Box", "N.Outer.Box<T>.Box(T)")]
     public void FindConstructors_OfANestedTypeWithoutTheNamespace_AreFound(string name, string expected)
     {
         var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
@@ -250,12 +263,17 @@ public class SymbolResolverTests : IAsyncLifetime
         Assert.Equal(expected, constructor.ToDisplayString());
     }
 
-    [Fact]
-    public void FindConstructors_NestedTypeWithAnotherArity_AreNotFound()
+    [Theory]
+    [InlineData("Outer.Box<T, U>.Box")]
+    [InlineData("Outer.Box<int>.Box")]
+    [InlineData("Outer.Box<T>.ox<T>")]
+    [InlineData("Outer.Box<T>.Inner<T>")]
+    [InlineData("Box<T, U>.Box")]
+    public void FindConstructors_OtherTypeParametersOrAnotherName_AreNotFound(string name)
     {
         var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
 
-        Assert.Empty(resolver.FindConstructors(SignatureQuery.Parse("Outer.Box<T, U>.Box")));
+        Assert.Empty(resolver.FindConstructors(SignatureQuery.Parse(name)));
     }
 
     [Fact]

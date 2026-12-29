@@ -198,7 +198,7 @@ public static class ChangeSignatureLogic
         if (SymbolResolver.GetConstructorTypeName(method) is not { } typeName)
             return null;
 
-        var types = resolver.FindConstructorTypes(typeName);
+        var types = resolver.FindConstructorTypes(typeName, asDeclared: true);
         if (types.Count == 0)
             return null;
 

@@ -1,3 +1,4 @@
+using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
@@ -28,6 +29,7 @@ public class NestedTypeNameTests
                         public virtual void Go() { }
                     }
                     public class Box<T> { public Box(T value) { } }
+                    public interface IPart { }
                 }
                 public class Pair<K> { public class Item<V> { public Item(K key) { } } }
                 public class Derived : Outer.Inner
@@ -122,6 +124,25 @@ public class NestedTypeNameTests
         Assert.Equal("ok", item.Status);
         Assert.Contains(declaration, item.Source, StringComparison.Ordinal);
     }
+
+    // change_signature writes the constructor it finds, so these tools take the type parameters only as declared.
+    [Theory]
+    [InlineData("Box<int>.Box")]
+    [InlineData("Box<U>.Box")]
+    [InlineData("Outer.Box<int>.Box")]
+    [InlineData("N.Outer.Box<int>.Box")]
+    [InlineData("Box<int>..ctor")]
+    public void ConstructorOfOtherTypeArguments_IsNotFound(string name)
+    {
+        Assert.Empty(GetOverloadsLogic.Execute(_resolver, _metadata, name).Overloads);
+        Assert.Equal("notFound", Assert.Single(GetMethodSourceLogic.Execute(_resolver, _metadata, [name])).Status);
+        var error = Assert.Throws<McpToolException>(() => ChangeSignatureLogic.ResolveMethod(_resolver, name));
+        Assert.Equal(ToolErrorCode.SymbolNotFound, error.Code);
+    }
+
+    [Fact]
+    public void GetOverloads_ConstructorOfAnInterface_HasNone()
+        => Assert.Empty(GetOverloadsLogic.Execute(_resolver, _metadata, "Outer.IPart.IPart").Overloads);
 
     // Each candidate has to work as the next request.
     [Fact]

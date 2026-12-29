@@ -567,7 +567,10 @@ public partial class SymbolResolver
     /// containing types, "Outer.Inner" for <c>Ns.Outer.Inner</c>.
     /// </summary>
     public IReadOnlyList<INamedTypeSymbol> FindNamedTypes(string symbol)
-        => FindIndexedTypes(symbol) is { Count: > 0 } types ? types : FindNestedTypes(symbol);
+    {
+        var types = FindIndexedTypes(symbol);
+        return types.Count > 0 ? types : FindNestedTypes(symbol);
+    }
 
     // The nested types whose full name this is, or the end of it from a containing type on.
     private IReadOnlyList<INamedTypeSymbol> FindNestedTypes(string symbol)
@@ -576,12 +579,12 @@ public partial class SymbolResolver
         var lastDot = name.LastIndexOf('.');
         return lastDot <= 0
             ? []
-            : FindIndexedTypes(name[(lastDot + 1)..]).Where(type => IsNamedByContainingTypes(type, symbol)).ToList();
+            : FindIndexedTypes(name[(lastDot + 1)..]).Where(type => IsNamedAsDeclared(type, symbol)).ToList();
     }
 
-    // Each type of the name has its type parameters as declared, or none: "Outer.Box<int>" names no type, as
-    // "Ns.Outer.Box<int>" does not.
-    private static bool IsNamedByContainingTypes(INamedTypeSymbol type, ReadOnlySpan<char> name)
+    // Whether the name is the type's own, or that from a containing type or the namespace on. Each type in it has its
+    // type parameters as declared, or none: "Outer.Box<int>" names no type, as "Ns.Outer.Box<int>" does not.
+    private static bool IsNamedAsDeclared(INamedTypeSymbol type, ReadOnlySpan<char> name)
     {
         for (var current = type; current != null; current = current.ContainingType)
         {
@@ -596,6 +599,8 @@ public partial class SymbolResolver
                 return false;
 
             name = name[..^current.Name.Length];
+            if (name.EndsWith("@", StringComparison.Ordinal))
+                name = name[..^1];
             if (name.IsEmpty)
                 return true;
             if (name[^1] != '.')
@@ -623,7 +628,8 @@ public partial class SymbolResolver
                 : [];
         }
 
-        return _typesBySimpleName.TryGetValue(symbol, out var list)
+        // "@class" is the type that is called class.
+        return _typesBySimpleName.TryGetValue(symbol.StartsWith('@') ? symbol[1..] : symbol, out var list)
             ? list
             : [];
     }
@@ -679,7 +685,10 @@ public partial class SymbolResolver
     /// The types a constructor request names. The simple-name index holds generic types without their type parameters,
     /// so a simple generic name ("Box&lt;T&gt;") is looked up as "Box" and kept to the types of the same arity.
     /// </summary>
-    internal IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(string typeName)
+    /// <param name="typeName">The type part of the request.</param>
+    /// <param name="asDeclared">Whether the type parameters have to be those of the declaration, for a tool that can write
+    /// the constructor: "Box&lt;int&gt;" is then not <c>Box&lt;T&gt;</c>.</param>
+    internal IReadOnlyList<INamedTypeSymbol> FindConstructorTypes(string typeName, bool asDeclared = false)
     {
         // As metadata spells it: "Ns.Outer`1+Box`1".
         if (typeName.AsSpan().ContainsAny('`', '+'))
@@ -698,7 +707,9 @@ public partial class SymbolResolver
             return types;
 
         var arity = TypeArgumentLists.Count(typeName[stripped.Length..]);
-        return FindNamedTypes(stripped).Where(t => t.Arity == arity).ToList();
+        return FindNamedTypes(stripped)
+            .Where(t => t.Arity == arity && (!asDeclared || IsNamedAsDeclared(t, typeName)))
+            .ToList();
     }
 
     /// <summary>

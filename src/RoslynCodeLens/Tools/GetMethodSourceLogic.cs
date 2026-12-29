@@ -96,7 +96,7 @@ public static class GetMethodSourceLogic
         // The constructor form must be checked first: constructors are named ".ctor"/".cctor", so the member index never
         // matches them under the type's name.
         if (SymbolResolver.GetConstructorTypeName(lookup) is { } typeName
-            && resolver.FindConstructorTypes(typeName) is { Count: > 0 } types)
+            && resolver.FindConstructorTypes(typeName, asDeclared: true) is { Count: > 0 } types)
         {
             return (types, true);
         }

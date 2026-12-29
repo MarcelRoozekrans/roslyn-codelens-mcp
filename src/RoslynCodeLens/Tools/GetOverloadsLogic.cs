@@ -66,7 +66,7 @@ public static class GetOverloadsLogic
         }
         else
         {
-            foreach (var type in resolver.FindConstructorTypes(constructorType))
+            foreach (var type in resolver.FindConstructorTypes(constructorType, asDeclared: true))
                 if (type.GetMembers(".ctor").OfType<IMethodSymbol>().Any())
                     return (type, methodName);
         }
