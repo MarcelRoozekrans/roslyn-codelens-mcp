@@ -1,4 +1,5 @@
 using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using RoslynCodeLens.Metadata;
 
 namespace RoslynCodeLens.Tests.Metadata;
@@ -81,6 +82,59 @@ public sealed class PEFileCacheTests : IDisposable
         DropEntry(drop);
 
         Assert.True(IsClosed());
+    }
+
+    // A build can replace a file and keep its timestamp. The reader that found the wrong build then drops the entry and
+    // reads again, and a slower call can store the old file in the meantime (#864).
+    [ReplaceOpenFileFact]
+    public async Task Open_WhenASlowerCallStoresAnOlderFile_ReturnsTheFileItRead()
+    {
+        var timeout = TimeSpan.FromSeconds(30);
+        var older = ModuleVersion(_path);
+        using var olderRead = new ManualResetEventSlim();
+        using var storeOlder = new ManualResetEventSlim();
+        // The hooks do not throw, which would leave the file that was just read open. Their results are checked below.
+        var waitedForNewer = false;
+        var olderStoredFirst = false;
+        _cache.FileReadForTest = () =>
+        {
+            olderRead.Set();
+            waitedForNewer = storeOlder.Wait(timeout);
+        };
+        var slower = Task.Run(() => _cache.Open(_path));
+        try
+        {
+            Assert.True(olderRead.Wait(timeout));
+
+            ReplaceKeepingTimestamp(typeof(PEFileCache).Assembly.Location);
+            var newer = ModuleVersion(_path);
+            Assert.NotEqual(older, newer);
+            _cache.Invalidate(_path);
+            _cache.FileReadForTest = () =>
+            {
+                storeOlder.Set();
+                olderStoredFirst = Task.WaitAny([slower], timeout) == 0;
+            };
+            using var reread = _cache.Open(_path);
+            _cache.FileReadForTest = null;
+
+            Assert.True(olderStoredFirst);
+            Assert.Equal(newer, ModuleVersion(reread));
+            AssertReadable(reread);
+            // The slower call still reads the file that was replaced in the cache.
+            var replaced = await slower;
+            Assert.True(waitedForNewer);
+            Assert.Equal(older, ModuleVersion(replaced));
+            AssertReadable(replaced);
+            using var next = _cache.Open(_path);
+            Assert.Same(reread.File, next.File);
+        }
+        finally
+        {
+            // Also after a failed assertion: the slower call would be left waiting, with its file open.
+            storeOlder.Set();
+            (await slower).Dispose();
+        }
     }
 
     [Theory]
@@ -170,6 +224,24 @@ public sealed class PEFileCacheTests : IDisposable
                 break;
         }
     }
+
+    private void ReplaceKeepingTimestamp(string source)
+    {
+        var timestamp = File.GetLastWriteTimeUtc(_path);
+        File.Delete(_path);
+        File.Copy(source, _path);
+        File.SetLastWriteTimeUtc(_path, timestamp);
+    }
+
+    private static Guid ModuleVersion(string path)
+    {
+        using var reader = new PEReader(File.OpenRead(path));
+        return ModuleVersion(reader.GetMetadataReader());
+    }
+
+    private static Guid ModuleVersion(PEFileLease lease) => ModuleVersion(lease.File.Metadata);
+
+    private static Guid ModuleVersion(MetadataReader metadata) => metadata.GetGuid(metadata.GetModuleDefinition().Mvid);
 
     // Reads the bodies too: they come from the file, while the metadata can already be in memory.
     private static void AssertReadable(PEFileLease lease)
