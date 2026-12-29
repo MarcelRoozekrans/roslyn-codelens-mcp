@@ -32,6 +32,7 @@ public class NestedTypeNameTests
                     public interface IPart { }
                 }
                 public class Pair<K> { public class Item<V> { public Item(K key) { } } }
+                public class Kw<@class, V> { public Kw(V value) { } }
                 public class Derived : Outer.Inner
                 {
                     public Derived() : base(1) { }
@@ -104,6 +105,9 @@ public class NestedTypeNameTests
     [InlineData("Outer.Box<T>.Box", "N.Outer.Box<T>")]
     [InlineData("N.Outer.Box<T>.Box", "N.Outer.Box<T>")]
     [InlineData("Box<T>.Box", "N.Outer.Box<T>")]
+    [InlineData("Kw<@class, V>.Kw", "N.Kw<@class, V>")]
+    [InlineData("Kw<class,V>.Kw", "N.Kw<@class, V>")]
+    [InlineData("N.Kw<@class,V>.Kw", "N.Kw<@class, V>")]
     public void GetOverloads_FindsTheType(string name, string type)
         => Assert.Equal(type, GetOverloadsLogic.Execute(_resolver, _metadata, name).ContainingType);
 
@@ -129,6 +133,10 @@ public class NestedTypeNameTests
     [Theory]
     [InlineData("Box<int>.Box")]
     [InlineData("Box<U>.Box")]
+    [InlineData("Kw<@class>.Kw")]
+    [InlineData("Kw<V, @class>.Kw")]
+    [InlineData("Kw<@@class, V>.Kw")]
+    [InlineData("Kw<cl ass, V>.Kw")]
     [InlineData("Outer.Box<int>.Box")]
     [InlineData("N.Outer.Box<int>.Box")]
     [InlineData("Box<int>..ctor")]

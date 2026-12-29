@@ -6,9 +6,12 @@ internal static class TypeArgumentLists
     /// <summary>
     /// The name without the type argument list that ends it: "Ns.Box&lt;Ns.Item&gt;" becomes "Ns.Box".
     /// </summary>
-    public static string Strip(string name)
+    public static string Strip(string name) => name[..Strip(name.AsSpan()).Length];
+
+    /// <inheritdoc cref="Strip(string)"/>
+    public static ReadOnlySpan<char> Strip(ReadOnlySpan<char> name)
     {
-        if (!name.EndsWith('>'))
+        if (name.IsEmpty || name[^1] != '>')
             return name;
 
         var depth = 0;

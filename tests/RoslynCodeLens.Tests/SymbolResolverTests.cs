@@ -147,6 +147,7 @@ public class SymbolResolverTests : IAsyncLifetime
             }
             public class Generic<K> { public class Item<V> { public void Take() { } } }
             public class Other { public class Inner { public void Go() { } } }
+            public class Map<@in, V> { public class Entry<@out> { } }
             public class @class { public class @event { public void Go() { } } }
         }
         public class Global { public class Part<P> { } }
@@ -164,6 +165,8 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Generic<K>.Item", "N.Generic<K>.Item<V>")]
     [InlineData("Generic.Item<V>", "N.Generic<K>.Item<V>")]
     [InlineData("N.Generic<K>.Item", "N.Generic<K>.Item<V>")]
+    [InlineData("Map<@in, V>.Entry<@out>", "N.Map<@in, V>.Entry<@out>")]
+    [InlineData("Map<in,V>.Entry<out>", "N.Map<@in, V>.Entry<@out>")]
     [InlineData("@class.@event", "N.@class.@event")]
     [InlineData("class.event", "N.@class.@event")]
     [InlineData("@class.event", "N.@class.@event")]
@@ -184,6 +187,9 @@ public class SymbolResolverTests : IAsyncLifetime
     [InlineData("Outer.Missing")]
     [InlineData("Outer.Box<int>")]
     [InlineData("Outer.Box<T, U>")]
+    [InlineData("Outer.Box<>")]
+    [InlineData("Outer.Box>")]
+    [InlineData("Map<V, @in>.Entry")]
     [InlineData("uter.Inner")]
     [InlineData("XOuter.Inner")]
     [InlineData("@@class.@event")]

@@ -564,7 +564,8 @@ public partial class SymbolResolver
     /// <summary>
     /// The types a name refers to. A full name can match several types when projects declare the same name;
     /// they are returned ordered by the path of their project file. Any other name can still name a nested type by its
-    /// containing types, "Outer.Inner" for <c>Ns.Outer.Inner</c>.
+    /// containing types, "Outer.Inner" for <c>Ns.Outer.Inner</c>. Each type in that name has its type parameters as
+    /// declared, or none, and an escaped name may be written with or without its "@".
     /// </summary>
     public IReadOnlyList<INamedTypeSymbol> FindNamedTypes(string symbol)
     {
@@ -588,11 +589,13 @@ public partial class SymbolResolver
     {
         for (var current = type; current != null; current = current.ContainingType)
         {
-            if (current.Arity > 0)
+            var withoutTypeParameters = TypeArgumentLists.Strip(name);
+            if (withoutTypeParameters.Length < name.Length)
             {
-                var typeParameters = $"<{string.Join(", ", current.TypeParameters.Select(p => p.Name))}>";
-                if (name.EndsWith(typeParameters, StringComparison.Ordinal))
-                    name = name[..^typeParameters.Length];
+                if (!AreTypeParametersOf(current, name[withoutTypeParameters.Length..]))
+                    return false;
+
+                name = withoutTypeParameters;
             }
 
             if (!name.EndsWith(current.Name, StringComparison.Ordinal))
@@ -611,6 +614,18 @@ public partial class SymbolResolver
 
         return type.ContainingNamespace is { IsGlobalNamespace: false } ns
             && name.SequenceEqual(ns.ToDisplayString());
+    }
+
+    // Whether a list such as "<K, V>" has the names of the type's own type parameters. The space after a comma and the "@"
+    // of an escaped name may be left out.
+    private static bool AreTypeParametersOf(INamedTypeSymbol type, ReadOnlySpan<char> list)
+    {
+        var names = list[1..^1].ToString().Split(',');
+        return names.Length == type.Arity && type.TypeParameters.Zip(names).All(pair =>
+        {
+            var name = pair.Second.AsSpan().Trim();
+            return (name.StartsWith("@", StringComparison.Ordinal) ? name[1..] : name).SequenceEqual(pair.First.Name);
+        });
     }
 
     // The types whose simple or full name this is.
