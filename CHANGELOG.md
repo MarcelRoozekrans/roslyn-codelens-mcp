@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.30.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.29.0...v2.30.0) (2026-12-29)
+
+
+### Features
+
+* **find_disposable_misuse:** report a value lost through a caught throw ([#867](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/867)) ([5fcf176](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/5fcf17639a03be31d6a076c60cfdee588b28fbe0)), refs [#837](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/837)
+
 ## [2.29.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.28.1...v2.29.0) (2026-12-28)
 
 
