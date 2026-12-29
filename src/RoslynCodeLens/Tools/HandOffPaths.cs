@@ -746,8 +746,8 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         }
 
         // What `throw value` throws, following the casts around the value from the inside out. A
-        // new object keeps its exact type through them, or fails one to a class or an interface it
-        // is not: an `as` then gives null, any other cast throws an InvalidCastException. Throwing
+        // new object keeps its exact type through them, or fails one to a type it cannot be of, see
+        // MayBe: an `as` then gives null, any other cast throws an InvalidCastException. Throwing
         // null throws a NullReferenceException. Any other value is taken for one of its type, not
         // null, and a cast that narrows the type succeeds. `variable` is the local that is thrown,
         // when no cast narrows it.
@@ -774,8 +774,7 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                     type = cast.Type;
                     variable = null;
                 }
-                else if (cast.Type!.TypeKind is TypeKind.Class or TypeKind.Interface
-                         && !semanticModel.Compilation.ClassifyCommonConversion(type!, cast.Type).IsImplicit)
+                else if (!MayBe(type!, cast.Type!))
                 {
                     if (!cast.IsTryCast)
                         return Known("System.InvalidCastException");
@@ -787,6 +786,41 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
             Thrown Known(string name) => new(semanticModel.Compilation.GetTypeByMetadataName(name), Exact: true);
         }
+
+        // Whether an object of exactly the type `created` may be a `target`. For a type parameter it
+        // has to meet the constraints. A generic type that mentions a type parameter may be the one
+        // `created` derives from or implements, as `IComparable<T>` is for some `T`.
+        private bool MayBe(ITypeSymbol created, ITypeSymbol target)
+        {
+            if (target is ITypeParameterSymbol parameter)
+                return parameter.ConstraintTypes.All(constraint => MayBe(created, constraint));
+            if (target.TypeKind is not (TypeKind.Class or TypeKind.Interface)
+                || semanticModel.Compilation.ClassifyCommonConversion(created, target).IsImplicit)
+            {
+                return true;
+            }
+
+            return (MentionsTypeParameter(target) || MentionsTypeParameter(created))
+                && (created.AllInterfaces.Any(IsSameGeneric) || BaseTypesOf(created).Any(IsSameGeneric));
+
+            bool IsSameGeneric(ITypeSymbol type)
+                => SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, target.OriginalDefinition);
+        }
+
+        private static IEnumerable<ITypeSymbol> BaseTypesOf(ITypeSymbol type)
+        {
+            for (var current = type; current is not null; current = current.BaseType)
+                yield return current;
+        }
+
+        private static bool MentionsTypeParameter(ITypeSymbol type) => type switch
+        {
+            ITypeParameterSymbol => true,
+            IArrayTypeSymbol array => MentionsTypeParameter(array.ElementType),
+            INamedTypeSymbol named => named.TypeArguments.Any(MentionsTypeParameter)
+                || named.ContainingType is { } outer && MentionsTypeParameter(outer),
+            _ => false,
+        };
 
         // The innermost catch around `block`, or with `variable` the one that declares it, null
         // when none does. A catch with a filter declares it around both.

@@ -36,6 +36,11 @@ public class FindDisposableMisuseCaughtThrowTests
 
         public class UnmarkedException : Exception { }
 
+        public class ComparedException : Exception, IComparable<ComparedException>
+        {
+            public int CompareTo(ComparedException? other) => 0;
+        }
+
         public sealed class MarkedException : Exception, IMarker { }
 
         public class Cases
@@ -1209,6 +1214,105 @@ public class FindDisposableMisuseCaughtThrowTests
                     finally { s = new MemoryStream(); }
                 }
                 catch (IOException) when (k) { }
+            }
+
+            public void FailedAsTypeParameterMissesItsType<T>(bool k) where T : FileNotFoundException
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (new IOException() as T)!;
+                    _f = s;
+                }
+                catch (IOException) { }
+            }
+
+            public void FailedAsTypeParameterThrowsNull<T>(bool k) where T : FileNotFoundException
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (new IOException() as T)!;
+                    _f = s;
+                }
+                catch (NullReferenceException) { }
+            }
+
+            public void FailedTypeParameterCastMissesItsType<T>(bool k) where T : FileNotFoundException
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (T)(Exception)new IOException();
+                    _f = s;
+                }
+                catch (IOException) { }
+            }
+
+            public void FailedTypeParameterCastThrowsInvalidCast<T>(bool k) where T : FileNotFoundException
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (T)(Exception)new IOException();
+                    _f = s;
+                }
+                catch (InvalidCastException) { }
+            }
+
+            public void FailedCastThroughNestedConstraint<T, U>(bool k) where T : U where U : FileNotFoundException
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (new IOException() as T)!;
+                    _f = s;
+                }
+                catch (IOException) { }
+            }
+
+            public void FailedCastToTypeParameterWithInterface<T>(bool k) where T : Exception, IMarker
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (T)(Exception)new UnmarkedException();
+                    _f = s;
+                }
+                catch (UnmarkedException) { }
+            }
+
+            public void CastToTypeParameterMaySucceed<T>(bool k) where T : IOException
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (T)(Exception)new FileNotFoundException();
+                    _f = s;
+                }
+                catch (FileNotFoundException) { }
+            }
+
+            public void CastToTypeParameterComparedToItselfMaySucceed<T>(bool k) where T : Exception, IComparable<T>
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (T)(Exception)new ComparedException();
+                    _f = s;
+                }
+                catch (ComparedException) { }
+            }
+
+            public void CastToGenericInterfaceMaySucceed<T>(bool k) where T : class
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (Exception)(IComparable<T>)new ComparedException();
+                    _f = s;
+                }
+                catch (ComparedException) { }
             }
 
             public void CatchVariableThrownAsBaseType(bool k)
