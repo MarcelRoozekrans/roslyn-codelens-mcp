@@ -27,9 +27,11 @@ Tools that include a `summary` aggregate:
 - `find_references` — `{ status, byProject: { name: count }, byKind: { kind: count } }`; `status` is `notFound` when the name resolves to no symbol, `ok` otherwise
 - `find_callers` — `{ status, byProject: { name: count } }`; `status` is `notFound` when the name resolves to no method, `ok` otherwise
 - `find_implementations` — `{ status }`; `status` is `notFound` when the name resolves to no type or member, `ok` otherwise
-- `find_references`, `find_callers` and `find_implementations` add `unreliable: { reason, loadDiagnostics }` when the solution loaded degraded (for example a project that is not restored) or its last reload failed: results may be incomplete or out of date, so read `loadDiagnostics` for the cause and the fix (often `dotnet restore`) before trusting an empty or small result
+- `find_references`, `find_callers`, `find_implementations`, `go_to_definition` and `search_symbols` add `unreliable: { reason, loadDiagnostics }` when the solution loaded degraded (for example a project that is not restored) or its last reload failed: results may be incomplete or out of date, so read `loadDiagnostics` for the cause and the fix (often `dotnet restore`) before trusting an empty or small result. `get_type_hierarchy`, `get_symbol_context` and `get_type_overview` carry the same block as a field of their result, or in the `details` of a `SymbolNotFound` error. Other lookups do not carry it: check `loadDiagnostics` in `list_solutions`
 - `find_attribute_usages` — `{ byProject: { name: count } }`
-- `search_symbols`, `find_reflection_usage` — `{ byKind: {...} }`
+- `go_to_definition` — `{ unreliable }` when the load is degraded, otherwise `null`
+- `search_symbols` — `{ byKind: {...}, unreliable? }`
+- `find_reflection_usage` — `{ byKind: {...} }`
 - `find_unused_symbols` — `{ byKind: {...}, filteredOut: { testMethod, testContainer, mcpTool, generated, composition, interop, benchmark } }`
 - `find_naming_violations` — `{ byRule: {...}, bySource: { editorconfig, built-in } }`
 - `get_complexity_metrics` — `{ max, avg, overThreshold, maxCognitive }` — `max`/`avg`/`overThreshold` describe whichever metric `metric` selected; `maxCognitive` is always the cognitive one

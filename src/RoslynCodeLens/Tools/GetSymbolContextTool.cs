@@ -8,7 +8,9 @@ namespace RoslynCodeLens.Tools;
 public static class GetSymbolContextTool
 {
     [McpServerTool(Name = "get_symbol_context", ReadOnly = true),
-     Description("One-shot context dump for a type: namespace, base class, interfaces, injected dependencies, public members")]
+     Description("One-shot context dump for a type: namespace, base class, interfaces, injected dependencies, public members. " +
+                 "The result, or the details of a SymbolNotFound error, adds `unreliable` when the solution loaded degraded " +
+                 "or its last reload failed, and the answer may be incomplete or out of date.")]
     public static SymbolContext Execute(
         MultiSolutionManager manager,
         [Description("Type name (simple or fully qualified)")] string symbol,

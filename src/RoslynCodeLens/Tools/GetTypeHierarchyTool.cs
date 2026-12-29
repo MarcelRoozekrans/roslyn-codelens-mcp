@@ -8,7 +8,9 @@ namespace RoslynCodeLens.Tools;
 public static class GetTypeHierarchyTool
 {
     [McpServerTool(Name = "get_type_hierarchy", ReadOnly = true),
-     Description("Walk up (base classes, interfaces) and down (derived types) from a type")]
+     Description("Walk up (base classes, interfaces) and down (derived types) from a type. " +
+                 "The result, or the details of a SymbolNotFound error, adds `unreliable` when the solution loaded degraded " +
+                 "or its last reload failed, and the answer may be incomplete or out of date.")]
     public static TypeHierarchy Execute(
         MultiSolutionManager manager,
         [Description("Type name (simple or fully qualified)")] string symbol,
@@ -16,6 +18,6 @@ public static class GetTypeHierarchyTool
     {
         var sm = manager.Resolve(solution);
         var context = sm.EnsureLoaded();
-        return GetTypeHierarchyLogic.Execute(context.Resolver, context.Metadata, symbol);
+        return GetTypeHierarchyLogic.Execute(context.Resolver, context.Metadata, symbol, context.Loaded.LoadDiagnostics);
     }
 }

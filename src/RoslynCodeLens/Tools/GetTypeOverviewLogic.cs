@@ -9,7 +9,8 @@ public static class GetTypeOverviewLogic
     /// Returns a combined context + hierarchy + diagnostics view for a type, resolving
     /// both source-defined and metadata-only types. For metadata types the diagnostics
     /// list is empty by construction (the compiler does not attach diagnostics to
-    /// closed-source assemblies) and derived types are source-only.
+    /// closed-source assemblies) and derived types are source-only. A degraded load is reported once, on the
+    /// overview itself and not on its parts (<see cref="DegradedLoadNotice"/>).
     /// </summary>
     public static TypeOverview Execute(
         LoadedSolution loaded,
@@ -37,6 +38,7 @@ public static class GetTypeOverviewLogic
                 .ToList();
         }
 
-        return new TypeOverview(context, hierarchy, diagnostics, Origin: context.Origin);
+        return new TypeOverview(
+            context with { Unreliable = null }, hierarchy, diagnostics, Origin: context.Origin, Unreliable: context.Unreliable);
     }
 }

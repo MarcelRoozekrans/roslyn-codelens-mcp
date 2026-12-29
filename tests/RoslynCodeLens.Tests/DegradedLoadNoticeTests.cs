@@ -322,6 +322,46 @@ public sealed class DegradedLoadNoticeTests : IDisposable
             .TryGetProperty("unreliable", out _));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SymbolLookups_CarryUnreliableOnlyWhenTheLoadIsDegraded(bool degraded)
+    {
+        var project = new AdhocWorkspace().AddProject("Demo", LanguageNames.CSharp)
+            .AddMetadataReference(TestReferences.CoreLib)
+            .AddDocument("Use.cs", "class Use { }").Project;
+        var loaded = new LoadedSolution
+        {
+            Solution = project.Solution,
+            Compilations = new() { [project.Id] = (await project.GetCompilationAsync())! },
+            LoadDiagnostics = degraded ? LoadDiagnostics : [],
+        };
+        using var multi = MultiSolutionManager.CreateForTesting(
+            new Dictionary<string, SolutionManager>(StringComparer.Ordinal) { ["/x/Demo.slnx"] = SolutionManager.CreateFromLoaded(loaded) },
+            "/x/Demo.slnx");
+
+        var definition = GoToDefinitionTool.Execute(multi, "Use");
+        Assert.Single(definition.Items);
+        Assert.Equal(degraded, definition.Summary is not null);
+
+        var search = SearchSymbolsTool.Execute(multi, "Use");
+        Assert.NotEmpty(search.Items);
+        Assert.Equal(degraded, Summary(search.Summary).TryGetProperty("unreliable", out _));
+
+        foreach (var tool in new[] { "get_type_hierarchy", "get_symbol_context", "get_type_overview" })
+        {
+            // A type of the solution and a compiled one take different paths.
+            foreach (var type in new[] { "Use", "System.String" })
+            {
+                var found = UnrestoredProjectLoadTests.LookUpType(tool, multi, type);
+                Assert.Equal(degraded, JsonSerializer.SerializeToElement(found, JsonSerializerOptions.Web).TryGetProperty("unreliable", out _));
+            }
+
+            var error = Assert.Throws<McpToolException>(() => UnrestoredProjectLoadTests.LookUpType(tool, multi, "NoSuchType"));
+            Assert.Equal(degraded, Summary(error.Details).TryGetProperty("unreliable", out _));
+        }
+    }
+
     [Fact]
     public void ListSolutions_DegradedLoad_ListsTheLoadDiagnostics()
     {
