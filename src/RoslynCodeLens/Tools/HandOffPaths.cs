@@ -395,12 +395,13 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
         // The type of a thrown exception, null when unknown. With `Exact` it is the type of the
         // object itself, as in `throw new IOException()`, and otherwise the object may also be of
-        // a type derived from it, but of none in `Passed`.
-        private sealed record Thrown(ITypeSymbol? Type, bool Exact, Passed? Passed = null);
+        // a type derived from it. It is of none of the types in `Passed`, those of the catches it
+        // went past, and also of each type in `Taken`: a catch for a type parameter that took it
+        // says more than `Type` can.
+        private sealed record Thrown(ITypeSymbol? Type, bool Exact, Types? Passed = null, Types? Taken = null);
 
-        // The types of the catches an exception went past, so it is of none of them. A linked
-        // record, because states are compared by value.
-        private sealed record Passed(ITypeSymbol? Type, Passed? Before);
+        // A linked record, because states are compared by value.
+        private sealed record Types(ITypeSymbol? Type, Types? Before);
 
         // `holding` for a path that goes on in `block`.
         private static Holding Entering(BasicBlock block, in Holding holding)
@@ -647,9 +648,9 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             BasicBlock block, ControlFlowBranchSemantics semantics, bool transferred, Holding holding)
         {
             var thrown = ThrownBy(block, semantics, holding.Caught);
-            var routes = RoutesOf(block, thrown, out var complete);
+            var routes = RoutesOf(block, thrown, out var beforeFilter);
             var ends = routes.SelectMany(route => EndsAt(route, ranFinallies: 0, transferred, holding));
-            return complete || Reaches(holding) ? ends : ends.Append(new PathEnd(Ending.Unmodelled, transferred, holding));
+            return beforeFilter is null || Reaches(holding) ? ends : ends.Append(new PathEnd(Ending.Unmodelled, transferred, holding));
         }
 
         // The paths that take `route`, through the finally regions it runs after the first
@@ -693,15 +694,21 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                     }
                     else if (branch.Semantics is ControlFlowBranchSemantics.Throw or ControlFlowBranchSemantics.Rethrow)
                     {
-                        ends = RoutesOf(block, ThrownBy(block, branch.Semantics, caught: null), out _)
-                            .Where(route => route.Finallies.Contains(region) && MayComplete(route.Finallies.TakeWhile(r => r != region)))
+                        ends = RoutesOf(block, ThrownBy(block, branch.Semantics, caught: null), out var beforeFilter)
+                            .Where(route => Runs(route.Finallies))
                             .SelectMany(route => EndsAt(route, route.Finallies.IndexOf(region) + 1, transferred, holding));
+                        // As in ThrowEnds.
+                        if (beforeFilter is not null && !Reaches(holding) && Runs(beforeFilter))
+                            ends = ends.Append(new PathEnd(Ending.Unmodelled, transferred, holding));
                     }
 
                     foreach (var end in ends)
                         yield return end;
                 }
             }
+
+            bool Runs(List<ControlFlowRegion> finallies)
+                => finallies.Contains(region) && MayComplete(finallies.TakeWhile(r => r != region));
         }
 
         // Whether a path through all of `regions` may come out at the end, for a value that is not
@@ -734,13 +741,13 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
             var passed = clause.EnclosingRegion!.NestedRegions
                 .TakeWhile(before => !ReferenceEquals(before, clause))
                 .Where(before => before.Kind == ControlFlowRegionKind.Catch)
-                .Aggregate((Passed?)null, (types, before) => new Passed(before.ExceptionType, types));
+                .Aggregate((Types?)null, (types, before) => new Types(before.ExceptionType, types));
             return new Thrown(handler.ExceptionType, Exact: false, passed);
         }
 
         // What `throw value` throws, following the casts around the value from the inside out. A
-        // new object keeps its exact type through them, or fails one to a class it does not derive
-        // from: an `as` then gives null, any other cast throws an InvalidCastException. Throwing
+        // new object keeps its exact type through them, or fails one to a class or an interface it
+        // is not: an `as` then gives null, any other cast throws an InvalidCastException. Throwing
         // null throws a NullReferenceException. Any other value is taken for one of its type, not
         // null, and a cast that narrows the type succeeds. `variable` is the local that is thrown,
         // when no cast narrows it.
@@ -767,7 +774,8 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                     type = cast.Type;
                     variable = null;
                 }
-                else if (cast.Type!.TypeKind == TypeKind.Class)
+                else if (cast.Type!.TypeKind is TypeKind.Class or TypeKind.Interface
+                         && !semanticModel.Compilation.ClassifyCommonConversion(type!, cast.Type).IsImplicit)
                 {
                     if (!cast.IsTryCast)
                         return Known("System.InvalidCastException");
@@ -827,11 +835,11 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
         // takes gets nothing.
         //
         // Known limit: a filter runs before the catch and before any finally on the way, and what
-        // it does is not followed, so `complete` is false and the routes end at the first catch
-        // with a filter that may take the throw.
-        private static List<Route> RoutesOf(BasicBlock block, Thrown thrown, out bool complete)
+        // it does is not followed, so the routes end at the first catch with a filter that may take
+        // the throw. `beforeFilter` is then the finally regions inside it, and null otherwise.
+        private static List<Route> RoutesOf(BasicBlock block, Thrown thrown, out List<ControlFlowRegion>? beforeFilter)
         {
-            complete = true;
+            beforeFilter = null;
             var routes = new List<Route>();
             var finallies = new List<ControlFlowRegion>();
             for (var region = block.EnclosingRegion; region is not null; region = region.EnclosingRegion)
@@ -855,21 +863,30 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
 
                     if (handler.Kind == ControlFlowRegionKind.FilterAndHandler)
                     {
-                        complete = false;
+                        beforeFilter = finallies;
                         return routes;
                     }
 
-                    var from = ClassOf(thrown.Type);
-                    var narrows = ClassOf(handler.ExceptionType) is { } type && (from is null || !DerivesFrom(from, type));
-                    routes.Add(new Route(handler, narrows ? thrown with { Type = handler.ExceptionType } : thrown, [.. finallies]));
-                    if (SurelyCatches(handler.ExceptionType, thrown.Type))
+                    var sure = SurelyCatches(handler.ExceptionType, thrown);
+                    routes.Add(new Route(handler, sure ? thrown : TakenBy(handler.ExceptionType!, thrown), [.. finallies]));
+                    if (sure)
                         return routes;
-                    thrown = thrown with { Passed = new Passed(handler.ExceptionType, thrown.Passed) };
+                    thrown = thrown with { Passed = new Types(handler.ExceptionType, thrown.Passed) };
                 }
             }
 
             routes.Add(new Route(Catch: null, thrown, finallies));
             return routes;
+        }
+
+        // What is known of `thrown` in a catch for `caught` that need not have taken it. Its type
+        // narrows to that of the catch, unless the class a type parameter stands for adds nothing.
+        private static Thrown TakenBy(ITypeSymbol caught, Thrown thrown)
+        {
+            var from = ClassOf(thrown.Type);
+            return ClassOf(caught) is { } type && (from is null || !DerivesFrom(from, type))
+                ? thrown with { Type = caught, Taken = new Types(thrown.Type, thrown.Taken) }
+                : thrown with { Taken = new Types(caught, thrown.Taken) };
         }
 
         // Whether a catch that `thrown` went past would have taken anything of the type `caught`.
@@ -890,6 +907,19 @@ internal sealed class HandOffPaths(SemanticModel semanticModel, int budget = Han
                 return true;
             // An object of exactly the thrown type is no instance of a type derived from it.
             return !thrown.Exact && DerivesFrom(type, from);
+        }
+
+        private static bool SurelyCatches(ITypeSymbol? caught, Thrown thrown)
+        {
+            if (SurelyCatches(caught, thrown.Type))
+                return true;
+            for (var taken = thrown.Taken; taken is not null; taken = taken.Before)
+            {
+                if (SurelyCatches(caught, taken.Type))
+                    return true;
+            }
+
+            return false;
         }
 
         private static bool SurelyCatches(ITypeSymbol? caught, ITypeSymbol? thrown)

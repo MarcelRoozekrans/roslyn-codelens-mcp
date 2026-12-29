@@ -34,6 +34,8 @@ public class FindDisposableMisuseCaughtThrowTests
 
         public interface IMarker { }
 
+        public class UnmarkedException : Exception { }
+
         public sealed class MarkedException : Exception, IMarker { }
 
         public class Cases
@@ -1053,6 +1055,160 @@ public class FindDisposableMisuseCaughtThrowTests
                     catch (IOException e2) { throw (IOException)(Exception)e2; }
                 }
                 catch (DirectoryNotFoundException) { }
+            }
+
+            public void FailedAsInterfaceMissesItsType(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (Exception)(new UnmarkedException() as IMarker)!;
+                    _f = s;
+                }
+                catch (UnmarkedException) { }
+            }
+
+            public void FailedAsInterfaceThrowsNull(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (Exception)(new UnmarkedException() as IMarker)!;
+                    _f = s;
+                }
+                catch (NullReferenceException) { }
+            }
+
+            public void FailedInterfaceCastMissesItsType(bool k)
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    if (k) throw (Exception)(IMarker)new UnmarkedException();
+                    _f = s;
+                }
+                catch (UnmarkedException) { }
+            }
+
+            public void FailedInterfaceCastThrowsInvalidCast(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (Exception)(IMarker)new UnmarkedException();
+                    _f = s;
+                }
+                catch (InvalidCastException) { }
+            }
+
+            public void InterfaceCastKeepsItsType(bool k)
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    if (k) throw (Exception)(IMarker)new MarkedException();
+                    _f = s;
+                }
+                catch (MarkedException) { }
+            }
+
+            public void RethrowFromTypeParameterCatchEntersTheSame<T>(IOException e, bool k) where T : IOException
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        if (k) throw e;
+                        _f = s;
+                    }
+                    catch (T) { throw; }
+                    catch (IOException) { _f = s; }
+                }
+                catch (T) { _f = s; }
+                catch (IOException) { }
+            }
+
+            public void RethrowOfNewObjectFromTypeParameterCatchEntersTheSame<T>(bool k) where T : IOException
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        if (k) throw new FileNotFoundException();
+                        _f = s;
+                    }
+                    catch (T) { throw; }
+                    catch (IOException) { _f = s; }
+                }
+                catch (T) { _f = s; }
+                catch (IOException) { }
+            }
+
+            public void RethrowFromTypeParameterCatchPassesAnother<T>(IOException e, bool k) where T : IOException
+            {
+                Stream s = new MemoryStream(); // leak
+                try
+                {
+                    try
+                    {
+                        if (k) throw e;
+                        _f = s;
+                    }
+                    catch (T) { throw; }
+                    catch (IOException) { _f = s; }
+                }
+                catch (DirectoryNotFoundException) { _f = s; }
+                catch (IOException) { }
+            }
+
+            public void RethrowFromNarrowerCatchEntersTypeParameterCatch<T>(IOException e, bool k) where T : IOException
+            {
+                Stream s = new MemoryStream();
+                try
+                {
+                    try
+                    {
+                        try
+                        {
+                            if (k) throw e;
+                            _f = s;
+                        }
+                        catch (T) { throw; }
+                        catch (IOException) { _f = s; }
+                    }
+                    catch (FileNotFoundException) { throw; }
+                }
+                catch (T) { _f = s; }
+                catch (IOException) { }
+            }
+
+            public void LostInFinallyBeforeFilteredCatch(bool k)
+            {
+                Stream? s = null;
+                try
+                {
+                    try { throw new IOException(); }
+                    finally
+                    {
+                        s = new MemoryStream(); // leak
+                        s = null;
+                    }
+                }
+                catch (IOException) when (k) { }
+            }
+
+            // Whether the filter takes the exception is not known, so nothing is reported.
+            public void HeldInFinallyBeforeFilteredCatch(bool k)
+            {
+                Stream? s = null;
+                try
+                {
+                    try { throw new IOException(); }
+                    finally { s = new MemoryStream(); }
+                }
+                catch (IOException) when (k) { }
             }
 
             public void CatchVariableThrownAsBaseType(bool k)
