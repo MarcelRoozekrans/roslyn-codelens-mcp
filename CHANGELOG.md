@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.30.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.0...v2.30.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **peek_il:** keep the assembly file that was just read ([#870](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/870)) ([0a270e7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/0a270e7e43a1971c24e17f95fdde60b2737fa166)), refs [#864](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/864)
+* **peek_il:** list both overloads when a request fits neither exactly ([#873](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/873)) ([520468b](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/520468b17e53ede35a0ade5692d216cd514fee17)), refs [#866](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/866)
+* warn about a degraded load in the symbol and type lookups ([#874](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/874)) ([e15f35c](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e15f35c645d1fa8a4fffdf06a0244c5ff0216f9f)), refs [#834](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/834)
+
 ## [2.30.0](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.29.0...v2.30.0) (2026-12-29)
 
 
