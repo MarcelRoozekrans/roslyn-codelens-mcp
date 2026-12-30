@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Text;
 
 namespace RoslynCodeLens;
@@ -133,9 +134,9 @@ internal static class TextDiff
     {
         var first = text[start];
         var next = start + 1;
-        if (IsIdentifierPart(first))
+        if (SyntaxFacts.IsIdentifierPartCharacter(first))
         {
-            while (next < end && IsIdentifierPart(text[next]))
+            while (next < end && SyntaxFacts.IsIdentifierPartCharacter(text[next]))
                 next++;
         }
         else if (IsBlank(first))
@@ -150,8 +151,6 @@ internal static class TextDiff
 
         return next;
     }
-
-    private static bool IsIdentifierPart(char c) => c == '_' || char.IsLetterOrDigit(c);
 
     private static bool IsBlank(char c) => c is ' ' or '\t';
 

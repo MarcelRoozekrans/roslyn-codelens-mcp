@@ -427,6 +427,27 @@ public class SolutionChangeWriterTests : IDisposable
     }
 
     [Theory]
+    [InlineData("A\u0301B", "C\u0301B", "A\u0301D")] // combining mark
+    [InlineData("A\u200CB", "C\u200CB", "A\u200CD")] // formatting character
+    [InlineData("A\u203FB", "C\u203FB", "A\u203FD")] // connector other than the underscore
+    public async Task MultiTargetedFile_OneUnicodeIdentifierRewrittenDifferently_IsRefused(
+        string name, string first, string second)
+    {
+        // What the compiler takes for one identifier is one word, or both edits would be merged
+        // into a name that neither target framework asked for.
+        var (loaded, _, path) = await HolderAsync($"class {name} {{ }}\n", net48First: true);
+        var ids = loaded.Solution.GetDocumentIdsWithFilePath(path);
+        var changed = loaded.Solution
+            .WithDocumentText(ids[0], SourceText.From($"class {first} {{ }}\n"))
+            .WithDocumentText(ids[1], SourceText.From($"class {second} {{ }}\n"));
+
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.False(result.Written);
+        Assert.Equal([path], result.ConflictingFiles);
+    }
+
+    [Theory]
     // Equal lines of which each target framework rewrites another: every edit stays on its own line.
     [InlineData("y();\ny();\ny(y);\n", "y();\nRen();\ny(y);\n", "Ren();\ny();\nRen(Ren);\n", "Ren();\nRen();\nRen(Ren);\n")]
     [InlineData("y, y, y;\n", "y, Ren, y;\n", "Ren, y, Ren;\n", "Ren, Ren, Ren;\n")]
