@@ -224,6 +224,71 @@ public class NestedTypeNameTests
         Assert.Equal([0, 1], GetOverloadsLogic.Execute(resolver, metadata, name).Overloads.Select(o => o.Parameters.Count));
     }
 
+    // One framework has the implicit constructors, the other declares them: the declarations are the source.
+    [Theory]
+    [InlineData("net8.0", "net10.0")]
+    [InlineData("net10.0", "net8.0")]
+    public void GetMethodSource_ConstructorImplicitInOneFramework_GivesTheDeclaredOne(string withImplicit, string withDeclared)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Lib", [(withImplicit, []), (withDeclared, ["DECLARED"])],
+            ("Lib/Outer.cs", """
+                namespace N;
+                public class Outer
+                {
+                    public class Inner
+                    {
+                        public static int Count = 1;
+
+                #if DECLARED
+                        public int Size;
+
+                        static Inner() { }
+                        public Inner() { }
+                        public Inner(int size) { }
+                #endif
+                    }
+                }
+                """));
+
+        var items = GetMethodSourceLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), ["Outer.Inner.Inner"]);
+
+        Assert.All(items, i => Assert.Equal("ok", i.Status));
+        Assert.Equal(
+            ["public Inner() { }", "public Inner(int size) { }", "static Inner() { }"],
+            items.Select(i => i.Source!.Trim()).Order(StringComparer.Ordinal));
+    }
+
+    // As for a constructor: the compiler gives a record a ToString where it declares none.
+    [Theory]
+    [InlineData("net8.0", "net10.0")]
+    [InlineData("net10.0", "net8.0")]
+    public void MemberImplicitInOneFramework_IsTheDeclaredOne(string withImplicit, string withDeclared)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Lib", [(withImplicit, []), (withDeclared, ["DECLARED"])],
+            ("Lib/Outer.cs", """
+                namespace N;
+                public class Outer
+                {
+                    public record Inner
+                    {
+                #if DECLARED
+                        /// <summary>Declared.</summary>
+                        public override string ToString() => "";
+                #endif
+                    }
+                }
+                """));
+        var metadata = new MetadataSymbolResolver(loaded, resolver);
+
+        var item = Assert.Single(GetMethodSourceLogic.Execute(resolver, metadata, ["Outer.Inner.ToString"]));
+        var overload = Assert.Single(GetOverloadsLogic.Execute(resolver, metadata, "Outer.Inner.ToString").Overloads);
+
+        Assert.Equal("ok", item.Status);
+        Assert.Equal("Declared.", overload.XmlDocSummary);
+    }
+
     // The framework that stands for the type has no Run, and each of the others has one of its own.
     [Fact]
     public void GetOverloads_MethodOfTheOtherFrameworksOnly_GivesThoseOfAll()

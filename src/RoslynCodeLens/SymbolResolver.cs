@@ -783,7 +783,8 @@ public partial class SymbolResolver
     // The members of a type merged over its instances: an instance can declare members the representative lacks, e.g.
     // String.Contains(string, StringComparison) exists in System.Runtime of net10.0 but not in mscorlib of net48. The
     // target-framework counterparts of a multi-targeted project's type are merged the same way. A null name takes
-    // every member.
+    // every member. A member that one instance declares and another has from the compiler, such as a parameterless
+    // constructor, is the declared one.
     internal IReadOnlyList<ISymbol> GetMembersOfAllInstances(INamedTypeSymbol type, string? name = null)
     {
         var members = name is null ? type.GetMembers() : type.GetMembers(name);
@@ -800,8 +801,11 @@ public partial class SymbolResolver
 
             foreach (var member in name is null ? instance.GetMembers() : instance.GetMembers(name))
             {
-                if (!result.Contains(member, _symbolComparer))
+                var index = result.FindIndex(m => _symbolComparer.Equals(m, member));
+                if (index < 0)
                     result.Add(member);
+                else if (result[index].IsImplicitlyDeclared && !member.IsImplicitlyDeclared)
+                    result[index] = member;
             }
         }
 
