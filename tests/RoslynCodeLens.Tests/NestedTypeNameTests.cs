@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
@@ -111,7 +114,12 @@ public class NestedTypeNameTests
     [InlineData("Kw<@class,V>.Kw<class, V>", "N.Kw<@class, V>")]
     [InlineData("N.Kw<class, V>.Kw<@class,V>", "N.Kw<@class, V>")]
     public void GetOverloads_FindsTheType(string name, string type)
-        => Assert.Equal(type, GetOverloadsLogic.Execute(_resolver, _metadata, name).ContainingType);
+    {
+        var result = GetOverloadsLogic.Execute(_resolver, _metadata, name);
+
+        Assert.Equal(type, result.ContainingType);
+        Assert.Single(result.Overloads);
+    }
 
     [Theory]
     [InlineData("Outer.Inner.Go", "Go()")]
@@ -240,6 +248,41 @@ public class NestedTypeNameTests
         var result = GetOverloadsLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), "Outer.Inner.Run");
 
         Assert.Equal(["old", "middle"], result.Overloads.SelectMany(o => o.Parameters).Select(p => p.Name));
+    }
+
+    // The method is a member of Base<int>, so its parameter is an int and not the T of the declaration.
+    [Fact]
+    public async Task GetOverloads_CompiledMethodInheritedFromAConstructedType_KeepsTheTypeArguments()
+    {
+        var library = CSharpCompilation.Create(
+            "Lib",
+            [CSharpSyntaxTree.ParseText("""
+                namespace N;
+                public class Base<T> { public void Put(T value) { } }
+                public class Derived : Base<int> { }
+                """)],
+            [TestReferences.CoreLib],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        using var image = new MemoryStream();
+        Assert.True(library.Emit(image).Success);
+
+        var projectId = ProjectId.CreateNewId();
+        var solution = new AdhocWorkspace().CurrentSolution
+            .AddProject(projectId, "App", "App", LanguageNames.CSharp)
+            .AddMetadataReferences(projectId, [TestReferences.CoreLib, MetadataReference.CreateFromImage(image.ToArray())]);
+        var compilation = await solution.GetProject(projectId)!.GetCompilationAsync();
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(
+                [KeyValuePair.Create(projectId, compilation!)]),
+        };
+        var resolver = new SymbolResolver(loaded);
+
+        var result = GetOverloadsLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), "N.Derived.Put");
+
+        Assert.Equal("N.Base<int>", result.ContainingType);
+        Assert.Equal("int", Assert.Single(Assert.Single(result.Overloads).Parameters).Type);
     }
 
     [Theory]

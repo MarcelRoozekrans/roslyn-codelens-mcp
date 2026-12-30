@@ -18,8 +18,8 @@ public static class GetOverloadsLogic
         if (containingType is null || string.IsNullOrEmpty(methodName))
             return new GetOverloadsResult(string.Empty, []);
 
-        // A target framework can declare overloads the others lack, and the type found can be that of any framework.
-        var overloads = resolver.GetMembersOfAllInstances(resolver.GetIndexed(containingType), methodName)
+        // A target framework can declare overloads the others lack.
+        var overloads = resolver.GetMembersOfAllInstances(containingType, methodName)
             .OfType<IMethodSymbol>()
             .Where(m => m.MethodKind != MethodKind.UserDefinedOperator
                      && m.MethodKind != MethodKind.Conversion)
@@ -62,8 +62,9 @@ public static class GetOverloadsLogic
         if (constructorType == null)
         {
             var methods = resolver.FindMethods(symbol);
+            // The method can be that of any target framework; the indexed type leads to all of them.
             if (methods.Count > 0)
-                return (methods[0].ContainingType, methodName);
+                return (resolver.GetIndexed(methods[0].ContainingType), methodName);
         }
         else
         {
