@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
@@ -285,13 +286,12 @@ public static class SolutionChangeWriter
             var originalDoc = originalSolution.GetDocument(id)!;
             var changedDoc = changedSolution.GetDocument(id)!;
 
+            // The changes come from the two texts and not from Document.GetTextChangesAsync, whose
+            // result differs between target frameworks and between runs for the same two texts
+            // (#832, #809). The merge needs equal texts to give equal changes.
             var text = await originalDoc.GetTextAsync(ct).ConfigureAwait(false);
-
-            // Document.GetTextChangesAsync diffs the two documents, so each change covers only
-            // what changed. SourceText.GetTextChanges does that only for a text derived from the
-            // other one; for a rewritten document it returns one change spanning the whole file.
-            var changes = await changedDoc.GetTextChangesAsync(originalDoc, ct).ConfigureAwait(false);
-            perDocument.Add((text, new List<TextChange>(changes)));
+            var changedText = await changedDoc.GetTextAsync(ct).ConfigureAwait(false);
+            perDocument.Add((text, TextDiff.GetChanges(text, changedText, inPlace: ids.Count > 1)));
         }
 
         var documentIds = path.Length > 0 ? SolutionLoader.DocumentIdsOfFile(originalSolution, path) : ids;
@@ -308,11 +308,43 @@ public static class SolutionChangeWriter
             drift |= !text.ContentEquals(originalText);
         }
 
-        var merged = drift ? null : Merge(perDocument);
+        // Merge whole words and shorten afterwards: "Both1" and "Other" for "Both" compete for one
+        // word, which the shortened insertion of "1" no longer shows.
+        var merged = drift ? null : Shorten(originalText, Merge(perDocument));
         return new FileChange(
-            path, IsAdded: false, originalText, perDocument, merged,
+            path, IsAdded: false, originalText,
+            [.. perDocument.Select(d => (d.Original, Shorten(d.Original, d.Changes)))], merged,
             merged == null ? null : originalText.WithChanges(merged),
             originalText.Encoding, documentIds, AddedTexts: [], drift);
+    }
+
+    /// <summary>
+    /// Each change without the characters it keeps. Two changes that then start at one position,
+    /// such as "F" and ", G" behind the same word, become one: a client that applies the edits of
+    /// a preview could otherwise do so in the wrong order.
+    /// </summary>
+    [return: NotNullIfNotNull(nameof(changes))]
+    private static List<TextChange>? Shorten(SourceText original, IReadOnlyList<TextChange>? changes)
+    {
+        if (changes == null)
+            return null;
+
+        var result = new List<TextChange>(changes.Count);
+        foreach (var change in changes)
+        {
+            var shortened = TextDiff.Shorten(original, change);
+            if (result.Count > 0 && result[^1].Span.Start == shortened.Span.Start)
+            {
+                // The earlier one is an insertion, since changes do not overlap.
+                shortened = new TextChange(shortened.Span, result[^1].NewText + shortened.NewText);
+                result[^1] = shortened;
+                continue;
+            }
+
+            result.Add(shortened);
+        }
+
+        return result;
     }
 
     /// <summary>
