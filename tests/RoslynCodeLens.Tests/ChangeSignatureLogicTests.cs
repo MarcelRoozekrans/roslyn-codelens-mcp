@@ -230,6 +230,25 @@ public class ChangeSignatureLogicTests
         Assert.DoesNotContain("could not be resolved", result.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("Box<T>")]
+    [InlineData("SigDemo.Box<T>")]
+    [InlineData("Outer.Part<T>")]
+    public async Task Add_GenericTypeWhoseTypeParameterIsNotInScope_IsAConflict(string type)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Svc.cs", """
+            namespace SigDemo;
+            public class Box<T> { }
+            public class Outer { public class Part<T> { } }
+            public class Svc { public void Add(int a) { } }
+            """));
+
+        var result = await RunAsync(loaded, resolver, "SigDemo.Svc.Add",
+            [new SignatureOperation("add", Name: "box", Type: type, CallSiteValue: "null")]);
+
+        Assert.NotEmpty(result.Conflicts);
+    }
+
     /// <summary>
     /// An unresolvable type CANNOT be written as a literal, contrary to what the original code
     /// assumed: CSharpChangeSignatureService.CreateNewParameterSyntax calls

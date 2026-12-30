@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens;
+using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
 
 namespace RoslynCodeLens.Tests;
@@ -128,6 +129,290 @@ public class SymbolResolverTests : IAsyncLifetime
 
         var type = Assert.Single(results);
         Assert.Equal("Ns.Outer<T>.Inner", type.ToDisplayString());
+    }
+
+    private const string NestedSource = """
+        namespace N
+        {
+            public class Outer
+            {
+                public class Inner
+                {
+                    public Inner(int value) { }
+                    public event System.Action? Changed;
+                    public void Go() { }
+                    public class Deep { public void Dive() { } }
+                }
+                public class Box<T> { public Box(T value) { } public void Put() { } }
+            }
+            public class Generic<K> { public class Item<V> { public void Take() { } } }
+            public class Other { public class Inner { public void Go() { } } }
+            public class Map<@in, V> { public Map(V value) { } public class Entry<@out> { } }
+            public class @class { public class @event { public void Go() { } } }
+        }
+        public class Global { public class Part<P> { } }
+        """;
+
+    // Two types are called Inner, so a request that lost its outer type would find both (#821).
+    [Theory]
+    [InlineData("Outer.Inner", "N.Outer.Inner")]
+    [InlineData("Outer.Inner.Deep", "N.Outer.Inner.Deep")]
+    [InlineData("Inner.Deep", "N.Outer.Inner.Deep")]
+    [InlineData("Outer.Box", "N.Outer.Box<T>")]
+    [InlineData("Outer.Box<T>", "N.Outer.Box<T>")]
+    [InlineData("Box<T>", "N.Outer.Box<T>")]
+    [InlineData("Generic<K>", "N.Generic<K>")]
+    [InlineData("Map<in,V>", "N.Map<@in, V>")]
+    [InlineData("Generic<K>.Item<V>", "N.Generic<K>.Item<V>")]
+    [InlineData("Generic.Item", "N.Generic<K>.Item<V>")]
+    [InlineData("Generic<K>.Item", "N.Generic<K>.Item<V>")]
+    [InlineData("Generic.Item<V>", "N.Generic<K>.Item<V>")]
+    [InlineData("N.Generic<K>.Item", "N.Generic<K>.Item<V>")]
+    [InlineData("Map<@in, V>.Entry<@out>", "N.Map<@in, V>.Entry<@out>")]
+    [InlineData("Map<in,V>.Entry<out>", "N.Map<@in, V>.Entry<@out>")]
+    [InlineData("@class.@event", "N.@class.@event")]
+    [InlineData("class.event", "N.@class.@event")]
+    [InlineData("@class.event", "N.@class.@event")]
+    [InlineData("@event", "N.@class.@event")]
+    [InlineData("Global.Part", "Global.Part<P>")]
+    [InlineData("Other.Inner", "N.Other.Inner")]
+    public void FindNamedTypes_NestedTypeWithoutTheNamespace_IsFound(string name, string expected)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+
+        Assert.Equal(expected, Assert.Single(resolver.FindNamedTypes(name)).ToDisplayString());
+    }
+
+    [Theory]
+    [InlineData("Outer.Deep")]
+    [InlineData("Other.Box")]
+    [InlineData("Missing.Inner")]
+    [InlineData("Outer.Missing")]
+    [InlineData("Outer.Box<int>")]
+    [InlineData("Box<int>")]
+    [InlineData("Other<T>")]
+    [InlineData(".Outer")]
+    [InlineData("Outer.Box<T, U>")]
+    [InlineData("Outer.Box<>")]
+    [InlineData("Outer.Box>")]
+    [InlineData("Map<V, @in>.Entry")]
+    [InlineData("uter.Inner")]
+    [InlineData("XOuter.Inner")]
+    [InlineData("@@class.@event")]
+    [InlineData("N.Global.Part")]
+    [InlineData("M.Outer.Inner")]
+    [InlineData("N.N.Generic<K>.Item")]
+    [InlineData(".Generic<K>.Item")]
+    [InlineData("Outer.")]
+    [InlineData(".Inner")]
+    [InlineData(".Inner.Deep")]
+    public void FindNamedTypes_TypeThatIsNotNestedInTheNamedOne_IsNotFound(string name)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+
+        Assert.Empty(resolver.FindNamedTypes(name));
+    }
+
+    // The index and a request each write a name in one way, so every way to write it finds the same symbol.
+    [Theory]
+    [InlineData("N.@event.Outer.Inner")]
+    [InlineData("N.event.Outer.Inner")]
+    [InlineData("N.event.@Outer.Inner")]
+    [InlineData("N.@event.Outer.Inner.@do")]
+    [InlineData("N.event.Outer.Inner.do")]
+    [InlineData("Outer.Inner.@do")]
+    [InlineData("Outer.Inner.@do(int)")]
+    [InlineData("N.event.Pair<K,@in>")]
+    [InlineData("N.event.Pair<K, in>")]
+    [InlineData("N.@event.Pair< K , @in >")]
+    [InlineData("N.event.Pair<K,in>.Put")]
+    [InlineData("N.event.Pair.Put")]
+    [InlineData("@event.@event")]
+    public void FindSymbols_EscapedNameOrOtherSpacing_IsFound(string name)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Names.cs", """
+            namespace N.@event
+            {
+                public class Outer { public class Inner { public void @do(int value) { } } }
+                public class Pair<K, @in> { public void Put() { } }
+                public class @event { public int Size; public @event() { } public class Part { } }
+            }
+            """));
+
+        if (string.Equals(name, "@event.@event", StringComparison.Ordinal))
+            Assert.Single(resolver.FindConstructors(SignatureQuery.Parse(name)));
+        else
+            Assert.Single(resolver.FindSymbols(name));
+    }
+
+    [Theory]
+    [InlineData("N.@@event.Outer")]
+    [InlineData("N.event@.Outer")]
+    [InlineData("N.event.Pa ir")]
+    [InlineData("N.event.Pair<K in>")]
+    public void FindSymbols_NameThatIsNoIdentifier_IsNotFound(string name)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Names.cs", "namespace N.@event { public class Outer { } public class Pair<K, @in> { } }"));
+
+        Assert.Empty(resolver.FindSymbols(name));
+    }
+
+    [Theory]
+    [InlineData("Outer.Inner.Go", "N.Outer.Inner.Go()")]
+    [InlineData("Outer.Inner.Go()", "N.Outer.Inner.Go()")]
+    [InlineData("Outer.Inner.Deep.Dive", "N.Outer.Inner.Deep.Dive()")]
+    [InlineData("Outer.Box.Put", "N.Outer.Box<T>.Put()")]
+    [InlineData("Outer.Box<T>.Put", "N.Outer.Box<T>.Put()")]
+    [InlineData("Generic<K>.Item<V>.Take", "N.Generic<K>.Item<V>.Take()")]
+    [InlineData("Box<T>.Put", "N.Outer.Box<T>.Put()")]
+    public void FindMembers_OfANestedTypeWithoutTheNamespace_AreFound(string name, string expected)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+
+        Assert.Equal(expected, Assert.Single(resolver.FindMembers(name)).ToDisplayString());
+        Assert.Equal(expected, Assert.Single(resolver.FindMethods(name)).ToDisplayString());
+        Assert.Equal(expected, Assert.Single(resolver.FindSymbols(name)).ToDisplayString());
+    }
+
+    [Theory]
+    [InlineData("Outer.Inner", "N.Outer.Inner")]
+    [InlineData("Outer.Box", "N.Outer.Box<T>")]
+    [InlineData("Outer.Box<T>", "N.Outer.Box<T>")]
+    public void FindSymbols_NestedTypeWithoutTheNamespace_IsFound(string name, string expected)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+
+        Assert.Equal(expected, Assert.Single(resolver.FindSymbols(name)).ToDisplayString());
+    }
+
+    // A lookup that takes the name apart one segment at a time by calling itself would exhaust the stack here.
+    [Fact]
+    public void FindNamedTypes_NameWithVeryManySegments_IsNotFound()
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+        var name = string.Concat(Enumerable.Repeat("Outer.", 200_000)) + "Inner";
+
+        Assert.Empty(resolver.FindNamedTypes(name));
+        Assert.Empty(resolver.FindMembers(name + ".Go"));
+    }
+
+    [Theory]
+    [InlineData("Outer.Inner.Changed")]
+    [InlineData("@Outer.Inner.@Changed")]
+    public void FindEvents_OfANestedTypeWithoutTheNamespace_AreFound(string name)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+
+        Assert.Equal("N.Outer.Inner.Changed", Assert.Single(resolver.FindEvents(name)).ToDisplayString());
+    }
+
+    [Theory]
+    [InlineData("Outer.Inner.Inner", "N.Outer.Inner.Inner(int)")]
+    [InlineData("Outer.Inner..ctor", "N.Outer.Inner.Inner(int)")]
+    [InlineData("Outer.Inner.Inner(int)", "N.Outer.Inner.Inner(int)")]
+    [InlineData("Outer.Box.Box", "N.Outer.Box<T>.Box(T)")]
+    [InlineData("Outer.Box<T>.Box", "N.Outer.Box<T>.Box(T)")]
+    [InlineData("Outer.Box<T>.Box<T>", "N.Outer.Box<T>.Box(T)")]
+    [InlineData("Box<T>.Box<T>", "N.Outer.Box<T>.Box(T)")]
+    [InlineData("Box<int>.Box", "N.Outer.Box<T>.Box(T)")]
+    [InlineData("Map<@in, V>.Map", "N.Map<@in, V>.Map(V)")]
+    [InlineData("Map<in,V>.@Map(V)", "N.Map<@in, V>.Map(V)")]
+    public void FindConstructors_OfANestedTypeWithoutTheNamespace_AreFound(string name, string expected)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+
+        var constructor = Assert.Single(resolver.FindConstructors(SignatureQuery.Parse(name)));
+        Assert.Equal(expected, constructor.ToDisplayString());
+    }
+
+    [Theory]
+    [InlineData("Outer.Box<T, U>.Box")]
+    [InlineData("Outer.Box<int>.Box")]
+    [InlineData("Outer.Box<T>.ox<T>")]
+    [InlineData("Outer.Box<T>.Inner<T>")]
+    [InlineData("Box<T, U>.Box")]
+    public void FindConstructors_OtherTypeParametersOrAnotherName_AreNotFound(string name)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", NestedSource));
+
+        Assert.Empty(resolver.FindConstructors(SignatureQuery.Parse(name)));
+    }
+
+    [Fact]
+    public void FindNamedTypes_FullNameOfATypeAndOfANestedOne_GivesTheFullName()
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(
+            ("Outer.cs", NestedSource), ("Inner.cs", "namespace Outer { public class Inner { } }"));
+
+        Assert.Equal("Outer", Assert.Single(resolver.FindNamedTypes("Outer.Inner")).ContainingNamespace.Name);
+    }
+
+    [Fact]
+    public void FindMembers_TwoOuterTypesOfTheSameName_GivesTheMembersOfBoth()
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Outer.cs", """
+            namespace A { public class Outer { public class Inner { public void Go() { } } } }
+            namespace B { public class Outer { public class Inner { public void Go() { } } } }
+            """));
+
+        Assert.Equal(
+            ["A.Outer.Inner.Go()", "B.Outer.Inner.Go()"],
+            resolver.FindMembers("Outer.Inner.Go").Select(m => m.ToDisplayString()).Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("", "Worker.Status")]
+    [InlineData("<T>", "Worker.Status")]
+    [InlineData("<T>", "Worker<T>.Status")]
+    public void FindSymbols_NestedTypeAndAMemberOfTheSameName_GivesBoth(string typeParameters, string name)
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Status.cs", $$"""
+            namespace A { public class Worker{{typeParameters}} { public enum Status { None } } }
+            namespace B { public class Worker{{typeParameters}} { public int Status { get; } } }
+            """));
+
+        Assert.Equal(
+            [$"A.Worker{typeParameters}.Status", $"B.Worker{typeParameters}.Status"],
+            resolver.FindSymbols(name).Select(s => s.ToDisplayString()).Order(StringComparer.Ordinal));
+    }
+
+    // Only a tool that can write the constructor holds the type parameters to the declaration.
+    [Fact]
+    public void FindConstructorTypes_SimpleGenericName_IsReadByArityUnlessAsDeclared()
+    {
+        var (_, resolver) = RenameTestWorkspace.Create(("Box.cs", """
+            namespace A { public class Box<T> { } }
+            namespace B { public class Box<U> { } }
+            """));
+
+        Assert.Equal(2, resolver.FindConstructorTypes("Box<T>").Count);
+        Assert.Equal("A.Box<T>", Assert.Single(resolver.FindConstructorTypes("Box<T>", asDeclared: true)).ToDisplayString());
+    }
+
+    [Fact]
+    public void FindMembers_NestedTypeOfAMultiTargetedProject_MergesTheFrameworks()
+    {
+        var (_, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Lib", [("net8.0", []), ("net10.0", ["MODERN"])],
+            ("Lib/Outer.cs", """
+                namespace N;
+                public class Outer
+                {
+                    public class Inner
+                    {
+                #if MODERN
+                        public void Modern() { }
+                #endif
+                    }
+                #if MODERN
+                    public class Late { public void Go() { } }
+                #endif
+                }
+                """));
+
+        Assert.Single(resolver.FindMembers("Outer.Inner.Modern"));
+        Assert.Single(resolver.FindMembers("Outer.Late.Go"));
     }
 
     [Fact]
