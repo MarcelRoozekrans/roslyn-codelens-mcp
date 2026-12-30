@@ -330,6 +330,102 @@ public class SolutionChangeWriterTests : IDisposable
         Assert.Equal(2, result.FilesChanged);
     }
 
+    private async Task<(LoadedSolution Loaded, SymbolResolver Resolver, string Path)> HolderAsync(
+        string source, bool net48First)
+    {
+        var path = PathOf("Holder.cs");
+        await File.WriteAllTextAsync(path, source).ConfigureAwait(false);
+        (string Framework, string[] Symbols) net48 = ("net48", ["NETFRAMEWORK"]);
+        (string Framework, string[] Symbols) net10 = ("net10.0", ["NET"]);
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", net48First ? [net48, net10] : [net10, net48], (path, source));
+        return (loaded, resolver, path);
+    }
+
+    [Theory]
+    [InlineData("#if NETFRAMEWORK\n    string a = nameof(F) + nameof(F);\n#endif\n", true)]
+    [InlineData("#if NETFRAMEWORK\n    string a = nameof(F) + nameof(F);\n#endif\n", false)]
+    [InlineData("#if NETFRAMEWORK\n    string a = nameof(F);\n    string b = nameof(F);\n#endif\n", true)]
+    [InlineData("#if NET\n    string a = nameof(F) + nameof(F);\n#endif\n", true)]
+    [InlineData("#if NET\n    string a = nameof(F) + nameof(F);\n#endif\n", false)]
+    [InlineData("#if NET\n    string a = nameof(F) + nameof(F);\n#else\n    string a = F + F;\n#endif\n", true)]
+    public async Task Rename_SeveralOccurrencesInOneFrameworkOnlyRegion_IsAppliedAndListedOnce(string region, bool net48First)
+    {
+        // #832: the framework that leaves the region out sees it as one piece of disabled text.
+        // Its edits have to come out the same as those of the framework that compiles the region.
+        var source = "class C\n{\n    const string F = \"\";\n" + region + "}\n";
+        var expected = source.Replace("F = ", "G = ", StringComparison.Ordinal)
+            .Replace("(F)", "(G)", StringComparison.Ordinal)
+            .Replace("F + F", "G + G", StringComparison.Ordinal);
+        var (loaded, resolver, path) = await HolderAsync(source, net48First);
+
+        Task<RenameSymbolResult> RunAsync(bool preview) => RenameSymbolLogic.ExecuteAsync(
+            loaded, resolver, "C.F", "G",
+            renameOverloads: false, renameInStrings: false, renameInComments: true,
+            preview, force: false, commitToMemory: null, CancellationToken.None);
+
+        var previewed = await RunAsync(preview: true);
+        var applied = await RunAsync(preview: false);
+
+        Assert.All(previewed.Edits, e => Assert.Equal("G", e.NewText));
+        Assert.Equal(expected.Count(c => c == 'G') - source.Count(c => c == 'G'), previewed.Edits.Count);
+        Assert.Equal(expected, TextEdits.Apply(source, previewed.Edits));
+        Assert.True(applied.Applied, applied.Message);
+        Assert.Equal(expected, await File.ReadAllTextAsync(path));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ChangedFile_EditsDoNotDependOnWhichSyntaxNodesRoslynShares(bool unshareFirst, bool unshareSecond)
+    {
+        // #809: Roslyn's own diff takes two nodes for equal only when they are one object. Its
+        // process-wide caches decide that, so the same two texts gave other edits now and then.
+        // Annotating a token replaces it and every node above it, which is a cache without a hit.
+        var (loaded, _, splitPath) = await MultiTargetedAsync();
+        var target = Split.Replace("worker.Run(", "worker.Execute(", StringComparison.Ordinal);
+        var ids = loaded.Solution.GetDocumentIdsWithFilePath(splitPath);
+        var changed = loaded.Solution;
+        foreach (var (id, unshare) in ids.Zip([unshareFirst, unshareSecond]))
+        {
+            var root = (await changed.WithDocumentText(id, SourceText.From(target)).GetDocument(id)!.GetSyntaxRootAsync())!;
+            changed = changed.WithDocumentSyntaxRoot(id, unshare
+                ? root.ReplaceTokens(root.DescendantTokens(), (token, _) => token.WithAdditionalAnnotations(new SyntaxAnnotation()))
+                : root);
+        }
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.Equal([6, 8, 10, 10], edits.Select(e => e.StartLine));
+        Assert.All(edits, e => Assert.Equal("Execute", e.NewText));
+        Assert.True(result.Written, result.RefusalReason());
+        Assert.Equal(target, await File.ReadAllTextAsync(splitPath));
+    }
+
+    [Theory]
+    [InlineData("Both1", "Both2")]
+    [InlineData("Both1", "Other")]
+    [InlineData("Other", "Both1")]
+    [InlineData("NotBoth", "Both1")]
+    public async Task MultiTargetedFile_OneWordRewrittenDifferently_IsRefused(string first, string second)
+    {
+        // An edit is shortened to the characters that differ, "1" after "Both". That must not hide
+        // that both target frameworks rewrite the same word.
+        var (loaded, _, splitPath) = await MultiTargetedAsync();
+        var ids = loaded.Solution.GetDocumentIdsWithFilePath(splitPath);
+        var changed = loaded.Solution
+            .WithDocumentText(ids[0], SourceText.From(Split.Replace("Both", first, StringComparison.Ordinal)))
+            .WithDocumentText(ids[1], SourceText.From(Split.Replace("Both", second, StringComparison.Ordinal)));
+
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.False(result.Written);
+        Assert.Equal([splitPath], result.ConflictingFiles);
+        Assert.Equal(Split, await File.ReadAllTextAsync(splitPath));
+    }
+
     [Fact]
     public async Task Preview_LargeFile_EditCoversOnlyTheChangedSpan()
     {

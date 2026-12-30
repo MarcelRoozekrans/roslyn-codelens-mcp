@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
@@ -285,13 +286,12 @@ public static class SolutionChangeWriter
             var originalDoc = originalSolution.GetDocument(id)!;
             var changedDoc = changedSolution.GetDocument(id)!;
 
+            // The changes come from the two texts and not from Document.GetTextChangesAsync, whose
+            // result differs between target frameworks and between runs for the same two texts
+            // (#832, #809). The merge needs equal texts to give equal changes.
             var text = await originalDoc.GetTextAsync(ct).ConfigureAwait(false);
-
-            // Document.GetTextChangesAsync diffs the two documents, so each change covers only
-            // what changed. SourceText.GetTextChanges does that only for a text derived from the
-            // other one; for a rewritten document it returns one change spanning the whole file.
-            var changes = await changedDoc.GetTextChangesAsync(originalDoc, ct).ConfigureAwait(false);
-            perDocument.Add((text, new List<TextChange>(changes)));
+            var changedText = await changedDoc.GetTextAsync(ct).ConfigureAwait(false);
+            perDocument.Add((text, TextDiff.GetChanges(text, changedText)));
         }
 
         var documentIds = path.Length > 0 ? SolutionLoader.DocumentIdsOfFile(originalSolution, path) : ids;
@@ -308,12 +308,19 @@ public static class SolutionChangeWriter
             drift |= !text.ContentEquals(originalText);
         }
 
-        var merged = drift ? null : Merge(perDocument);
+        // Merge whole words and shorten afterwards: "Both1" and "Other" for "Both" compete for one
+        // word, which the shortened insertion of "1" no longer shows.
+        var merged = drift ? null : Shorten(originalText, Merge(perDocument));
         return new FileChange(
-            path, IsAdded: false, originalText, perDocument, merged,
+            path, IsAdded: false, originalText,
+            [.. perDocument.Select(d => (d.Original, Shorten(d.Original, d.Changes)))], merged,
             merged == null ? null : originalText.WithChanges(merged),
             originalText.Encoding, documentIds, AddedTexts: [], drift);
     }
+
+    [return: NotNullIfNotNull(nameof(changes))]
+    private static IReadOnlyList<TextChange>? Shorten(SourceText original, IReadOnlyList<TextChange>? changes)
+        => changes?.Select(c => TextDiff.Shorten(original, c)).ToList();
 
     /// <summary>
     /// The union of every document's changes to one file, each distinct change once, in order.
