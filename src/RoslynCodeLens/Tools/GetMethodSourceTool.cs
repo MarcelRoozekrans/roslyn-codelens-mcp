@@ -13,7 +13,7 @@ public static class GetMethodSourceTool
      Description("Return the full declaration source (XML docs, attributes, signature, body — original " +
                  "formatting) of one or more members by name: methods (all overloads returned), " +
                  "constructors (request as `Widget.Widget` or fully qualified `Ns.Widget.Widget`; " +
-                 "nested types need full qualification), properties, indexers (request as `Type.this` " +
+                 "for a nested type also `Outer.Widget.Widget`), properties, indexers (request as `Type.this` " +
                  "or `Type.this[]`), fields, events. " +
                  "Batch-friendly: pass many names in one call instead of reading whole files. " +
                  "Per-item statuses: ok, notFound, ambiguous (with candidates), metadata (use `peek_il` " +

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.30.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.1...v2.30.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **resolver:** find a nested type and its members without the namespace ([#876](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/876)) ([dd186d7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/dd186d74fd14b1f7f67b5c36143e940f1ee9b528)), refs [#821](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/821)
+
 ## [2.30.1](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.0...v2.30.1) (2026-12-29)
 
 

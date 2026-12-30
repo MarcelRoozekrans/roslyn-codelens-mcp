@@ -76,12 +76,13 @@ public static class GetMethodSourceLogic
     }
 
     /// <summary>
-    /// Indexers are named "this[]" in the symbol table; the natural "Type.this" spelling is accepted too.
+    /// The name in the spelling of <see cref="NameSpelling"/>. Indexers are named "this[]" in the symbol table; the
+    /// natural "Type.this" spelling is accepted too.
     /// </summary>
     /// <param name="requested">The name as the caller passed it.</param>
     /// <returns>The name to look up.</returns>
     private static string ToLookupName(string requested)
-        => requested.EndsWith(".this", StringComparison.Ordinal) ? requested + "[]" : requested;
+        => NameSpelling.Normalize(requested.EndsWith(".this", StringComparison.Ordinal) ? requested + "[]" : requested);
 
     /// <summary>
     /// Resolves a name the way a request reads it: "Ns.Type.Type" (last segment equal to the type's simple name) asks
@@ -95,16 +96,10 @@ public static class GetMethodSourceLogic
     {
         // The constructor form must be checked first: constructors are named ".ctor"/".cctor", so the member index never
         // matches them under the type's name.
-        var lastDot = lookup.LastIndexOf('.');
-        if (lastDot > 0)
+        if (SymbolResolver.GetConstructorTypeName(lookup) is { } typeName
+            && resolver.FindConstructorTypes(typeName, asDeclared: true) is { Count: > 0 } types)
         {
-            var typePart = lookup[..lastDot];
-            if (string.Equals(typePart.Split('.')[^1], lookup[(lastDot + 1)..], StringComparison.Ordinal))
-            {
-                var types = resolver.FindSymbols(typePart).OfType<INamedTypeSymbol>().ToList<ISymbol>();
-                if (types.Count > 0)
-                    return (types, true);
-            }
+            return (types, true);
         }
 
         var matches = resolver.FindSymbols(lookup);
@@ -148,7 +143,7 @@ public static class GetMethodSourceLogic
         var results = new List<ISymbol>();
         foreach (var type in resolver.FindNamedTypes(typeName))
         {
-            foreach (var member in type.GetMembers())
+            foreach (var member in resolver.GetMembersOfAllInstances(type))
             {
                 if (member.Name.EndsWith(memberSuffix, StringComparison.Ordinal))
                     results.Add(member);
@@ -181,7 +176,9 @@ public static class GetMethodSourceLogic
         SymbolResolver resolver, string requested, INamedTypeSymbol type)
     {
         var emitted = false;
-        foreach (var ctor in type.InstanceConstructors.Concat(type.StaticConstructors))
+        var constructors = resolver.GetMembersOfAllInstances(type, WellKnownMemberNames.InstanceConstructorName)
+            .Concat(resolver.GetMembersOfAllInstances(type, WellKnownMemberNames.StaticConstructorName));
+        foreach (var ctor in constructors)
         {
             // Only source-backed constructors: implicit default (and other
             // compiler-generated) ctors have no declaration to show — skip them
