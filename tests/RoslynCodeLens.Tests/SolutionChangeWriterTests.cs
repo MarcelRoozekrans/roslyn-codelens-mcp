@@ -426,6 +426,35 @@ public class SolutionChangeWriterTests : IDisposable
         Assert.Equal(Split, await File.ReadAllTextAsync(splitPath));
     }
 
+    [Theory]
+    // Equal lines of which each target framework rewrites another: every edit stays on its own line.
+    [InlineData("y();\ny();\ny(y);\n", "y();\nRen();\ny(y);\n", "Ren();\ny();\nRen(Ren);\n", "Ren();\nRen();\nRen(Ren);\n")]
+    [InlineData("y, y, y;\n", "y, Ren, y;\n", "Ren, y, Ren;\n", "Ren, Ren, Ren;\n")]
+    // The new name is in the file already, so a renamed line equals its neighbour.
+    [InlineData("z y}\ny y}\n", "z z}\nz y}\n", "z z}\ny y}\n", "z z}\nz y}\n")]
+    // Shortened, both edits insert behind the F. They are one edit, so no order can mix them up.
+    [InlineData("int F;\n", "int FF;\n", "int F, G;\n", "int FF, G;\n")]
+    public async Task MultiTargetedFile_EditsThatDoNotOverlap_AreMerged(
+        string original, string first, string second, string expected)
+    {
+        var path = PathOf("Merge.cs");
+        await File.WriteAllTextAsync(path, original);
+        var (loaded, _) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [("net48", ["NET48"]), ("net10.0", [])], (path, original));
+        var ids = loaded.Solution.GetDocumentIdsWithFilePath(path);
+        var changed = loaded.Solution
+            .WithDocumentText(ids[0], SourceText.From(first))
+            .WithDocumentText(ids[1], SourceText.From(second));
+
+        var edits = await SolutionChangeWriter.ExtractTextEditsAsync(changed, loaded.Solution, CancellationToken.None);
+        var result = await SolutionChangeWriter.WriteChangesToDiskAsync(changed, loaded.Solution, CancellationToken.None);
+
+        Assert.Equal(edits.Count, edits.Select(e => (e.StartLine, e.StartColumn)).Distinct().Count());
+        Assert.Equal(expected, TextEdits.Apply(original, edits));
+        Assert.True(result.Written, result.RefusalReason());
+        Assert.Equal(expected, await File.ReadAllTextAsync(path));
+    }
+
     [Fact]
     public async Task Preview_LargeFile_EditCoversOnlyTheChangedSpan()
     {

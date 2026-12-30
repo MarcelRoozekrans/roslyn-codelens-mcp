@@ -23,8 +23,15 @@ internal static class TextDiff
     /// Each covers whole words, so two changes to one word always cover the same span; use
     /// <see cref="Shorten"/> to leave out the characters a change keeps. Lines are compared first,
     /// then the words of the lines that differ.
+    /// <para>
+    /// The shortest diff can place a change elsewhere: renaming the first of two equal lines is also
+    /// an insertion above and a deletion below. The text is the same, but merged with another
+    /// change it is wrong. Set <paramref name="inPlace"/> for changes that are merged: lines, or the
+    /// words of a line, are then compared by position when there are as many as before, as after a
+    /// rename.
+    /// </para>
     /// </summary>
-    public static List<TextChange> GetChanges(SourceText original, SourceText changed)
+    public static List<TextChange> GetChanges(SourceText original, SourceText changed, bool inPlace = false)
     {
         var changes = new List<TextChange>();
         if (original.ContentEquals(changed))
@@ -35,7 +42,7 @@ internal static class TextDiff
         var oldLines = Split(oldText, 0, oldText.Length, LineEnd);
         var newLines = Split(newText, 0, newText.Length, LineEnd);
 
-        foreach (var hunk in Compare(oldText, oldLines, newText, newLines))
+        foreach (var hunk in Compare(oldText, oldLines, newText, newLines, inPlace))
         {
             var oldCount = hunk.OldEnd - hunk.OldStart;
             if (oldCount == hunk.NewEnd - hunk.NewStart)
@@ -47,7 +54,7 @@ internal static class TextDiff
                     AddWordChanges(
                         changes,
                         oldText, oldLines[hunk.OldStart + i], oldLines[hunk.OldStart + i + 1],
-                        newText, newLines[hunk.NewStart + i], newLines[hunk.NewStart + i + 1]);
+                        newText, newLines[hunk.NewStart + i], newLines[hunk.NewStart + i + 1], inPlace);
                 }
                 continue;
             }
@@ -55,7 +62,7 @@ internal static class TextDiff
             AddWordChanges(
                 changes,
                 oldText, oldLines[hunk.OldStart], oldLines[hunk.OldEnd],
-                newText, newLines[hunk.NewStart], newLines[hunk.NewEnd]);
+                newText, newLines[hunk.NewStart], newLines[hunk.NewEnd], inPlace);
         }
 
         return changes;
@@ -90,11 +97,11 @@ internal static class TextDiff
 
     private static void AddWordChanges(
         List<TextChange> changes,
-        string oldText, int oldStart, int oldEnd, string newText, int newStart, int newEnd)
+        string oldText, int oldStart, int oldEnd, string newText, int newStart, int newEnd, bool inPlace)
     {
         var oldWords = Split(oldText, oldStart, oldEnd, WordEnd);
         var newWords = Split(newText, newStart, newEnd, WordEnd);
-        foreach (var hunk in Compare(oldText, oldWords, newText, newWords))
+        foreach (var hunk in Compare(oldText, oldWords, newText, newWords, inPlace))
         {
             changes.Add(new TextChange(
                 TextSpan.FromBounds(oldWords[hunk.OldStart], oldWords[hunk.OldEnd]),
@@ -152,11 +159,11 @@ internal static class TextDiff
     [StructLayout(LayoutKind.Auto)]
     private readonly record struct Hunk(int OldStart, int OldEnd, int NewStart, int NewEnd);
 
-    private static List<Hunk> Compare(string oldText, List<int> oldBounds, string newText, List<int> newBounds)
+    private static List<Hunk> Compare(string oldText, List<int> oldBounds, string newText, List<int> newBounds, bool inPlace)
     {
         // Equal pieces get equal numbers, so the search below compares integers.
         var numbers = new Dictionary<string, int>(StringComparer.Ordinal);
-        var search = new Search(Number(oldText, oldBounds, numbers), Number(newText, newBounds, numbers));
+        var search = new Search(Number(oldText, oldBounds, numbers), Number(newText, newBounds, numbers), inPlace);
         return search.Run();
     }
 
@@ -178,7 +185,7 @@ internal static class TextDiff
     /// Myers' O(ND) difference algorithm in its linear-space form: find a point halfway the
     /// shortest edit script by searching from both ends, then solve the two halves.
     /// </summary>
-    private sealed class Search(int[] oldItems, int[] newItems)
+    private sealed class Search(int[] oldItems, int[] newItems, bool inPlace)
     {
         private readonly bool[] _deleted = new bool[oldItems.Length];
         private readonly bool[] _inserted = new bool[newItems.Length];
@@ -191,7 +198,15 @@ internal static class TextDiff
 
         public List<Hunk> Run()
         {
-            Mark(0, oldItems.Length, 0, newItems.Length);
+            if (inPlace && oldItems.Length == newItems.Length)
+            {
+                for (var i = 0; i < oldItems.Length; i++)
+                    _deleted[i] = _inserted[i] = oldItems[i] != newItems[i];
+            }
+            else
+            {
+                Mark(0, oldItems.Length, 0, newItems.Length);
+            }
 
             var hunks = new List<Hunk>();
             int o = 0, n = 0;

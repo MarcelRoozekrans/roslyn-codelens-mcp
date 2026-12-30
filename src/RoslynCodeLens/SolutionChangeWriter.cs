@@ -291,7 +291,7 @@ public static class SolutionChangeWriter
             // (#832, #809). The merge needs equal texts to give equal changes.
             var text = await originalDoc.GetTextAsync(ct).ConfigureAwait(false);
             var changedText = await changedDoc.GetTextAsync(ct).ConfigureAwait(false);
-            perDocument.Add((text, TextDiff.GetChanges(text, changedText)));
+            perDocument.Add((text, TextDiff.GetChanges(text, changedText, inPlace: ids.Count > 1)));
         }
 
         var documentIds = path.Length > 0 ? SolutionLoader.DocumentIdsOfFile(originalSolution, path) : ids;
@@ -318,9 +318,34 @@ public static class SolutionChangeWriter
             originalText.Encoding, documentIds, AddedTexts: [], drift);
     }
 
+    /// <summary>
+    /// Each change without the characters it keeps. Two changes that then start at one position,
+    /// such as "F" and ", G" behind the same word, become one: a client that applies the edits of
+    /// a preview could otherwise do so in the wrong order.
+    /// </summary>
     [return: NotNullIfNotNull(nameof(changes))]
-    private static IReadOnlyList<TextChange>? Shorten(SourceText original, IReadOnlyList<TextChange>? changes)
-        => changes?.Select(c => TextDiff.Shorten(original, c)).ToList();
+    private static List<TextChange>? Shorten(SourceText original, IReadOnlyList<TextChange>? changes)
+    {
+        if (changes == null)
+            return null;
+
+        var result = new List<TextChange>(changes.Count);
+        foreach (var change in changes)
+        {
+            var shortened = TextDiff.Shorten(original, change);
+            if (result.Count > 0 && result[^1].Span.Start == shortened.Span.Start)
+            {
+                // The earlier one is an insertion, since changes do not overlap.
+                shortened = new TextChange(shortened.Span, result[^1].NewText + shortened.NewText);
+                result[^1] = shortened;
+                continue;
+            }
+
+            result.Add(shortened);
+        }
+
+        return result;
+    }
 
     /// <summary>
     /// The union of every document's changes to one file, each distinct change once, in order.

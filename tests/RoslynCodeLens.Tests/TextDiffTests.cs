@@ -105,6 +105,32 @@ public class TextDiffTests
     }
 
     [Fact]
+    public void GetChanges_InPlace_KeepsEveryRenameWhereItIs()
+    {
+        // Equal lines and words, some renamed to a name that may be in the text already. Moving a
+        // change to an equal neighbour gives the same text, but merges wrongly with the change
+        // another target framework makes there.
+        var random = new Random(801);
+        for (var run = 0; run < 3000; run++)
+        {
+            var original = string.Concat(Enumerable.Range(0, random.Next(1, 9)).Select(_ => $"{"yz"[random.Next(2)]}{"+\n"[random.Next(2)]}"));
+            var changed = original.ToCharArray();
+            var expected = new List<TextChange>();
+            for (var i = 0; i < changed.Length; i++)
+            {
+                if (changed[i] != 'y' || random.Next(2) == 0)
+                    continue;
+
+                changed[i] = 'z';
+                expected.Add(new TextChange(new TextSpan(i, 1), "z"));
+            }
+
+            Assert.Equal(expected, TextDiff.GetChanges(
+                SourceText.From(original), SourceText.From(new string(changed)), inPlace: true));
+        }
+    }
+
+    [Fact]
     public void GetChanges_TextsWithNothingInCommon_AreOneChange()
     {
         // More differences than the search looks for: the result is still right, as one change.
