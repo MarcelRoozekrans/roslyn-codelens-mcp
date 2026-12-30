@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.30.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.2...v2.30.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **rename_symbol:** apply renames in regions only one target framework compiles ([#882](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/882)) ([c576c5e](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/c576c5eac5fdebc8f885f9c64ce5916504f90015)), refs [#832](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/832) [#809](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/809)
+
 ## [2.30.2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.1...v2.30.2) (2026-12-30)
 
 
