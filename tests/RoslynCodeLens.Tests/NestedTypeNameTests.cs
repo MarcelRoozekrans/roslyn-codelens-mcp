@@ -315,39 +315,55 @@ public class NestedTypeNameTests
         Assert.Equal(["old", "middle"], result.Overloads.SelectMany(o => o.Parameters).Select(p => p.Name));
     }
 
-    // The method is a member of Base<int>, so its parameter is an int and not the T of the declaration.
-    [Fact]
-    public async Task GetOverloads_CompiledMethodInheritedFromAConstructedType_KeepsTheTypeArguments()
+    // The method is a member of Base<int>, so its parameter is an int and not the T of the declaration. In the second case
+    // Base<T> has an instance in each of two assemblies, as a framework type has that moved to another one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetOverloads_CompiledMethodInheritedFromAConstructedType_KeepsTheTypeArguments(bool isForwarded)
     {
-        var library = CSharpCompilation.Create(
-            "Lib",
-            [CSharpSyntaxTree.ParseText("""
-                namespace N;
-                public class Base<T> { public void Put(T value) { } }
-                public class Derived : Base<int> { }
-                """)],
-            [TestReferences.CoreLib],
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-        using var image = new MemoryStream();
-        Assert.True(library.Emit(image).Success);
+        const string baseSource = "namespace N; public class Base<T> { public void Put(T value) { } }";
+        var old = Emit("Old", baseSource);
+        var library = Emit("Lib", "namespace N; public class Derived : Base<int> { }", old);
+        var moved = Emit("New", baseSource);
+        var facade = Emit(
+            "Old", "[assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(N.Base<>))]", moved);
 
-        var projectId = ProjectId.CreateNewId();
-        var solution = new AdhocWorkspace().CurrentSolution
-            .AddProject(projectId, "App", "App", LanguageNames.CSharp)
-            .AddMetadataReferences(projectId, [TestReferences.CoreLib, MetadataReference.CreateFromImage(image.ToArray())]);
-        var compilation = await solution.GetProject(projectId)!.GetCompilationAsync();
-        var loaded = new LoadedSolution
-        {
-            Solution = solution,
-            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(
-                [KeyValuePair.Create(projectId, compilation!)]),
-        };
-        var resolver = new SymbolResolver(loaded);
-
+        var (loaded, resolver) = await LoadAsync(isForwarded ? [[old, library], [moved, facade, library]] : [[old, library]]);
         var result = GetOverloadsLogic.Execute(resolver, new MetadataSymbolResolver(loaded, resolver), "N.Derived.Put");
 
+        Assert.Equal(isForwarded ? 2 : 1, resolver.GetAllInstances(Assert.Single(resolver.FindNamedTypes("N.Base"))).Count);
         Assert.Equal("N.Base<int>", result.ContainingType);
         Assert.Equal("int", Assert.Single(Assert.Single(result.Overloads).Parameters).Type);
+    }
+
+    private static MetadataReference Emit(string assemblyName, string source, params MetadataReference[] references)
+    {
+        var compilation = CSharpCompilation.Create(
+            assemblyName, [CSharpSyntaxTree.ParseText(source)], [TestReferences.CoreLib, .. references],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        using var image = new MemoryStream();
+        var emitted = compilation.Emit(image);
+        Assert.True(emitted.Success, string.Join('\n', emitted.Diagnostics));
+        return MetadataReference.CreateFromImage(image.ToArray());
+    }
+
+    // A project without sources for each list of references.
+    private static async Task<(LoadedSolution Loaded, SymbolResolver Resolver)> LoadAsync(MetadataReference[][] projects)
+    {
+        var solution = new AdhocWorkspace().CurrentSolution;
+        var compilations = new ConcurrentDictionary<ProjectId, Compilation>();
+        foreach (var references in projects)
+        {
+            var projectId = ProjectId.CreateNewId();
+            var name = $"App{compilations.Count}";
+            solution = solution.AddProject(projectId, name, name, LanguageNames.CSharp)
+                .AddMetadataReferences(projectId, [TestReferences.CoreLib, .. references]);
+            compilations[projectId] = (await solution.GetProject(projectId)!.GetCompilationAsync())!;
+        }
+
+        var loaded = new LoadedSolution { Solution = solution, Compilations = compilations };
+        return (loaded, new SymbolResolver(loaded));
     }
 
     [Theory]

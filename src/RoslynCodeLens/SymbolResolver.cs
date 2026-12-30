@@ -784,10 +784,14 @@ public partial class SymbolResolver
     // String.Contains(string, StringComparison) exists in System.Runtime of net10.0 but not in mscorlib of net48. The
     // target-framework counterparts of a multi-targeted project's type are merged the same way. A null name takes
     // every member. A member that one instance declares and another has from the compiler, such as a parameterless
-    // constructor, is the declared one.
+    // constructor, is the declared one. A constructed type such as Base<int> has only its own members, because the
+    // instances are declarations, whose members have a T.
     internal IReadOnlyList<ISymbol> GetMembersOfAllInstances(INamedTypeSymbol type, string? name = null)
     {
         var members = name is null ? type.GetMembers() : type.GetMembers(name);
+        if (!SymbolEqualityComparer.Default.Equals(type, type.OriginalDefinition))
+            return members;
+
         var hasInstances = _typeInstances.TryGetValue(type, out var instances);
         var hasCounterparts = _targetFrameworkCounterparts.TryGetValue(type, out var counterparts);
         if (!hasInstances && !hasCounterparts)
