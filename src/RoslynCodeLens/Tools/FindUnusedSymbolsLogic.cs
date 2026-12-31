@@ -203,9 +203,15 @@ public static class FindUnusedSymbolsLogic
         foreach (var member in members)
         {
             if (ShouldSkipMember(member, includeInternal, interfaceImplementations)
-                || ClassifyWithLocation(member, resolver) != DeadCodeFilters.Reason.None
-                || handled.IsHandledForAnother(type, member))
+                || ClassifyWithLocation(member, resolver) != DeadCodeFilters.Reason.None)
             {
+                continue;
+            }
+
+            if (handled.IsHandledForAnother(type, member))
+            {
+                // A third framework can share the declaration with this one only.
+                handled.Add(type, member);
                 continue;
             }
 

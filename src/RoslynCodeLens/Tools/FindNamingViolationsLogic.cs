@@ -26,7 +26,13 @@ public static class FindNamingViolationsLogic
     {
         var filter = ProjectSelector.Create(loaded.Solution, project);
         var configuredByProject = FindConfiguredFiles(loaded, resolver, filter);
-        var configuredByName = ByProjectName(resolver, configuredByProject);
+
+        // For the built-in rules to skip in the compilation that declares a symbol. By its assembly symbol, which each
+        // compilation has one of: two projects can share a name, or an assembly name, and a config can apply to only
+        // one target framework. The type index lists a project's own declarations, so their assembly is that one.
+        var configuredByAssembly = configuredByProject.ToDictionary(
+            c => loaded.Compilations[c.Key.Id].Assembly, c => c.Value, (IEqualityComparer<IAssemblySymbol>)SymbolEqualityComparer.Default);
+
         var results = new List<NamingViolation>();
 
         if (configuredByProject.Count > 0)
@@ -42,7 +48,9 @@ public static class FindNamingViolationsLogic
             // The project of this instance of the type, not of the file: a linked file is in several projects, and each
             // compiles it under its own rules.
             var projectName = resolver.GetProjectName(type);
-            var configuredFiles = configuredByName.GetValueOrDefault(projectName, NoFiles);
+            var configuredFiles = type.ContainingAssembly is { } assembly
+                ? configuredByAssembly.GetValueOrDefault(assembly, NoFiles)
+                : NoFiles;
 
             // A C# 14 extension block is a type without a name of its own; its members are still checked below.
             if (type.CanBeReferencedByName && !IsConfigured(type, configuredFiles))
@@ -83,27 +91,6 @@ public static class FindNamingViolationsLogic
         }
 
         return configured;
-    }
-
-    /// <summary>
-    /// The configured files per project name, for the built-in rules to skip in the compilation that declares a symbol.
-    /// Each target framework has a name, and files, of its own: a config can apply to one of them only. Two projects in
-    /// different folders can share a name, and then share the files too.
-    /// </summary>
-    private static Dictionary<string, HashSet<string>> ByProjectName(
-        SymbolResolver resolver, Dictionary<Project, HashSet<string>> configuredByProject)
-    {
-        var byName = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        foreach (var (project, files) in configuredByProject)
-        {
-            var name = resolver.GetProjectName(project.Id);
-            if (byName.TryGetValue(name, out var existing))
-                existing.UnionWith(files);
-            else
-                byName[name] = new HashSet<string>(files, StringComparer.Ordinal);
-        }
-
-        return byName;
     }
 
     /// <summary>

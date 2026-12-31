@@ -853,19 +853,53 @@ public class FrameworkBranchTests
             """);
         var configured = demo.Solution.Projects.Single(p => p.Name == Net10).Id;
         var (loaded, resolver) = Load(demo.Solution.AddAnalyzerConfigDocument(
-            DocumentId.CreateNewId(configured), ".globalconfig", SourceText.From("""
-                is_global = true
-                dotnet_naming_rule.fields.symbols = fields
-                dotnet_naming_rule.fields.style = camel
-                dotnet_naming_rule.fields.severity = warning
-                dotnet_naming_symbols.fields.applicable_kinds = field
-                dotnet_naming_style.camel.capitalization = camel_case
-                """), filePath: "/Demo/.globalconfig"));
+            DocumentId.CreateNewId(configured), ".globalconfig", SourceText.From(FieldRules), filePath: "/Demo/.globalconfig"));
 
         var found = Assert.Single(FindNamingViolationsLogic.Execute(loaded, resolver, null));
 
         Assert.Equal(("old", Net48, "built-in"), (found.SymbolName, found.Project, found.Source));
     }
+
+    // net48 shares its signature with net10.0 and its declaration with net472, so all three are one member.
+    [Fact]
+    public void FindUnusedSymbols_MemberSharedThroughAThirdFramework_IsOneRow()
+    {
+        const string Shared = "public partial class Io { } public class Entry { public static void Main(Io io) { } }";
+        const string Old = "public partial class Io { public void Lost(\n#if NET48\n int x\n#else\n long x\n#endif\n) { } }";
+        var (loaded, resolver) = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [("Demo/Io.cs", Shared), ("Demo/Io.new.cs", "public partial class Io { public void Lost(int x) { } }")]),
+            (Net48, "Demo", ["NET48"], [("Demo/Io.cs", Shared), ("Demo/Io.old.cs", Old)]),
+            ("Demo(net9.0)", "Demo", [], [("Demo/Io.cs", Shared), ("Demo/Io.old.cs", Old)])));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Equal(["Io.Lost"], items.Select(i => i.SymbolName));
+    }
+
+    // Two projects in different folders can share a name, and only one of them configures the file they share.
+    [Fact]
+    public void FindNamingViolations_SameNamedProjects_KeepTheirOwnRules()
+    {
+        (string, string)[] files = [("Shared.cs", "public class Io { public void low() { } }")];
+        var (common, _) = Valid(RenameTestWorkspace.CreateCompilations(
+            ("Common", "One.Common", [], files), ("Common", "Two.Common", [], files)));
+        var configured = common.Solution.Projects.First(p => p.AssemblyName == "One.Common").Id;
+        var (loaded, resolver) = Load(common.Solution.AddAnalyzerConfigDocument(
+            DocumentId.CreateNewId(configured), ".globalconfig", SourceText.From(FieldRules), filePath: "/One/.globalconfig"));
+
+        var found = Assert.Single(FindNamingViolationsLogic.Execute(loaded, resolver, null));
+
+        Assert.Equal(("low", "built-in"), (found.SymbolName, found.Source));
+    }
+
+    private const string FieldRules = """
+        is_global = true
+        dotnet_naming_rule.fields.symbols = fields
+        dotnet_naming_rule.fields.style = camel
+        dotnet_naming_rule.fields.severity = warning
+        dotnet_naming_symbols.fields.applicable_kinds = field
+        dotnet_naming_style.camel.capitalization = camel_case
+        """;
 
     // ---- get_project_health ----------------------------------------------------------------------------------------
 
