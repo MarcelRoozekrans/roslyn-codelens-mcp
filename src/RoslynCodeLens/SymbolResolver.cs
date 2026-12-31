@@ -380,14 +380,12 @@ public partial class SymbolResolver
 
         foreach (ref readonly var type in CollectionsMarshal.AsSpan(_allTypes))
         {
-            IndexAttributes(type, indexes.AttributeIndex);
+            IndexAttributesOfInstance(type, indexes.AttributeIndex);
 
             foreach (var member in type.GetMembers())
             {
                 if (member.IsImplicitlyDeclared || string.IsNullOrEmpty(member.Name))
                     continue;
-
-                IndexAttributes(member, indexes.AttributeIndex);
 
                 if (member is IMethodSymbol { MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove })
                     continue;
@@ -400,25 +398,27 @@ public partial class SymbolResolver
                 memberList.Add(member);
             }
 
-            AddTargetFrameworkOnlyMembers(type, indexes);
+            AddTargetFrameworkOnlyMembers(type, indexes.MembersBySimpleName);
+
+            // Under #if, a target framework can put an attribute on a type or member that all of them declare. So the
+            // index has a shared usage once per framework, and its consumers report it once.
+            if (_targetFrameworkCounterparts.TryGetValue(type, out var counterparts))
+            {
+                foreach (var counterpart in counterparts)
+                    IndexAttributesOfInstance(counterpart, indexes.AttributeIndex);
+            }
         }
 
-        // Attributes can differ per instance of a type, e.g. String.Copy(string) is [Obsolete] in System.Runtime of
-        // net10.0 but not in mscorlib of net48, and find_obsolete_usage reads metadata attributes from the index. The
-        // member index stays with the representative: its only consumer reports members with a source location.
+        // Attributes can differ per referenced instance of a type too, e.g. String.Copy(string) is [Obsolete] in
+        // System.Runtime of net10.0 but not in mscorlib of net48, and find_obsolete_usage reads metadata attributes from
+        // the index. The member index stays with the representative: its only consumer reports members with a source
+        // location.
         foreach (var (type, instances) in _typeInstances)
         {
             foreach (var instance in instances)
             {
-                if (SymbolEqualityComparer.Default.Equals(instance, type))
-                    continue;
-
-                IndexAttributes(instance, indexes.AttributeIndex);
-                foreach (var member in instance.GetMembers())
-                {
-                    if (!member.IsImplicitlyDeclared && !string.IsNullOrEmpty(member.Name))
-                        IndexAttributes(member, indexes.AttributeIndex);
-                }
+                if (!SymbolEqualityComparer.Default.Equals(instance, type))
+                    IndexAttributesOfInstance(instance, indexes.AttributeIndex);
             }
         }
 
@@ -426,7 +426,7 @@ public partial class SymbolResolver
     }
 
     // Indexes the members that only a target-framework counterpart of the type declares, once each.
-    private void AddTargetFrameworkOnlyMembers(INamedTypeSymbol type, MemberAndAttributeIndexes indexes)
+    private void AddTargetFrameworkOnlyMembers(INamedTypeSymbol type, Dictionary<string, List<ISymbol>> membersBySimpleName)
     {
         if (!_targetFrameworkCounterparts.TryGetValue(type, out var counterparts))
             return;
@@ -446,11 +446,10 @@ public partial class SymbolResolver
                 }
 
                 known.Add(member);
-                IndexAttributes(member, indexes.AttributeIndex);
-                if (!indexes.MembersBySimpleName.TryGetValue(member.Name, out var memberList))
+                if (!membersBySimpleName.TryGetValue(member.Name, out var memberList))
                 {
                     memberList = new List<ISymbol>();
-                    indexes.MembersBySimpleName[member.Name] = memberList;
+                    membersBySimpleName[member.Name] = memberList;
                 }
                 memberList.Add(member);
             }
@@ -469,6 +468,25 @@ public partial class SymbolResolver
             }
         }
         return paths;
+    }
+
+    // The attributes of one instance of a type and of the members it declares, accessors included.
+    private static void IndexAttributesOfInstance(
+        INamedTypeSymbol type, Dictionary<string, List<(ISymbol Symbol, AttributeData Attribute)>> attributeIndex)
+    {
+        IndexAttributes(type, attributeIndex);
+        foreach (var member in type.GetMembers())
+        {
+            if (!member.IsImplicitlyDeclared && !string.IsNullOrEmpty(member.Name))
+                IndexAttributes(member, attributeIndex);
+
+            // The accessors of a partial event are written in its implementation only. The definition has implicit ones.
+            if (member is IEventSymbol { PartialImplementationPart: { AddMethod: { } add, RemoveMethod: { } remove } })
+            {
+                IndexAttributes(add, attributeIndex);
+                IndexAttributes(remove, attributeIndex);
+            }
+        }
     }
 
     private static void IndexAttributes(
@@ -1146,8 +1164,11 @@ public partial class SymbolResolver
     /// generator can give them the same path in every project, even the path of another project's regular document.
     /// </summary>
     public bool IsProjectDocument(ISymbol symbol, string? filePath) =>
+        symbol.ContainingAssembly is { } assembly && IsProjectDocument(assembly, filePath);
+
+    /// <summary>As the overload for a symbol, for the project whose compilation has <paramref name="assembly"/>.</summary>
+    internal bool IsProjectDocument(IAssemblySymbol assembly, string? filePath) =>
         !string.IsNullOrEmpty(filePath)
-        && symbol.ContainingAssembly is { } assembly
         && _documentPathsByAssembly.TryGetValue(assembly, out var documentPaths)
         && documentPaths.Contains(filePath);
 
