@@ -223,8 +223,7 @@ public static class FindNamingViolationsLogic
     /// </summary>
     private sealed class ReportedDeclarations(SymbolResolver resolver)
     {
-        private readonly DeclarationCopies<(string Project, string File, int Start, string Name, string Rule), NamingViolation> _copies =
-            new(resolver);
+        private readonly DeclarationCopies<NamingViolation> _copies = new(resolver);
 
         /// <param name="name">The name that breaks the rule.</param>
         /// <param name="reportedAt">The symbol whose file and line the violation gets.</param>
@@ -238,7 +237,7 @@ public static class FindNamingViolationsLogic
                 project,
                 reportedAt.Locations
                     .Where(l => l.SourceTree is not null)
-                    .Select(l => (project.File, l.SourceTree!.FilePath, l.SourceSpan.Start, name, rule)),
+                    .Select(l => (string.Join('\0', project.File, l.SourceTree!.FilePath, name, rule), l.SourceSpan.Start)),
                 signature: null,
                 new NamingViolation(name, kind, rule, suggestion, file, line, projectName));
         }

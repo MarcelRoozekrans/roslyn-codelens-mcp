@@ -1062,6 +1062,126 @@ public class FrameworkBranchTests
         Assert.Equal(isCalled, skeleton.Code.Contains("Svc.Create()", StringComparison.Ordinal));
     }
 
+    // Two frameworks give one place different signatures, and the third has an overload that fits either.
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public void OverlappingOverloads_GiveTheSameRowsInEachOrder(int[] order)
+    {
+        const string Entry = "public class Entry { public static void Main(Io io) { } }";
+        var shared = ("Demo/Shared.cs", """
+            public class Io
+            {
+                public void M(
+            #if A
+                    int x
+            #else
+                    long x
+            #endif
+                    ) { }
+                public void M(
+            #if A
+                    long x
+            #else
+                    bool x
+            #endif
+                    ) { }
+            }
+            """);
+        var own = ("Demo/Own.cs", "public class Io { public void M(int x) { } public void M(long x) { } }");
+        var entry = ("Demo/Entry.cs", Entry);
+        var (loaded, resolver) = InOrder(order, (["A"], [shared, entry]), (["B"], [shared, entry]), (["C"], [own, entry]));
+
+        var complex = GetComplexityMetricsLogic.Execute(loaded, resolver, null, threshold: 1);
+        var (unused, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Equal(2, complex.Count(c => c.MethodName == "M"));
+        Assert.Equal(2, unused.Count(u => u.SymbolName == "Io.M"));
+    }
+
+    // A caller of one project's type says nothing about the type of another project with the same assembly name.
+    [Fact]
+    public void FindGodObjects_ProjectsWithOneAssemblyName_KeepTheirOwnCallers()
+    {
+        const string Type = "namespace Near { public class C { public int F, G; public void M() { } } }";
+        var (loaded, resolver) = SameAssembly(
+            ("A", "a/A.csproj", "a/C.cs", Type + " namespace Far { public class Caller { public Near.C? C; } }"),
+            ("B", "b/B.csproj", "b/C.cs", Type));
+
+        var found = FindGodObjectsLogic.Execute(loaded, resolver, null, 1, 2, 2, 1, 1).Types;
+
+        Assert.Equal(["A"], found.Select(t => t.Project));
+    }
+
+    // Only the second of two same-named projects is a test project.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void FindGodObjects_SameNamedTestProject_DoesNotHideTheProductionProject(int testProject)
+    {
+        const string Source = "namespace Far { public class T { } } namespace Near { public class C { public Far.T? F; public int G; public void M() { } } }";
+        var (common, _) = SameAssembly(("Common", "a/Common.csproj", "a/C.cs", Source), ("Common", "b/Common.csproj", "b/C.cs", Source));
+        var tests = common.Solution.Projects.ElementAt(testProject);
+        var (loaded, _) = Load(common.Solution);
+        loaded = new LoadedSolution
+        {
+            Solution = common.Solution.AddMetadataReference(
+                tests.Id, MetadataReference.CreateFromImage([], filePath: "/packages/xunit.core.dll")),
+            Compilations = loaded.Compilations,
+        };
+
+        var found = Assert.Single(FindGodObjectsLogic.Execute(loaded, new SymbolResolver(loaded), null, 1, 2, 1, 1, 1).Types);
+
+        Assert.Equal(testProject == 0 ? "b/C.cs" : "a/C.cs", found.FilePath);
+    }
+
+    // A call through the base type runs the override, so the framework that has one needs the member.
+    [Theory]
+    [InlineData("NET10", null)]
+    [InlineData("NET48", null)]
+    [InlineData("NET10", Net48)]
+    [InlineData("NET48", Net10)]
+    public void FindUnusedSymbols_OverrideForOneFramework_IsNotReported(string overrideOn, string? project)
+    {
+        var (loaded, resolver) = Demo($$"""
+            public class Base { public virtual void Write() { } }
+            public class Buf
+            #if {{overrideOn}}
+                : Base
+            #endif
+            {
+                public
+            #if {{overrideOn}}
+                    override
+            #endif
+                    void Write() { }
+                public void Lost() { }
+            }
+            public class Entry { public static void Main(Buf buf) { ((object)buf).ToString(); } public static void Go(Base b) { b.Write(); } }
+            """);
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, project, includeInternal: false);
+
+        Assert.Equal(["Buf.Lost"], items.Select(i => i.SymbolName));
+    }
+
+    // The frameworks write the member in files of their own, so only the signature connects the two.
+    [Theory]
+    [InlineData("public class Buf : Base { public override void Write() { } }")]
+    [InlineData("public class Buf : IWrite { public void Write() { } }")]
+    public void FindUnusedSymbols_MemberNeededInAnotherFrameworksFile_IsNotReported(string needed)
+    {
+        var shared = ("Demo/Shared.cs", """
+            public interface IWrite { void Write(); }
+            public class Base { public virtual void Write() { } }
+            public class Entry { public static void Main(Buf buf) { } public static void Go(Base b, IWrite w) { b.Write(); w.Write(); } }
+            """);
+        var (loaded, resolver) = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [shared, ("Demo/Buf.net10.cs", needed)]),
+            (Net48, "Demo", [], [shared, ("Demo/Buf.net48.cs", "public class Buf { public void Write() { } }")])));
+
+        Assert.Empty(FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false).Items);
+    }
+
     // ---- get_project_health ----------------------------------------------------------------------------------------
 
     // The test project compiles the more complex version of the file it links, and its rows are left out.

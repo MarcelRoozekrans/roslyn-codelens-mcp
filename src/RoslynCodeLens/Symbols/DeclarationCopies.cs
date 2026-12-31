@@ -13,15 +13,19 @@ namespace RoslynCodeLens.Symbols;
 /// </list>
 /// Two declarations of one compilation are never the same one: they are overloads, or members of two extension blocks,
 /// which the signature comparer cannot tell apart. The groups are made once every copy is known, places first, because a
-/// copy can connect two others, whichever order the frameworks come in.
+/// copy can connect two others. A connection can rule out a later one, so the copies are connected in the order of their
+/// places and signatures: the order of the frameworks does not decide the result.
 /// </summary>
-/// <typeparam name="TPlace">What identifies a place. Copies in projects that must stay apart need different places.</typeparam>
-internal sealed class DeclarationCopies<TPlace, T>(SymbolResolver resolver) where TPlace : notnull
+internal sealed class DeclarationCopies<T>(SymbolResolver resolver)
 {
     private readonly List<Copy> _copies = [];
 
+    /// <param name="places">
+    /// Where the copy is declared, as a position in a file. Copies that must stay apart need scopes that differ in more than
+    /// the file.
+    /// </param>
     /// <param name="signature">The symbol to compare by signature, or null to match this copy by its places only.</param>
-    public void Add(in ProjectInstance project, IEnumerable<TPlace> places, ISymbol? signature, T value)
+    public void Add(in ProjectInstance project, IEnumerable<(string Scope, int Position)> places, ISymbol? signature, T value)
         => _copies.Add(new Copy(project, places.ToArray(), signature, value));
 
     /// <summary>The copies per declaration, both in the order they were added.</summary>
@@ -30,8 +34,9 @@ internal sealed class DeclarationCopies<TPlace, T>(SymbolResolver resolver) wher
         // Only the copies of different compilations can be the same declaration.
         if (_copies.Exists(c => c.Project.Id != _copies[0].Project.Id))
         {
-            ConnectByPlace();
-            ConnectBySignature();
+            var inOrder = _copies.Order(Comparer<Copy>.Create(Copy.Compare)).ToList();
+            ConnectByPlace(inOrder);
+            ConnectBySignature(inOrder);
         }
 
         var groups = new Dictionary<Group, List<T>>();
@@ -50,20 +55,20 @@ internal sealed class DeclarationCopies<TPlace, T>(SymbolResolver resolver) wher
         return ordered;
     }
 
-    private void ConnectByPlace()
+    private static void ConnectByPlace(List<Copy> copies)
     {
-        var byPlace = new Dictionary<TPlace, List<Copy>>();
-        foreach (var copy in _copies)
+        var byPlace = new Dictionary<(string Scope, int Position), List<Copy>>();
+        foreach (var copy in copies)
         {
             foreach (var place in copy.Places)
                 Connect(copy, byPlace, place, static (_, _) => true);
         }
     }
 
-    private void ConnectBySignature()
+    private void ConnectBySignature(List<Copy> copies)
     {
         var bySignature = new Dictionary<ISymbol, List<Copy>>(new StaticAwareComparer(resolver.SymbolComparer));
-        foreach (var copy in _copies)
+        foreach (var copy in copies)
         {
             if (copy.Signature is { } signature)
                 Connect(copy, bySignature, signature, static (a, b) => a.Project.IsOtherFrameworkOf(b.Project));
@@ -85,17 +90,40 @@ internal sealed class DeclarationCopies<TPlace, T>(SymbolResolver resolver) wher
 
     private sealed class Copy
     {
-        public Copy(ProjectInstance project, TPlace[] places, ISymbol? signature, T value)
+        // Read only to order two copies of one place, which are few.
+        private string? _signatureText;
+
+        public Copy(in ProjectInstance project, (string Scope, int Position)[] places, ISymbol? signature, T value)
         {
             (Project, Places, Signature, Value) = (project, places, signature, value);
             Group = new Group(this);
         }
 
         public ProjectInstance Project { get; }
-        public TPlace[] Places { get; }
+        public (string Scope, int Position)[] Places { get; }
         public ISymbol? Signature { get; }
         public T Value { get; }
         public Group Group { get; set; }
+
+        private string SignatureText
+            => _signatureText ??= Signature is null ? "" : (Signature.IsStatic ? "static " : "") + Signature.ToDisplayString();
+
+        public static int Compare(Copy x, Copy y)
+        {
+            for (var i = 0; i < Math.Min(x.Places.Length, y.Places.Length); i++)
+            {
+                var byFile = string.CompareOrdinal(x.Places[i].Scope, y.Places[i].Scope);
+                if (byFile != 0)
+                    return byFile;
+
+                var byPosition = x.Places[i].Position.CompareTo(y.Places[i].Position);
+                if (byPosition != 0)
+                    return byPosition;
+            }
+
+            var byCount = x.Places.Length.CompareTo(y.Places.Length);
+            return byCount != 0 ? byCount : string.CompareOrdinal(x.SignatureText, y.SignatureText);
+        }
     }
 
     private sealed class Group(Copy first)

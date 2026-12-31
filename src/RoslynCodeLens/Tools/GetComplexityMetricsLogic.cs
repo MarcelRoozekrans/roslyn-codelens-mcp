@@ -32,7 +32,7 @@ public static class GetComplexityMetricsLogic
         // One row per member. A file with `#if` is scanned once per compilation and its copies can
         // score differently, so the copy that scores highest gives the row, with all its numbers.
         // A place is that of the name: an attribute or modifier under `#if` moves the start of the declaration.
-        var copies = new DeclarationCopies<(string Identity, int Position), ComplexityMetric>(resolver);
+        var copies = new DeclarationCopies<ComplexityMetric>(resolver);
         var projects = loaded.Solution.Projects.ToDictionary(p => p.Id, ProjectInstance.Of);
 
         // The project filter belongs HERE, not as a `continue` in the loop body. The scanner's

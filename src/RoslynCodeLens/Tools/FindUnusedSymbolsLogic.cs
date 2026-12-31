@@ -47,7 +47,7 @@ public static class FindUnusedSymbolsLogic
             var isTypeReported = false;
             var countedReasons = new HashSet<DeadCodeFilters.Reason>();
             var isBenchmarkType = new Lazy<bool>(() => instances.Any(DeadCodeFilters.IsBenchmarkType));
-            var copies = new DeclarationCopies<(string File, int Start), MemberCopy>(resolver);
+            var copies = new DeclarationCopies<MemberCopy>(resolver);
 
             foreach (var type in instances)
             {
@@ -105,10 +105,12 @@ public static class FindUnusedSymbolsLogic
 
                     foreach (var member in members)
                     {
-                        if (!isTypeFiltered && ShouldSkipMember(member, includeInternal, interfaceImplementations)) continue;
+                        // A copy that is needed says so for the member, whatever the other frameworks make of it.
+                        var isNeeded = isTypeFiltered || IsNeededByContract(member, interfaceImplementations);
+                        if (!isNeeded && ShouldSkipMember(member, includeInternal)) continue;
 
-                        var reason = isTypeFiltered ? DeadCodeFilters.Reason.None : ClassifyWithLocation(member, resolver);
-                        copies.Add(instance, Declarations(member), member, new MemberCopy(type, member, projectName, reason, isTypeFiltered));
+                        var reason = isNeeded ? DeadCodeFilters.Reason.None : ClassifyWithLocation(member, resolver);
+                        copies.Add(instance, Declarations(member), member, new MemberCopy(type, member, projectName, reason, isNeeded));
                     }
                 }
             }
@@ -144,7 +146,7 @@ public static class FindUnusedSymbolsLogic
 
     /// <summary>
     /// Counts or reports the members of one type. The frameworks' copies of a member are one member: it is filtered when
-    /// one of them is, and unused when none of them is used.
+    /// one of them is, and unused when none of them is used or needed.
     /// </summary>
     /// <param name="copies">The members to check, of every framework, with why each is filtered.</param>
     private static void CollectMembers(
@@ -154,8 +156,7 @@ public static class FindUnusedSymbolsLogic
     {
         foreach (var member in copies)
         {
-            // The reason that filters a type holds for its members, which are not counted themselves.
-            if (member.Any(c => c.IsTypeFiltered))
+            if (member.Any(c => c.IsNeeded))
                 continue;
 
             if (member.FirstOrDefault(c => c.Reason != DeadCodeFilters.Reason.None) is { } filtered)
@@ -184,8 +185,12 @@ public static class FindUnusedSymbolsLogic
     }
 
     /// <summary>One target framework's copy of a member.</summary>
+    /// <param name="IsNeeded">
+    /// Whether the member is left out without being counted: an override or interface implementation, or a member of a type
+    /// that is filtered, whose reason holds for its members.
+    /// </param>
     private sealed record MemberCopy(
-        INamedTypeSymbol Type, ISymbol Member, string ProjectName, DeadCodeFilters.Reason Reason, bool IsTypeFiltered);
+        INamedTypeSymbol Type, ISymbol Member, string ProjectName, DeadCodeFilters.Reason Reason, bool IsNeeded);
 
     private static IEnumerable<(string File, int Start)> Declarations(ISymbol member)
         => member.Locations
@@ -196,7 +201,7 @@ public static class FindUnusedSymbolsLogic
     /// True when <paramref name="symbol"/> is referenced, or another instance of its declaration is used. A file that
     /// several projects compile, such as a linked file, declares its types and members once per compilation, and a
     /// reference binds to the instance of its own compilation. The declaration is unused only when no instance of it is
-    /// used: referenced, an interface implementation, or filtered by <see cref="DeadCodeFilters.Classify"/>, which the
+    /// used: referenced, an override or interface implementation, or filtered by <see cref="DeadCodeFilters.Classify"/>, which the
     /// symbol itself was checked for before. An interface or attribute that only one project adds, through a derived
     /// type or a partial part of its own, makes its instance used.
     /// Instances are matched by their declaration, not their name, so <c>#if</c> can give them different namespaces; two
@@ -212,7 +217,7 @@ public static class FindUnusedSymbolsLogic
 
         return shared.InstancesOf(symbol).Any(instance =>
             IsReferenced(instance)
-            || interfaceImplementations.Contains(instance)
+            || IsNeededByContract(instance, interfaceImplementations)
             || DeadCodeFilters.Classify(instance) != DeadCodeFilters.Reason.None);
 
         // A member of an extension block is looked up by its static methods, which code can also call directly.
@@ -298,6 +303,10 @@ public static class FindUnusedSymbolsLogic
     /// its own members still counts as used, because that is how this tool treats every
     /// hand-written type — suppressing self-reference there would change dead-code semantics for
     /// all C#, not just Razor, which is a far wider change than this fix warrants.
+    ///
+    /// The symbols are matched by assembly name, not by project, on purpose. The variants of a library for several
+    /// platforms can be projects with one assembly name, and callers compile against one of them. A reference to that
+    /// one keeps the API of the others.
     /// </summary>
     private static HashSet<ISymbol> CollectReferencedSymbols(LoadedSolution loaded, SymbolResolver resolver)
     {
@@ -369,7 +378,7 @@ public static class FindUnusedSymbolsLogic
 
     /// <summary>
     /// Counts the members that each referenced override overrides, up the chain. A call on a receiver whose type
-    /// declares an override binds to the override, which <see cref="ShouldSkipMember"/> never reports for a method or a
+    /// declares an override binds to the override, which <see cref="IsNeededByContract"/> leaves out for a method or a
     /// property, so the abstract or virtual member it overrides would look unreferenced: yet the call goes through it,
     /// and deleting it breaks every override with CS0115. A member hidden with <c>new</c> overrides nothing and adds
     /// nothing.
@@ -544,7 +553,7 @@ public static class FindUnusedSymbolsLogic
     }
 
     private static bool ShouldSkipMember(
-        ISymbol member, bool includeInternal, HashSet<ISymbol> interfaceImplementations)
+        ISymbol member, bool includeInternal)
     {
         // Skip implicitly declared
         if (member.IsImplicitlyDeclared)
@@ -559,23 +568,7 @@ public static class FindUnusedSymbolsLogic
             return true;
 
         // Skip non-ordinary methods (property accessors, event accessors, constructors, etc.)
-        if (member is IMethodSymbol method)
-        {
-            if (method.MethodKind != MethodKind.Ordinary)
-                return true;
-
-            // Skip override methods
-            if (method.IsOverride)
-                return true;
-        }
-
-        // Skip override properties
-        if (member is IPropertySymbol { IsOverride: true })
-            return true;
-
-        // Skip implicit interface implementations: call sites bind to the interface member, so the
-        // implementation itself is never referenced. Explicit implementations are private and skipped above.
-        if (interfaceImplementations.Contains(member))
+        if (member is IMethodSymbol { MethodKind: not MethodKind.Ordinary })
             return true;
 
         // A nested type is checked, reported and counted on its own by the type loop, which covers
@@ -586,6 +579,15 @@ public static class FindUnusedSymbolsLogic
 
         return false;
     }
+
+    /// <summary>
+    /// Whether <paramref name="member"/> is an override, or implements an interface member implicitly. Call sites bind to
+    /// the base or interface member, so such a member is never referenced itself. Explicit implementations are private,
+    /// which <see cref="ShouldSkipMember"/> skips.
+    /// </summary>
+    private static bool IsNeededByContract(ISymbol member, HashSet<ISymbol> interfaceImplementations)
+        => member is IMethodSymbol { IsOverride: true } or IPropertySymbol { IsOverride: true }
+            || interfaceImplementations.Contains(member);
 
     /// <summary>
     /// Every member that implements an interface member for some type declared in source.
