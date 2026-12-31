@@ -51,7 +51,7 @@ public static class PublicApiSurfaceExtractor
                 if (requireSourceLocation)
                 {
                     if (!HasInSourceLocation(member)) continue;
-                    if (IsInGeneratedFile(member)) continue;
+                    if (GeneratedCodeDetector.IsGenerated(member)) continue;
                 }
 
                 var entry = BuildMemberEntry(member, apiAcc.Value, projectName, requireSourceLocation);
@@ -70,7 +70,7 @@ public static class PublicApiSurfaceExtractor
         if (requireSourceLocation)
         {
             if (!HasInSourceLocation(type)) return false;
-            if (IsInGeneratedFile(type)) return false;
+            if (GeneratedCodeDetector.IsGenerated(type)) return false;
         }
 
         // Every type in the containing-type chain must also be Public.
@@ -110,13 +110,6 @@ public static class PublicApiSurfaceExtractor
         }
 
         return member.IsImplicitlyDeclared;
-    }
-
-    private static bool IsInGeneratedFile(ISymbol symbol)
-    {
-        var location = symbol.Locations.FirstOrDefault(l => l.IsInSource);
-        if (location?.SourceTree is null) return false;
-        return GeneratedCodeDetector.IsGenerated(location.SourceTree);
     }
 
     private static PublicApiAccessibility? ClassifyMemberAccessibility(ISymbol member, bool protectedReachable)
@@ -204,7 +197,7 @@ public static class PublicApiSurfaceExtractor
 
     private static (string FilePath, int Line) LocationFor(ISymbol symbol, bool requireSourceLocation)
     {
-        var location = symbol.Locations.FirstOrDefault(l => l.IsInSource);
+        var location = GeneratedCodeDetector.HandwrittenLocation(symbol) ?? SymbolResolver.GetLocation(symbol);
         if (location is not null)
         {
             var lineSpan = location.GetLineSpan();

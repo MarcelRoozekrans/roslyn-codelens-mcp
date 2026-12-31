@@ -42,8 +42,7 @@ public static class GenerateTestSkeletonLogic
                     new { symbol, kind = first.Kind.ToString() });
         }
 
-        var sourceTree = targetType.Locations.FirstOrDefault(l => l.IsInSource)?.SourceTree;
-        if (sourceTree is not null && GeneratedCodeDetector.IsGenerated(sourceTree))
+        if (GeneratedCodeDetector.IsGenerated(targetType))
             throw new McpToolException(
                 ToolErrorCode.InvalidArgument,
                 $"Symbol '{symbol}' is in generated code; refusing to generate a test skeleton.",

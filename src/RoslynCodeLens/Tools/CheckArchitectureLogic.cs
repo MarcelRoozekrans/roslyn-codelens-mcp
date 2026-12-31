@@ -742,7 +742,7 @@ public static class CheckArchitectureLogic
     /// </summary>
     /// <remarks>
     /// Cached: the same target type is re-resolved at every reference site, and
-    /// <see cref="GeneratedCodeDetector.IsGenerated"/> reads tree text. Keyed by fully-qualified
+    /// <see cref="GeneratedCodeDetector.IsGenerated(ISymbol)"/> reads tree text. Keyed by fully-qualified
     /// name rather than by symbol — the convention <see cref="ExceptionQueries.Fqn"/> already
     /// adopted — because symbols are compilation-scoped: the same logical type bound in two
     /// projects is not <c>SymbolEqualityComparer</c>-equal, so a symbol key re-reads the tree text
@@ -754,9 +754,7 @@ public static class CheckArchitectureLogic
         if (cache.TryGetValue(key, out var known))
             return known;
 
-        var declarations = type.DeclaringSyntaxReferences;
-        var generated = declarations.Length > 0
-            && declarations.All(r => GeneratedCodeDetector.IsGenerated(r.SyntaxTree));
+        var generated = GeneratedCodeDetector.IsGenerated(type);
 
         cache[key] = generated;
         return generated;
