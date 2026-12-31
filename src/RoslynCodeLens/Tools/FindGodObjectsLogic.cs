@@ -74,7 +74,8 @@ public static class FindGodObjectsLogic
 
             if (couplingAxes == 0) continue;
 
-            var (file, line) = resolver.GetFileAndLine(s.Type);
+            // IsCandidate leaves only types with a handwritten declaration.
+            var location = GeneratedCodeDetector.HandwrittenLocation(s.Type)!.GetLineSpan();
             results.Add((s.LogicalType, new GodObjectInfo(
                 TypeName: s.Type.ToDisplayString(),
                 LineCount: s.LineCount,
@@ -84,8 +85,8 @@ public static class FindGodObjectsLogic
                 OutgoingNamespaces: outgoing.Count,
                 SampleIncoming: incoming.OrderBy(x => x, StringComparer.Ordinal).Take(5).ToList(),
                 SampleOutgoing: outgoing.OrderBy(x => x, StringComparer.Ordinal).Take(5).ToList(),
-                FilePath: file,
-                Line: line,
+                FilePath: location.Path,
+                Line: location.StartLinePosition.Line + 1,
                 Project: resolver.GetProjectName(s.Type),
                 SizeAxesExceeded: s.SizeAxes,
                 CouplingAxesExceeded: couplingAxes)));
@@ -114,9 +115,7 @@ public static class FindGodObjectsLogic
         if (type.IsImplicitlyDeclared) return false;
         if (!type.Locations.Any(l => l.IsInSource)) return false;
 
-        var location = type.Locations.First(l => l.IsInSource);
-        if (location.SourceTree is not null && GeneratedCodeDetector.IsGenerated(location.SourceTree))
-            return false;
+        if (GeneratedCodeDetector.IsGenerated(type)) return false;
 
         return resolver.GetProject(type) is not { } project || !testProjectIds.Contains(project.Id);
     }
