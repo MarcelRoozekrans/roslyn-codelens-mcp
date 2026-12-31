@@ -7,6 +7,7 @@ namespace RoslynCodeLens;
 
 public partial class SymbolResolver
 {
+    private readonly FileLocalTypeMap _fileLocalTypes;
     private readonly NamedTypeSignatureComparer _typeComparer;
     private readonly SymbolSignatureComparer _symbolComparer;
     private readonly List<INamedTypeSymbol> _allTypes;
@@ -32,13 +33,16 @@ public partial class SymbolResolver
     // Built on first use: it reads every member and attribute of every type, those of referenced assemblies included.
     // Every edit builds a new resolver, and most tools read neither index.
     private readonly Lazy<MemberAndAttributeIndexes> _memberIndexes;
+    // The listed type of every type in _targetFrameworkCounterparts, which is keyed by the listed one.
+    private readonly Lazy<Dictionary<INamedTypeSymbol, INamedTypeSymbol>> _listedTypes;
     private readonly HashSet<string> _generatedFilePaths;
     private readonly Dictionary<string, string> _generatedToMarkup;
 
     public SymbolResolver(LoadedSolution loaded)
     {
         var compilations = CompilationsInStableOrder(loaded);
-        _typeComparer = new NamedTypeSignatureComparer(TypeForwardingMap.Build(compilations));
+        _fileLocalTypes = FileLocalTypeMap.Build(compilations);
+        _typeComparer = new NamedTypeSignatureComparer(TypeForwardingMap.Build(compilations), _fileLocalTypes);
         _symbolComparer = new SymbolSignatureComparer(_typeComparer);
 
         (_allTypes, _typeInstances, _otherBuildTypes) = CollectAllTypes(compilations, _typeComparer);
@@ -46,7 +50,7 @@ public partial class SymbolResolver
             .Select(c => c.Assembly)
             .GroupBy(a => a.Identity.Name, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
-        _targetFrameworkCounterparts = BuildTargetFrameworkCounterparts(_allTypes, _compilationAssembliesByName, _typeComparer);
+        _targetFrameworkCounterparts = BuildTargetFrameworkCounterparts();
         (_typesBySimpleName, _typesByFullName, _typesByStrippedFullName) = BuildTypeLookups(_allTypes);
         (_fileToProjectName, _documentPathsByAssembly, _projectIdToName, _projectsByAssembly) = BuildProjectLookups(loaded);
         (_interfaceImplementors, _derivedTypes) = BuildInheritanceMaps(_allTypes, _typeComparer);
@@ -54,6 +58,7 @@ public partial class SymbolResolver
         _otherBuilds = new(() => _otherBuildTypes.ToLookup(t => t, _typeComparer));
         _otherInstanceInheritance = new(() => BuildInheritanceMaps(OtherInstances.ToList(), _typeComparer));
         _memberIndexes = new Lazy<MemberAndAttributeIndexes>(BuildMemberAndAttributeIndexes);
+        _listedTypes = new(BuildListedTypes);
 
         _generatedFilePaths = BuildGeneratedFileIndex(loaded);
         _generatedToMarkup = Analysis.MarkupDocumentMap.BuildGeneratedToMarkup(loaded);
@@ -166,32 +171,30 @@ public partial class SymbolResolver
     // The compilations of a multi-targeted project share an assembly name, so the type index keeps only the first one's
     // instance of each type. A member that exists only in another target framework (a target-specific file, #if) is
     // declared only on that framework's instance, so the members of a type are read from these counterparts too.
-    private static Dictionary<INamedTypeSymbol, INamedTypeSymbol[]> BuildTargetFrameworkCounterparts(
-        List<INamedTypeSymbol> allTypes, Dictionary<string, IAssemblySymbol[]> assembliesByName,
-        NamedTypeSignatureComparer comparer)
+    private Dictionary<INamedTypeSymbol, INamedTypeSymbol[]> BuildTargetFrameworkCounterparts()
     {
         var counterparts = new Dictionary<INamedTypeSymbol, INamedTypeSymbol[]>(SymbolEqualityComparer.Default);
-        foreach (var type in allTypes)
+        foreach (var type in _allTypes)
         {
             if (type.ContainingAssembly is not { } assembly
-                || !assembliesByName.TryGetValue(assembly.Identity.Name, out var assemblies)
+                || !_compilationAssembliesByName.TryGetValue(assembly.Identity.Name, out var assemblies)
                 || assemblies.Length < 2)
             {
                 continue;
             }
 
             // The parts of an extension block have no counterpart each, so the first one gets every part of the others.
-            if (type.IsExtension && !ReferenceEquals(BlockParts(type.ContainingType, type, comparer).First(), type))
+            if (type.IsExtension && !ReferenceEquals(BlockParts(type.ContainingType, type, _typeComparer).First(), type))
                 continue;
 
-            var metadataName = FullMetadataName(type.IsExtension ? type.ContainingType : type);
+            var metadataNames = FullMetadataNames(type.IsExtension ? type.ContainingType : type);
             List<INamedTypeSymbol>? found = null;
             foreach (var other in assemblies)
             {
                 if (!SymbolEqualityComparer.Default.Equals(other, assembly)
-                    && other.GetTypeByMetadataName(metadataName) is { } counterpart)
+                    && Find(metadataNames, other.GetTypeByMetadataName) is { } counterpart)
                 {
-                    (found ??= []).AddRange(type.IsExtension ? BlockParts(counterpart, type, comparer) : [counterpart]);
+                    (found ??= []).AddRange(type.IsExtension ? BlockParts(counterpart, type, _typeComparer) : [counterpart]);
                 }
             }
 
@@ -380,14 +383,12 @@ public partial class SymbolResolver
 
         foreach (ref readonly var type in CollectionsMarshal.AsSpan(_allTypes))
         {
-            IndexAttributes(type, indexes.AttributeIndex);
+            IndexAttributesOfInstance(type, indexes.AttributeIndex);
 
             foreach (var member in type.GetMembers())
             {
                 if (member.IsImplicitlyDeclared || string.IsNullOrEmpty(member.Name))
                     continue;
-
-                IndexAttributes(member, indexes.AttributeIndex);
 
                 if (member is IMethodSymbol { MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove })
                     continue;
@@ -400,25 +401,27 @@ public partial class SymbolResolver
                 memberList.Add(member);
             }
 
-            AddTargetFrameworkOnlyMembers(type, indexes);
+            AddTargetFrameworkOnlyMembers(type, indexes.MembersBySimpleName);
+
+            // Under #if, a target framework can put an attribute on a type or member that all of them declare. So the
+            // index has a shared usage once per framework, and its consumers report it once.
+            if (_targetFrameworkCounterparts.TryGetValue(type, out var counterparts))
+            {
+                foreach (var counterpart in counterparts)
+                    IndexAttributesOfInstance(counterpart, indexes.AttributeIndex);
+            }
         }
 
-        // Attributes can differ per instance of a type, e.g. String.Copy(string) is [Obsolete] in System.Runtime of
-        // net10.0 but not in mscorlib of net48, and find_obsolete_usage reads metadata attributes from the index. The
-        // member index stays with the representative: its only consumer reports members with a source location.
+        // Attributes can differ per referenced instance of a type too, e.g. String.Copy(string) is [Obsolete] in
+        // System.Runtime of net10.0 but not in mscorlib of net48, and find_obsolete_usage reads metadata attributes from
+        // the index. The member index stays with the representative: its only consumer reports members with a source
+        // location.
         foreach (var (type, instances) in _typeInstances)
         {
             foreach (var instance in instances)
             {
-                if (SymbolEqualityComparer.Default.Equals(instance, type))
-                    continue;
-
-                IndexAttributes(instance, indexes.AttributeIndex);
-                foreach (var member in instance.GetMembers())
-                {
-                    if (!member.IsImplicitlyDeclared && !string.IsNullOrEmpty(member.Name))
-                        IndexAttributes(member, indexes.AttributeIndex);
-                }
+                if (!SymbolEqualityComparer.Default.Equals(instance, type))
+                    IndexAttributesOfInstance(instance, indexes.AttributeIndex);
             }
         }
 
@@ -426,7 +429,7 @@ public partial class SymbolResolver
     }
 
     // Indexes the members that only a target-framework counterpart of the type declares, once each.
-    private void AddTargetFrameworkOnlyMembers(INamedTypeSymbol type, MemberAndAttributeIndexes indexes)
+    private void AddTargetFrameworkOnlyMembers(INamedTypeSymbol type, Dictionary<string, List<ISymbol>> membersBySimpleName)
     {
         if (!_targetFrameworkCounterparts.TryGetValue(type, out var counterparts))
             return;
@@ -446,11 +449,10 @@ public partial class SymbolResolver
                 }
 
                 known.Add(member);
-                IndexAttributes(member, indexes.AttributeIndex);
-                if (!indexes.MembersBySimpleName.TryGetValue(member.Name, out var memberList))
+                if (!membersBySimpleName.TryGetValue(member.Name, out var memberList))
                 {
                     memberList = new List<ISymbol>();
-                    indexes.MembersBySimpleName[member.Name] = memberList;
+                    membersBySimpleName[member.Name] = memberList;
                 }
                 memberList.Add(member);
             }
@@ -469,6 +471,25 @@ public partial class SymbolResolver
             }
         }
         return paths;
+    }
+
+    // The attributes of one instance of a type and of the members it declares, accessors included.
+    private static void IndexAttributesOfInstance(
+        INamedTypeSymbol type, Dictionary<string, List<(ISymbol Symbol, AttributeData Attribute)>> attributeIndex)
+    {
+        IndexAttributes(type, attributeIndex);
+        foreach (var member in type.GetMembers())
+        {
+            if (!member.IsImplicitlyDeclared && !string.IsNullOrEmpty(member.Name))
+                IndexAttributes(member, attributeIndex);
+
+            // The accessors of a partial event are written in its implementation only. The definition has implicit ones.
+            if (member is IEventSymbol { PartialImplementationPart: { AddMethod: { } add, RemoveMethod: { } remove } })
+            {
+                IndexAttributes(add, attributeIndex);
+                IndexAttributes(remove, attributeIndex);
+            }
+        }
     }
 
     private static void IndexAttributes(
@@ -530,6 +551,28 @@ public partial class SymbolResolver
                 yield return ofOneProject.ToList();
             }
         }
+    }
+
+    /// <summary>
+    /// What every target framework of its project has of <paramref name="type"/>, which can be the type of any of them, in
+    /// the order of the frameworks. Not for an extension block, whose parts have no counterpart each.
+    /// </summary>
+    internal IReadOnlyList<INamedTypeSymbol> InstancesOfEveryFramework(INamedTypeSymbol type)
+    {
+        var listed = _listedTypes.Value.GetValueOrDefault(type, type);
+        return _targetFrameworkCounterparts.TryGetValue(listed, out var counterparts) ? [listed, .. counterparts] : [type];
+    }
+
+    private Dictionary<INamedTypeSymbol, INamedTypeSymbol> BuildListedTypes()
+    {
+        var listed = new Dictionary<INamedTypeSymbol, INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var (type, counterparts) in _targetFrameworkCounterparts)
+        {
+            foreach (var counterpart in counterparts)
+                listed[counterpart] = type;
+        }
+
+        return listed;
     }
 
     /// <summary>
@@ -1013,7 +1056,8 @@ public partial class SymbolResolver
 
     /// <summary>
     /// The instances of <paramref name="symbol"/> in the other compilations with its assembly name, i.e. in the other
-    /// target frameworks of a multi-targeted project: the type of the same metadata name, or its member of the same name
+    /// target frameworks of a multi-targeted project: the type of the same metadata name, or for a file-local type what
+    /// <see cref="FileLocalTypeMap"/> matches, or its member of the same name
     /// and signature. They are the same type or member whatever declaration each framework compiles, so a target-specific
     /// file or an <c>#if</c> branch that declares it again still yields its copy. Empty for any other symbol.
     /// </summary>
@@ -1026,12 +1070,12 @@ public partial class SymbolResolver
             return [];
         }
 
-        var metadataName = FullMetadataName(type.OriginalDefinition);
+        var metadataNames = FullMetadataNames(type.OriginalDefinition);
         var definition = symbol.OriginalDefinition;
         var copies = new List<ISymbol>();
         foreach (var other in assemblies)
         {
-            if (SymbolEqualityComparer.Default.Equals(other, assembly) || other.GetTypeByMetadataName(metadataName) is not { } counterpart)
+            if (SymbolEqualityComparer.Default.Equals(other, assembly) || Find(metadataNames, other.GetTypeByMetadataName) is not { } counterpart)
                 continue;
 
             if (symbol is INamedTypeSymbol)
@@ -1054,7 +1098,7 @@ public partial class SymbolResolver
     /// The assemblies that contain <paramref name="symbol"/>: its own assembly, followed by the assemblies of the other loaded
     /// compilations with the same assembly name that contain its counterpart. The compilations of a multi-targeted project
     /// share an assembly name, and the type index keeps one instance per name, so a symbol found there stands for its
-    /// counterparts in all of them. Types are matched by metadata name, members by signature. A symbol without an assembly
+    /// counterparts in all of them. Types are matched by metadata name, file-local ones as <see cref="FileLocalTypeMap"/> does, members by signature. A symbol without an assembly
     /// yields no assembly.
     /// </summary>
     /// <param name="symbol">The symbol to locate.</param>
@@ -1069,7 +1113,7 @@ public partial class SymbolResolver
         if (type is null || !_compilationAssembliesByName.TryGetValue(assembly.Identity.Name, out var candidates))
             return [assembly];
 
-        var metadataName = FullMetadataName(type.OriginalDefinition);
+        var metadataNames = FullMetadataNames(type.OriginalDefinition);
         var definition = symbol.OriginalDefinition;
         var result = new List<IAssemblySymbol>(candidates.Length) { assembly };
         foreach (var candidate in candidates)
@@ -1077,7 +1121,7 @@ public partial class SymbolResolver
             if (SymbolEqualityComparer.Default.Equals(candidate, assembly))
                 continue;
 
-            var counterpart = candidate.GetTypeByMetadataName(metadataName);
+            var counterpart = Find(metadataNames, candidate.GetTypeByMetadataName);
             if (counterpart is null)
                 continue;
 
@@ -1101,7 +1145,7 @@ public partial class SymbolResolver
         // The first assembly is the member's own.
         var declarations = GetCompilationAssemblies(member)
             .Skip(1)
-            .SelectMany(a => CounterpartCandidates(a.GetTypeByMetadataName(FullMetadataName(type.OriginalDefinition))!, member))
+            .SelectMany(a => CounterpartCandidates(FindCounterpart(type.OriginalDefinition, a.GetTypeByMetadataName)!, member))
             .Where(m => _symbolComparer.Equals(m, member.OriginalDefinition)
                 && SymbolSignatureComparer.HaveSameType(m, member.OriginalDefinition))
             .ToList();
@@ -1120,16 +1164,50 @@ public partial class SymbolResolver
 
     // The name IAssemblySymbol.GetTypeByMetadataName() expects: namespaces joined by '.', nested types by '+', generic
     // types with their arity suffix. Built from the metadata names, as a display string would escape keywords ('@class').
-    internal static string FullMetadataName(INamedTypeSymbol type)
+    internal static string FullMetadataName(INamedTypeSymbol type) => FullMetadataName(type, outermostName: null);
+
+    private static string FullMetadataName(INamedTypeSymbol type, string? outermostName)
     {
         var parts = new List<string> { type.MetadataName };
         for (var outer = type.ContainingType; outer is not null; outer = outer.ContainingType)
             parts.Insert(0, outer.MetadataName);
+        parts[0] = outermostName ?? parts[0];
 
         var name = string.Join('+', parts);
         for (var ns = type.ContainingNamespace; !ns.IsGlobalNamespace; ns = ns.ContainingNamespace)
             name = $"{ns.MetadataName}.{name}";
         return name;
+    }
+
+    // The full metadata names under which the target frameworks of its project have a type, its own first.
+    private string[] FullMetadataNames(INamedTypeSymbol type)
+    {
+        var outermost = type;
+        while (outermost.ContainingType is { } outer)
+            outermost = outer;
+
+        // Every type of the index comes here, and nearly all have one name.
+        var own = FullMetadataName(type);
+        var others = _fileLocalTypes.OtherMetadataNames(outermost);
+        return others.Count == 0 ? [own] : [own, .. others.Select(name => FullMetadataName(type, name))];
+    }
+
+    /// <summary>
+    /// What an assembly or a compilation has of <paramref name="type"/>, given its GetTypeByMetadataName. Another target
+    /// framework can have a file-local type under another metadata name, see <see cref="FileLocalTypeMap"/>.
+    /// </summary>
+    internal INamedTypeSymbol? FindCounterpart(INamedTypeSymbol type, Func<string, INamedTypeSymbol?> getTypeByMetadataName)
+        => Find(FullMetadataNames(type), getTypeByMetadataName);
+
+    private static INamedTypeSymbol? Find(string[] metadataNames, Func<string, INamedTypeSymbol?> getTypeByMetadataName)
+    {
+        foreach (var metadataName in metadataNames)
+        {
+            if (getTypeByMetadataName(metadataName) is { } type)
+                return type;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -1146,8 +1224,11 @@ public partial class SymbolResolver
     /// generator can give them the same path in every project, even the path of another project's regular document.
     /// </summary>
     public bool IsProjectDocument(ISymbol symbol, string? filePath) =>
+        symbol.ContainingAssembly is { } assembly && IsProjectDocument(assembly, filePath);
+
+    /// <summary>As the overload for a symbol, for the project whose compilation has <paramref name="assembly"/>.</summary>
+    internal bool IsProjectDocument(IAssemblySymbol assembly, string? filePath) =>
         !string.IsNullOrEmpty(filePath)
-        && symbol.ContainingAssembly is { } assembly
         && _documentPathsByAssembly.TryGetValue(assembly, out var documentPaths)
         && documentPaths.Contains(filePath);
 

@@ -57,7 +57,10 @@ public static class FindObsoleteUsageLogic
         var seenByGroup = new Dictionary<List<ObsoleteUsageSite>, HashSet<(string, TextSpan)>>(
             ReferenceEqualityComparer.Instance);
 
-        foreach (var (projectId, compilation) in loaded.Compilations)
+        // In a fixed order, because the first project that compiles a shared call site gives its name to the usage.
+        foreach (var (projectId, compilation) in loaded.Compilations
+                     .OrderBy(p => resolver.GetProjectName(p.Key), StringComparer.Ordinal)
+                     .ThenBy(p => loaded.Solution.GetProject(p.Key)?.FilePath, StringComparer.Ordinal))
         {
             if (testProjectIds.Contains(projectId)) continue;
 

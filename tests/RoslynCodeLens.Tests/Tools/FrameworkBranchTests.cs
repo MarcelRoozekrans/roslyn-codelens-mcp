@@ -1212,4 +1212,505 @@ public class FrameworkBranchTests
 
         Assert.Equal(("App", 1), (row.Project, row.Counts.ComplexityHotspots));
     }
+
+    // ---- attributes and reflection (#884) --------------------------------------------------------------------------
+
+    private static IReadOnlyList<AttributeUsageInfo> Attributes(
+        (LoadedSolution Loaded, SymbolResolver Resolver) workspace, string attribute)
+        => FindAttributeUsagesLogic.Execute(
+            workspace.Loaded, workspace.Resolver, new MetadataSymbolResolver(workspace.Loaded, workspace.Resolver), attribute);
+
+    // The full name takes another path than the simple one.
+    [Theory]
+    [InlineData("NET48", Net48, "Obsolete")]
+    [InlineData("NET10", Net10, "Obsolete")]
+    [InlineData("NET48", Net48, "System.ObsoleteAttribute")]
+    [InlineData("NET10", Net10, "System.ObsoleteAttribute")]
+    public void FindAttributeUsages_AttributeOfOneFramework_IsFoundOnEveryKindOfSymbol(
+        string markedOn, string expected, string attribute)
+    {
+        var mark = $"\n#if {markedOn}\n[System.Obsolete]\n#endif\n";
+        var workspace = Demo($$"""
+            {{mark}} public class Io
+            {
+                {{mark}} public Io() { }
+                {{mark}} public void Run() { }
+                {{mark}} public int Size { get; set; }
+                {{mark}} public int Field;
+                {{mark}} public event System.Action? Changed;
+                public int Half { {{mark}} get { return 1; } }
+            }
+            """);
+
+        var found = Attributes(workspace, attribute);
+
+        Assert.Equal(
+            ["class", "constructor", "event", "field", "method", "method", "property"],
+            found.Select(f => f.TargetKind).Order(StringComparer.Ordinal));
+        Assert.All(found, f => Assert.Equal(expected, f.Project));
+    }
+
+    [Theory]
+    [InlineData("class")]
+    [InlineData("interface")]
+    [InlineData("struct")]
+    [InlineData("enum")]
+    public void FindAttributeUsages_TypeMarkedInOneFramework_HasItsKind(string kind)
+    {
+        var workspace = Demo($"#if NET48\n[System.Obsolete]\n#endif\npublic {kind} Io {{ }}");
+
+        Assert.Equal([(kind, "Io", 4, Net48)], Attributes(workspace, "Obsolete").Select(f => (f.TargetKind, f.TargetName, f.Line, f.Project)));
+    }
+
+    [Fact]
+    public void FindAttributeUsages_ReportsEachBranch_AndSharedCodeOnce()
+    {
+        var workspace = Demo("""
+            using System;
+            [Obsolete] public class Io
+            {
+                [Obsolete] public void Both() { }
+            #if NET48
+                [Obsolete] public void Old() { }
+            #else
+                [Obsolete] public void New() { }
+            #endif
+            }
+            """);
+
+        Assert.Equal(
+            [(2, Net10), (4, Net10), (6, Net48), (8, Net10)],
+            Attributes(workspace, "Obsolete").Select(f => (f.Line, f.Project)).Order());
+    }
+
+    // One declaration, though #if gives it another signature or each framework has it in a file of its own.
+    [Fact]
+    public void FindAttributeUsages_DeclarationDiffersPerFramework_IsOneRow()
+    {
+        var signature = Demo("""
+            public class Io
+            {
+                [System.Obsolete] public void Run(
+            #if NET48
+                    int x
+            #else
+                    long x
+            #endif
+                    ) { }
+            }
+            """);
+        const string Own = "[System.Obsolete] public class Io { [System.Obsolete] public void Run() { } }";
+        var files = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [("Demo/Io.net10.cs", Own)]),
+            (Net48, "Demo", [], [("Demo/Io.net48.cs", Own)])));
+
+        Assert.Equal([(3, Net10)], Attributes(signature, "Obsolete").Select(f => (f.Line, f.Project)));
+        Assert.Equal([("class", Net10), ("method", Net10)], Attributes(files, "Obsolete").Select(f => (f.TargetKind, f.Project)));
+    }
+
+    // A copy without the attribute still says which declaration is which. In the second framework the first declaration has
+    // another signature, and the second one has the signature that the first has in the third framework.
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public void FindAttributeUsages_OverloadsMarkedInDifferentFrameworks_AreEachReported(int[] order)
+    {
+        (string, string)[] files = [("Demo/Io.cs", """
+            #if A
+            using X = System.Int32;
+            using Y = System.Boolean;
+            #elif B
+            using X = System.Boolean;
+            using Y = System.Int64;
+            #else
+            using X = System.Int64;
+            using Y = System.Boolean;
+            #endif
+            public class Io
+            {
+            #if !B
+                [System.Obsolete]
+            #endif
+                public void M(X x) { }
+            #if B
+                [System.Obsolete]
+            #endif
+                public void M(Y x) { }
+            }
+            """)];
+        var workspace = InOrder(order, (["A"], files), (["B"], files), (["C"], files));
+
+        Assert.Equal([16, 20], Attributes(workspace, "Obsolete").Select(f => f.Line).Order());
+    }
+
+    // The framework without the attribute has the place of one copy and the signature of the other, so all are one member.
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public void FindAttributeUsages_CopyWithoutTheAttributeConnectsTwoOthers_IsOneRow(int[] order)
+    {
+        const string Shared = """
+            public class Io
+            {
+            #if B
+                [System.Obsolete]
+            #endif
+                public void M(
+            #if B
+                    long x
+            #else
+                    int x
+            #endif
+                    ) { }
+            }
+            """;
+        var workspace = InOrder(
+            order,
+            ([], [("Demo/Own.cs", "public class Io { [System.Obsolete] public void M(int x) { } }")]),
+            (["B"], [("Demo/Io.cs", Shared)]),
+            (["C"], [("Demo/Io.cs", Shared)]));
+
+        Assert.Single(Attributes(workspace, "Obsolete"));
+    }
+
+    // As above, for an accessor that only the implementation of a partial event has.
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public void FindAttributeUsages_PartialEventAccessorConnectsTwoOthers_IsOneRow(int[] order)
+    {
+        const string Hidden = "[System.Diagnostics.DebuggerHidden]";
+        var shared = ("Demo/C.cs", $$"""
+            #if B
+            using T = System.Int32;
+            #else
+            using T = System.Int64;
+            #endif
+            public partial class C
+            {
+                public partial event System.Action<T> E;
+                public partial event System.Action<T> E
+                {
+            #if C
+                    {{Hidden}}
+            #endif
+                    add { }
+                    remove { }
+                }
+            }
+            """);
+        var workspace = InOrder(
+            order,
+            ([], [("Demo/Own.cs", $"public partial class C {{ public event System.Action<int> E {{ {Hidden} add {{ }} remove {{ }} }} }}")]),
+            (["B"], [shared]),
+            (["C"], [shared]));
+
+        Assert.Single(Attributes(workspace, "DebuggerHidden"));
+    }
+
+    // The overloads share an implementation, and the second framework has one more. Only the definitions tell them apart.
+    [Theory]
+    [InlineData("#if F2\npartial void M(long x);\n#endif\npartial void M(int x);")]
+    [InlineData("partial void M(int x);\n#if F2\npartial void M(long x);\n#endif")]
+    public void FindAttributeUsages_PartialOverloadsWithASharedImplementation_AreEachReported(string definitions)
+    {
+        var definition = ("Demo/D.cs", $"public partial class C {{\n{definitions}\n}}");
+        var shared = ("Demo/I.cs", """
+            #if F2
+            using X = System.Int64;
+            #else
+            using X = System.Int32;
+            #endif
+            public partial class C { [System.Obsolete] partial void M(X x) { } }
+            """);
+        var workspace = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [definition, shared]),
+            (Net48, "Demo", ["F2"], [definition, shared, ("Demo/Own.cs", "public partial class C { partial void M(int x) { } }")])));
+
+        Assert.Equal(
+            [("C.M(int)", Net10), ("C.M(long)", Net48)],
+            Attributes(workspace, "Obsolete").Select(f => (f.TargetName, f.Project)).Order());
+    }
+
+    // The type has another name in the framework that marks the method first.
+    [Fact]
+    public void FindAttributeUsages_TypeNameDiffersPerFramework_GivesTheFirstFrameworkWithTheAttribute()
+    {
+        var shared = ("Demo/C.cs", """
+            public partial class
+            #if B
+                Other
+            #else
+                Io
+            #endif
+            {
+            #if !A
+                [System.Obsolete]
+            #endif
+                public void M() { }
+            }
+            """);
+        var workspace = InOrder([0, 1, 2], (["A"], [shared]), (["B"], [shared]), (["C"], [shared]));
+
+        Assert.Equal([("Other.M()", "Demo(net2.0)")], Attributes(workspace, "Obsolete").Select(f => (f.TargetName, f.Project)));
+    }
+
+    // Members of several blocks with one receiver, marked in the second framework only.
+    [Fact]
+    public void FindAttributeUsages_ExtensionBlocksInParts_EveryMarkedMemberIsFoundOnce()
+    {
+        var workspace = Demo("""
+            public static class Ext
+            {
+                extension(int v)
+                {
+                    [System.Obsolete] public int A() => v;
+                }
+                extension(int v)
+                {
+            #if NET48
+                    [System.Obsolete]
+            #endif
+                    public int B() => v;
+                }
+            }
+            """);
+
+        Assert.Equal([(5, Net10), (12, Net48)], Attributes(workspace, "Obsolete").Select(f => (f.Line, f.Project)).Order());
+    }
+
+    // A primary constructor has the place of its type, but is another target.
+    [Theory]
+    [InlineData("NET48")]
+    [InlineData("NET10")]
+    public void FindAttributeUsages_TypeAndItsPrimaryConstructor_AreTwoTargets(string typeOn)
+    {
+        var workspace = Demo($$"""
+            #if {{typeOn}}
+            [System.Obsolete]
+            #else
+            [method: System.Obsolete]
+            #endif
+            public class Io(int x) { public int X => x; }
+            """);
+
+        Assert.Equal(["class", "constructor"], Attributes(workspace, "Obsolete").Select(f => f.TargetKind).Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>Two unrelated projects that each generate a document at <paramref name="path"/>.</summary>
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) GeneratedIn(string path, string one, string two)
+    {
+        var projects = RenameTestWorkspace.CreateCompilations(
+            ("One", "One", [], [("One/A.cs", "public class A { }")]), ("Two", "Two", [], [("Two/B.cs", "public class B { }")]));
+        return Valid(RenameTestWorkspace.WithGeneratedTree(
+            RenameTestWorkspace.WithGeneratedTree(projects, path, one, "One"), path, two, "Two"));
+    }
+
+    // Two projects can generate a document with the same path, and their declarations have nothing to do with each other.
+    // Nothing in the path or the text needs to say that it is generated.
+    [Theory]
+    [InlineData("Gen/Out.g.cs")]
+    [InlineData("Gen/Out.cs")]
+    public void GeneratedDocumentsWithOnePath_KeepTheirOwnRows(string path)
+    {
+        const string Source = "[System.Obsolete] public class Gen { public static object? M(System.Type t) => t.GetMethod(\"M\"); }";
+        var (loaded, resolver) = GeneratedIn(path, $"namespace One {{ {Source} }}", $"namespace Two {{ {Source} }}");
+
+        Assert.Equal(
+            [("One.Gen", "One"), ("Two.Gen", "Two")],
+            Attributes((loaded, resolver), "Obsolete").Select(f => (f.TargetName, f.Project)).Order());
+        Assert.Equal(2, FindReflectionUsageLogic.Execute(loaded, resolver, symbol: null).Count);
+    }
+
+    // The attribute is on one part of the type, which only one framework compiles.
+    [Fact]
+    public void FindAttributeUsages_PartialType_GivesThePartWithTheAttribute()
+    {
+        const string Part = "public partial class Io { }";
+        var workspace = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [("Demo/A.cs", Part)]),
+            (Net48, "Demo", [], [("Demo/A.cs", Part), ("Demo/B.cs", Part + "\n[System.Obsolete]\n" + Part)])));
+
+        Assert.Equal([("Demo/B.cs", 3, Net48)], Attributes(workspace, "Obsolete").Select(f => (f.File, f.Line, f.Project)));
+    }
+
+    // The attribute is on the implementation, which comes after or before the definition, or is in a file of its own.
+    [Theory]
+    [InlineData("void M();", "void M() { }")]
+    [InlineData("int P { get; }", "int P { get { return 1; } }")]
+    [InlineData("int this[int i] { get; }", "int this[int i] { get { return 1; } }")]
+    [InlineData("event System.Action E;", "event System.Action E { add { } remove { } }")]
+    [InlineData("Io();", "Io() { }")]
+    [InlineData("int P { get; }", "int P { [System.Obsolete] get { return 1; } }", "")]
+    [InlineData("int P { get; set; }", "int P { get { return 1; } [System.Obsolete] set { } }", "")]
+    [InlineData("event System.Action E;", "event System.Action E { [System.Diagnostics.DebuggerHidden] add { } remove { } }", "", "DebuggerHidden")]
+    [InlineData("event System.Action E;", "event System.Action E { add { } [System.Diagnostics.DebuggerHidden] remove { } }", "", "DebuggerHidden")]
+    public void FindAttributeUsages_PartialMember_GivesThePartWithTheAttribute(
+        string definition, string implementation, string mark = "[System.Obsolete] ", string attribute = "Obsolete")
+    {
+        var body = mark + "partial " + implementation;
+        AssertFoundAt("Demo/A.cs", 3, ("Demo/A.cs", $"partial class Io {{\n partial {definition}\n {body}\n}}"));
+        AssertFoundAt("Demo/A.cs", 2, ("Demo/A.cs", $"partial class Io {{\n {body}\n partial {definition}\n}}"));
+        AssertFoundAt("Demo/B.cs", 1, ("Demo/A.cs", $"partial class Io {{ partial {definition} }}"), ("Demo/B.cs", $"partial class Io {{ {body} }}"));
+
+        void AssertFoundAt(string file, int line, params (string, string)[] files)
+        {
+            var (loaded, resolver) = Valid(RenameTestWorkspace.Create(RenameTestWorkspaceOptions.PreviewLanguage, files));
+            Assert.Equal([(file, line)], Attributes((loaded, resolver), attribute).Select(f => (f.File, f.Line)));
+        }
+    }
+
+    // Compilations have new ids on every load, which must not decide the project of a shared call site.
+    [Fact]
+    public void FindObsoleteUsage_SharedCallSite_HasTheSameProjectOnEveryLoad()
+    {
+        for (var load = 0; load < 10; load++)
+        {
+            var (loaded, resolver) = Demo("""
+                public static class Io { [System.Obsolete] public static void Run() { } }
+                public static class Caller { public static void Call() { Io.Run(); } }
+                """);
+
+            var group = Assert.Single(FindObsoleteUsageLogic.Execute(loaded, resolver, null, errorOnly: false).Groups);
+            Assert.Equal(Net10, Assert.Single(group.Usages).Project);
+        }
+    }
+
+    // Two projects that link one file share its declarations.
+    [Fact]
+    public void FindAttributeUsages_FileLinkedIntoTwoProjects_IsOneRow()
+    {
+        (string, string)[] files = [("Shared.cs", "[System.Obsolete] public class Io { }")];
+        var workspace = Valid(RenameTestWorkspace.CreateCompilations(("One", "One", [], files), ("Two", "Two", [], files)));
+
+        Assert.Single(Attributes(workspace, "Obsolete"));
+    }
+
+    // It reads the same index.
+    [Theory]
+    [InlineData("NET48", Net48)]
+    [InlineData("NET10", Net10)]
+    public void FindObsoleteUsage_SymbolObsoleteForOneFramework_IsFound(string obsoleteOn, string expected)
+    {
+        var (loaded, resolver) = Demo($$"""
+            public static class Io
+            {
+            #if {{obsoleteOn}}
+                [System.Obsolete("old")]
+            #endif
+                public static void Run() { }
+            }
+            public static class Caller { public static void Call() { Io.Run(); } }
+            """);
+
+        var group = Assert.Single(FindObsoleteUsageLogic.Execute(loaded, resolver, null, errorOnly: false).Groups);
+
+        Assert.Equal(("old", expected), (group.DeprecationMessage, Assert.Single(group.Usages).Project));
+    }
+
+    [Fact]
+    public void FindReflectionUsage_ReportsEachBranch_AndSharedCodeOnce()
+    {
+        var (loaded, resolver) = Demo("""
+            public static class Io
+            {
+                public static object? Both() => typeof(Io).GetMethod("Both");
+            #if NET48
+                public static object? Old() => typeof(Io).GetMethod("Old");
+            #else
+                public static object? New() => typeof(Io).GetMethod("New");
+            #endif
+            }
+            """);
+
+        var found = FindReflectionUsageLogic.Execute(loaded, resolver, symbol: null);
+
+        Assert.Equal([(3, "Both"), (5, "Old"), (7, "New")], found.Select(f => (f.Line, f.Target)).Order());
+    }
+
+    [Fact]
+    public void FindReflectionUsage_FileWithoutBranches_IsReportedOnce()
+    {
+        var (loaded, resolver) = Demo("public static class Io { public static object? Both() => typeof(Io).GetMethod(\"Both\"); }");
+
+        Assert.Single(FindReflectionUsageLogic.Execute(loaded, resolver, symbol: null));
+        Assert.Equal(1, Assert.Single(GetProjectHealthLogic.Execute(loaded, resolver, null, 5).Projects).Counts.ReflectionUsages);
+    }
+
+    // Calls in one chain start at the same place, and one call can look up another member per framework.
+    [Fact]
+    public void FindReflectionUsage_CallsAtOnePlace_AreEachReportedOnce()
+    {
+        var (loaded, resolver) = Demo("""
+            public static class Io
+            {
+                public static object? Chain() => typeof(Io).GetMethod("Both")!.Invoke(null, null);
+                public static object? Branch() => typeof(Io).GetMethod(
+            #if NET48
+                    "Old"
+            #else
+                    "New"
+            #endif
+                    );
+            }
+            """);
+
+        var found = FindReflectionUsageLogic.Execute(loaded, resolver, symbol: null);
+
+        Assert.Equal([(3, "Both"), (3, "null"), (4, "New"), (4, "Old")], found.Select(f => (f.Line, f.Target)).Order());
+    }
+
+    // A version differs in its receiver or a later argument too, and its snippet leaves the other version out.
+    [Theory]
+    [InlineData("System.Activator.CreateInstance(\"Lib\",\n#if NET48\n\"Old\"\n#else\n\"New\"\n#endif\n)",
+        "System.Activator.CreateInstance(\"Lib\", \"New\")", "System.Activator.CreateInstance(\"Lib\", \"Old\")")]
+    [InlineData("typeof(\n#if NET48\nOld\n#else\nNew\n#endif\n).GetMethod(\"M\")",
+        "typeof(New).GetMethod(\"M\")", "typeof(Old).GetMethod(\"M\")")]
+    [InlineData("\n#if NET48\ntypeof(Old)\n#else\ntypeof(New)\n#endif\n.GetMethod(\"M\")",
+        "typeof(New).GetMethod(\"M\")", "typeof(Old).GetMethod(\"M\")")]
+    [InlineData("\n#if NET48\ntypeof(Old)\n#elif NET10\ntypeof(New)\n#endif\n.GetMethod(\"M\")",
+        "typeof(New).GetMethod(\"M\")", "typeof(Old).GetMethod(\"M\")")]
+    [InlineData("typeof(New).GetMethod(\"M\" +\n#if NET48\n\"Old\"\n#else\n\"New\"\n#endif\n)",
+        "typeof(New).GetMethod(\"M\" + \"New\")", "typeof(New).GetMethod(\"M\" + \"Old\")")]
+    [InlineData("typeof(New).GetMethod(/* why */\n#pragma warning disable\n\"M\")", "typeof(New).GetMethod(/* why */\n#pragma warning disable\n\"M\")")]
+    [InlineData("typeof(New).GetMethod(\n#if NET48\n// a comment\n#endif\n\"M\")", "typeof(New).GetMethod(\"M\")")]
+    public void FindReflectionUsage_CallDiffersPerFramework_EachVersionIsReported(string call, params string[] expected)
+    {
+        var (loaded, resolver) = Demo("public class Old { } public class New { } public static class Io { public static object? Get() =>\n" + call + "; }");
+
+        var found = FindReflectionUsageLogic.Execute(loaded, resolver, symbol: null);
+
+        Assert.Equal(expected, found.Select(f => f.Snippet).Order(StringComparer.Ordinal));
+        Assert.All(found, f => Assert.DoesNotContain('#', f.Target));
+        Assert.Equal(expected.Count(e => e.Contains("Old", StringComparison.Ordinal)), FindReflectionUsageLogic.Execute(loaded, resolver, "Old").Count);
+    }
+
+    // Generated code is reported too, and each framework can generate its own version. The same call at the same place is
+    // still one finding, also when the text before it differs.
+    [Fact]
+    public void FindReflectionUsage_GeneratedPerFramework_EachVersionIsRead()
+    {
+        const string Path = "Demo/obj/Gen/Out.cs";
+        const string Shared = "public static class Gen {\n public static object? A() => typeof(Gen).GetMethod(\"A\");\n";
+        var demo = Demo("public class Io { }");
+        var first = RenameTestWorkspace.WithGeneratedTree(demo, Path, "// net10.0\n" + Shared + "}", Net10);
+        var (loaded, resolver) = Valid(RenameTestWorkspace.WithGeneratedTree(
+            first, Path, "// net48\n" + Shared + " public static object? B() => typeof(Gen).GetMethod(\"B\"); }", Net48));
+
+        var found = FindReflectionUsageLogic.Execute(loaded, resolver, symbol: null);
+
+        Assert.Equal(["A", "B"], found.Select(f => f.Target).Order(StringComparer.Ordinal));
+        Assert.All(found, f => Assert.True(f.IsGenerated));
+    }
+
+    // Each project binds a linked file against its own types, and what both find is one finding.
+    [Fact]
+    public void FindReflectionUsage_LinkedFile_IsReadForEveryProject()
+    {
+        const string Shared = "public static class Io { public static object? A() => Own.T.GetMethod(\"A\"); public static object? B() => typeof(Io).GetMethod(\"B\"); }";
+        var (loaded, resolver) = Valid(RenameTestWorkspace.CreateCompilations(
+            ("One", "One", [], [("Shared.cs", Shared), ("One/Own.cs", "public class Own { public static Own T = new(); public object? GetMethod(string s) => null; }")]),
+            ("Two", "Two", [], [("Shared.cs", Shared), ("Two/Own.cs", "public class Own { public static System.Type T = typeof(Own); }")])));
+
+        var found = FindReflectionUsageLogic.Execute(loaded, resolver, symbol: null);
+
+        Assert.Equal(["A", "B"], found.Select(f => f.Target).Order(StringComparer.Ordinal));
+    }
 }

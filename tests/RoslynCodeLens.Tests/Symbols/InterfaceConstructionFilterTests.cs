@@ -201,5 +201,5 @@ public class InterfaceConstructionFilterTests
     private static Compilation Compilation(SemanticModel model) => model.Compilation;
 
     private static NamedTypeSignatureComparer Comparer(SemanticModel model)
-        => new(TypeForwardingMap.Build([model.Compilation]));
+        => new(TypeForwardingMap.Build([model.Compilation]), FileLocalTypeMap.Empty);
 }

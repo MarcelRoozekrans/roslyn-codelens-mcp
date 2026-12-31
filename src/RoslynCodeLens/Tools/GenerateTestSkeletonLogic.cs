@@ -22,7 +22,10 @@ public static class GenerateTestSkeletonLogic
                 $"Symbol not found: {symbol}",
                 new { symbol });
 
-        var first = symbols[0];
+        // A name can stand for a generated and a handwritten overload; only the latter can be tested by hand.
+        // A symbol without source has no handwritten location, so it never replaces a generated one.
+        var first = symbols.FirstOrDefault(
+            s => s.Kind == symbols[0].Kind && GeneratedCodeDetector.HandwrittenLocation(s) is not null) ?? symbols[0];
         INamedTypeSymbol targetType;
         List<IMethodSymbol> targetMethods;
         switch (first)
@@ -42,8 +45,7 @@ public static class GenerateTestSkeletonLogic
                     new { symbol, kind = first.Kind.ToString() });
         }
 
-        var sourceTree = targetType.Locations.FirstOrDefault(l => l.IsInSource)?.SourceTree;
-        if (sourceTree is not null && GeneratedCodeDetector.IsGenerated(sourceTree))
+        if (GeneratedCodeDetector.IsGenerated(first))
             throw new McpToolException(
                 ToolErrorCode.InvalidArgument,
                 $"Symbol '{symbol}' is in generated code; refusing to generate a test skeleton.",
@@ -85,6 +87,7 @@ public static class GenerateTestSkeletonLogic
             if (m.MethodKind != MethodKind.Ordinary) continue;
             if (m.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Protected))
                 continue;
+            if (GeneratedCodeDetector.IsGenerated(m)) continue;
             yield return m;
         }
     }
@@ -184,8 +187,8 @@ public static class GenerateTestSkeletonLogic
 
         if (methods.Count == 0)
         {
-            sb.AppendLine("    // TODO: no public methods detected on " + targetType.Name);
-            todoNotes.Add($"{targetType.Name} has no eligible public methods.");
+            sb.AppendLine("    // TODO: no handwritten public methods detected on " + targetType.Name);
+            todoNotes.Add($"{targetType.Name} has no eligible handwritten public methods.");
         }
 
         for (int i = 0; i < methods.Count; i++)
@@ -310,7 +313,9 @@ public static class GenerateTestSkeletonLogic
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var ordered = new List<string>();
 
-        foreach (var syntaxRef in method.DeclaringSyntaxReferences)
+        // The body of a partial method is in its implementation part, which the definition does not list.
+        var body = method.PartialImplementationPart ?? method;
+        foreach (var syntaxRef in body.DeclaringSyntaxReferences)
         {
             var declaration = syntaxRef.GetSyntax();
             var model = compilation.GetSemanticModel(declaration.SyntaxTree);

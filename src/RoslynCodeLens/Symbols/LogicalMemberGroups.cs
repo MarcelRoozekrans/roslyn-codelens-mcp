@@ -318,7 +318,8 @@ internal static class LogicalMemberGroups
     }
 
     // The projects whose compilations declare the group, in group order. A file path cannot tell them: a linked file
-    // belongs to several projects, and generators can give their documents the same path in every project.
+    // belongs to several projects, and generators can give their documents the same path in every project. One project can
+    // have several file-local types of a name, so those get their file as well.
     private static string Origin(IReadOnlyList<ISymbol> group, SymbolResolver resolver)
     {
         var projects = group
@@ -326,12 +327,16 @@ internal static class LogicalMemberGroups
             .Where(name => name.Length > 0)
             .Distinct(StringComparer.Ordinal)
             .ToList();
-        return projects.Count switch
+        var origin = projects.Count switch
         {
             0 => $"assembly {group[0].ContainingAssembly?.Name}",
             1 => $"project {projects[0]}",
             _ => $"projects {string.Join(", ", projects)}",
         };
+        var type = group[0] as INamedTypeSymbol ?? group[0].ContainingType;
+        return type is not null && FileLocalTypeMap.IsInFileLocalType(type) && resolver.GetFileAndLine(group[0]).File is { Length: > 0 } file
+            ? $"{origin}, file {file}"
+            : origin;
     }
 
     // GeneratedIn is the assembly of a generated document and empty for a project document, which a link can share. Paths
