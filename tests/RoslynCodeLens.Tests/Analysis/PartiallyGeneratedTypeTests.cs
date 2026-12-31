@@ -132,6 +132,21 @@ public class PartiallyGeneratedTypeTests
         Assert.Contains("string name", code, StringComparison.Ordinal);
     }
 
+    // System.Buffer also answers to the name, and must not take the place of the generated type.
+    [Theory]
+    [InlineData("Buffer")]
+    [InlineData("Buffer.BlockCopy")]
+    public void TestSkeleton_IsRefused_WhenOnlyACompiledSymbolSharesTheName(string symbol)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Buffer.g.cs", "namespace Demo; public class Buffer { public void BlockCopy() { } }"));
+
+        var error = Assert.Throws<McpToolException>(
+            () => GenerateTestSkeletonLogic.Execute(loaded, resolver, symbol, "xunit"));
+
+        Assert.Contains("generated code", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void TestSkeleton_ReadsTheThrowsOfAPartialImplementation()
     {
@@ -153,6 +168,7 @@ public class PartiallyGeneratedTypeTests
         var result = GenerateTestSkeletonLogic.Execute(loaded, resolver, "Demo.Order", "xunit");
 
         Assert.Contains("no handwritten public methods detected on Order", result.Code, StringComparison.Ordinal);
+        Assert.Contains("Order has no eligible handwritten public methods.", result.TodoNotes);
     }
 
     [Theory]

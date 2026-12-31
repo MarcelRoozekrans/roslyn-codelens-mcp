@@ -23,7 +23,9 @@ public static class GenerateTestSkeletonLogic
                 new { symbol });
 
         // A name can stand for a generated and a handwritten overload; only the latter can be tested by hand.
-        var first = symbols.FirstOrDefault(s => !GeneratedCodeDetector.IsGenerated(s)) ?? symbols[0];
+        // A symbol without source has no handwritten location, so it never replaces a generated one.
+        var first = symbols.FirstOrDefault(
+            s => s.Kind == symbols[0].Kind && GeneratedCodeDetector.HandwrittenLocation(s) is not null) ?? symbols[0];
         INamedTypeSymbol targetType;
         List<IMethodSymbol> targetMethods;
         switch (first)
