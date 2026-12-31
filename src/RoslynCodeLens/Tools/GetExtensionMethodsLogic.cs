@@ -243,7 +243,8 @@ public static class GetExtensionMethodsLogic
     private static IReadOnlyList<(ITypeSymbol Receiver, Compilation Compilation)> ResolveReceivers(
         LoadedSolution loaded, SymbolResolver resolver, MetadataSymbolResolver metadata, string type)
     {
-        var compilations = loaded.Compilations.Values
+        // A project with several target frameworks answers for the first one, which must be the same one on every load.
+        var compilations = SymbolResolver.CompilationsInStableOrder(loaded)
             .OrderBy(c => c.AssemblyName, StringComparer.Ordinal)
             .ToList();
 
@@ -415,22 +416,11 @@ public static class GetExtensionMethodsLogic
         foreach (var indexed in resolver.FindNamedTypes(name))
         {
             if (indexed.Arity != arity) continue;
-            var here = compilation.GetTypeByMetadataName(FullMetadataName(indexed));
+            var here = resolver.FindCounterpart(indexed, compilation.GetTypeByMetadataName);
             if (here is not null) return here;
         }
 
         return null;
-    }
-
-    private static string FullMetadataName(INamedTypeSymbol type)
-    {
-        var parts = new List<string> { type.MetadataName };
-        for (var outer = type.ContainingType; outer is not null; outer = outer.ContainingType)
-            parts.Insert(0, outer.MetadataName);
-
-        var name = string.Join('+', parts);
-        var ns = type.ContainingNamespace;
-        return ns is null || ns.IsGlobalNamespace ? name : $"{ns.ToDisplayString()}.{name}";
     }
 
     private static INamespaceSymbol? FindNamespace(Compilation compilation, string name)
