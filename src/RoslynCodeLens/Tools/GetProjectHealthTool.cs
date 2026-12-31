@@ -21,7 +21,7 @@ public static class GetProjectHealthTool
         "framework and listing them in targetFrameworks; it counts every finding the underlying tools " +
         "attribute to any of its target frameworks, and its hotspots keep the project name those tools " +
         "report, e.g. Core(net8.0). Code compiled for only some of its target frameworks, such as an " +
-        "#if block, may not be analyzed yet. " +
+        "#if block, is included. " +
         "Project filter is case-insensitive. Sort: projects ASC by " +
         "name; hotspots sorted by severity proxy per dimension (cyclomatic complexity desc, " +
         "line count desc, errors before warnings for async/disposable).")]

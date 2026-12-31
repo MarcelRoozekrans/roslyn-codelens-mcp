@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
 
 namespace RoslynCodeLens.Tools;
 
@@ -14,15 +15,25 @@ public static class GetComplexityMetricsLogic
     /// Which number <paramref name="threshold"/> filters on and the results are sorted by. Both
     /// numbers are reported either way. Defaults to cyclomatic so existing callers are unaffected.
     /// </param>
+    /// <param name="excludedProjects">
+    /// Projects to leave out. A file linked into several projects gives one row, so a caller that drops the rows of a
+    /// project afterwards would lose the member from the other projects too.
+    /// </param>
     public static IReadOnlyList<ComplexityMetric> Execute(
         LoadedSolution loaded,
         SymbolResolver resolver,
         string? project,
         int threshold,
-        ComplexityMetricKind metric = ComplexityMetricKind.Cyclomatic)
+        ComplexityMetricKind metric = ComplexityMetricKind.Cyclomatic,
+        IReadOnlySet<ProjectId>? excludedProjects = null)
     {
         var filter = ProjectSelector.Create(loaded.Solution, project);
-        var results = new List<ComplexityMetric>();
+
+        // One row per member. A file with `#if` is scanned once per compilation and its copies can
+        // score differently, so the copy that scores highest gives the row, with all its numbers.
+        // A place is that of the name: an attribute or modifier under `#if` moves the start of the declaration.
+        var copies = new DeclarationCopies<ComplexityMetric>(resolver);
+        var projects = loaded.Solution.Projects.ToDictionary(p => p.Id, ProjectInstance.Of);
 
         // The project filter belongs HERE, not as a `continue` in the loop body. The scanner's
         // dedupe is first-one-wins, so a file linked into an unwanted project could claim its
@@ -38,8 +49,11 @@ public static class GetComplexityMetricsLogic
         // Generated code stays excluded (the scanner default): nobody refactors a generated file.
         foreach (var scanTree in SolutionScanner.EnumerateTrees(
                      loaded, resolver,
-                     projectFilter: (_, name) => filter.Matches(name)))
+                     projectFilter: (id, name) => filter.Matches(name) && excludedProjects?.Contains(id) != true))
         {
+            // A copy that scores below the threshold can still connect two others that do not: it has the place of one
+            // and the signature of the other. Only a file with `#if` has several copies in one place.
+            var hasOtherCopies = SolutionScanner.HasConditionalDirectives(scanTree.Tree, CancellationToken.None);
             foreach (var member in scanTree.Root.DescendantNodes().OfType<MemberDeclarationSyntax>())
             {
                 var bodies = ScoredBodies(member);
@@ -59,15 +73,21 @@ public static class GetComplexityMetricsLogic
                 }
 
                 var selected = metric == ComplexityMetricKind.Cognitive ? cognitive : complexity;
-                if (selected < threshold)
+                if (selected < threshold && !hasOtherCopies)
                     continue;
 
                 // Memoised by the scanner, so asking per member builds exactly one model per tree
-                // — and none at all for a tree whose members are all filtered out by threshold.
+                // — and none at all for a tree without `#if` whose members are all filtered out by threshold.
                 var symbol = scanTree.SemanticModel().GetDeclaredSymbol(member);
                 var lineSpan = member.GetLocation().GetLineSpan();
 
-                results.Add(new ComplexityMetric(
+                // The definition part of a partial member has the signature of its implementation, which is a row of
+                // its own.
+                var signature = symbol is IMethodSymbol { IsPartialDefinition: true } or IPropertySymbol { IsPartialDefinition: true }
+                    ? null
+                    : symbol;
+
+                copies.Add(projects[scanTree.ProjectId], [(scanTree.Identity, NamePosition(member))], signature, new ComplexityMetric(
                     MemberName(member, symbol),
                     symbol?.ContainingType?.Name ?? "Unknown",
                     complexity,
@@ -79,12 +99,29 @@ public static class GetComplexityMetricsLogic
             }
         }
 
-        return results.OrderByDescending(r => Score(r, metric)).ToList();
+        return copies.Groups()
+            .Select(versions => versions.MaxBy(v => Score(v, metric))!)
+            .Where(r => Score(r, metric) >= threshold)
+            .OrderByDescending(r => Score(r, metric))
+            .ToList();
     }
 
     /// <summary>The selected metric's value for one row.</summary>
     internal static int Score(ComplexityMetric metric, ComplexityMetricKind kind)
         => kind == ComplexityMetricKind.Cognitive ? metric.Cognitive : metric.Complexity;
+
+    /// <summary>Where the name of a member with <see cref="ScoredBodies"/> is, or the keyword or operator in its place.</summary>
+    private static int NamePosition(MemberDeclarationSyntax member) => member switch
+    {
+        MethodDeclarationSyntax method => method.Identifier.SpanStart,
+        ConstructorDeclarationSyntax ctor => ctor.Identifier.SpanStart,
+        DestructorDeclarationSyntax dtor => dtor.Identifier.SpanStart,
+        PropertyDeclarationSyntax property => property.Identifier.SpanStart,
+        IndexerDeclarationSyntax indexer => indexer.ThisKeyword.SpanStart,
+        OperatorDeclarationSyntax @operator => @operator.OperatorToken.SpanStart,
+        ConversionOperatorDeclarationSyntax conversion => conversion.OperatorKeyword.SpanStart,
+        _ => member.SpanStart,
+    };
 
     /// <summary>
     /// The syntax to score for a member, or an empty list for members that hold no code (fields,

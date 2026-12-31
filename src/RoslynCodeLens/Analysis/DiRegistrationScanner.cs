@@ -65,9 +65,10 @@ public static class DiRegistrationScanner
         // first-one-wins, so tree-identity alone would award the file to whichever project sorts
         // first and delete the other's registrations outright. Measured, not reasoned: with the
         // discriminator dropped, Two_projects_sharing_a_file_path... reports 1 instead of 2.
+        // By id, because two projects in different folders can share a name.
         foreach (var scanTree in SolutionScanner.EnumerateTrees(
                      loaded, resolver,
-                     scopeDiscriminator: static (_, projectName, _) => projectName,
+                     scopeDiscriminator: static (projectId, _, _) => projectId.Id.ToString("N"),
                      includeGenerated: true,
                      cancellationToken: cancellationToken))
         {
