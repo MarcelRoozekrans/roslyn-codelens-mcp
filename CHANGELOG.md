@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.30.5](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.4...v2.30.5) (2026-12-31)
+
+
+### Bug Fixes
+
+* **tools:** find attributes in every target framework and list shared reflection once ([#891](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/891)) ([ce7e7f4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/ce7e7f4a2c352b4eaeb63c9445594ccde0954090)), refs [#884](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/884)
+
 ## [2.30.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.3...v2.30.4) (2026-12-31)
 
 
