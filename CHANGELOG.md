@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.30.4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.3...v2.30.4) (2026-12-31)
+
+
+### Bug Fixes
+
+* **tools:** check the code in every target framework's #if branch ([#885](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/885)) ([b33eed4](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/b33eed479bf65d8003dcbe8b268f772be8ff1948)), refs [#824](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/824)
+
 ## [2.30.3](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.2...v2.30.3) (2026-12-30)
 
 
