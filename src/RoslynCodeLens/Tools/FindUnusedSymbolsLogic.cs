@@ -47,6 +47,7 @@ public static class FindUnusedSymbolsLogic
             var isTypeReported = false;
             var countedReasons = new HashSet<DeadCodeFilters.Reason>();
             var toWalk = new List<(INamedTypeSymbol Type, string ProjectName, IEnumerable<ISymbol> Members)>();
+            var handled = new HandledMembers(resolver);
 
             foreach (var type in instances)
             {
@@ -70,7 +71,10 @@ public static class FindUnusedSymbolsLogic
                 var typeReason = ClassifyWithLocation(type, resolver);
                 if (typeReason != DeadCodeFilters.Reason.None)
                 {
+                    // The reason holds for its members, which are not counted themselves.
                     CountOnce(typeReason);
+                    foreach (var member in ownMembers.Concat(blockMembers))
+                        handled.Add(type, member);
                     continue;
                 }
 
@@ -98,7 +102,6 @@ public static class FindUnusedSymbolsLogic
             }
 
             // Every framework's filtered members first: a member that one of them filters is not reported for another.
-            var handled = new HandledMembers(resolver);
             foreach (var (type, _, members) in toWalk)
                 CountFilteredMembers(type, members, interfaceImplementations, includeInternal, resolver, handled, counts);
             foreach (var (type, projectName, members) in toWalk)

@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Text;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
@@ -751,6 +754,117 @@ public class FrameworkBranchTests
             """);
 
         Assert.Equal([("Value", 3)], FindNamingViolationsLogic.Execute(loaded, resolver, null).Select(f => (f.SymbolName, f.Line)));
+    }
+
+    // Two projects can share an assembly name, and even their own name. They are not two frameworks of one project.
+    [Theory]
+    [InlineData("Lib.Linux", "Lib.Windows")]
+    [InlineData("App", "App")]
+    public void GetComplexityMetrics_ProjectsWithOneAssemblyName_KeepTheirOwnRows(string first, string second)
+    {
+        var (loaded, resolver) = SameAssembly(
+            (first, "a/P.csproj", "a/Program.cs"), (second, "b/P.csproj", "b/Program.cs"));
+
+        var found = GetComplexityMetricsLogic.Execute(loaded, resolver, null, threshold: 1);
+
+        Assert.Equal(["a/Program.cs", "b/Program.cs"], found.Select(f => f.File).Order(StringComparer.Ordinal));
+    }
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) SameAssembly(
+        params (string Name, string ProjectFile, string Source)[] projects)
+    {
+        var solution = new AdhocWorkspace().CurrentSolution;
+        foreach (var (name, projectFile, source) in projects)
+        {
+            var id = ProjectId.CreateNewId();
+            solution = solution
+                .AddProject(ProjectInfo.Create(
+                        id, VersionStamp.Create(), name, "Lib", LanguageNames.CSharp, filePath: projectFile,
+                        compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
+                    .WithMetadataReferences([TestReferences.CoreLib]))
+                .AddDocument(
+                    DocumentId.CreateNewId(id), "Program.cs", "public class Program { public int Run(int x) { return x; } }",
+                    filePath: source);
+        }
+
+        return Valid(Load(solution));
+    }
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) Load(Solution solution)
+    {
+        var loaded = new LoadedSolution
+        {
+            Solution = solution,
+            Compilations = new ConcurrentDictionary<ProjectId, Compilation>(solution.Projects.Select(
+                p => KeyValuePair.Create(p.Id, p.GetCompilationAsync().GetAwaiter().GetResult()!))),
+        };
+        return (loaded, new SymbolResolver(loaded));
+    }
+
+    // Choosing the largest version does not reorder types that rank the same.
+    [Fact]
+    public void FindGodObjects_TypesOfEqualRank_KeepTheirOrder()
+    {
+        var (loaded, resolver) = Demo("""
+            namespace Far { public class Thing { } }
+            namespace Near
+            {
+                public class A { public Far.Thing? T; public int F; public void M() { } }
+                public class B { public Far.Thing? T; public int F, G, H, I; public void M() { } }
+                public class C { public Far.Thing? T; public int F, G; public void M() { } }
+            }
+            """);
+
+        var found = FindGodObjectsLogic.Execute(loaded, resolver, null, 1, 1, 1, 1, 1).Types;
+
+        Assert.Equal(["Near.A", "Near.B", "Near.C"], found.Select(t => t.TypeName));
+    }
+
+    // The attribute is on the type, and it filters the members of the type too, whichever framework comes first.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FindUnusedSymbols_TypeFilteredForOneFramework_ItsMembersAreNotReported(bool first)
+    {
+        const string Shared = "namespace System.CodeDom.Compiler { public class GeneratedCodeAttribute(string tool, string version) : System.Attribute; }";
+        const string Plain = "public class Gen { public void Lost() { } }";
+        const string Marked = "[System.CodeDom.Compiler.GeneratedCode(\"t\", \"1\")] " + Plain;
+        var (loaded, resolver) = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [("Demo/Shared.cs", Shared), ("Demo/Gen.net10.cs", first ? Marked : Plain)]),
+            (Net48, "Demo", [], [("Demo/Shared.cs", Shared), ("Demo/Gen.net48.cs", first ? Plain : Marked)])));
+
+        var (items, counts) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Empty(items);
+        Assert.Equal(1, counts["generated"]);
+    }
+
+    // Only net10.0 configures naming rules, so the built-in ones apply to what net48 compiles.
+    [Fact]
+    public void FindNamingViolations_RulesConfiguredForOneFramework_LeaveTheOtherToTheBuiltInRules()
+    {
+        var (demo, _) = Demo("""
+            public class Io
+            {
+            #if NET48
+                public void old() { }
+            #endif
+            }
+            """);
+        var configured = demo.Solution.Projects.Single(p => p.Name == Net10).Id;
+        var (loaded, resolver) = Load(demo.Solution.AddAnalyzerConfigDocument(
+            DocumentId.CreateNewId(configured), ".globalconfig", SourceText.From("""
+                is_global = true
+                dotnet_naming_rule.fields.symbols = fields
+                dotnet_naming_rule.fields.style = camel
+                dotnet_naming_rule.fields.severity = warning
+                dotnet_naming_symbols.fields.applicable_kinds = field
+                dotnet_naming_style.camel.capitalization = camel_case
+                """), filePath: "/Demo/.globalconfig"));
+
+        var found = Assert.Single(FindNamingViolationsLogic.Execute(loaded, resolver, null));
+
+        Assert.Equal(("old", Net48, "built-in"), (found.SymbolName, found.Project, found.Source));
     }
 
     // ---- get_project_health ----------------------------------------------------------------------------------------

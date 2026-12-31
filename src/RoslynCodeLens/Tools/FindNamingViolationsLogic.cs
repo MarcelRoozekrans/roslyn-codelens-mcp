@@ -26,7 +26,7 @@ public static class FindNamingViolationsLogic
     {
         var filter = ProjectSelector.Create(loaded.Solution, project);
         var configuredByProject = FindConfiguredFiles(loaded, resolver, filter);
-        var configuredByAssembly = ByAssemblyName(loaded, configuredByProject);
+        var configuredByName = ByProjectName(resolver, configuredByProject);
         var results = new List<NamingViolation>();
 
         if (configuredByProject.Count > 0)
@@ -42,10 +42,7 @@ public static class FindNamingViolationsLogic
             // The project of this instance of the type, not of the file: a linked file is in several projects, and each
             // compiles it under its own rules.
             var projectName = resolver.GetProjectName(type);
-            var configuredFiles = type.ContainingAssembly is { } assembly
-                && configuredByAssembly.TryGetValue(assembly.Name, out var files)
-                    ? files
-                    : NoFiles;
+            var configuredFiles = configuredByName.GetValueOrDefault(projectName, NoFiles);
 
             // A C# 14 extension block is a type without a name of its own; its members are still checked below.
             if (type.CanBeReferencedByName && !IsConfigured(type, configuredFiles))
@@ -89,17 +86,17 @@ public static class FindNamingViolationsLogic
     }
 
     /// <summary>
-    /// The configured files per assembly name, for the built-in rules to skip in the compilation that declares a symbol.
-    /// By name, not by assembly symbol, because a type reached through a project reference can carry another instance of
-    /// its assembly. The target frameworks of one project share the name, and their files.
+    /// The configured files per project name, for the built-in rules to skip in the compilation that declares a symbol.
+    /// Each target framework has a name, and files, of its own: a config can apply to one of them only. Two projects in
+    /// different folders can share a name, and then share the files too.
     /// </summary>
-    private static Dictionary<string, HashSet<string>> ByAssemblyName(
-        LoadedSolution loaded, Dictionary<Project, HashSet<string>> configuredByProject)
+    private static Dictionary<string, HashSet<string>> ByProjectName(
+        SymbolResolver resolver, Dictionary<Project, HashSet<string>> configuredByProject)
     {
         var byName = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var (project, files) in configuredByProject)
         {
-            var name = loaded.Compilations[project.Id].Assembly.Name;
+            var name = resolver.GetProjectName(project.Id);
             if (byName.TryGetValue(name, out var existing))
                 existing.UnionWith(files);
             else

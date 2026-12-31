@@ -31,7 +31,7 @@ public static class GetComplexityMetricsLogic
 
         // One row per member. A file with `#if` is scanned once per compilation and its copies can
         // score differently, so the copy that scores highest gives the row, with all its numbers.
-        var rows = new MemberRows(resolver, metric);
+        var rows = new MemberRows(loaded.Solution, resolver, metric);
 
         // The project filter belongs HERE, not as a `continue` in the loop body. The scanner's
         // dedupe is first-one-wins, so a file linked into an unwanted project could claim its
@@ -98,18 +98,21 @@ public static class GetComplexityMetricsLogic
     /// <summary>
     /// One row per member, with the numbers of the compilation where it scores highest. A member of another compilation
     /// is the same one at the same place, by the position of its name, because an attribute or modifier under <c>#if</c>
-    /// moves the start of the declaration. It also is with the same signature: the target frameworks of a project can
-    /// each write it themselves, under <c>#if</c> or in a file of their own. Two members of one compilation are never the
+    /// moves the start of the declaration. It also is with the same signature in another target framework of the project,
+    /// which can write it itself, under <c>#if</c> or in a file of its own. Those share the project file; the assembly
+    /// name does not tell, because unrelated projects can have the same one. Two members of one compilation are never the
     /// same one, though the comparer takes the members of two extension blocks for it.
     /// </summary>
-    private sealed class MemberRows(SymbolResolver resolver, ComplexityMetricKind metric)
+    private sealed class MemberRows(Solution solution, SymbolResolver resolver, ComplexityMetricKind metric)
     {
         private readonly List<Row> _rows = [];
         private readonly Dictionary<(string Identity, int Position), Row> _byPlace = [];
         private readonly Dictionary<ISymbol, List<Row>> _bySignature = new(new StaticAwareComparer(resolver.SymbolComparer));
 
-        public void Add(ProjectId project, (string Identity, int Position) place, ISymbol? symbol, ComplexityMetric measured)
+        public void Add(ProjectId projectId, (string Identity, int Position) place, ISymbol? symbol, ComplexityMetric measured)
         {
+            var projectFile = solution.GetProject(projectId)?.FilePath;
+
             // The definition part of a partial member has the signature of its implementation, which is a row of its own.
             List<Row> namesakes = [];
             if (symbol is not (null or IMethodSymbol { IsPartialDefinition: true } or IPropertySymbol { IsPartialDefinition: true })
@@ -119,12 +122,12 @@ public static class GetComplexityMetricsLogic
             }
 
             if (!_byPlace.TryGetValue(place, out var row)
-                && (row = namesakes.Find(r => !r.Projects.Contains(project))) is null)
+                && (row = namesakes.Find(r => r.IsOfAnotherFramework(projectId, projectFile))) is null)
             {
                 _rows.Add(row = new Row(measured));
             }
 
-            row.Projects.Add(project);
+            row.AddProject(projectId, projectFile);
             _byPlace[place] = row;
             if (!namesakes.Contains(row))
                 namesakes.Add(row);
@@ -138,7 +141,18 @@ public static class GetComplexityMetricsLogic
         {
             public ComplexityMetric Metric { get; set; } = metric;
 
-            public HashSet<ProjectId> Projects { get; } = [];
+            private readonly HashSet<ProjectId> _projects = [];
+            private readonly HashSet<string> _projectFiles = new(StringComparer.Ordinal);
+
+            public void AddProject(ProjectId projectId, string? projectFile)
+            {
+                _projects.Add(projectId);
+                if (projectFile is not null)
+                    _projectFiles.Add(projectFile);
+            }
+
+            public bool IsOfAnotherFramework(ProjectId projectId, string? projectFile)
+                => projectFile is not null && _projectFiles.Contains(projectFile) && !_projects.Contains(projectId);
         }
     }
 
