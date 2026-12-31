@@ -18,6 +18,7 @@ public partial class SymbolResolver
     private readonly Dictionary<IAssemblySymbol, HashSet<string>> _documentPathsByAssembly;
     private readonly Dictionary<ProjectId, string> _projectIdToName;
     private readonly Dictionary<IAssemblySymbol, string> _assemblyToProjectName;
+    private readonly Dictionary<IAssemblySymbol, ProjectInstance> _projectsByAssembly;
     private readonly Dictionary<string, IAssemblySymbol[]> _compilationAssembliesByName;
     private readonly Dictionary<INamedTypeSymbol, INamedTypeSymbol[]> _targetFrameworkCounterparts;
     private readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> _interfaceImplementors;
@@ -49,6 +50,12 @@ public partial class SymbolResolver
         _targetFrameworkCounterparts = BuildTargetFrameworkCounterparts(_allTypes, _compilationAssembliesByName, _typeComparer);
         (_typesBySimpleName, _typesByFullName, _typesByStrippedFullName) = BuildTypeLookups(_allTypes);
         (_fileToProjectName, _documentPathsByAssembly, _projectIdToName, _assemblyToProjectName) = BuildProjectLookups(loaded);
+        _projectsByAssembly = new(SymbolEqualityComparer.Default);
+        foreach (var project in loaded.Solution.Projects)
+        {
+            if (loaded.Compilations.TryGetValue(project.Id, out var compilation))
+                _projectsByAssembly[compilation.Assembly] = ProjectInstance.Of(project);
+        }
         (_interfaceImplementors, _derivedTypes) = BuildInheritanceMaps(_allTypes, _typeComparer);
 
         _otherBuilds = new(() => _otherBuildTypes.ToLookup(t => t, _typeComparer));
@@ -512,7 +519,8 @@ public partial class SymbolResolver
     /// <see cref="AllTypes"/> of the projects that pass <paramref name="filter"/>, each with every instance that such a
     /// project declares, in a stable order. <see cref="AllTypes"/> holds a multi-targeted project's type for one target
     /// framework only, and the others can compile it differently, under <c>#if</c> or in files of their own. The instances
-    /// are one type, so a tool that checks each of them reports what they share once.
+    /// are one type, so a tool that checks each of them reports what they share once. Unrelated projects can have the same
+    /// assembly name, which is all the index goes by, and their types are kept apart here.
     /// </summary>
     internal IEnumerable<IReadOnlyList<INamedTypeSymbol>> InstancesIn(Analysis.ProjectSelector filter)
     {
@@ -522,9 +530,12 @@ public partial class SymbolResolver
             IEnumerable<INamedTypeSymbol> instances = _targetFrameworkCounterparts.TryGetValue(type, out var counterparts)
                 ? [type, .. counterparts]
                 : [type];
-            var matching = instances.Where(i => filter.Matches(GetProjectName(i))).ToList();
-            if (matching.Count > 0)
-                yield return matching;
+            foreach (var ofOneProject in instances
+                         .Where(i => filter.Matches(GetProjectName(i)))
+                         .GroupBy(i => GetProject(i)?.File, StringComparer.Ordinal))
+            {
+                yield return ofOneProject.ToList();
+            }
         }
     }
 
@@ -869,6 +880,12 @@ public partial class SymbolResolver
             ? name
             : "";
     }
+
+    /// <summary>The project whose compilation declares <paramref name="symbol"/>, or null when none does.</summary>
+    internal ProjectInstance? GetProject(ISymbol symbol)
+        => symbol.ContainingAssembly is { } assembly && _projectsByAssembly.TryGetValue(assembly, out var project)
+            ? project
+            : null;
 
     /// <summary>
     /// The members "Type.Member" names. A parameter list or documentation id keeps the overloads it describes

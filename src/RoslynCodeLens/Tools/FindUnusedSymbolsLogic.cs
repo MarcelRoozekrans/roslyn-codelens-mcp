@@ -46,8 +46,8 @@ public static class FindUnusedSymbolsLogic
             // other members. The type, a member they share and a reason to leave the type out count once.
             var isTypeReported = false;
             var countedReasons = new HashSet<DeadCodeFilters.Reason>();
-            var toWalk = new List<(INamedTypeSymbol Type, string ProjectName, IEnumerable<ISymbol> Members)>();
-            var handled = new HandledMembers(resolver);
+            var isBenchmarkType = new Lazy<bool>(() => instances.Any(DeadCodeFilters.IsBenchmarkType));
+            var copies = new DeclarationCopies<(string File, int Start), MemberCopy>(resolver);
 
             foreach (var type in instances)
             {
@@ -73,8 +73,7 @@ public static class FindUnusedSymbolsLogic
                 {
                     // The reason holds for its members, which are not counted themselves.
                     CountOnce(typeReason);
-                    foreach (var member in ownMembers.Concat(blockMembers))
-                        handled.Add(type, member);
+                    AddCopies(ownMembers.Concat(blockMembers), isTypeFiltered: true);
                     continue;
                 }
 
@@ -82,7 +81,7 @@ public static class FindUnusedSymbolsLogic
                 {
                     // BenchmarkDotNet discovers a benchmark class by reflection. Count it as filtered,
                     // then still walk its members so a dead helper inside it is reported.
-                    if (!DeadCodeFilters.IsBenchmarkType(type))
+                    if (!isBenchmarkType.Value)
                     {
                         if (!isTypeReported)
                         {
@@ -98,18 +97,23 @@ public static class FindUnusedSymbolsLogic
                     CountOnce(DeadCodeFilters.Reason.Benchmark);
                 }
 
-                toWalk.Add((type, projectName, isExtensionMethodClass ? blockMembers : ownMembers.Concat(blockMembers)));
+                AddCopies(isExtensionMethodClass ? blockMembers : ownMembers.Concat(blockMembers), isTypeFiltered: false);
+
+                void AddCopies(IEnumerable<ISymbol> members, bool isTypeFiltered)
+                {
+                    if (resolver.GetProject(type) is not { } instance) return;
+
+                    foreach (var member in members)
+                    {
+                        if (!isTypeFiltered && ShouldSkipMember(member, includeInternal, interfaceImplementations)) continue;
+
+                        var reason = isTypeFiltered ? DeadCodeFilters.Reason.None : ClassifyWithLocation(member, resolver);
+                        copies.Add(instance, Declarations(member), member, new MemberCopy(type, member, projectName, reason, isTypeFiltered));
+                    }
+                }
             }
 
-            // Every framework's filtered members first: a member that one of them filters is not reported for another.
-            foreach (var (type, _, members) in toWalk)
-                CountFilteredMembers(type, members, interfaceImplementations, includeInternal, resolver, handled, counts);
-            foreach (var (type, projectName, members) in toWalk)
-            {
-                CollectUnusedMembers(
-                    type, members, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName,
-                    resolver, handled, results);
-            }
+            CollectMembers(copies.Groups(), referencedSymbols, interfaceImplementations, shared, resolver, counts, results);
 
             void CountOnce(DeadCodeFilters.Reason reason)
             {
@@ -139,101 +143,54 @@ public static class FindUnusedSymbolsLogic
     }
 
     /// <summary>
-    /// The members of one type that are reported or counted, each with the target framework's instance of the type that
-    /// they were found on. A member of another instance is the same one when it has the same signature, though each
-    /// framework may declare it in a file of its own, or when it is the same declaration, though <c>#if</c> may give it
-    /// another signature. Two members of one instance are never the same one, though the comparer takes the members of
-    /// two extension blocks for it.
+    /// Counts or reports the members of one type. The frameworks' copies of a member are one member: it is filtered when
+    /// one of them is, and unused when none of them is used.
     /// </summary>
-    private sealed class HandledMembers(SymbolResolver resolver)
+    /// <param name="copies">The members to check, of every framework, with why each is filtered.</param>
+    private static void CollectMembers(
+        IEnumerable<IReadOnlyList<MemberCopy>> copies, HashSet<ISymbol> referencedSymbols,
+        HashSet<ISymbol> interfaceImplementations, SharedDeclarations shared, SymbolResolver resolver,
+        Dictionary<string, int> counts, List<UnusedSymbolInfo> results)
     {
-        private readonly Dictionary<ISymbol, HashSet<INamedTypeSymbol>> _bySignature = new(new StaticAwareComparer(resolver.SymbolComparer));
-        private readonly Dictionary<(string File, int Start), HashSet<INamedTypeSymbol>> _byDeclaration = [];
-
-        public bool IsHandledForAnother(INamedTypeSymbol instance, ISymbol member)
+        foreach (var member in copies)
         {
-            return (_bySignature.TryGetValue(member, out var instances) && HasAnother(instances))
-                || Declarations(member).Any(d => _byDeclaration.TryGetValue(d, out var declaring) && HasAnother(declaring));
+            // The reason that filters a type holds for its members, which are not counted themselves.
+            if (member.Any(c => c.IsTypeFiltered))
+                continue;
 
-            bool HasAnother(HashSet<INamedTypeSymbol> found) => found.Count > 1 || !found.Contains(instance);
-        }
-
-        public void Add(INamedTypeSymbol instance, ISymbol member)
-        {
-            AddTo(_bySignature, member);
-            foreach (var declaration in Declarations(member))
-                AddTo(_byDeclaration, declaration);
-
-            void AddTo<TKey>(Dictionary<TKey, HashSet<INamedTypeSymbol>> index, TKey key) where TKey : notnull
+            if (member.FirstOrDefault(c => c.Reason != DeadCodeFilters.Reason.None) is { } filtered)
             {
-                if (!index.TryGetValue(key, out var instances))
-                    index[key] = instances = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
-                instances.Add(instance);
-            }
-        }
-
-        private static IEnumerable<(string File, int Start)> Declarations(ISymbol member)
-            => member.Locations
-                .Where(l => !string.IsNullOrEmpty(l.SourceTree?.FilePath))
-                .Select(l => (l.SourceTree!.FilePath, l.SourceSpan.Start));
-    }
-
-    private static void CountFilteredMembers(
-        INamedTypeSymbol type, IEnumerable<ISymbol> members, HashSet<ISymbol> interfaceImplementations, bool includeInternal,
-        SymbolResolver resolver, HandledMembers handled, Dictionary<string, int> counts)
-    {
-        foreach (var member in members)
-        {
-            if (ShouldSkipMember(member, includeInternal, interfaceImplementations)) continue;
-
-            var reason = ClassifyWithLocation(member, resolver);
-            if (reason == DeadCodeFilters.Reason.None) continue;
-
-            if (!handled.IsHandledForAnother(type, member))
-                counts[KeyFor(reason)]++;
-            handled.Add(type, member);
-        }
-    }
-
-    private static void CollectUnusedMembers(
-        INamedTypeSymbol type, IEnumerable<ISymbol> members, HashSet<ISymbol> referencedSymbols,
-        HashSet<ISymbol> interfaceImplementations, SharedDeclarations shared, bool includeInternal, string projectName,
-        SymbolResolver resolver, HandledMembers handled, List<UnusedSymbolInfo> results)
-    {
-        foreach (var member in members)
-        {
-            if (ShouldSkipMember(member, includeInternal, interfaceImplementations)
-                || ClassifyWithLocation(member, resolver) != DeadCodeFilters.Reason.None)
-            {
+                counts[KeyFor(filtered.Reason)]++;
                 continue;
             }
 
-            if (handled.IsHandledForAnother(type, member))
-            {
-                // A third framework can share the declaration with this one only.
-                handled.Add(type, member);
+            if (member.Any(c => IsUsed(c.Member, referencedSymbols, interfaceImplementations, shared)))
                 continue;
-            }
 
-            if (!IsUsed(member, referencedSymbols, interfaceImplementations, shared))
+            var (type, symbol, projectName, _, _) = member[0];
+            var (file, line) = resolver.GetFileAndLine(symbol);
+            var kind = symbol switch
             {
-                handled.Add(type, member);
-                var (file, line) = resolver.GetFileAndLine(member);
-                var kind = member switch
-                {
-                    IMethodSymbol => "Method",
-                    IPropertySymbol => "Property",
-                    IFieldSymbol => "Field",
-                    IEventSymbol => "Event",
-                    _ => member.Kind.ToString(),
-                };
-                var memberSymbol = $"{type.ToDisplayString()}.{member.Name}";
-                results.Add(new UnusedSymbolInfo(
-                    memberSymbol, kind, file, line, projectName, resolver.IsGenerated(file),
-                    resolver.GetMarkupSource(file)));
-            }
+                IMethodSymbol => "Method",
+                IPropertySymbol => "Property",
+                IFieldSymbol => "Field",
+                IEventSymbol => "Event",
+                _ => symbol.Kind.ToString(),
+            };
+            results.Add(new UnusedSymbolInfo(
+                $"{type.ToDisplayString()}.{symbol.Name}", kind, file, line, projectName, resolver.IsGenerated(file),
+                resolver.GetMarkupSource(file)));
         }
     }
+
+    /// <summary>One target framework's copy of a member.</summary>
+    private sealed record MemberCopy(
+        INamedTypeSymbol Type, ISymbol Member, string ProjectName, DeadCodeFilters.Reason Reason, bool IsTypeFiltered);
+
+    private static IEnumerable<(string File, int Start)> Declarations(ISymbol member)
+        => member.Locations
+            .Where(l => !string.IsNullOrEmpty(l.SourceTree?.FilePath))
+            .Select(l => (l.SourceTree!.FilePath, l.SourceSpan.Start));
 
     /// <summary>
     /// True when <paramref name="symbol"/> is referenced, or another instance of its declaration is used. A file that

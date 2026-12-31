@@ -37,7 +37,7 @@ public static class FindGodObjectsLogic
 
         // Pass 1 — collect size-suspects (cheap).
         var suspects = new List<SizeSuspect>();
-        foreach (var type in resolver.InstancesIn(filter).SelectMany(instances => instances))
+        foreach (var (type, logicalType) in resolver.InstancesIn(filter).SelectMany(instances => instances.Select(i => (i, instances[0]))))
         {
             if (!IsCandidate(type, testProjectIds, projectIdsByName, resolver))
                 continue;
@@ -54,7 +54,7 @@ public static class FindGodObjectsLogic
             // All three size axes must be exceeded for the type to be a god-object suspect.
             if (sizeAxes < 3) continue;
 
-            suspects.Add(new SizeSuspect(type, lineCount, memberCount, fieldCount, sizeAxes));
+            suspects.Add(new SizeSuspect(type, logicalType, lineCount, memberCount, fieldCount, sizeAxes));
         }
 
         if (suspects.Count == 0)
@@ -64,7 +64,7 @@ public static class FindGodObjectsLogic
         var incomingByType = ComputeIncomingNamespaces(loaded, resolver, suspects);
 
         // Pass 3 — compute outgoing-namespace coupling per suspect.
-        var results = new List<(INamedTypeSymbol Type, GodObjectInfo Info)>();
+        var results = new List<(INamedTypeSymbol LogicalType, GodObjectInfo Info)>();
         foreach (var s in suspects)
         {
             var ownNamespace = s.Type.ContainingNamespace?.ToDisplayString() ?? string.Empty;
@@ -81,7 +81,7 @@ public static class FindGodObjectsLogic
             if (couplingAxes == 0) continue;
 
             var (file, line) = resolver.GetFileAndLine(s.Type);
-            results.Add((s.Type, new GodObjectInfo(
+            results.Add((s.LogicalType, new GodObjectInfo(
                 TypeName: s.Type.ToDisplayString(),
                 LineCount: s.LineCount,
                 MemberCount: s.MemberCount,
@@ -100,14 +100,14 @@ public static class FindGodObjectsLogic
         // One row per type. The target frameworks of a project can compile it differently, and each version was
         // measured, so the largest one gives the row, as in find_large_classes.
         return new GodObjectsResult(results
-            .GroupBy(r => r.Type, r => r.Info, resolver.TypeComparer)
+            .GroupBy(r => r.LogicalType, r => r.Info, (IEqualityComparer<INamedTypeSymbol>)SymbolEqualityComparer.Default)
             .Select(versions => versions.MaxBy(v => (v.MemberCount, v.LineCount))!)
             .OrderByDescending(r => r.SizeAxesExceeded + r.CouplingAxesExceeded)
             .ThenByDescending(r => r.LineCount)
             .ToList());
     }
 
-    private record SizeSuspect(INamedTypeSymbol Type, int LineCount, int MemberCount, int FieldCount, int SizeAxes);
+    private record SizeSuspect(INamedTypeSymbol Type, INamedTypeSymbol LogicalType, int LineCount, int MemberCount, int FieldCount, int SizeAxes);
 
     private static bool IsCandidate(
         INamedTypeSymbol type,

@@ -5,6 +5,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
 
 namespace RoslynCodeLens.Tools;
 
@@ -39,7 +40,7 @@ public static class FindNamingViolationsLogic
             AddEditorConfigViolations(loaded, resolver, configuredByProject, results);
 
         // Every target framework's version of a type is checked, and a declaration they share is reported once.
-        var reported = new ReportedDeclarations(resolver, results);
+        var reported = new ReportedDeclarations(resolver);
         foreach (var type in resolver.InstancesIn(filter).SelectMany(instances => instances))
         {
             if (type.IsImplicitlyDeclared)
@@ -60,6 +61,7 @@ public static class FindNamingViolationsLogic
             CheckMembers(type, projectName, configuredFiles, reported);
         }
 
+        results.AddRange(reported.OnePerDeclaration());
         return results;
     }
 
@@ -219,29 +221,29 @@ public static class FindNamingViolationsLogic
     /// method, so it is one of that method's. A file linked into several projects is still reported
     /// for each of them, because each compiles it under its own rules.
     /// </summary>
-    private sealed class ReportedDeclarations(SymbolResolver resolver, List<NamingViolation> results)
+    private sealed class ReportedDeclarations(SymbolResolver resolver)
     {
-        private readonly HashSet<(string Assembly, string File, int Start, string Name, string Rule)> _seen = [];
+        private readonly DeclarationCopies<(string Project, string File, int Start, string Name, string Rule), NamingViolation> _copies =
+            new(resolver);
 
         /// <param name="name">The name that breaks the rule.</param>
         /// <param name="reportedAt">The symbol whose file and line the violation gets.</param>
         public void Add(string name, ISymbol reportedAt, string kind, string rule, string suggestion, string projectName)
         {
             var (file, line) = resolver.GetFileAndLine(reportedAt);
-            if (string.IsNullOrEmpty(file))
+            if (string.IsNullOrEmpty(file) || resolver.GetProject(reportedAt) is not { } project)
                 return;
 
-            var assembly = reportedAt.ContainingAssembly?.Name ?? "";
-            var isNew = true;
-            foreach (var location in reportedAt.Locations)
-            {
-                if (location.SourceTree is { } tree && !_seen.Add((assembly, tree.FilePath, location.SourceSpan.Start, name, rule)))
-                    isNew = false;
-            }
-
-            if (isNew)
-                results.Add(new NamingViolation(name, kind, rule, suggestion, file, line, projectName));
+            _copies.Add(
+                project,
+                reportedAt.Locations
+                    .Where(l => l.SourceTree is not null)
+                    .Select(l => (project.File, l.SourceTree!.FilePath, l.SourceSpan.Start, name, rule)),
+                signature: null,
+                new NamingViolation(name, kind, rule, suggestion, file, line, projectName));
         }
+
+        public IEnumerable<NamingViolation> OnePerDeclaration() => _copies.Groups().Select(copies => copies[0]);
     }
 
     private static void CheckTypeNaming(INamedTypeSymbol type, string projectName, ReportedDeclarations reported)

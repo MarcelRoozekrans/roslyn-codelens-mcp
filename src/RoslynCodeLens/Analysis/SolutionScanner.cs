@@ -198,7 +198,7 @@ public static class SolutionScanner
     /// different preprocessor symbols see different code in it. A <c>#region</c>, <c>#pragma</c> or
     /// <c>#nullable</c> leaves the code the same.
     /// </summary>
-    private static bool HasConditionalDirectives(SyntaxTree tree, CancellationToken cancellationToken)
+    internal static bool HasConditionalDirectives(SyntaxTree tree, CancellationToken cancellationToken)
         => tree.GetRoot(cancellationToken) is CSharpSyntaxNode { ContainsDirectives: true } root
             && root.GetFirstDirective(d => d is IfDirectiveTriviaSyntax) is not null;
 

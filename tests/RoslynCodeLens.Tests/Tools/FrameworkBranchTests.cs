@@ -763,18 +763,20 @@ public class FrameworkBranchTests
     public void GetComplexityMetrics_ProjectsWithOneAssemblyName_KeepTheirOwnRows(string first, string second)
     {
         var (loaded, resolver) = SameAssembly(
-            (first, "a/P.csproj", "a/Program.cs"), (second, "b/P.csproj", "b/Program.cs"));
+            (first, "a/P.csproj", "a/Program.cs", Program), (second, "b/P.csproj", "b/Program.cs", Program));
 
         var found = GetComplexityMetricsLogic.Execute(loaded, resolver, null, threshold: 1);
 
         Assert.Equal(["a/Program.cs", "b/Program.cs"], found.Select(f => f.File).Order(StringComparer.Ordinal));
     }
 
+    private const string Program = "public class Program { public int Run(int x) { return x; } }";
+
     private static (LoadedSolution Loaded, SymbolResolver Resolver) SameAssembly(
-        params (string Name, string ProjectFile, string Source)[] projects)
+        params (string Name, string ProjectFile, string FilePath, string Source)[] projects)
     {
         var solution = new AdhocWorkspace().CurrentSolution;
-        foreach (var (name, projectFile, source) in projects)
+        foreach (var (name, projectFile, filePath, source) in projects)
         {
             var id = ProjectId.CreateNewId();
             solution = solution
@@ -783,8 +785,7 @@ public class FrameworkBranchTests
                         compilationOptions: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary))
                     .WithMetadataReferences([TestReferences.CoreLib]))
                 .AddDocument(
-                    DocumentId.CreateNewId(id), "Program.cs", "public class Program { public int Run(int x) { return x; } }",
-                    filePath: source);
+                    DocumentId.CreateNewId(id), "Program.cs", source, filePath: filePath);
         }
 
         return Valid(Load(solution));
@@ -900,6 +901,166 @@ public class FrameworkBranchTests
         dotnet_naming_symbols.fields.applicable_kinds = field
         dotnet_naming_style.camel.capitalization = camel_case
         """;
+
+    // ---- copies matched whatever the order of the frameworks -------------------------------------------------------
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) InOrder(
+        int[] order, params (string[] Symbols, (string FilePath, string Source)[] Files)[] frameworks)
+        => Valid(RenameTestWorkspace.CreateCompilations(order
+            .Select((framework, i) => ($"Demo(net{i + 1}.0)", "Demo", frameworks[framework].Symbols, frameworks[framework].Files))
+            .ToArray()));
+
+    public static TheoryData<int[]> Orders => new([[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]);
+
+    // An entry point in one project says nothing about a type of another project with the same assembly name.
+    [Fact]
+    public void FindUnusedSymbols_ProjectsWithOneAssemblyName_AreCheckedApart()
+    {
+        var (loaded, resolver) = SameAssembly(
+            ("A", "a/A.csproj", "a/C.cs", "public class C { }"),
+            ("B", "b/B.csproj", "b/C.cs", "public class C { public static void Main() { } }"));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Equal([("C", "A")], items.Select(i => (i.SymbolName, i.Project)));
+    }
+
+    [Fact]
+    public void FindLargeClassesAndGodObjects_ProjectsWithOneAssemblyName_KeepTheirOwnRows()
+    {
+        const string Source = "namespace Far { public class T { } } namespace Near { public class C { public Far.T? F; public int G; public void M() { } } }";
+        var (loaded, resolver) = SameAssembly(("A", "a/A.csproj", "a/C.cs", Source), ("B", "b/B.csproj", "b/C.cs", Source));
+
+        var large = FindLargeClassesLogic.Execute(loaded, resolver, null, maxMembers: 2, maxLines: 100);
+        var god = FindGodObjectsLogic.Execute(loaded, resolver, null, 1, 2, 1, 1, 1).Types;
+
+        Assert.Equal(["A", "B"], large.Select(c => c.Project));
+        Assert.Equal(["A", "B"], god.Select(c => c.Project));
+    }
+
+    // BenchmarkDotNet finds the class by reflection where the attribute is, so the class is no dead code.
+    [Theory]
+    [InlineData("NET10")]
+    [InlineData("NET48")]
+    public void FindUnusedSymbols_BenchmarkForOneFramework_IsNotAnUnusedType(string benchmarkOn)
+    {
+        var (loaded, resolver) = Demo($$"""
+            namespace BenchmarkDotNet.Attributes { public class BenchmarkAttribute : System.Attribute { } }
+            public class Bench
+            {
+            #if {{benchmarkOn}}
+                [BenchmarkDotNet.Attributes.Benchmark]
+            #endif
+                public void Run() { }
+                public void Lost() { }
+            }
+            """);
+
+        var (items, counts) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Equal(["Bench.Lost"], items.Select(i => i.SymbolName).Where(n => n.StartsWith("Bench", StringComparison.Ordinal)));
+        Assert.Equal(2, counts["benchmark"]);
+    }
+
+    // The first declaration is one member, though #if gives it another parameter. The second one is an overload in net48.
+    [Theory]
+    [InlineData("NET10")]
+    [InlineData("NET48")]
+    public void FindUnusedSymbols_OverloadsOfOneFramework_AreEachReported(string overloadedOn)
+    {
+        var (loaded, resolver) = Demo($$"""
+            public class Io
+            {
+                public void Lost(
+            #if {{overloadedOn}}
+                    int x
+            #else
+                    long x
+            #endif
+                    ) { }
+            #if {{overloadedOn}}
+                public void Lost(long x) { }
+            #endif
+            }
+            public class Entry { public static void Main(Io io) { } }
+            """);
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Equal([("Io.Lost", 3), ("Io.Lost", 11)], items.Select(i => (i.SymbolName, i.Line)).Order());
+    }
+
+    // One framework compiles both parts of the type, the other two one part each.
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public void FindNamingViolations_PartsOfATypePerFramework_AreOneRow(int[] order)
+    {
+        var a = ("Demo/A.cs", "public partial class bad { }");
+        var b = ("Demo/B.cs", "public partial class bad { }");
+        var (loaded, resolver) = InOrder(order, ([], [a]), ([], [b]), ([], [a, b]));
+
+        Assert.Single(FindNamingViolationsLogic.Execute(loaded, resolver, null));
+    }
+
+    // The third version shares its place with the second and its signature with the first, also when it scores too low.
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public void GetComplexityMetrics_CopyThatConnectsTwoOthers_MakesThemOneRow(int[] order)
+    {
+        (string, string)[] files = [("Demo/Code.cs", """
+            public class Io
+            {
+            #if A
+                public int M(int x) { if (x == 1) return 1; return 0; }
+            #else
+                public int M(
+            #if B
+                    long x
+            #else
+                    int x
+            #endif
+                    )
+                {
+            #if B
+                    if (x == 1) return 1;
+                    if (x == 2) return 2;
+            #endif
+                    return 0;
+                }
+            #endif
+            }
+            """)];
+        var (loaded, resolver) = InOrder(order, (["A"], files), (["B"], files), (["C"], files));
+
+        var row = Assert.Single(GetComplexityMetricsLogic.Execute(loaded, resolver, null, threshold: 2));
+
+        Assert.Equal(3, row.Complexity);
+    }
+
+    // A test skeleton can only call a factory that the target framework of the type has.
+    [Theory]
+    [InlineData("NET10", true)]
+    [InlineData("NET48", false)]
+    public void GenerateTestSkeleton_FactoryOfAnotherFramework_IsNotCalled(string factoryOn, bool isCalled)
+    {
+        var (loaded, resolver) = Demo($$"""
+            namespace Demo
+            {
+                public class Svc
+                {
+                    private Svc() { }
+                    public int Run() => 1;
+            #if {{factoryOn}}
+                    public static Svc Create() => new Svc();
+            #endif
+                }
+            }
+            """);
+
+        var skeleton = GenerateTestSkeletonLogic.Execute(loaded, resolver, "Demo.Svc", "xunit");
+
+        Assert.Equal(isCalled, skeleton.Code.Contains("Svc.Create()", StringComparison.Ordinal));
+    }
 
     // ---- get_project_health ----------------------------------------------------------------------------------------
 

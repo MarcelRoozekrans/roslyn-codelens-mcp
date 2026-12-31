@@ -31,7 +31,9 @@ public static class GetComplexityMetricsLogic
 
         // One row per member. A file with `#if` is scanned once per compilation and its copies can
         // score differently, so the copy that scores highest gives the row, with all its numbers.
-        var rows = new MemberRows(loaded.Solution, resolver, metric);
+        // A place is that of the name: an attribute or modifier under `#if` moves the start of the declaration.
+        var copies = new DeclarationCopies<(string Identity, int Position), ComplexityMetric>(resolver);
+        var projects = loaded.Solution.Projects.ToDictionary(p => p.Id, ProjectInstance.Of);
 
         // The project filter belongs HERE, not as a `continue` in the loop body. The scanner's
         // dedupe is first-one-wins, so a file linked into an unwanted project could claim its
@@ -49,6 +51,9 @@ public static class GetComplexityMetricsLogic
                      loaded, resolver,
                      projectFilter: (id, name) => filter.Matches(name) && excludedProjects?.Contains(id) != true))
         {
+            // A copy that scores below the threshold can still connect two others that do not: it has the place of one
+            // and the signature of the other. Only a file with `#if` has several copies in one place.
+            var hasOtherCopies = SolutionScanner.HasConditionalDirectives(scanTree.Tree, CancellationToken.None);
             foreach (var member in scanTree.Root.DescendantNodes().OfType<MemberDeclarationSyntax>())
             {
                 var bodies = ScoredBodies(member);
@@ -68,15 +73,21 @@ public static class GetComplexityMetricsLogic
                 }
 
                 var selected = metric == ComplexityMetricKind.Cognitive ? cognitive : complexity;
-                if (selected < threshold)
+                if (selected < threshold && !hasOtherCopies)
                     continue;
 
                 // Memoised by the scanner, so asking per member builds exactly one model per tree
-                // — and none at all for a tree whose members are all filtered out by threshold.
+                // — and none at all for a tree without `#if` whose members are all filtered out by threshold.
                 var symbol = scanTree.SemanticModel().GetDeclaredSymbol(member);
                 var lineSpan = member.GetLocation().GetLineSpan();
 
-                rows.Add(scanTree.ProjectId, (scanTree.Identity, NamePosition(member)), symbol, new ComplexityMetric(
+                // The definition part of a partial member has the signature of its implementation, which is a row of
+                // its own.
+                var signature = symbol is IMethodSymbol { IsPartialDefinition: true } or IPropertySymbol { IsPartialDefinition: true }
+                    ? null
+                    : symbol;
+
+                copies.Add(projects[scanTree.ProjectId], [(scanTree.Identity, NamePosition(member))], signature, new ComplexityMetric(
                     MemberName(member, symbol),
                     symbol?.ContainingType?.Name ?? "Unknown",
                     complexity,
@@ -88,73 +99,16 @@ public static class GetComplexityMetricsLogic
             }
         }
 
-        return rows.ToList().OrderByDescending(r => Score(r, metric)).ToList();
+        return copies.Groups()
+            .Select(versions => versions.MaxBy(v => Score(v, metric))!)
+            .Where(r => Score(r, metric) >= threshold)
+            .OrderByDescending(r => Score(r, metric))
+            .ToList();
     }
 
     /// <summary>The selected metric's value for one row.</summary>
     internal static int Score(ComplexityMetric metric, ComplexityMetricKind kind)
         => kind == ComplexityMetricKind.Cognitive ? metric.Cognitive : metric.Complexity;
-
-    /// <summary>
-    /// One row per member, with the numbers of the compilation where it scores highest. A member of another compilation
-    /// is the same one at the same place, by the position of its name, because an attribute or modifier under <c>#if</c>
-    /// moves the start of the declaration. It also is with the same signature in another target framework of the project,
-    /// which can write it itself, under <c>#if</c> or in a file of its own. Those share the project file; the assembly
-    /// name does not tell, because unrelated projects can have the same one. Two members of one compilation are never the
-    /// same one, though the comparer takes the members of two extension blocks for it.
-    /// </summary>
-    private sealed class MemberRows(Solution solution, SymbolResolver resolver, ComplexityMetricKind metric)
-    {
-        private readonly List<Row> _rows = [];
-        private readonly Dictionary<(string Identity, int Position), Row> _byPlace = [];
-        private readonly Dictionary<ISymbol, List<Row>> _bySignature = new(new StaticAwareComparer(resolver.SymbolComparer));
-
-        public void Add(ProjectId projectId, (string Identity, int Position) place, ISymbol? symbol, ComplexityMetric measured)
-        {
-            var projectFile = solution.GetProject(projectId)?.FilePath;
-
-            // The definition part of a partial member has the signature of its implementation, which is a row of its own.
-            List<Row> namesakes = [];
-            if (symbol is not (null or IMethodSymbol { IsPartialDefinition: true } or IPropertySymbol { IsPartialDefinition: true })
-                && !_bySignature.TryGetValue(symbol, out namesakes!))
-            {
-                _bySignature[symbol] = namesakes = [];
-            }
-
-            if (!_byPlace.TryGetValue(place, out var row)
-                && (row = namesakes.Find(r => r.IsOfAnotherFramework(projectId, projectFile))) is null)
-            {
-                _rows.Add(row = new Row(measured));
-            }
-
-            row.AddProject(projectId, projectFile);
-            _byPlace[place] = row;
-            if (!namesakes.Contains(row))
-                namesakes.Add(row);
-            if (Score(measured, metric) > Score(row.Metric, metric))
-                row.Metric = measured;
-        }
-
-        public List<ComplexityMetric> ToList() => _rows.ConvertAll(r => r.Metric);
-
-        private sealed class Row(ComplexityMetric metric)
-        {
-            public ComplexityMetric Metric { get; set; } = metric;
-
-            private readonly HashSet<ProjectId> _projects = [];
-            private readonly HashSet<string> _projectFiles = new(StringComparer.Ordinal);
-
-            public void AddProject(ProjectId projectId, string? projectFile)
-            {
-                _projects.Add(projectId);
-                if (projectFile is not null)
-                    _projectFiles.Add(projectFile);
-            }
-
-            public bool IsOfAnotherFramework(ProjectId projectId, string? projectFile)
-                => projectFile is not null && _projectFiles.Contains(projectFile) && !_projects.Contains(projectId);
-        }
-    }
 
     /// <summary>Where the name of a member with <see cref="ScoredBodies"/> is, or the keyword or operator in its place.</summary>
     private static int NamePosition(MemberDeclarationSyntax member) => member switch

@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
 
 namespace RoslynCodeLens.Tools;
 
@@ -254,6 +255,11 @@ public static class GetInstantiationOptionsLogic
     /// The declaring type is spelled with its namespace so the emitted call compiles even when the
     /// factory lives somewhere the generated file does not import.
     /// </para>
+    /// <para>
+    /// The other target frameworks of the type's own project are left out: the call has to compile
+    /// against the version of the type that was asked about, and <c>#if</c> can give another one a
+    /// factory that this one does not have.
+    /// </para>
     /// </summary>
     internal static string? FindParameterlessFactoryCall(
         LoadedSolution loaded,
@@ -261,8 +267,11 @@ public static class GetInstantiationOptionsLogic
         INamedTypeSymbol type,
         CancellationToken cancellationToken = default)
     {
+        var projects = loaded.Solution.Projects.ToDictionary(p => p.Id, ProjectInstance.Of);
+        var own = resolver.GetProject(type);
         foreach (var (member, option) in ScanFactories(
-                     loaded, resolver, type, caller: null, cancellationToken))
+                     loaded, resolver, type, caller: null, cancellationToken,
+                     projectFilter: (id, _) => own is not { } project || !projects[id].IsOtherFrameworkOf(project)))
         {
             if (member.DeclaredAccessibility != Accessibility.Public) continue;
             if (option.IsAsync || option.IsObsolete || option.Parameters.Count != 0) continue;
@@ -281,7 +290,8 @@ public static class GetInstantiationOptionsLogic
         SymbolResolver resolver,
         INamedTypeSymbol type,
         CallerContext? caller,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<ProjectId, string, bool>? projectFilter = null)
     {
         // Compared as a fully-qualified STRING, never with SymbolEqualityComparer: the target was
         // resolved out of one compilation and the candidates come out of every other one, where
@@ -293,7 +303,7 @@ public static class GetInstantiationOptionsLogic
         var seen = new HashSet<(string DeclaringType, string Signature)>();
 
         foreach (var scanTree in SolutionScanner.EnumerateTrees(
-                     loaded, resolver, cancellationToken: cancellationToken))
+                     loaded, resolver, projectFilter, cancellationToken: cancellationToken))
         {
             // Syntactic pre-filter: binding a tree is the expensive part of the scan, and a file
             // declaring no type can hold no static factory.
