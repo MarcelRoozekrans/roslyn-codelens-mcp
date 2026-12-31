@@ -8,7 +8,7 @@ namespace RoslynCodeLens.Tests.Symbols;
 public class SymbolSignatureComparerTests
 {
 	// No forwarding: these tests compare types of in-memory compilations, which forward nothing.
-	private static readonly NamedTypeSignatureComparer TypeComparer = new(TypeForwardingMap.Empty);
+	private static readonly NamedTypeSignatureComparer TypeComparer = new(TypeForwardingMap.Empty, FileLocalTypeMap.Empty);
 	private static readonly SymbolSignatureComparer SymbolComparer = new(TypeComparer);
 
 	// Builds two separate compilations that model the cross-project scenario:

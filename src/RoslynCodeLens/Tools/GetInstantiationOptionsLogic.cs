@@ -88,7 +88,7 @@ public static class GetInstantiationOptionsLogic
     /// The viewpoint <c>accessible</c> is computed from: one project's compilation, plus a symbol
     /// inside it to stand in for "code written here".
     /// </summary>
-    private sealed record CallerContext(Compilation Compilation, ISymbol Within);
+    private sealed record CallerContext(SymbolResolver Resolver, Compilation Compilation, ISymbol Within);
 
     /// <summary>
     /// Null when no caller project was named — which propagates to <c>Accessible = null</c>,
@@ -127,7 +127,7 @@ public static class GetInstantiationOptionsLogic
             .OrderBy(t => t.ToDisplayString(), StringComparer.Ordinal)
             .FirstOrDefault();
 
-        return new CallerContext(match.Value, within ?? (ISymbol)match.Value.Assembly);
+        return new CallerContext(resolver, match.Value, within ?? (ISymbol)match.Value.Assembly);
     }
 
     /// <summary>
@@ -148,16 +148,16 @@ public static class GetInstantiationOptionsLogic
     {
         if (caller is null) return null;
 
-        var counterpart = FindCounterpart(caller.Compilation, member);
+        var counterpart = FindCounterpart(caller, member);
         return counterpart is not null
                && caller.Compilation.IsSymbolAccessibleWithin(counterpart, caller.Within);
     }
 
-    private static ISymbol? FindCounterpart(Compilation compilation, ISymbol member)
+    private static ISymbol? FindCounterpart(CallerContext caller, ISymbol member)
     {
         if (member.ContainingType is not { } declaring) return null;
 
-        var localType = compilation.GetTypeByMetadataName(FullMetadataName(declaring));
+        var localType = caller.Resolver.FindCounterpart(declaring, caller.Compilation.GetTypeByMetadataName);
         if (localType is null) return null;
 
         // Matched on the rendered signature rather than by SymbolEqualityComparer, for the same
@@ -170,17 +170,6 @@ public static class GetInstantiationOptionsLogic
 
         return candidates.FirstOrDefault(c =>
             string.Equals(c.ToDisplayString(SignatureFormat), key, StringComparison.Ordinal));
-    }
-
-    private static string FullMetadataName(INamedTypeSymbol type)
-    {
-        var parts = new List<string> { type.MetadataName };
-        for (var outer = type.ContainingType; outer is not null; outer = outer.ContainingType)
-            parts.Insert(0, outer.MetadataName);
-
-        var name = string.Join('+', parts);
-        var ns = type.ContainingNamespace;
-        return ns is null || ns.IsGlobalNamespace ? name : $"{ns.ToDisplayString()}.{name}";
     }
 
     // ---------------------------------------------------------------- required members

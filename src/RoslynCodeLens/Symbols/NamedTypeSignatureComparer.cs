@@ -12,6 +12,8 @@ namespace RoslynCodeLens.Symbols;
 // type (System.IDisposable in mscorlib, netstandard and System.Runtime) are one type, while two projects that
 // each declare the same full name stay two types. The map is built per loaded solution, so the comparer is
 // owned by its SymbolResolver.
+// Two file-local types of one name are two types when their files differ, see FileLocalTypeMap, which also says which
+// ones of two target frameworks are one type.
 // Intentional omissions: type-parameter names (may differ between source and metadata) and
 // assembly version (to tolerate multi-targeting and binding redirects).
 // The extension blocks of a class have no name, so the receiver tells them apart, compared as SymbolSignatureComparer
@@ -23,10 +25,12 @@ namespace RoslynCodeLens.Symbols;
 internal sealed class NamedTypeSignatureComparer : IEqualityComparer<INamedTypeSymbol>
 {
 	private readonly TypeForwardingMap _forwarding;
+	private readonly FileLocalTypeMap _fileLocalTypes;
 
-	public NamedTypeSignatureComparer(TypeForwardingMap forwarding)
+	public NamedTypeSignatureComparer(TypeForwardingMap forwarding, FileLocalTypeMap fileLocalTypes)
 	{
 		_forwarding = forwarding;
+		_fileLocalTypes = fileLocalTypes;
 	}
 
 	public bool Equals(INamedTypeSymbol? x, INamedTypeSymbol? y)
@@ -41,16 +45,20 @@ internal sealed class NamedTypeSignatureComparer : IEqualityComparer<INamedTypeS
 			return false;
 		}
 
-		// A nested type lives in the assembly of its outermost type, so only the top level compares assemblies.
+		// A nested type lives in the assembly and the file of its outermost type, so only the top level compares those.
 		if (x.ContainingType is not null || y.ContainingType is not null)
 			return Equals(x.ContainingType, y.ContainingType);
-		return string.Equals(_forwarding.GetCanonicalAssemblyName(x), _forwarding.GetCanonicalAssemblyName(y), StringComparison.Ordinal);
+		return string.Equals(_forwarding.GetCanonicalAssemblyName(x), _forwarding.GetCanonicalAssemblyName(y), StringComparison.Ordinal)
+			&& string.Equals(_fileLocalTypes.FileKey(x), _fileLocalTypes.FileKey(y), StringComparison.Ordinal);
 	}
 
 	public int GetHashCode(INamedTypeSymbol obj)
 	{
+		// A source generator can declare a file-local type of one name in each of its files, so the file is hashed too. Not
+		// for a generic type: finding out whether it is file-local takes a new string, and the index hashes every type.
 		return HashCode.Combine(
 			obj.Name,
+			obj is { ContainingType: null, Arity: 0 } ? _fileLocalTypes.FileKey(obj) : null,
 			ReceiverKey(obj),
 			obj.Arity,
 			NamespaceHashCode(obj.ContainingNamespace),
