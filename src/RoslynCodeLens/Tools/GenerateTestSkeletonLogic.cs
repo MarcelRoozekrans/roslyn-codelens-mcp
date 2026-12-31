@@ -42,7 +42,7 @@ public static class GenerateTestSkeletonLogic
                     new { symbol, kind = first.Kind.ToString() });
         }
 
-        if (GeneratedCodeDetector.IsGenerated(targetType))
+        if (GeneratedCodeDetector.IsGenerated(first))
             throw new McpToolException(
                 ToolErrorCode.InvalidArgument,
                 $"Symbol '{symbol}' is in generated code; refusing to generate a test skeleton.",
@@ -84,6 +84,7 @@ public static class GenerateTestSkeletonLogic
             if (m.MethodKind != MethodKind.Ordinary) continue;
             if (m.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Protected))
                 continue;
+            if (GeneratedCodeDetector.IsGenerated(m)) continue;
             yield return m;
         }
     }

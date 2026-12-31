@@ -34,9 +34,11 @@ public static class GeneratedCodeDetector
         var header = text.ToString(new TextSpan(0, Math.Min(text.Length, HeaderLength)));
         if (!HasMarker(header)) return false;
 
-        // Only a file that has the marker gets here. Its comments are read from the text, so the tree is not parsed.
-        foreach (var trivia in SyntaxFactory.ParseLeadingTrivia(header))
+        // Only a file that has the marker is parsed here. Its own tree is used, because the project's preprocessor symbols
+        // decide which comments are code that is switched off.
+        foreach (var trivia in tree.GetRoot().GetLeadingTrivia())
         {
+            if (trivia.SpanStart >= HeaderLength) break;
             if (IsComment(trivia) && HasMarker(trivia.ToFullString())) return true;
         }
 
@@ -52,7 +54,17 @@ public static class GeneratedCodeDetector
 
     /// <summary>The first source declaration of <paramref name="symbol"/> that is not generated, or null.</summary>
     public static Location? HandwrittenLocation(ISymbol symbol) =>
-        symbol.Locations.FirstOrDefault(l => l.SourceTree is { } tree && !IsGenerated(tree));
+        symbol.Locations.FirstOrDefault(l => l.SourceTree is { } tree && !IsGenerated(tree))
+        ?? (ImplementationPart(symbol) is { } implementation ? HandwrittenLocation(implementation) : null);
+
+    // The locations of a partial member are those of its definition only.
+    private static ISymbol? ImplementationPart(ISymbol symbol) => symbol switch
+    {
+        IMethodSymbol method => method.PartialImplementationPart,
+        IPropertySymbol property => property.PartialImplementationPart,
+        IEventSymbol @event => @event.PartialImplementationPart,
+        _ => null,
+    };
 
     private static bool HasMarker(string text) =>
         Markers.Any(m => text.Contains(m, StringComparison.OrdinalIgnoreCase));
