@@ -30,11 +30,10 @@ public static class FindThrowSitesLogic
         var target = ExceptionQueries.ResolveExceptionType(resolver, metadata, exceptionType);
 
         var results = new List<ThrowSiteInfo>();
-        // A linked file belongs to several projects and therefore several compilations; the same
-        // physical throw would otherwise be reported once per compilation.
+        // A file with `#if` is scanned once per compilation, and what its copies share is one finding.
         var seen = new HashSet<(string File, int Line, int Column)>();
 
-        // Which trees to walk — once each, generated ones skipped, project attribution
+        // Which trees to walk — each distinct one once, generated ones skipped, project attribution
         // deterministic — is SolutionScanner's job; this loop only asks what each node is.
         foreach (var scan in SolutionScanner.EnumerateTrees(loaded, resolver, cancellationToken: cancellationToken))
         {

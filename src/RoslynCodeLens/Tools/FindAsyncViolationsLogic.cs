@@ -31,13 +31,14 @@ public static class FindAsyncViolationsLogic
             .Select(p => p.Key)
             .ToHashSet();
 
-        var violations = new List<AsyncViolation>();
+        var sites = new SiteFindings<AsyncViolation>(v => (int)v.Severity);
 
-        // Which trees to walk — once each, generated ones skipped, project attribution
+        // Which trees to walk — each distinct one once, generated ones skipped, project attribution
         // deterministic — is SolutionScanner's job; this loop only asks what each node is.
         // Before this, every tree present in more than one compilation (a linked file, or one
         // project multi-targeted across frameworks) was walked once per compilation and its
-        // violations counted that many times.
+        // violations counted that many times. A file with `#if` still is, because its copies differ,
+        // and SiteFindings reports each place once.
         foreach (var scan in SolutionScanner.EnumerateTrees(
                      loaded, source,
                      projectFilter: (id, _) =>
@@ -67,16 +68,18 @@ public static class FindAsyncViolationsLogic
                     ? methodSymbol.Name
                     : $"{methodSymbol.ContainingType.Name}.{methodSymbol.Name}";
 
+                void Report(AsyncViolationPattern pattern, AsyncViolationSeverity severity, SyntaxNode node, string snippet)
+                    => sites.Add(scan, NamePosition(node), BuildViolation(
+                        pattern, severity, LocationOf(node), containingMethodName, projectName, snippet));
+
                 // Pattern 4: AsyncVoid
                 if (IsAsyncVoid(methodDecl) && !IsEventHandlerShaped(methodSymbol, eventArgsSymbol))
                 {
-                    violations.Add(BuildViolation(
+                    Report(
                         AsyncViolationPattern.AsyncVoid,
                         AsyncViolationSeverity.Error,
-                        methodDecl.Identifier.GetLocation(),
-                        containingMethodName,
-                        projectName,
-                        "async void " + methodDecl.Identifier.Text + "(...)"));
+                        methodDecl,
+                        "async void " + methodDecl.Identifier.Text + "(...)");
                 }
 
                 var body = (SyntaxNode?)methodDecl.Body ?? methodDecl.ExpressionBody;
@@ -99,13 +102,11 @@ public static class FindAsyncViolationsLogic
                         if (HasTaskResultProperty(receiverType, taskSymbol, taskGenericSymbol, valueTaskGenericSymbol) &&
                             !AsyncCompletionGuard.IsResultGuarded(memberAccess, semanticModel))
                         {
-                            violations.Add(BuildViolation(
+                            Report(
                                 AsyncViolationPattern.SyncOverAsyncResult,
                                 AsyncViolationSeverity.Error,
-                                memberAccess.GetLocation(),
-                                containingMethodName,
-                                projectName,
-                                Snippet(memberAccess.ToString())));
+                                memberAccess,
+                                Snippet(memberAccess.ToString()));
                         }
                     }
                     else if (node is InvocationExpressionSyntax invocation)
@@ -115,24 +116,20 @@ public static class FindAsyncViolationsLogic
 
                         if (IsTaskWaitMethod(symbol, taskSymbol))
                         {
-                            violations.Add(BuildViolation(
+                            Report(
                                 AsyncViolationPattern.SyncOverAsyncWait,
                                 AsyncViolationSeverity.Error,
-                                invocation.GetLocation(),
-                                containingMethodName,
-                                projectName,
-                                Snippet(invocation.ToString())));
+                                invocation,
+                                Snippet(invocation.ToString()));
                         }
                         else if (IsGetResultOnAwaiter(invocation, symbol) &&
                                  !AsyncCompletionGuard.IsGetResultGuarded(invocation, semanticModel))
                         {
-                            violations.Add(BuildViolation(
+                            Report(
                                 AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult,
                                 AsyncViolationSeverity.Error,
-                                invocation.GetLocation(),
-                                containingMethodName,
-                                projectName,
-                                Snippet(invocation.ToString())));
+                                invocation,
+                                Snippet(invocation.ToString()));
                         }
                     }
                 }
@@ -153,16 +150,16 @@ public static class FindAsyncViolationsLogic
                         ? AsyncViolationPattern.MissingAwait
                         : AsyncViolationPattern.FireAndForget;
 
-                    violations.Add(BuildViolation(
+                    Report(
                         pattern,
                         AsyncViolationSeverity.Warning,
-                        invocation.GetLocation(),
-                        containingMethodName,
-                        projectName,
-                        Snippet(invocation.ToString())));
+                        invocation,
+                        Snippet(invocation.ToString()));
                 }
             }
         }
+
+        var violations = sites.ToList();
 
         // Sort: severity ASC (Error=0 first), then file ASC, then line ASC.
         violations.Sort((a, b) =>
@@ -290,6 +287,22 @@ public static class FindAsyncViolationsLogic
         if (source.Length <= SnippetMaxLength) return source;
         return source[..SnippetMaxLength] + "...";
     }
+
+    /// <summary>
+    /// The place of a finding: the name of the method that is declared, or of the member that is read or called. Not the
+    /// start of the expression, which every call in a chain shares.
+    /// </summary>
+    private static int NamePosition(SyntaxNode node) => node switch
+    {
+        MethodDeclarationSyntax method => method.Identifier.SpanStart,
+        InvocationExpressionSyntax invocation => NamePosition(invocation.Expression),
+        MemberAccessExpressionSyntax access => access.Name.SpanStart,
+        MemberBindingExpressionSyntax binding => binding.Name.SpanStart,
+        _ => node.SpanStart,
+    };
+
+    private static Location LocationOf(SyntaxNode node)
+        => node is MethodDeclarationSyntax method ? method.Identifier.GetLocation() : node.GetLocation();
 
     private static AsyncViolation BuildViolation(
         AsyncViolationPattern pattern,

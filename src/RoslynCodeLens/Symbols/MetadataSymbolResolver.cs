@@ -126,10 +126,9 @@ public sealed class MetadataSymbolResolver
     /// </summary>
     internal IEnumerable<INamedTypeSymbol> InstancesIn(INamedTypeSymbol type, Func<INamedTypeSymbol, bool> inScope)
     {
-        var metadataName = SymbolResolver.FullMetadataName(type);
         return InstancesInAllBuilds(type)
             .Concat(ReferencedAssemblies()
-                .Select(assembly => assembly.GetTypeByMetadataName(metadataName)).OfType<INamedTypeSymbol>())
+                .Select(assembly => _source.FindCounterpart(type, assembly.GetTypeByMetadataName)).OfType<INamedTypeSymbol>())
             .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
             .Where(inScope)
             .OrderBy(instance => instance.Locations.Any(l => l.IsInSource));

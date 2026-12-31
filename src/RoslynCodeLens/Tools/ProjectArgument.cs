@@ -9,9 +9,9 @@ internal static class ProjectArgument
         "fails with InvalidArgument and lists the project names. Default: the whole solution.";
 
     /// <summary>
-    /// For the tools that check code shared by several target frameworks once, as the first of them compiles it (#824).
+    /// For the tools that check the code as every target framework compiles it and report what they share once (#824).
     /// </summary>
     internal const string CheckedOnceDescription = Description +
-        " Code that only some target frameworks compile, such as an #if block, may be missing without a target " +
-        "framework name.";
+        " Each target framework's version of the code is checked, #if blocks included, and a finding they share is " +
+        "listed once, under one of them.";
 }

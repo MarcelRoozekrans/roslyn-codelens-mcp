@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
 
 namespace RoslynCodeLens.Tools;
 
@@ -76,9 +77,23 @@ public static class GetInstantiationOptionsLogic
             // Queried by the type's own display name rather than the caller's `symbol` argument:
             // `symbol` may be a simple name that matched several types, and the DI scan must answer
             // for the one actually resolved above.
-            DiRegistrations: DiRegistrationScanner.Scan(
-                loaded, resolver, type.ToDisplayString(TypeFormat), cancellationToken),
+            DiRegistrations: OfThisType(type, resolver, DiRegistrationScanner.Scan(
+                loaded, resolver, type.ToDisplayString(TypeFormat), cancellationToken)),
             RequiredMembers: BuildRequiredMembers(type));
+    }
+
+    // The scan goes by name, which another file can give to a file-local type of its own. Such a type can be
+    // registered only in the file that declares it.
+    private static IReadOnlyList<DiRegistration> OfThisType(
+        INamedTypeSymbol type, SymbolResolver resolver, IReadOnlyList<DiRegistration> registrations)
+    {
+        if (!FileLocalTypeMap.IsInFileLocalType(type)) return registrations;
+
+        var files = resolver.InstancesOfEveryFramework(type)
+            .SelectMany(t => t.Locations)
+            .Select(l => l.SourceTree?.FilePath)
+            .ToHashSet(StringComparer.Ordinal);
+        return registrations.Where(r => files.Contains(r.File)).ToList();
     }
 
     // ---------------------------------------------------------------- caller accessibility
@@ -87,7 +102,7 @@ public static class GetInstantiationOptionsLogic
     /// The viewpoint <c>accessible</c> is computed from: one project's compilation, plus a symbol
     /// inside it to stand in for "code written here".
     /// </summary>
-    private sealed record CallerContext(Compilation Compilation, ISymbol Within);
+    private sealed record CallerContext(SymbolResolver Resolver, Compilation Compilation, ISymbol Within);
 
     /// <summary>
     /// Null when no caller project was named — which propagates to <c>Accessible = null</c>,
@@ -126,7 +141,7 @@ public static class GetInstantiationOptionsLogic
             .OrderBy(t => t.ToDisplayString(), StringComparer.Ordinal)
             .FirstOrDefault();
 
-        return new CallerContext(match.Value, within ?? (ISymbol)match.Value.Assembly);
+        return new CallerContext(resolver, match.Value, within ?? (ISymbol)match.Value.Assembly);
     }
 
     /// <summary>
@@ -147,16 +162,16 @@ public static class GetInstantiationOptionsLogic
     {
         if (caller is null) return null;
 
-        var counterpart = FindCounterpart(caller.Compilation, member);
+        var counterpart = FindCounterpart(caller, member);
         return counterpart is not null
                && caller.Compilation.IsSymbolAccessibleWithin(counterpart, caller.Within);
     }
 
-    private static ISymbol? FindCounterpart(Compilation compilation, ISymbol member)
+    private static ISymbol? FindCounterpart(CallerContext caller, ISymbol member)
     {
         if (member.ContainingType is not { } declaring) return null;
 
-        var localType = compilation.GetTypeByMetadataName(FullMetadataName(declaring));
+        var localType = caller.Resolver.FindCounterpart(declaring, caller.Compilation.GetTypeByMetadataName);
         if (localType is null) return null;
 
         // Matched on the rendered signature rather than by SymbolEqualityComparer, for the same
@@ -169,17 +184,6 @@ public static class GetInstantiationOptionsLogic
 
         return candidates.FirstOrDefault(c =>
             string.Equals(c.ToDisplayString(SignatureFormat), key, StringComparison.Ordinal));
-    }
-
-    private static string FullMetadataName(INamedTypeSymbol type)
-    {
-        var parts = new List<string> { type.MetadataName };
-        for (var outer = type.ContainingType; outer is not null; outer = outer.ContainingType)
-            parts.Insert(0, outer.MetadataName);
-
-        var name = string.Join('+', parts);
-        var ns = type.ContainingNamespace;
-        return ns is null || ns.IsGlobalNamespace ? name : $"{ns.ToDisplayString()}.{name}";
     }
 
     // ---------------------------------------------------------------- required members
@@ -254,6 +258,11 @@ public static class GetInstantiationOptionsLogic
     /// The declaring type is spelled with its namespace so the emitted call compiles even when the
     /// factory lives somewhere the generated file does not import.
     /// </para>
+    /// <para>
+    /// The other target frameworks of the type's own project are left out: the call has to compile
+    /// against the version of the type that was asked about, and <c>#if</c> can give another one a
+    /// factory that this one does not have.
+    /// </para>
     /// </summary>
     internal static string? FindParameterlessFactoryCall(
         LoadedSolution loaded,
@@ -261,8 +270,11 @@ public static class GetInstantiationOptionsLogic
         INamedTypeSymbol type,
         CancellationToken cancellationToken = default)
     {
+        var projects = loaded.Solution.Projects.ToDictionary(p => p.Id, ProjectInstance.Of);
+        var own = resolver.GetProject(type);
         foreach (var (member, option) in ScanFactories(
-                     loaded, resolver, type, caller: null, cancellationToken))
+                     loaded, resolver, type, caller: null, cancellationToken,
+                     projectFilter: (id, _) => own is not { } project || !projects[id].IsOtherFrameworkOf(project)))
         {
             if (member.DeclaredAccessibility != Accessibility.Public) continue;
             if (option.IsAsync || option.IsObsolete || option.Parameters.Count != 0) continue;
@@ -281,19 +293,26 @@ public static class GetInstantiationOptionsLogic
         SymbolResolver resolver,
         INamedTypeSymbol type,
         CallerContext? caller,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<ProjectId, string, bool>? projectFilter = null)
     {
         // Compared as a fully-qualified STRING, never with SymbolEqualityComparer: the target was
         // resolved out of one compilation and the candidates come out of every other one, where
         // the same type is a different symbol instance. Symbol identity across compilations gives
-        // false negatives, which here means silently reporting no factory at all.
+        // false negatives, which here means silently reporting no factory at all. The string does not
+        // show the file of a file-local type, so for those the resolver's comparer decides as well.
         var targetKey = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        bool IsTarget(ITypeSymbol produced)
+            => string.Equals(produced.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), targetKey, StringComparison.Ordinal)
+                && (produced is not INamedTypeSymbol named
+                    || !(FileLocalTypeMap.IsInFileLocalType(named) || FileLocalTypeMap.IsInFileLocalType(type))
+                    || resolver.TypeComparer.Equals(named, type));
 
         var options = new List<(ISymbol Member, FactoryOption Option)>();
         var seen = new HashSet<(string DeclaringType, string Signature)>();
 
         foreach (var scanTree in SolutionScanner.EnumerateTrees(
-                     loaded, resolver, cancellationToken: cancellationToken))
+                     loaded, resolver, projectFilter, cancellationToken: cancellationToken))
         {
             // Syntactic pre-filter: binding a tree is the expensive part of the scan, and a file
             // declaring no type can hold no static factory.
@@ -309,7 +328,7 @@ public static class GetInstantiationOptionsLogic
                     continue;
 
                 foreach (var member in container.GetMembers())
-                    if (TryBuildFactory(member, targetKey, caller) is { } factory
+                    if (TryBuildFactory(member, IsTarget, caller) is { } factory
                         && seen.Add((factory.DeclaringType, factory.Signature)))
                         options.Add((member, factory));
             }
@@ -329,7 +348,7 @@ public static class GetInstantiationOptionsLogic
     }
 
     private static FactoryOption? TryBuildFactory(
-        ISymbol member, string targetKey, CallerContext? caller)
+        ISymbol member, Func<ITypeSymbol, bool> isTarget, CallerContext? caller)
     {
         // `static FactoryOnly Instance { get; }` emits a static field <Instance>k__BackingField
         // whose type is the target — a perfect structural match for a factory, and something no
@@ -351,11 +370,7 @@ public static class GetInstantiationOptionsLogic
         if (kind is null || produced is null) return null;
 
         var unwrapped = UnwrapAsync(produced, out var isAsync);
-        if (!string.Equals(
-                unwrapped.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                targetKey,
-                StringComparison.Ordinal))
-            return null;
+        if (!isTarget(unwrapped)) return null;
 
         var (file, line) = SourceLocation(member);
         return new FactoryOption(

@@ -34,13 +34,14 @@ public static partial class FindDisposableMisuseLogic
             .Select(p => p.Key)
             .ToHashSet();
 
-        var violations = new List<DisposableMisuseViolation>();
+        var sites = new SiteFindings<DisposableMisuseViolation>(v => (int)v.Severity);
 
-        // Which trees to walk — once each, generated ones skipped, project attribution
+        // Which trees to walk — each distinct one once, generated ones skipped, project attribution
         // deterministic — is SolutionScanner's job; this loop only asks what each node is.
         // Before this, every tree present in more than one compilation (a linked file, or one
         // project multi-targeted across frameworks) was walked once per compilation and its
-        // violations counted that many times.
+        // violations counted that many times. A file with `#if` still is, because its copies differ,
+        // and SiteFindings reports each place once.
         foreach (var scan in SolutionScanner.EnumerateTrees(
                      loaded, source,
                      projectFilter: (id, _) =>
@@ -73,9 +74,11 @@ public static partial class FindDisposableMisuseLogic
                 if (body is null) continue;
 
                 AnalyzeBody(body, semanticModel, idisposable, iasyncDisposable, interlocked, task,
-                    containingMethodName, projectName, violations);
+                    containingMethodName, projectName, (location, violation) => sites.Add(scan, location.SourceSpan.Start, violation));
             }
         }
+
+        var violations = sites.ToList();
 
         violations.Sort((a, b) =>
         {
@@ -110,7 +113,7 @@ public static partial class FindDisposableMisuseLogic
         INamedTypeSymbol? task,
         string containingMethodName,
         string projectName,
-        List<DisposableMisuseViolation> violations)
+        Action<Location, DisposableMisuseViolation> add)
     {
         // Pattern 1: local declaration not disposed. Only a value the method itself creates is the
         // local's to dispose; one read from an element, field or property, or a cast of an existing
@@ -135,7 +138,7 @@ public static partial class FindDisposableMisuseLogic
                 return;
 
             var transferred = ownership == Ownership.Transferred;
-            violations.Add(BuildViolation(
+            add(origin.GetLocation(), BuildViolation(
                 transferred ? DisposableMisusePattern.OwnershipTransferred : DisposableMisusePattern.DisposableNotDisposed,
                 transferred ? DisposableMisuseSeverity.Info : DisposableMisuseSeverity.Warning,
                 origin.GetLocation(),
@@ -198,7 +201,7 @@ public static partial class FindDisposableMisuseLogic
         }
 
         AnalyzeDiscards(body, semanticModel, idisposable, iasyncDisposable, interlocked, task,
-            containingMethodName, projectName, violations);
+            containingMethodName, projectName, add);
     }
 
     // The plain locals an assignment writes, each with the value it gets: the target of `s = value`,
@@ -242,7 +245,7 @@ public static partial class FindDisposableMisuseLogic
         INamedTypeSymbol? task,
         string containingMethodName,
         string projectName,
-        List<DisposableMisuseViolation> violations)
+        Action<Location, DisposableMisuseViolation> add)
     {
         foreach (var stmt in body.DescendantNodes().OfType<ExpressionStatementSyntax>())
         {
@@ -264,7 +267,7 @@ public static partial class FindDisposableMisuseLogic
                 continue;
             }
 
-            violations.Add(BuildViolation(
+            add(stmt.GetLocation(), BuildViolation(
                 DisposableMisusePattern.DisposableDiscarded,
                 DisposableMisuseSeverity.Error,
                 stmt.GetLocation(),

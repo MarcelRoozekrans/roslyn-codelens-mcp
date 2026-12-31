@@ -23,7 +23,7 @@ public static class PublicApiSurfaceExtractor
     /// <param name="assembly">Assembly to walk.</param>
     /// <param name="projectName">Project name attached to each entry.</param>
     /// <param name="requireSourceLocation">
-    /// True for source compilations (skip metadata-only members and members in generated files).
+    /// True for source compilations (skip metadata-only symbols and symbols declared only in generated files).
     /// False for baseline DLL extraction (include everything in the assembly).
     /// </param>
     public static IReadOnlyList<PublicApiEntry> Extract(
@@ -37,7 +37,7 @@ public static class PublicApiSurfaceExtractor
         {
             if (!IsApiVisibleType(type, requireSourceLocation)) continue;
 
-            entries.Add(BuildTypeEntry(type, projectName, requireSourceLocation));
+            entries.Add(BuildTypeEntry(type, projectName));
 
             var protectedReachable = type.TypeKind == TypeKind.Class && !type.IsSealed;
             foreach (var member in type.GetMembers())
@@ -51,10 +51,10 @@ public static class PublicApiSurfaceExtractor
                 if (requireSourceLocation)
                 {
                     if (!HasInSourceLocation(member)) continue;
-                    if (IsInGeneratedFile(member)) continue;
+                    if (GeneratedCodeDetector.IsGenerated(member)) continue;
                 }
 
-                var entry = BuildMemberEntry(member, apiAcc.Value, projectName, requireSourceLocation);
+                var entry = BuildMemberEntry(member, apiAcc.Value, projectName);
                 if (entry is not null)
                     entries.Add(entry);
             }
@@ -70,7 +70,7 @@ public static class PublicApiSurfaceExtractor
         if (requireSourceLocation)
         {
             if (!HasInSourceLocation(type)) return false;
-            if (IsInGeneratedFile(type)) return false;
+            if (GeneratedCodeDetector.IsGenerated(type)) return false;
         }
 
         // Every type in the containing-type chain must also be Public.
@@ -112,13 +112,6 @@ public static class PublicApiSurfaceExtractor
         return member.IsImplicitlyDeclared;
     }
 
-    private static bool IsInGeneratedFile(ISymbol symbol)
-    {
-        var location = symbol.Locations.FirstOrDefault(l => l.IsInSource);
-        if (location?.SourceTree is null) return false;
-        return GeneratedCodeDetector.IsGenerated(location.SourceTree);
-    }
-
     private static PublicApiAccessibility? ClassifyMemberAccessibility(ISymbol member, bool protectedReachable)
     {
         switch (member.DeclaredAccessibility)
@@ -156,9 +149,9 @@ public static class PublicApiSurfaceExtractor
         }
     }
 
-    private static PublicApiEntry BuildTypeEntry(INamedTypeSymbol type, string projectName, bool requireSourceLocation)
+    private static PublicApiEntry BuildTypeEntry(INamedTypeSymbol type, string projectName)
     {
-        var (filePath, line) = LocationFor(type, requireSourceLocation);
+        var (filePath, line) = LocationFor(type);
 
         return new PublicApiEntry(
             Kind: TypeKindToApiKind(type),
@@ -187,12 +180,12 @@ public static class PublicApiSurfaceExtractor
         };
     }
 
-    private static PublicApiEntry? BuildMemberEntry(ISymbol member, PublicApiAccessibility apiAcc, string projectName, bool requireSourceLocation)
+    private static PublicApiEntry? BuildMemberEntry(ISymbol member, PublicApiAccessibility apiAcc, string projectName)
     {
         var (kind, name) = MemberKindAndName(member);
         if (kind is null) return null;
 
-        var (filePath, line) = LocationFor(member, requireSourceLocation);
+        var (filePath, line) = LocationFor(member);
         return new PublicApiEntry(
             Kind: kind.Value,
             Name: name,
@@ -202,19 +195,13 @@ public static class PublicApiSurfaceExtractor
             Line: line);
     }
 
-    private static (string FilePath, int Line) LocationFor(ISymbol symbol, bool requireSourceLocation)
+    private static (string FilePath, int Line) LocationFor(ISymbol symbol)
     {
-        var location = symbol.Locations.FirstOrDefault(l => l.IsInSource);
+        var location = GeneratedCodeDetector.HandwrittenLocation(symbol) ?? SymbolResolver.GetLocation(symbol);
         if (location is not null)
         {
             var lineSpan = location.GetLineSpan();
             return (lineSpan.Path, lineSpan.StartLinePosition.Line + 1);
-        }
-
-        if (requireSourceLocation)
-        {
-            // Should not happen — IsApiVisibleType already filtered metadata-only types away.
-            return (string.Empty, 0);
         }
 
         // Metadata symbol (baseline DLL path) — no source location available.

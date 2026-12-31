@@ -179,14 +179,8 @@ public static class CheckArchitectureLogic
         // The key is the project's id, not its name: two projects in different folders can share a
         // name, and a file they share would otherwise be walked in only one of them.
         //
-        // A file with `#if` is the exception under namespace scope: each compilation parses it with
-        // its own preprocessor symbols, so its copies differ, and walking only the first would miss
-        // every reference, and every namespace, inside another target framework's branch. Such a
-        // file is walked per compilation, and `countedSites` keeps the code its copies share from
-        // being counted twice. A shared file without `#if` is still walked once under namespace
-        // scope, even where the projects bind a name in it differently, say through their own
-        // global using aliases: that takes a per-project alias over the same text, which is rare
-        // enough that the cost of walking every shared file per project is not worth paying.
+        // A file with `#if` is walked per compilation under either scope, and `countedSites` keeps the
+        // code its copies share from being counted twice.
         var scans = SolutionScanner.EnumerateTrees(
             loaded,
             resolver,
@@ -194,7 +188,7 @@ public static class CheckArchitectureLogic
                 ? null
                 : (_, projectName) => rules.Any(r => matches(r.From, projectName)),
             scopeDiscriminator: byNamespace
-                ? (projectId, _, tree) => HasConditionalDirectives(tree, cancellationToken) ? ProjectKey(projectId) : string.Empty
+                ? null
                 : (projectId, _, _) => ProjectKey(projectId),
             modelFactory: modelFactory,
             cancellationToken: cancellationToken);
@@ -226,7 +220,6 @@ public static class CheckArchitectureLogic
             }
 
             var model = scan.SemanticModel();
-            var treeIdentity = SolutionScanner.TreeIdentity(scan.Tree, cancellationToken);
 
             // `using` directives are deliberately NOT walked. A using is not itself a
             // dependency — it is a name-resolution convenience — and counting it breaks the
@@ -293,7 +286,7 @@ public static class CheckArchitectureLogic
                     }
 
                     // One written reference is one site, however many compilations walked its file.
-                    if (!countedSites.Add((i, sourceScope, targetScope, treeIdentity, name.SpanStart)))
+                    if (!countedSites.Add((i, sourceScope, targetScope, scan.Identity, name.SpanStart)))
                         continue;
 
                     var key = (i, sourceScope, targetScope);
@@ -527,18 +520,6 @@ public static class CheckArchitectureLogic
     private static string ProjectKey(ProjectId projectId) => projectId.Id.ToString("N");
 
     /// <summary>
-    /// Whether the tree holds an <c>#if</c> (every <c>#elif</c> follows one), so compilations with
-    /// different preprocessor symbols see different code in it. A <c>#region</c>, <c>#pragma</c> or
-    /// <c>#nullable</c> leaves the code the same.
-    /// </summary>
-    private static bool HasConditionalDirectives(SyntaxTree tree, CancellationToken cancellationToken)
-    {
-        var root = tree.GetRoot(cancellationToken);
-        return root is CSharpSyntaxNode { ContainsDirectives: true } csharp
-            && csharp.GetFirstDirective(d => d is IfDirectiveTriviaSyntax) is not null;
-    }
-
-    /// <summary>
     /// Every scope a tree could count as a source for. All namespace declarations (block and
     /// file-scoped, nested ones flattened), plus the global namespace when any member sits outside
     /// them — so a multi-namespace or partly-global file is never wrongly filtered out.
@@ -761,7 +742,7 @@ public static class CheckArchitectureLogic
     /// </summary>
     /// <remarks>
     /// Cached: the same target type is re-resolved at every reference site, and
-    /// <see cref="GeneratedCodeDetector.IsGenerated"/> reads tree text. Keyed by fully-qualified
+    /// <see cref="GeneratedCodeDetector.IsGenerated(ISymbol)"/> reads tree text. Keyed by fully-qualified
     /// name rather than by symbol — the convention <see cref="ExceptionQueries.Fqn"/> already
     /// adopted — because symbols are compilation-scoped: the same logical type bound in two
     /// projects is not <c>SymbolEqualityComparer</c>-equal, so a symbol key re-reads the tree text
@@ -773,9 +754,7 @@ public static class CheckArchitectureLogic
         if (cache.TryGetValue(key, out var known))
             return known;
 
-        var declarations = type.DeclaringSyntaxReferences;
-        var generated = declarations.Length > 0
-            && declarations.All(r => GeneratedCodeDetector.IsGenerated(r.SyntaxTree));
+        var generated = GeneratedCodeDetector.IsGenerated(type);
 
         cache[key] = generated;
         return generated;

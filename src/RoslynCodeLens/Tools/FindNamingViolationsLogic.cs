@@ -5,6 +5,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Diagnostics;
 using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
 
 namespace RoslynCodeLens.Tools;
 
@@ -26,13 +27,21 @@ public static class FindNamingViolationsLogic
     {
         var filter = ProjectSelector.Create(loaded.Solution, project);
         var configuredByProject = FindConfiguredFiles(loaded, resolver, filter);
-        var configuredByAssembly = ByAssemblyName(loaded, configuredByProject);
+
+        // For the built-in rules to skip in the compilation that declares a symbol. By its assembly symbol, which each
+        // compilation has one of: two projects can share a name, or an assembly name, and a config can apply to only
+        // one target framework. The type index lists a project's own declarations, so their assembly is that one.
+        var configuredByAssembly = configuredByProject.ToDictionary(
+            c => loaded.Compilations[c.Key.Id].Assembly, c => c.Value, (IEqualityComparer<IAssemblySymbol>)SymbolEqualityComparer.Default);
+
         var results = new List<NamingViolation>();
 
         if (configuredByProject.Count > 0)
             AddEditorConfigViolations(loaded, resolver, configuredByProject, results);
 
-        foreach (var type in resolver.TypesIn(filter))
+        // Every target framework's version of a type is checked, and a declaration they share is reported once.
+        var reported = new ReportedDeclarations(resolver);
+        foreach (var type in resolver.InstancesIn(filter).SelectMany(instances => instances))
         {
             if (type.IsImplicitlyDeclared)
                 continue;
@@ -41,18 +50,18 @@ public static class FindNamingViolationsLogic
             // compiles it under its own rules.
             var projectName = resolver.GetProjectName(type);
             var configuredFiles = type.ContainingAssembly is { } assembly
-                && configuredByAssembly.TryGetValue(assembly.Name, out var files)
-                    ? files
-                    : NoFiles;
+                ? configuredByAssembly.GetValueOrDefault(assembly, NoFiles)
+                : NoFiles;
 
             // A C# 14 extension block is a type without a name of its own; its members are still checked below.
             if (type.CanBeReferencedByName && !IsConfigured(type, configuredFiles))
-                CheckTypeNaming(type, resolver, projectName, results);
+                CheckTypeNaming(type, projectName, reported);
 
             // Check members
-            CheckMembers(type, resolver, projectName, configuredFiles, results);
+            CheckMembers(type, projectName, configuredFiles, reported);
         }
 
+        results.AddRange(reported.OnePerDeclaration());
         return results;
     }
 
@@ -84,27 +93,6 @@ public static class FindNamingViolationsLogic
         }
 
         return configured;
-    }
-
-    /// <summary>
-    /// The configured files per assembly name, for the built-in rules to skip in the compilation that declares a symbol.
-    /// By name, not by assembly symbol, because a type reached through a project reference can carry another instance of
-    /// its assembly. The target frameworks of one project share the name, and their files.
-    /// </summary>
-    private static Dictionary<string, HashSet<string>> ByAssemblyName(
-        LoadedSolution loaded, Dictionary<Project, HashSet<string>> configuredByProject)
-    {
-        var byName = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        foreach (var (project, files) in configuredByProject)
-        {
-            var name = loaded.Compilations[project.Id].Assembly.Name;
-            if (byName.TryGetValue(name, out var existing))
-                existing.UnionWith(files);
-            else
-                byName[name] = new HashSet<string>(files, StringComparer.Ordinal);
-        }
-
-        return byName;
     }
 
     /// <summary>
@@ -226,37 +214,52 @@ public static class FindNamingViolationsLogic
 
     // ---- built-in rules ------------------------------------------------------------------------------------------
 
-    private static void CheckTypeNaming(INamedTypeSymbol type, SymbolResolver resolver, string projectName, List<NamingViolation> results)
+    /// <summary>
+    /// The violations of the built-in rules. The target frameworks of a project compile the same declarations, except
+    /// under <c>#if</c>, so a name is reported once per rule and declaration, whatever else about the symbol differs
+    /// between them. A type or member is the same declaration when any part of it is. A parameter is reported at its
+    /// method, so it is one of that method's. A file linked into several projects is still reported
+    /// for each of them, because each compiles it under its own rules.
+    /// </summary>
+    private sealed class ReportedDeclarations(SymbolResolver resolver)
+    {
+        private readonly DeclarationCopies<NamingViolation> _copies = new(resolver);
+
+        /// <param name="name">The name that breaks the rule.</param>
+        /// <param name="reportedAt">The symbol whose file and line the violation gets.</param>
+        public void Add(string name, ISymbol reportedAt, string kind, string rule, string suggestion, string projectName)
+        {
+            var (file, line) = resolver.GetFileAndLine(reportedAt);
+            if (string.IsNullOrEmpty(file) || resolver.GetProject(reportedAt) is not { } project)
+                return;
+
+            _copies.Add(
+                project,
+                reportedAt.Locations
+                    .Where(l => l.SourceTree is not null)
+                    .Select(l => (string.Join('\0', project.File, l.SourceTree!.FilePath, name, rule), l.SourceSpan.Start)),
+                signature: null,
+                new NamingViolation(name, kind, rule, suggestion, file, line, projectName));
+        }
+
+        public IEnumerable<NamingViolation> OnePerDeclaration() => _copies.Groups().Select(copies => copies[0]);
+    }
+
+    private static void CheckTypeNaming(INamedTypeSymbol type, string projectName, ReportedDeclarations reported)
     {
         if (type.TypeKind == TypeKind.Interface)
         {
             if (!type.Name.StartsWith("I", StringComparison.Ordinal) || type.Name.Length < 2 || !char.IsUpper(type.Name[1]))
-            {
-                var (file, line) = resolver.GetFileAndLine(type);
-                if (!string.IsNullOrEmpty(file))
-                {
-                    results.Add(new NamingViolation(
-                        type.Name, "Interface", "Interfaces must start with 'I'",
-                        $"I{type.Name}", file, line, projectName));
-                }
-            }
+                reported.Add(type.Name, type, "Interface", "Interfaces must start with 'I'", $"I{type.Name}", projectName);
         }
         else if (!char.IsUpper(type.Name[0]))
         {
-            // Check type naming (PascalCase)
-            var (file, line) = resolver.GetFileAndLine(type);
-            if (!string.IsNullOrEmpty(file))
-            {
-                var suggestion = char.ToUpper(type.Name[0], CultureInfo.InvariantCulture).ToString() + type.Name[1..];
-                results.Add(new NamingViolation(
-                    type.Name, "Type", "Types must be PascalCase",
-                    suggestion, file, line, projectName));
-            }
+            reported.Add(type.Name, type, "Type", "Types must be PascalCase", PascalCase(type.Name), projectName);
         }
     }
 
     private static void CheckMembers(
-        INamedTypeSymbol type, SymbolResolver resolver, string projectName, HashSet<string> configuredFiles, List<NamingViolation> results)
+        INamedTypeSymbol type, string projectName, HashSet<string> configuredFiles, ReportedDeclarations reported)
     {
         foreach (var member in type.GetMembers())
         {
@@ -269,26 +272,17 @@ public static class FindNamingViolationsLogic
             switch (member)
             {
                 case IMethodSymbol method when method.MethodKind == MethodKind.Ordinary:
-                    CheckMethodNaming(method, resolver, projectName, results);
+                    CheckMethodNaming(method, projectName, reported);
                     break;
 
                 case IPropertySymbol property:
                     if (!char.IsUpper(property.Name[0]))
-                    {
-                        var (pf, pl) = resolver.GetFileAndLine(property);
-                        if (!string.IsNullOrEmpty(pf))
-                        {
-                            var suggestion = char.ToUpper(property.Name[0], CultureInfo.InvariantCulture).ToString() + property.Name[1..];
-                            results.Add(new NamingViolation(
-                                property.Name, "Property", "Properties must be PascalCase",
-                                suggestion, pf, pl, projectName));
-                        }
-                    }
+                        reported.Add(property.Name, property, "Property", "Properties must be PascalCase", PascalCase(property.Name), projectName);
                     break;
 
                 // A constant is PascalCase by .NET convention, so the private-field prefix doesn't apply to it.
                 case IFieldSymbol { IsConst: false } field when field.DeclaredAccessibility == Accessibility.Private:
-                    CheckPrivateFieldNaming(field, resolver, projectName, results);
+                    CheckPrivateFieldNaming(field, projectName, reported);
                     break;
             }
         }
@@ -299,22 +293,17 @@ public static class FindNamingViolationsLogic
     /// runtime's conventions, or <c>_</c>, which many codebases use for every field. The suggestion drops an
     /// <c>m_</c>, <c>s_</c> or <c>t_</c> prefix the name already has.
     /// </summary>
-    private static void CheckPrivateFieldNaming(IFieldSymbol field, SymbolResolver resolver, string projectName, List<NamingViolation> results)
+    private static void CheckPrivateFieldNaming(IFieldSymbol field, string projectName, ReportedDeclarations reported)
     {
         var name = field.Name;
         if (name.StartsWith('_') ||
             (field.IsStatic && (name.StartsWith("s_", StringComparison.Ordinal) || name.StartsWith("t_", StringComparison.Ordinal))))
             return;
 
-        var (file, line) = resolver.GetFileAndLine(field);
-        if (string.IsNullOrEmpty(file))
-            return;
-
         var (prefix, rule) = field.IsStatic
             ? ("s_", "Private static fields should start with 's_', 't_' or '_'")
             : ("_", "Private fields should start with '_'");
-        results.Add(new NamingViolation(
-            name, "Field", rule, prefix + CamelCaseWithoutPrefix(name), file, line, projectName));
+        reported.Add(name, field, "Field", rule, prefix + CamelCaseWithoutPrefix(name), projectName);
     }
 
     /// <summary><c>m_Inner</c> → <c>inner</c>. A name that is only a prefix, such as <c>m_</c>, is kept as it is.</summary>
@@ -323,22 +312,17 @@ public static class FindNamingViolationsLogic
         var core = name.Length > 2 && name[1] == '_' && name[0] is 'm' or 's' or 't'
             ? name[2..]
             : name;
-        return char.ToLower(core[0], CultureInfo.InvariantCulture).ToString() + core[1..];
+        return CamelCase(core);
     }
 
-    private static void CheckMethodNaming(IMethodSymbol method, SymbolResolver resolver, string projectName, List<NamingViolation> results)
+    private static string PascalCase(string name) => char.ToUpper(name[0], CultureInfo.InvariantCulture).ToString() + name[1..];
+
+    private static string CamelCase(string name) => char.ToLower(name[0], CultureInfo.InvariantCulture).ToString() + name[1..];
+
+    private static void CheckMethodNaming(IMethodSymbol method, string projectName, ReportedDeclarations reported)
     {
         if (!char.IsUpper(method.Name[0]))
-        {
-            var (mf, ml) = resolver.GetFileAndLine(method);
-            if (!string.IsNullOrEmpty(mf))
-            {
-                var suggestion = char.ToUpper(method.Name[0], CultureInfo.InvariantCulture).ToString() + method.Name[1..];
-                results.Add(new NamingViolation(
-                    method.Name, "Method", "Methods must be PascalCase",
-                    suggestion, mf, ml, projectName));
-            }
-        }
+            reported.Add(method.Name, method, "Method", "Methods must be PascalCase", PascalCase(method.Name), projectName);
 
         // Check parameters
         foreach (var param in method.Parameters)
@@ -348,16 +332,7 @@ public static class FindNamingViolationsLogic
                 continue;
 
             if (char.IsUpper(param.Name[0]))
-            {
-                var (pf, pl) = resolver.GetFileAndLine(method);
-                if (!string.IsNullOrEmpty(pf))
-                {
-                    var paramSuggestion = char.ToLower(param.Name[0], CultureInfo.InvariantCulture).ToString() + param.Name[1..];
-                    results.Add(new NamingViolation(
-                        param.Name, "Parameter", "Parameters should be camelCase",
-                        paramSuggestion, pf, pl, projectName));
-                }
-            }
+                reported.Add(param.Name, method, "Parameter", "Parameters should be camelCase", CamelCase(param.Name), projectName);
         }
     }
 }
