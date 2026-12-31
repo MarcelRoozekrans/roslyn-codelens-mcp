@@ -1250,6 +1250,18 @@ public class FrameworkBranchTests
         Assert.All(found, f => Assert.Equal(expected, f.Project));
     }
 
+    [Theory]
+    [InlineData("class")]
+    [InlineData("interface")]
+    [InlineData("struct")]
+    [InlineData("enum")]
+    public void FindAttributeUsages_TypeMarkedInOneFramework_HasItsKind(string kind)
+    {
+        var workspace = Demo($"#if NET48\n[System.Obsolete]\n#endif\npublic {kind} Io {{ }}");
+
+        Assert.Equal([(kind, "Io", 4, Net48)], Attributes(workspace, "Obsolete").Select(f => (f.TargetKind, f.TargetName, f.Line, f.Project)));
+    }
+
     [Fact]
     public void FindAttributeUsages_ReportsEachBranch_AndSharedCodeOnce()
     {
@@ -1527,6 +1539,7 @@ public class FrameworkBranchTests
     [InlineData("event System.Action E;", "event System.Action E { add { } remove { } }")]
     [InlineData("Io();", "Io() { }")]
     [InlineData("int P { get; }", "int P { [System.Obsolete] get { return 1; } }", "")]
+    [InlineData("int P { get; set; }", "int P { get { return 1; } [System.Obsolete] set { } }", "")]
     [InlineData("event System.Action E;", "event System.Action E { [System.Diagnostics.DebuggerHidden] add { } remove { } }", "", "DebuggerHidden")]
     [InlineData("event System.Action E;", "event System.Action E { add { } [System.Diagnostics.DebuggerHidden] remove { } }", "", "DebuggerHidden")]
     public void FindAttributeUsages_PartialMember_GivesThePartWithTheAttribute(
