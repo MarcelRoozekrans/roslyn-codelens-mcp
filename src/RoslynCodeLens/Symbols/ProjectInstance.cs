@@ -7,9 +7,10 @@ namespace RoslynCodeLens.Symbols;
 /// its <paramref name="File"/>. The assembly name does not tell, because unrelated projects can have the same one.
 /// </summary>
 /// <param name="File">The path of the project file, or a value of its own for a project without one.</param>
-internal readonly record struct ProjectInstance(ProjectId Id, string File)
+/// <param name="Name">The name of the instance, which includes the target framework.</param>
+internal readonly record struct ProjectInstance(ProjectId Id, string File, string Name)
 {
-    public static ProjectInstance Of(Project project) => new(project.Id, project.FilePath ?? "\0" + project.Id.Id);
+    public static ProjectInstance Of(Project project) => new(project.Id, project.FilePath ?? "\0" + project.Id.Id, project.Name);
 
     /// <summary>Whether this and <paramref name="other"/> are two target frameworks of one project.</summary>
     public bool IsOtherFrameworkOf(in ProjectInstance other)

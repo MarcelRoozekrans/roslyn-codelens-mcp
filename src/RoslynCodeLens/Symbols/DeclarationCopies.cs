@@ -13,8 +13,9 @@ namespace RoslynCodeLens.Symbols;
 /// </list>
 /// Two declarations of one compilation are never the same one: they are overloads, or members of two extension blocks,
 /// which the signature comparer cannot tell apart. The groups are made once every copy is known, places first, because a
-/// copy can connect two others. A connection can rule out a later one, so the copies are connected in the order of their
-/// places and signatures: the order of the frameworks does not decide the result.
+/// copy can connect two others. A connection can rule out a later one, so the copies are connected in a fixed order: by
+/// their places and signatures, and by project only when those are the same. The order in which they are added does not
+/// matter, so the groups are the same on every load.
 /// </summary>
 internal sealed class DeclarationCopies<T>(SymbolResolver resolver)
 {
@@ -122,7 +123,16 @@ internal sealed class DeclarationCopies<T>(SymbolResolver resolver)
             }
 
             var byCount = x.Places.Length.CompareTo(y.Places.Length);
-            return byCount != 0 ? byCount : string.CompareOrdinal(x.SignatureText, y.SignatureText);
+            if (byCount != 0)
+                return byCount;
+
+            var bySignature = string.CompareOrdinal(x.SignatureText, y.SignatureText);
+            if (bySignature != 0)
+                return bySignature;
+
+            // Not by ProjectId, which is a new one on every load.
+            var byProject = string.CompareOrdinal(x.Project.Name, y.Project.Name);
+            return byProject != 0 ? byProject : string.CompareOrdinal(x.Project.File, y.Project.File);
         }
     }
 
