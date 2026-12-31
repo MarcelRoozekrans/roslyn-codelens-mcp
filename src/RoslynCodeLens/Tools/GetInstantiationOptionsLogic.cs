@@ -77,9 +77,23 @@ public static class GetInstantiationOptionsLogic
             // Queried by the type's own display name rather than the caller's `symbol` argument:
             // `symbol` may be a simple name that matched several types, and the DI scan must answer
             // for the one actually resolved above.
-            DiRegistrations: DiRegistrationScanner.Scan(
-                loaded, resolver, type.ToDisplayString(TypeFormat), cancellationToken),
+            DiRegistrations: OfThisType(type, resolver, DiRegistrationScanner.Scan(
+                loaded, resolver, type.ToDisplayString(TypeFormat), cancellationToken)),
             RequiredMembers: BuildRequiredMembers(type));
+    }
+
+    // The scan goes by name, which another file can give to a file-local type of its own. Such a type can be
+    // registered only in the file that declares it.
+    private static IReadOnlyList<DiRegistration> OfThisType(
+        INamedTypeSymbol type, SymbolResolver resolver, IReadOnlyList<DiRegistration> registrations)
+    {
+        if (!FileLocalTypeMap.IsInFileLocalType(type)) return registrations;
+
+        var files = resolver.InstancesOfEveryFramework(type)
+            .SelectMany(t => t.Locations)
+            .Select(l => l.SourceTree?.FilePath)
+            .ToHashSet(StringComparer.Ordinal);
+        return registrations.Where(r => files.Contains(r.File)).ToList();
     }
 
     // ---------------------------------------------------------------- caller accessibility

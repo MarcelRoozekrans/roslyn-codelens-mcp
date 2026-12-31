@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 using RoslynCodeLens.Tests.Fixtures;
 using RoslynCodeLens.Tools;
@@ -198,6 +199,29 @@ public class FileLocalTypesTests
             GetInstantiationOptionsLogic.Execute(loaded, resolver, "F", fromProject: null).Factories).Signature, StringComparison.Ordinal);
         Assert.Contains("MakeNestedA", Assert.Single(
             GetInstantiationOptionsLogic.Execute(loaded, resolver, "F.N", fromProject: null).Factories).Signature, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GetInstantiationOptions_SameNameInTwoFiles_HasNoRegistrationOfTheOther()
+    {
+        const string Container = """
+            namespace Microsoft.Extensions.DependencyInjection;
+            public interface IServiceCollection { }
+            public static class Services { public static void AddSingleton<T>(this IServiceCollection s) { } }
+            """;
+        static string Registers(string setup) => $$"""
+            using Microsoft.Extensions.DependencyInjection;
+            file class F { }
+            public static class {{setup}} { public static void Run(IServiceCollection s) => s.AddSingleton<F>(); }
+            """;
+        IReadOnlyList<DiRegistration> Registrations(string first)
+        {
+            var (loaded, resolver) = Project(("Demo/a.cs", first), ("Demo/b.cs", Registers("B")), ("Demo/c.cs", Container));
+            return GetInstantiationOptionsLogic.Execute(loaded, resolver, "F", fromProject: null).DiRegistrations;
+        }
+
+        Assert.Empty(Registrations("file class F { }"));
+        Assert.Equal("Demo/a.cs", Assert.Single(Registrations(Registers("A"))).File);
     }
 
     [Theory]

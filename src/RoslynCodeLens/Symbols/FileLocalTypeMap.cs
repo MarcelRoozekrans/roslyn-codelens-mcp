@@ -12,8 +12,8 @@ namespace RoslynCodeLens.Symbols;
 // The builds are the compilations of one assembly name, as in the rest of the index, so they include projects that share
 // it. The builds of a referenced assembly are matched in the same way, since a package has one per target framework too,
 // and so is a compiled copy of a project, which can be built from another path.
-// A compiled type has only "Name", in which every character but a letter or digit is "_". It matches a source type by that,
-// unless source files with different names share it.
+// A compiled type has only "Name", in which every character but a letter or digit is "_". Built from another
+// path, it matches a source type by that, unless source files with different names share it.
 // The metadata name is read rather than INamedTypeSymbol.IsFileLocal, which is false for a compiled type.
 internal sealed class FileLocalTypeMap
 {
