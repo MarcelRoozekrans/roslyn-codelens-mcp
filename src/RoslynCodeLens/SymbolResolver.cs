@@ -32,6 +32,8 @@ public partial class SymbolResolver
     // Built on first use: it reads every member and attribute of every type, those of referenced assemblies included.
     // Every edit builds a new resolver, and most tools read neither index.
     private readonly Lazy<MemberAndAttributeIndexes> _memberIndexes;
+    // The listed type of every type in _targetFrameworkCounterparts, which is keyed by the listed one.
+    private readonly Lazy<Dictionary<INamedTypeSymbol, INamedTypeSymbol>> _listedTypes;
     private readonly HashSet<string> _generatedFilePaths;
     private readonly Dictionary<string, string> _generatedToMarkup;
 
@@ -54,6 +56,7 @@ public partial class SymbolResolver
         _otherBuilds = new(() => _otherBuildTypes.ToLookup(t => t, _typeComparer));
         _otherInstanceInheritance = new(() => BuildInheritanceMaps(OtherInstances.ToList(), _typeComparer));
         _memberIndexes = new Lazy<MemberAndAttributeIndexes>(BuildMemberAndAttributeIndexes);
+        _listedTypes = new(BuildListedTypes);
 
         _generatedFilePaths = BuildGeneratedFileIndex(loaded);
         _generatedToMarkup = Analysis.MarkupDocumentMap.BuildGeneratedToMarkup(loaded);
@@ -548,6 +551,28 @@ public partial class SymbolResolver
                 yield return ofOneProject.ToList();
             }
         }
+    }
+
+    /// <summary>
+    /// What every target framework of its project has of <paramref name="type"/>, which can be the type of any of them, in
+    /// the order of the frameworks. Not for an extension block, whose parts have no counterpart each.
+    /// </summary>
+    internal IReadOnlyList<INamedTypeSymbol> InstancesOfEveryFramework(INamedTypeSymbol type)
+    {
+        var listed = _listedTypes.Value.GetValueOrDefault(type, type);
+        return _targetFrameworkCounterparts.TryGetValue(listed, out var counterparts) ? [listed, .. counterparts] : [type];
+    }
+
+    private Dictionary<INamedTypeSymbol, INamedTypeSymbol> BuildListedTypes()
+    {
+        var listed = new Dictionary<INamedTypeSymbol, INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var (type, counterparts) in _targetFrameworkCounterparts)
+        {
+            foreach (var counterpart in counterparts)
+                listed[counterpart] = type;
+        }
+
+        return listed;
     }
 
     /// <summary>

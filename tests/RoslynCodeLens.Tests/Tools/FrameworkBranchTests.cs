@@ -1296,6 +1296,174 @@ public class FrameworkBranchTests
         Assert.Equal([("class", Net10), ("method", Net10)], Attributes(files, "Obsolete").Select(f => (f.TargetKind, f.Project)));
     }
 
+    // A copy without the attribute still says which declaration is which. In the second framework the first declaration has
+    // another signature, and the second one has the signature that the first has in the third framework.
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public void FindAttributeUsages_OverloadsMarkedInDifferentFrameworks_AreEachReported(int[] order)
+    {
+        (string, string)[] files = [("Demo/Io.cs", """
+            #if A
+            using X = System.Int32;
+            using Y = System.Boolean;
+            #elif B
+            using X = System.Boolean;
+            using Y = System.Int64;
+            #else
+            using X = System.Int64;
+            using Y = System.Boolean;
+            #endif
+            public class Io
+            {
+            #if !B
+                [System.Obsolete]
+            #endif
+                public void M(X x) { }
+            #if B
+                [System.Obsolete]
+            #endif
+                public void M(Y x) { }
+            }
+            """)];
+        var workspace = InOrder(order, (["A"], files), (["B"], files), (["C"], files));
+
+        Assert.Equal([16, 20], Attributes(workspace, "Obsolete").Select(f => f.Line).Order());
+    }
+
+    // The framework without the attribute has the place of one copy and the signature of the other, so all are one member.
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public void FindAttributeUsages_CopyWithoutTheAttributeConnectsTwoOthers_IsOneRow(int[] order)
+    {
+        const string Shared = """
+            public class Io
+            {
+            #if B
+                [System.Obsolete]
+            #endif
+                public void M(
+            #if B
+                    long x
+            #else
+                    int x
+            #endif
+                    ) { }
+            }
+            """;
+        var workspace = InOrder(
+            order,
+            ([], [("Demo/Own.cs", "public class Io { [System.Obsolete] public void M(int x) { } }")]),
+            (["B"], [("Demo/Io.cs", Shared)]),
+            (["C"], [("Demo/Io.cs", Shared)]));
+
+        Assert.Single(Attributes(workspace, "Obsolete"));
+    }
+
+    // As above, for an accessor that only the implementation of a partial event has.
+    [Theory]
+    [MemberData(nameof(Orders))]
+    public void FindAttributeUsages_PartialEventAccessorConnectsTwoOthers_IsOneRow(int[] order)
+    {
+        const string Hidden = "[System.Diagnostics.DebuggerHidden]";
+        var shared = ("Demo/C.cs", $$"""
+            #if B
+            using T = System.Int32;
+            #else
+            using T = System.Int64;
+            #endif
+            public partial class C
+            {
+                public partial event System.Action<T> E;
+                public partial event System.Action<T> E
+                {
+            #if C
+                    {{Hidden}}
+            #endif
+                    add { }
+                    remove { }
+                }
+            }
+            """);
+        var workspace = InOrder(
+            order,
+            ([], [("Demo/Own.cs", $"public partial class C {{ public event System.Action<int> E {{ {Hidden} add {{ }} remove {{ }} }} }}")]),
+            (["B"], [shared]),
+            (["C"], [shared]));
+
+        Assert.Single(Attributes(workspace, "DebuggerHidden"));
+    }
+
+    // The overloads share an implementation, and the second framework has one more. Only the definitions tell them apart.
+    [Theory]
+    [InlineData("#if F2\npartial void M(long x);\n#endif\npartial void M(int x);")]
+    [InlineData("partial void M(int x);\n#if F2\npartial void M(long x);\n#endif")]
+    public void FindAttributeUsages_PartialOverloadsWithASharedImplementation_AreEachReported(string definitions)
+    {
+        var definition = ("Demo/D.cs", $"public partial class C {{\n{definitions}\n}}");
+        var shared = ("Demo/I.cs", """
+            #if F2
+            using X = System.Int64;
+            #else
+            using X = System.Int32;
+            #endif
+            public partial class C { [System.Obsolete] partial void M(X x) { } }
+            """);
+        var workspace = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [definition, shared]),
+            (Net48, "Demo", ["F2"], [definition, shared, ("Demo/Own.cs", "public partial class C { partial void M(int x) { } }")])));
+
+        Assert.Equal(
+            [("C.M(int)", Net10), ("C.M(long)", Net48)],
+            Attributes(workspace, "Obsolete").Select(f => (f.TargetName, f.Project)).Order());
+    }
+
+    // The type has another name in the framework that marks the method first.
+    [Fact]
+    public void FindAttributeUsages_TypeNameDiffersPerFramework_GivesTheFirstFrameworkWithTheAttribute()
+    {
+        var shared = ("Demo/C.cs", """
+            public partial class
+            #if B
+                Other
+            #else
+                Io
+            #endif
+            {
+            #if !A
+                [System.Obsolete]
+            #endif
+                public void M() { }
+            }
+            """);
+        var workspace = InOrder([0, 1, 2], (["A"], [shared]), (["B"], [shared]), (["C"], [shared]));
+
+        Assert.Equal([("Other.M()", "Demo(net2.0)")], Attributes(workspace, "Obsolete").Select(f => (f.TargetName, f.Project)));
+    }
+
+    // Members of several blocks with one receiver, marked in the second framework only.
+    [Fact]
+    public void FindAttributeUsages_ExtensionBlocksInParts_EveryMarkedMemberIsFoundOnce()
+    {
+        var workspace = Demo("""
+            public static class Ext
+            {
+                extension(int v)
+                {
+                    [System.Obsolete] public int A() => v;
+                }
+                extension(int v)
+                {
+            #if NET48
+                    [System.Obsolete]
+            #endif
+                    public int B() => v;
+                }
+            }
+            """);
+
+        Assert.Equal([(5, Net10), (12, Net48)], Attributes(workspace, "Obsolete").Select(f => (f.Line, f.Project)).Order());
+    }
+
     // A primary constructor has the place of its type, but is another target.
     [Theory]
     [InlineData("NET48")]
