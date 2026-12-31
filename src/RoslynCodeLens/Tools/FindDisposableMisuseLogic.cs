@@ -74,7 +74,7 @@ public static partial class FindDisposableMisuseLogic
                 if (body is null) continue;
 
                 AnalyzeBody(body, semanticModel, idisposable, iasyncDisposable, interlocked, task,
-                    containingMethodName, projectName, (location, violation) => sites.Add(scan, location, violation));
+                    containingMethodName, projectName, (location, violation) => sites.Add(scan, location.SourceSpan.Start, violation));
             }
         }
 

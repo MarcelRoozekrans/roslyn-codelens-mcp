@@ -33,20 +33,20 @@ public static class FindUnusedSymbolsLogic
             var representative = instances[0];
             if (representative.IsExtension || !representative.Locations.Any(l => l.IsInSource)) continue;
 
-            // What one target framework makes of a type holds for the type: an entry point or a class with extension
-            // methods is no dead code because another framework leaves the method out.
-            var everyInstance = resolver.GetAllInstances(representative);
-            if (everyInstance.Any(HasEntryPoint)) continue;
+            // What one of the selected target frameworks makes of a type holds for the type: an entry point or a class
+            // with extension methods is no dead code because another framework leaves the method out.
+            if (instances.Any(HasEntryPoint)) continue;
 
-            var isExtensionMethodClass = everyInstance.Any(HasExtensionMethods);
-            var isTypeUsed = new Lazy<bool>(
-                () => instances.Any(i => IsUsed(i, referencedSymbols, interfaceImplementations, shared)));
+            var isExtensionMethodClass = instances.Any(HasExtensionMethods);
+            var isTypeUsed = new Lazy<bool>(() => instances.Any(i =>
+                IsUsed(i, referencedSymbols, interfaceImplementations, shared)
+                || ClassifyWithLocation(i, resolver) != DeadCodeFilters.Reason.None));
 
             // Each target framework's version of the type is checked, because #if and files of its own can give it
             // other members. The type, a member they share and a reason to leave the type out count once.
             var isTypeReported = false;
             var countedReasons = new HashSet<DeadCodeFilters.Reason>();
-            var handled = new HandledMembers(resolver);
+            var toWalk = new List<(INamedTypeSymbol Type, string ProjectName, IEnumerable<ISymbol> Members)>();
 
             foreach (var type in instances)
             {
@@ -94,9 +94,18 @@ public static class FindUnusedSymbolsLogic
                     CountOnce(DeadCodeFilters.Reason.Benchmark);
                 }
 
+                toWalk.Add((type, projectName, isExtensionMethodClass ? blockMembers : ownMembers.Concat(blockMembers)));
+            }
+
+            // Every framework's filtered members first: a member that one of them filters is not reported for another.
+            var handled = new HandledMembers(resolver);
+            foreach (var (type, _, members) in toWalk)
+                CountFilteredMembers(type, members, interfaceImplementations, includeInternal, resolver, handled, counts);
+            foreach (var (type, projectName, members) in toWalk)
+            {
                 CollectUnusedMembers(
-                    type, isExtensionMethodClass ? blockMembers : ownMembers.Concat(blockMembers), referencedSymbols,
-                    interfaceImplementations, shared, includeInternal, projectName, resolver, handled, results, counts);
+                    type, members, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName,
+                    resolver, handled, results);
             }
 
             void CountOnce(DeadCodeFilters.Reason reason)
@@ -127,29 +136,37 @@ public static class FindUnusedSymbolsLogic
     }
 
     /// <summary>
-    /// The members of one type that are reported or counted already, for an earlier target framework. A member of the
-    /// next one is the same when it has the same signature, though each framework may declare it in a file of its own, or
-    /// when it is the same declaration, though <c>#if</c> may give it another signature.
+    /// The members of one type that are reported or counted, each with the target framework's instance of the type that
+    /// they were found on. A member of another instance is the same one when it has the same signature, though each
+    /// framework may declare it in a file of its own, or when it is the same declaration, though <c>#if</c> may give it
+    /// another signature. Two members of one instance are never the same one, though the comparer takes the members of
+    /// two extension blocks for it.
     /// </summary>
     private sealed class HandledMembers(SymbolResolver resolver)
     {
-        private readonly HashSet<ISymbol> _symbols = new(new StaticAwareComparer(resolver.SymbolComparer));
-        private readonly HashSet<(string File, int Start)> _declarations = [];
-        private readonly List<ISymbol> _ofThisInstance = [];
+        private readonly Dictionary<ISymbol, HashSet<INamedTypeSymbol>> _bySignature = new(new StaticAwareComparer(resolver.SymbolComparer));
+        private readonly Dictionary<(string File, int Start), HashSet<INamedTypeSymbol>> _byDeclaration = [];
 
-        public bool Contains(ISymbol member) => _symbols.Contains(member) || Declarations(member).Any(_declarations.Contains);
-
-        public void Add(ISymbol member) => _ofThisInstance.Add(member);
-
-        /// <summary>
-        /// Two members of one instance are never the same one, though the comparer takes the members of two extension
-        /// blocks for it, so the members of an instance count only for the instances after it.
-        /// </summary>
-        public void EndInstance()
+        public bool IsHandledForAnother(INamedTypeSymbol instance, ISymbol member)
         {
-            _symbols.UnionWith(_ofThisInstance);
-            _declarations.UnionWith(_ofThisInstance.SelectMany(Declarations));
-            _ofThisInstance.Clear();
+            return (_bySignature.TryGetValue(member, out var instances) && HasAnother(instances))
+                || Declarations(member).Any(d => _byDeclaration.TryGetValue(d, out var declaring) && HasAnother(declaring));
+
+            bool HasAnother(HashSet<INamedTypeSymbol> found) => found.Count > 1 || !found.Contains(instance);
+        }
+
+        public void Add(INamedTypeSymbol instance, ISymbol member)
+        {
+            AddTo(_bySignature, member);
+            foreach (var declaration in Declarations(member))
+                AddTo(_byDeclaration, declaration);
+
+            void AddTo<TKey>(Dictionary<TKey, HashSet<INamedTypeSymbol>> index, TKey key) where TKey : notnull
+            {
+                if (!index.TryGetValue(key, out var instances))
+                    index[key] = instances = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+                instances.Add(instance);
+            }
         }
 
         private static IEnumerable<(string File, int Start)> Declarations(ISymbol member)
@@ -158,26 +175,40 @@ public static class FindUnusedSymbolsLogic
                 .Select(l => (l.SourceTree!.FilePath, l.SourceSpan.Start));
     }
 
-    private static void CollectUnusedMembers(
-        INamedTypeSymbol type, IEnumerable<ISymbol> members, HashSet<ISymbol> referencedSymbols,
-        HashSet<ISymbol> interfaceImplementations, SharedDeclarations shared, bool includeInternal, string projectName,
-        SymbolResolver resolver, HandledMembers handled, List<UnusedSymbolInfo> results, Dictionary<string, int> counts)
+    private static void CountFilteredMembers(
+        INamedTypeSymbol type, IEnumerable<ISymbol> members, HashSet<ISymbol> interfaceImplementations, bool includeInternal,
+        SymbolResolver resolver, HandledMembers handled, Dictionary<string, int> counts)
     {
         foreach (var member in members)
         {
-            if (ShouldSkipMember(member, includeInternal, interfaceImplementations) || handled.Contains(member)) continue;
+            if (ShouldSkipMember(member, includeInternal, interfaceImplementations)) continue;
 
-            var memberReason = ClassifyWithLocation(member, resolver);
-            if (memberReason != DeadCodeFilters.Reason.None)
+            var reason = ClassifyWithLocation(member, resolver);
+            if (reason == DeadCodeFilters.Reason.None) continue;
+
+            if (!handled.IsHandledForAnother(type, member))
+                counts[KeyFor(reason)]++;
+            handled.Add(type, member);
+        }
+    }
+
+    private static void CollectUnusedMembers(
+        INamedTypeSymbol type, IEnumerable<ISymbol> members, HashSet<ISymbol> referencedSymbols,
+        HashSet<ISymbol> interfaceImplementations, SharedDeclarations shared, bool includeInternal, string projectName,
+        SymbolResolver resolver, HandledMembers handled, List<UnusedSymbolInfo> results)
+    {
+        foreach (var member in members)
+        {
+            if (ShouldSkipMember(member, includeInternal, interfaceImplementations)
+                || ClassifyWithLocation(member, resolver) != DeadCodeFilters.Reason.None
+                || handled.IsHandledForAnother(type, member))
             {
-                handled.Add(member);
-                counts[KeyFor(memberReason)]++;
                 continue;
             }
 
             if (!IsUsed(member, referencedSymbols, interfaceImplementations, shared))
             {
-                handled.Add(member);
+                handled.Add(type, member);
                 var (file, line) = resolver.GetFileAndLine(member);
                 var kind = member switch
                 {
@@ -193,8 +224,6 @@ public static class FindUnusedSymbolsLogic
                     resolver.GetMarkupSource(file)));
             }
         }
-
-        handled.EndInstance();
     }
 
     /// <summary>
@@ -629,16 +658,5 @@ public static class FindUnusedSymbolsLogic
         }
 
         return implementations;
-    }
-
-    /// <summary>
-    /// <paramref name="inner"/>, which ignores IsStatic, with a static member kept apart from an instance one. One type
-    /// cannot declare both with the same signature, but two target frameworks can declare one each under <c>#if</c>.
-    /// </summary>
-    private sealed class StaticAwareComparer(IEqualityComparer<ISymbol> inner) : IEqualityComparer<ISymbol>
-    {
-        public bool Equals(ISymbol? x, ISymbol? y) => x?.IsStatic == y?.IsStatic && inner.Equals(x, y);
-
-        public int GetHashCode(ISymbol obj) => inner.GetHashCode(obj);
     }
 }

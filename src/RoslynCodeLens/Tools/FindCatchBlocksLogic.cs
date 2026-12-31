@@ -27,9 +27,9 @@ public static class FindCatchBlocksLogic
     {
         var target = ExceptionQueries.ResolveExceptionType(resolver, metadata, exceptionType);
 
-        var results = new List<CatchBlockInfo>();
-        // A file with `#if` is scanned once per compilation, and what its copies share is one finding.
-        var seen = new HashSet<(string File, int Line, int Column)>();
+        // A file with `#if` is scanned once per compilation, and one clause is one item. Its handler can differ between
+        // them, so the item is the one that swallows the exception: an empty handler, then one that does not rethrow.
+        var sites = new SiteFindings<CatchBlockInfo>(c => c.IsEmpty ? 0 : c.Rethrows ? 2 : 1);
 
         // Which trees to walk — each distinct one once, generated ones skipped, project attribution
         // deterministic — is SolutionScanner's job; this loop only asks what each clause is.
@@ -54,10 +54,7 @@ public static class FindCatchBlocksLogic
                 var line = position.StartLinePosition.Line + 1;
                 var column = position.StartLinePosition.Character + 1;
 
-                if (!seen.Add((file, line, column)))
-                    continue;
-
-                results.Add(new CatchBlockInfo(
+                sites.Add(scan, clause.SpanStart, new CatchBlockInfo(
                     CaughtType: caught is null ? null : ExceptionQueries.Fqn(caught),
                     Method: ExceptionQueries.DescribeContainingMember(clause, model),
                     File: file,
@@ -71,7 +68,7 @@ public static class FindCatchBlocksLogic
             }
         }
 
-        return results;
+        return sites.ToList();
     }
 
     /// <summary>The clause's declared exception type, or null for a bare <c>catch</c>.</summary>

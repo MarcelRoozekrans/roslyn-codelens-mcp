@@ -557,6 +557,202 @@ public class FrameworkBranchTests
         }
     }
 
+    // ---- the frameworks disagree, or write the code twice ------------------------------------------------------------
+
+    // The handler swallows the exception on one framework only, whichever comes first.
+    [Theory]
+    [InlineData("NET48", Net48, "", true)]
+    [InlineData("NET10", Net10, "", true)]
+    [InlineData("NET48", Net48, "Console.WriteLine();", false)]
+    public void FindCatchBlocks_HandlerDiffersPerFramework_TheOneThatSwallowsIsReported(
+        string swallowsOn, string expected, string handler, bool isEmpty)
+    {
+        var (loaded, resolver) = Demo($$"""
+            using System;
+            public static class Console { public static void WriteLine() { } }
+            public static class Io
+            {
+                public static void Both()
+                {
+                    try { }
+                    catch (Exception)
+                    {
+            #if {{swallowsOn}}
+                        {{handler}}
+            #else
+                        throw;
+            #endif
+                    }
+                }
+            }
+            """);
+
+        var found = Assert.Single(FindCatchBlocksLogic.Execute(
+            loaded, resolver, new MetadataSymbolResolver(loaded, resolver), "System.Exception", includeBaseClauses: false));
+
+        Assert.Equal((false, isEmpty, expected), (found.Rethrows, found.IsEmpty, found.Project));
+    }
+
+    // Both chains start at the same column, and each framework goes on to block in its own way.
+    [Fact]
+    public void FindAsyncViolations_DifferentCallsInOneChain_AreEachReported()
+    {
+        var (loaded, resolver) = Demo("""
+            using System.Threading.Tasks;
+            public static class Io
+            {
+                public static Task<Task<int>> Start() => null!;
+                public static void Both()
+                {
+                    Start().Result
+            #if NET48
+                        .Wait();
+            #else
+                        .Result.ToString();
+            #endif
+                }
+            }
+            """);
+
+        var found = FindAsyncViolationsLogic.Execute(loaded, resolver).Violations;
+
+        Assert.Equal(
+            [(AsyncViolationPattern.SyncOverAsyncResult, Net10), (AsyncViolationPattern.SyncOverAsyncResult, Net10), (AsyncViolationPattern.SyncOverAsyncWait, Net48)],
+            found.Select(f => (f.Pattern, f.Project)).Order());
+    }
+
+    // The same member written once per framework is still one member.
+    [Theory]
+    [InlineData("public class C {\n#if NET10\n public int M(int x) { return x; }\n#else\n public int M(int x) { if (x == 1) return 1; return 0; }\n#endif\n}")]
+    [InlineData("#if NET10\npublic class C { public int M(int x) { return x; } }\n#else\npublic class C { public int M(int x) { if (x == 1) return 1; return 0; } }\n#endif")]
+    [InlineData("public class B { public virtual int M(int x) => x; }\npublic class C\n#if NET10\n : B { public override int M(int x) { return x; } }\n#else\n { public int M(int x) { if (x == 1) return 1; return 0; } }\n#endif")]
+    public void GetComplexityMetrics_MemberWrittenPerFramework_IsOneRow(string source)
+    {
+        var (loaded, resolver) = Demo(source);
+
+        var found = GetComplexityMetricsLogic.Execute(loaded, resolver, null, threshold: 1).Where(f => f.TypeName == "C");
+
+        Assert.Equal([("M", 2, Net48)], found.Select(f => (f.MethodName, f.Complexity, f.Project)));
+    }
+
+    [Fact]
+    public void GetComplexityMetrics_MemberInAFilePerFramework_IsOneRow_AndOverloadsAreNot()
+    {
+        var (loaded, resolver) = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [("Demo/C.net10.cs", "public class C { public int M(int x) { return x; } }")]),
+            (Net48, "Demo", [], [("Demo/C.net48.cs", "public class C { public int M(int x) { return x; } public int M(long x) { return 0; } }")])));
+
+        var found = GetComplexityMetricsLogic.Execute(loaded, resolver, null, threshold: 1);
+
+        Assert.Equal(["Demo/C.net10.cs", "Demo/C.net48.cs"], found.Select(f => f.File).Order(StringComparer.Ordinal));
+    }
+
+    // The two parts of a partial method are two rows in every framework, also where only the implementation is under #if.
+    [Fact]
+    public void GetComplexityMetrics_PartialMethod_KeepsARowPerPart()
+    {
+        const string Definition = "public partial class C { public partial int M(int x); }";
+        var (single, singleResolver) = Valid(RenameTestWorkspace.Create(
+            ("A.cs", Definition), ("B.cs", "public partial class C { public partial int M(int x) { return x; } }")));
+        var (loaded, resolver) = Demo(
+            ("Demo/A.cs", Definition),
+            ("Demo/B.cs", "public partial class C {\n#if NET10\n public partial int M(int x) { return x; }\n#else\n public partial int M(int x) { if (x == 1) return 1; return 0; }\n#endif\n}"));
+
+        Assert.Equal([1, 1], GetComplexityMetricsLogic.Execute(single, singleResolver, null, 1).Select(f => f.Complexity));
+        Assert.Equal([2, 1], GetComplexityMetricsLogic.Execute(loaded, resolver, null, 1).Select(f => f.Complexity));
+    }
+
+    // Size decides, not coupling: net10.0 couples to one namespace more, net48 has the most members.
+    [Fact]
+    public void FindGodObjects_LargestVersion_IsTheOneWithTheMostMembers()
+    {
+        var (loaded, resolver) = Demo("""
+            namespace Far { public class Thing { } public class Caller { public Near.God? G; } }
+            namespace Near
+            {
+                public class God
+                {
+                    public int F;
+            #if NET10
+                    public Far.Thing? T;
+            #else
+                    public int A() => 1; public int B() => 1; public int C() => 1;
+            #endif
+                }
+            }
+            """);
+
+        var found = Assert.Single(FindGodObjectsLogic.Execute(loaded, resolver, null, 1, 2, 1, 1, 1).Types);
+
+        Assert.Equal((4, Net48), (found.MemberCount, found.Project));
+    }
+
+    // With a filter, only the selected framework says what a type is.
+    [Theory]
+    [InlineData("NET10", Net10, Net48, "public static void Main() { }", "public class Lost")]
+    [InlineData("NET48", Net48, Net10, "public static void Main() { }", "public class Lost")]
+    [InlineData("NET10", Net10, Net48, "public static void Add(this string s) { }", "public static class Lost")]
+    [InlineData("NET48", Net48, Net10, "public static void Add(this string s) { }", "public static class Lost")]
+    public void FindUnusedSymbols_FilterForOneFramework_IgnoresWhatAnotherMakesOfTheType(
+        string symbol, string with, string without, string member, string declaration)
+    {
+        var (loaded, resolver) = Demo($$"""
+            {{declaration}}
+            {
+            #if {{symbol}}
+                {{member}}
+            #endif
+                public static void Helper() { }
+            }
+            """);
+
+        Assert.Equal(["Lost"], Names(without));
+        Assert.Empty(Names(with));
+        Assert.Empty(Names(null));
+
+        IEnumerable<string> Names(string? project) =>
+            FindUnusedSymbolsLogic.Execute(loaded, resolver, project, includeInternal: false).Items.Select(i => i.SymbolName);
+    }
+
+    // One symbol that a framework uses by reflection is not dead code, whichever framework comes first.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FindUnusedSymbols_MemberFilteredForOneFramework_IsCountedAndNotReported(bool first)
+    {
+        const string Shared = "public partial class Io { } public class Entry { public static void Main(Io io) { } } namespace System.CodeDom.Compiler { public class GeneratedCodeAttribute(string tool, string version) : System.Attribute; }";
+        const string Plain = "public partial class Io { public void Lost() { } }";
+        const string Marked = "public partial class Io { [System.CodeDom.Compiler.GeneratedCode(\"t\", \"1\")] public void Lost() { } }";
+        var (loaded, resolver) = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [("Demo/Io.cs", Shared), ("Demo/Io.net10.cs", first ? Marked : Plain)]),
+            (Net48, "Demo", [], [("Demo/Io.cs", Shared), ("Demo/Io.net48.cs", first ? Plain : Marked)])));
+
+        var (items, counts) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Empty(items);
+        Assert.Equal(1, counts["generated"]);
+    }
+
+    // Two declarations of a parameter, but the row has the method's line, so a second one would say the same.
+    [Fact]
+    public void FindNamingViolations_ParameterTypeDiffersPerFramework_IsOneRow()
+    {
+        var (loaded, resolver) = Demo("""
+            public class Io
+            {
+                public void Run(
+            #if NET48
+                    int Value
+            #else
+                    string Value
+            #endif
+                    ) { }
+            }
+            """);
+
+        Assert.Equal([("Value", 3)], FindNamingViolationsLogic.Execute(loaded, resolver, null).Select(f => (f.SymbolName, f.Line)));
+    }
+
     // ---- get_project_health ----------------------------------------------------------------------------------------
 
     // The test project compiles the more complex version of the file it links, and its rows are left out.

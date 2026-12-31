@@ -6,17 +6,22 @@ namespace RoslynCodeLens.Analysis;
 /// The findings of a scan, each place in a file reported as one compilation judges it. A file with <c>#if</c> is scanned
 /// once per compilation (<see cref="SolutionScanner.EnumerateTrees"/>), and the code its copies share can get another
 /// verdict in each: a value one target framework disposes of can leak in another. The compilation with the most severe
-/// finding at a place speaks for it, then the one with the most findings there, then the first. A place is where the
-/// code starts: an <c>#if</c> inside a statement can make it end elsewhere.
+/// finding at a place speaks for it, then the one with the most findings there, then the first.
 /// </summary>
 /// <param name="severity">The severity of a finding as a number, the most severe lowest.</param>
 internal sealed class SiteFindings<T>(Func<T, int> severity)
 {
     private readonly Dictionary<(string Identity, int Start), List<(ProjectId Project, List<T> Findings)>> _sites = [];
 
-    public void Add(ScanTree scan, Location location, T finding)
+    /// <param name="scan">The copy of the file the finding is in.</param>
+    /// <param name="position">
+    /// The place: the start of what the finding is about, never its span, because an <c>#if</c> inside a statement can
+    /// make it end elsewhere.
+    /// </param>
+    /// <param name="finding">The finding.</param>
+    public void Add(ScanTree scan, int position, T finding)
     {
-        var key = (scan.Identity, location.SourceSpan.Start);
+        var key = (scan.Identity, position);
         if (!_sites.TryGetValue(key, out var verdicts))
             _sites[key] = verdicts = [];
 

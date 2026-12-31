@@ -230,32 +230,33 @@ public static class FindNamingViolationsLogic
 
     /// <summary>
     /// The violations of the built-in rules. The target frameworks of a project compile the same declarations, except
-    /// under <c>#if</c>, so one is reported once per rule, whatever else about the symbol differs between them. A type
-    /// or member is the same declaration when any part of it is. A file linked into several projects is still reported
+    /// under <c>#if</c>, so a name is reported once per rule and declaration, whatever else about the symbol differs
+    /// between them. A type or member is the same declaration when any part of it is. A parameter is reported at its
+    /// method, so it is one of that method's. A file linked into several projects is still reported
     /// for each of them, because each compiles it under its own rules.
     /// </summary>
     private sealed class ReportedDeclarations(SymbolResolver resolver, List<NamingViolation> results)
     {
-        private readonly HashSet<(string Assembly, string File, int Start, string Rule)> _seen = [];
+        private readonly HashSet<(string Assembly, string File, int Start, string Name, string Rule)> _seen = [];
 
-        /// <param name="declaration">The symbol whose name breaks the rule.</param>
+        /// <param name="name">The name that breaks the rule.</param>
         /// <param name="reportedAt">The symbol whose file and line the violation gets.</param>
-        public void Add(ISymbol declaration, ISymbol reportedAt, string kind, string rule, string suggestion, string projectName)
+        public void Add(string name, ISymbol reportedAt, string kind, string rule, string suggestion, string projectName)
         {
             var (file, line) = resolver.GetFileAndLine(reportedAt);
             if (string.IsNullOrEmpty(file))
                 return;
 
-            var assembly = declaration.ContainingAssembly?.Name ?? "";
+            var assembly = reportedAt.ContainingAssembly?.Name ?? "";
             var isNew = true;
-            foreach (var location in declaration.Locations)
+            foreach (var location in reportedAt.Locations)
             {
-                if (location.SourceTree is { } tree && !_seen.Add((assembly, tree.FilePath, location.SourceSpan.Start, rule)))
+                if (location.SourceTree is { } tree && !_seen.Add((assembly, tree.FilePath, location.SourceSpan.Start, name, rule)))
                     isNew = false;
             }
 
             if (isNew)
-                results.Add(new NamingViolation(declaration.Name, kind, rule, suggestion, file, line, projectName));
+                results.Add(new NamingViolation(name, kind, rule, suggestion, file, line, projectName));
         }
     }
 
@@ -264,11 +265,11 @@ public static class FindNamingViolationsLogic
         if (type.TypeKind == TypeKind.Interface)
         {
             if (!type.Name.StartsWith("I", StringComparison.Ordinal) || type.Name.Length < 2 || !char.IsUpper(type.Name[1]))
-                reported.Add(type, type, "Interface", "Interfaces must start with 'I'", $"I{type.Name}", projectName);
+                reported.Add(type.Name, type, "Interface", "Interfaces must start with 'I'", $"I{type.Name}", projectName);
         }
         else if (!char.IsUpper(type.Name[0]))
         {
-            reported.Add(type, type, "Type", "Types must be PascalCase", PascalCase(type.Name), projectName);
+            reported.Add(type.Name, type, "Type", "Types must be PascalCase", PascalCase(type.Name), projectName);
         }
     }
 
@@ -291,7 +292,7 @@ public static class FindNamingViolationsLogic
 
                 case IPropertySymbol property:
                     if (!char.IsUpper(property.Name[0]))
-                        reported.Add(property, property, "Property", "Properties must be PascalCase", PascalCase(property.Name), projectName);
+                        reported.Add(property.Name, property, "Property", "Properties must be PascalCase", PascalCase(property.Name), projectName);
                     break;
 
                 // A constant is PascalCase by .NET convention, so the private-field prefix doesn't apply to it.
@@ -317,7 +318,7 @@ public static class FindNamingViolationsLogic
         var (prefix, rule) = field.IsStatic
             ? ("s_", "Private static fields should start with 's_', 't_' or '_'")
             : ("_", "Private fields should start with '_'");
-        reported.Add(field, field, "Field", rule, prefix + CamelCaseWithoutPrefix(name), projectName);
+        reported.Add(name, field, "Field", rule, prefix + CamelCaseWithoutPrefix(name), projectName);
     }
 
     /// <summary><c>m_Inner</c> → <c>inner</c>. A name that is only a prefix, such as <c>m_</c>, is kept as it is.</summary>
@@ -336,7 +337,7 @@ public static class FindNamingViolationsLogic
     private static void CheckMethodNaming(IMethodSymbol method, string projectName, ReportedDeclarations reported)
     {
         if (!char.IsUpper(method.Name[0]))
-            reported.Add(method, method, "Method", "Methods must be PascalCase", PascalCase(method.Name), projectName);
+            reported.Add(method.Name, method, "Method", "Methods must be PascalCase", PascalCase(method.Name), projectName);
 
         // Check parameters
         foreach (var param in method.Parameters)
@@ -346,7 +347,7 @@ public static class FindNamingViolationsLogic
                 continue;
 
             if (char.IsUpper(param.Name[0]))
-                reported.Add(param, method, "Parameter", "Parameters should be camelCase", CamelCase(param.Name), projectName);
+                reported.Add(param.Name, method, "Parameter", "Parameters should be camelCase", CamelCase(param.Name), projectName);
         }
     }
 }

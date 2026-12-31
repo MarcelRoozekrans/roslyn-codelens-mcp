@@ -68,8 +68,9 @@ public static class FindAsyncViolationsLogic
                     ? methodSymbol.Name
                     : $"{methodSymbol.ContainingType.Name}.{methodSymbol.Name}";
 
-                void Report(AsyncViolationPattern pattern, AsyncViolationSeverity severity, Location location, string snippet)
-                    => sites.Add(scan, location, BuildViolation(pattern, severity, location, containingMethodName, projectName, snippet));
+                void Report(AsyncViolationPattern pattern, AsyncViolationSeverity severity, SyntaxNode node, string snippet)
+                    => sites.Add(scan, NamePosition(node), BuildViolation(
+                        pattern, severity, LocationOf(node), containingMethodName, projectName, snippet));
 
                 // Pattern 4: AsyncVoid
                 if (IsAsyncVoid(methodDecl) && !IsEventHandlerShaped(methodSymbol, eventArgsSymbol))
@@ -77,7 +78,7 @@ public static class FindAsyncViolationsLogic
                     Report(
                         AsyncViolationPattern.AsyncVoid,
                         AsyncViolationSeverity.Error,
-                        methodDecl.Identifier.GetLocation(),
+                        methodDecl,
                         "async void " + methodDecl.Identifier.Text + "(...)");
                 }
 
@@ -104,7 +105,7 @@ public static class FindAsyncViolationsLogic
                             Report(
                                 AsyncViolationPattern.SyncOverAsyncResult,
                                 AsyncViolationSeverity.Error,
-                                memberAccess.GetLocation(),
+                                memberAccess,
                                 Snippet(memberAccess.ToString()));
                         }
                     }
@@ -118,7 +119,7 @@ public static class FindAsyncViolationsLogic
                             Report(
                                 AsyncViolationPattern.SyncOverAsyncWait,
                                 AsyncViolationSeverity.Error,
-                                invocation.GetLocation(),
+                                invocation,
                                 Snippet(invocation.ToString()));
                         }
                         else if (IsGetResultOnAwaiter(invocation, symbol) &&
@@ -127,7 +128,7 @@ public static class FindAsyncViolationsLogic
                             Report(
                                 AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult,
                                 AsyncViolationSeverity.Error,
-                                invocation.GetLocation(),
+                                invocation,
                                 Snippet(invocation.ToString()));
                         }
                     }
@@ -152,7 +153,7 @@ public static class FindAsyncViolationsLogic
                     Report(
                         pattern,
                         AsyncViolationSeverity.Warning,
-                        invocation.GetLocation(),
+                        invocation,
                         Snippet(invocation.ToString()));
                 }
             }
@@ -286,6 +287,22 @@ public static class FindAsyncViolationsLogic
         if (source.Length <= SnippetMaxLength) return source;
         return source[..SnippetMaxLength] + "...";
     }
+
+    /// <summary>
+    /// The place of a finding: the name of the method that is declared, or of the member that is read or called. Not the
+    /// start of the expression, which every call in a chain shares.
+    /// </summary>
+    private static int NamePosition(SyntaxNode node) => node switch
+    {
+        MethodDeclarationSyntax method => method.Identifier.SpanStart,
+        InvocationExpressionSyntax invocation => NamePosition(invocation.Expression),
+        MemberAccessExpressionSyntax access => access.Name.SpanStart,
+        MemberBindingExpressionSyntax binding => binding.Name.SpanStart,
+        _ => node.SpanStart,
+    };
+
+    private static Location LocationOf(SyntaxNode node)
+        => node is MethodDeclarationSyntax method ? method.Identifier.GetLocation() : node.GetLocation();
 
     private static AsyncViolation BuildViolation(
         AsyncViolationPattern pattern,

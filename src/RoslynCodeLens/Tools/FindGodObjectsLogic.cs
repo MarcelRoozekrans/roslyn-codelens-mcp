@@ -98,13 +98,14 @@ public static class FindGodObjectsLogic
         }
 
         // One row per type. The target frameworks of a project can compile it differently, and each version was
-        // measured, so the worst one gives the row: the one that sorts first.
+        // measured, so the largest one gives the row, as in find_large_classes.
         return new GodObjectsResult(results
-            .OrderByDescending(r => r.Info.SizeAxesExceeded + r.Info.CouplingAxesExceeded)
+            .OrderByDescending(r => r.Info.MemberCount)
             .ThenByDescending(r => r.Info.LineCount)
-            .ThenByDescending(r => r.Info.MemberCount)
             .DistinctBy(r => r.Type, resolver.TypeComparer)
             .Select(r => r.Info)
+            .OrderByDescending(r => r.SizeAxesExceeded + r.CouplingAxesExceeded)
+            .ThenByDescending(r => r.LineCount)
             .ToList());
     }
 
