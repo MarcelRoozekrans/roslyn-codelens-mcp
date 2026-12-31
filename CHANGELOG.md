@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.30.6](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.5...v2.30.6) (2026-12-31)
+
+
+### Bug Fixes
+
+* **analysis:** recognise the self-closing auto-generated header ([#894](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/894)) ([e392688](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/e392688a439abc03ff9de2fc56056b421f79dfb2)), refs [#889](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/889)
+* **resolver:** tell file-local types of the same name apart ([#897](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/897)) ([8a46e37](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/8a46e37360219684a4047ed70a7912639bfa6d58)), refs [#888](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/888)
+
 ## [2.30.5](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.4...v2.30.5) (2026-12-31)
 
 
