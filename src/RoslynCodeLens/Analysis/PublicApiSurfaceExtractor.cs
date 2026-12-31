@@ -23,7 +23,7 @@ public static class PublicApiSurfaceExtractor
     /// <param name="assembly">Assembly to walk.</param>
     /// <param name="projectName">Project name attached to each entry.</param>
     /// <param name="requireSourceLocation">
-    /// True for source compilations (skip metadata-only members and members in generated files).
+    /// True for source compilations (skip metadata-only symbols and symbols declared only in generated files).
     /// False for baseline DLL extraction (include everything in the assembly).
     /// </param>
     public static IReadOnlyList<PublicApiEntry> Extract(
