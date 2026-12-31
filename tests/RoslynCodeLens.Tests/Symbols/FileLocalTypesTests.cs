@@ -109,22 +109,36 @@ public class FileLocalTypesTests
         Assert.Equal(2, resolver.GetCompilationAssemblies(nested.GetMembers("In10")[0].ContainingType).Count);
     }
 
-    // The tools look the type up in the compilation they read, which has it under another metadata name.
-    [Fact]
-    public void Tools_GeneratedFilePerFramework_FindTheTypeInEveryCompilation()
+    // The tool looks the type up in the caller's compilation, which has it under another metadata name.
+    [Theory]
+    [InlineData("Demo(net10.0)")]
+    [InlineData("Demo(net48)")]
+    public void GetInstantiationOptions_GeneratedFilePerFramework_IsAccessibleInBoth(string fromProject)
     {
         var (loaded, resolver) = Frameworks(
             ("net10.0", [("Demo/obj/net10.0/X.g.cs", "file class F { public F() { } }")]),
-            ("net48", [
-                ("Demo/obj/net48/X.g.cs", "file class F { public F() { } }"),
-                ("Demo/E.net48.cs", "public static class E { public static void Only48<T>(this T value) { } }")]));
+            ("net48", [("Demo/obj/net48/X.g.cs", "file class F { public F() { } }")]));
 
-        var options = GetInstantiationOptionsLogic.Execute(loaded, resolver, "F", "Demo(net48)");
+        var options = GetInstantiationOptionsLogic.Execute(loaded, resolver, "F", fromProject);
+
         Assert.True(Assert.Single(options.Constructors).Accessible);
+    }
 
-        var extensions = GetExtensionMethodsLogic.Execute(
-            loaded, resolver, new MetadataSymbolResolver(loaded, resolver), "F", nameFilter: null);
-        Assert.Contains(extensions, e => string.Equals(e.Name, "Only48", StringComparison.Ordinal));
+    // The compilations are keyed by ids that are new on every load, so one load proves nothing about their order.
+    [Fact]
+    public void GetExtensionMethods_SeveralFrameworks_AnswersForTheFirstOnEveryLoad()
+    {
+        for (var load = 0; load < 10; load++)
+        {
+            var (loaded, resolver) = Frameworks(
+                ("net48", [("Demo/f.cs", "public class F { }"), ("Demo/E.net48.cs", "public static class E { public static void Only48(this F f) { } }")]),
+                ("net10.0", [("Demo/f.cs", "public class F { }"), ("Demo/E.net10.cs", "public static class E { public static void Only10(this F f) { } }")]));
+
+            var extensions = GetExtensionMethodsLogic.Execute(
+                loaded, resolver, new MetadataSymbolResolver(loaded, resolver), "F", nameFilter: "Only");
+
+            Assert.Equal("Only10", Assert.Single(extensions).Name);
+        }
     }
 
     [Fact]
@@ -135,6 +149,69 @@ public class FileLocalTypesTests
             ("net48", [("Demo/Impl.net48.cs", "file class F { }")]));
 
         Assert.Equal(["Demo/Impl.net10.cs", "Demo/Impl.net48.cs"], Files(resolver.AllTypes.Where(t => Named(t, "F"))));
+    }
+
+    // The metadata name has "a_b" for each of these.
+    [Fact]
+    public void AllTypes_FileNamesThatLookAlikeInMetadata_HasBoth()
+    {
+        var (_, resolver) = Frameworks(
+            ("net10.0", [("Demo/net10/a-b.cs", "file class F { }")]), ("net48", [("Demo/net48/a_b.cs", "file class F { }")]));
+
+        Assert.Equal(["Demo/net10/a-b.cs", "Demo/net48/a_b.cs"], Files(resolver.AllTypes.Where(t => Named(t, "F"))));
+    }
+
+    // The two look-alikes are each shared by name, not by the name that metadata has for both.
+    [Fact]
+    public void AllTypes_LookAlikeFileNamesInEachFramework_MatchByTheirOwnName()
+    {
+        var (_, resolver) = Frameworks(
+            ("net10.0", [("Demo/net10/a-b.cs", "file class F { }"), ("Demo/net10/a_b.cs", "file class F { }")]),
+            ("net48", [("Demo/net48/a-b.cs", "file class F { }"), ("Demo/net48/a_b.cs", "file class F { }")]));
+
+        var types = resolver.AllTypes.Where(t => Named(t, "F")).ToList();
+        Assert.Equal(["Demo/net10/a-b.cs", "Demo/net10/a_b.cs"], Files(types));
+        Assert.All(types, t => Assert.Single(
+            resolver.InstancesOfEveryFramework(t).Select(i => Path.GetFileName(i.Locations[0].SourceTree!.FilePath)).Distinct(StringComparer.Ordinal)));
+    }
+
+    // With a third framework it is unclear whether its type goes with the shared one or with the other two.
+    [Fact]
+    public void AllTypes_FrameworkWithoutTheSharedFile_LeavesThemApart()
+    {
+        var (_, resolver) = Frameworks(
+            ("net10.0", [("Demo/a.cs", "file class F { }"), ("Demo/net10/a.cs", "file class F { }")]),
+            ("net48", [("Demo/a.cs", "file class F { }"), ("Demo/net48/a.cs", "file class F { }")]),
+            ("net9.0", [("Demo/net9/a.cs", "file class F { }")]));
+
+        Assert.Equal(4, resolver.AllTypes.Count(t => Named(t, "F")));
+    }
+
+    [Fact]
+    public void GetInstantiationOptions_SameNameInTwoFiles_HasNoFactoryOfTheOther()
+    {
+        var (loaded, resolver) = Project(
+            ("Demo/a.cs", "file class F { public static F MakeA() => new(); public class N { public static N MakeNestedA() => new(); } }"),
+            ("Demo/b.cs", "file class F { public static F MakeB() => new(); public class N { public static N MakeNestedB() => new(); } }"));
+
+        Assert.Contains("MakeA", Assert.Single(
+            GetInstantiationOptionsLogic.Execute(loaded, resolver, "F", fromProject: null).Factories).Signature, StringComparison.Ordinal);
+        Assert.Contains("MakeNestedA", Assert.Single(
+            GetInstantiationOptionsLogic.Execute(loaded, resolver, "F.N", fromProject: null).Factories).Signature, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("F")]
+    [InlineData("F.Run")]
+    public void RenameSymbol_SameNameInTwoFiles_NamesTheFileOfEachCandidate(string symbol)
+    {
+        var (_, resolver) = Project(
+            ("Demo/a.cs", "file class F { public void Run() { } }"), ("Demo/b.cs", "file class F { public void Run() { } }"));
+
+        var error = Assert.Throws<McpToolException>(() => RenameSymbolLogic.ResolveSingleTarget(resolver, symbol));
+
+        Assert.Contains("(project Demo, file Demo/a.cs)", error.Message, StringComparison.Ordinal);
+        Assert.Contains("(project Demo, file Demo/b.cs)", error.Message, StringComparison.Ordinal);
     }
 
     // The shared file matches itself, which leaves one type per framework.

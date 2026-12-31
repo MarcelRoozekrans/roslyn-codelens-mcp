@@ -6,11 +6,14 @@ namespace RoslynCodeLens.Symbols;
 // Tells the `file` types of one name apart, and matches those that the target frameworks of a project each declare.
 // The metadata name of a file-local type holds its file, "<Name>F" + a hash of the path + "__Type". A file that two
 // target frameworks compile gives both the same metadata name. A generated file does not, because its path has the
-// framework in it (obj/Debug/net10.0/...). Such types are one type when their file name is the same and each compilation
-// has only one that is left after the shared files are taken out. When that leaves a choice, all of them stay types of
-// their own, because a tool that lists a type twice hides nothing.
-// The builds of a referenced assembly are matched in the same way, since a package has one per target framework too, and
-// so is a compiled copy of a project, which can be built from another path.
+// framework in it (obj/Debug/net10.0/...). The types that are not in every build with that type and file name are one type
+// too when no build has two of them. When one has, it is unclear which belong together and all of them stay types of their
+// own, because a tool that lists a type twice hides nothing.
+// The builds are the compilations of one assembly name, as in the rest of the index, so they include projects that share
+// it. The builds of a referenced assembly are matched in the same way, since a package has one per target framework too,
+// and so is a compiled copy of a project, which can be built from another path.
+// A compiled type has only "Name", in which every character but a letter or digit is "_". It matches a source type by that,
+// unless source files with different names share it.
 // The metadata name is read rather than INamedTypeSymbol.IsFileLocal, which is false for a compiled type.
 internal sealed class FileLocalTypeMap
 {
@@ -26,16 +29,18 @@ internal sealed class FileLocalTypeMap
 		var sameType = new Dictionary<TypeKey, string[]>();
 		foreach (var builds in Builds(compilations).GroupBy(a => a.Identity.Name, StringComparer.Ordinal).Where(g => g.Skip(1).Any()))
 		{
-			// Per type and file name: the metadata names, each with the assemblies that have it.
-			var declared = new Dictionary<TypeKey, Dictionary<string, HashSet<IAssemblySymbol>>>();
+			var declared = new Dictionary<TypeKey, List<Declaration>>();
 			foreach (var assembly in builds)
 				AddFileLocalTypes(assembly.GlobalNamespace, assembly, declared);
 
-			foreach (var (key, byMetadataName) in declared)
+			foreach (var (key, declarations) in declared)
 			{
-				var metadataNames = NamesOfOneType(byMetadataName);
-				foreach (var metadataName in metadataNames)
-					sameType[key with { MetadataName = metadataName }] = metadataNames;
+				foreach (var ofOneFile in PerFileName(declarations))
+				{
+					var metadataNames = NamesOfOneType(ofOneFile);
+					foreach (var metadataName in metadataNames)
+						sameType[key with { MetadataName = metadataName }] = metadataNames;
+				}
 			}
 		}
 
@@ -98,20 +103,27 @@ internal sealed class FileLocalTypeMap
 				? names
 				: [];
 
-	// The names that are not in every assembly, if there are several and no assembly has two of them.
-	private static string[] NamesOfOneType(Dictionary<string, HashSet<IAssemblySymbol>> byMetadataName)
+	private static IEnumerable<IEnumerable<Declaration>> PerFileName(List<Declaration> declarations)
 	{
+		var bySourceFile = declarations.Where(d => d.SourceFile is not null).GroupBy(d => d.SourceFile, StringComparer.Ordinal).ToList();
+		return bySourceFile.Count > 1 ? bySourceFile : [declarations];
+	}
+
+	// The names that are not in every build, if there are several and no build has two of them.
+	private static string[] NamesOfOneType(IEnumerable<Declaration> declarations)
+	{
+		var byMetadataName = declarations.ToLookup(d => d.MetadataName, d => d.Build, StringComparer.Ordinal);
 		if (byMetadataName.Count < 2)
 			return [];
 
-		var all = byMetadataName.Values.SelectMany(a => a).ToHashSet<IAssemblySymbol>(SymbolEqualityComparer.Default);
-		var left = byMetadataName.Where(n => n.Value.Count < all.Count).ToList();
+		var builds = byMetadataName.SelectMany(n => n).Distinct<IAssemblySymbol>(SymbolEqualityComparer.Default).Count();
+		var left = byMetadataName.Where(n => n.Count() < builds).ToList();
 		var seen = new HashSet<IAssemblySymbol>(SymbolEqualityComparer.Default);
-		return left.Count > 1 && left.TrueForAll(n => n.Value.All(seen.Add)) ? left.ConvertAll(n => n.Key).ToArray() : [];
+		return left.Count > 1 && left.TrueForAll(n => n.All(seen.Add)) ? left.ConvertAll(n => n.Key).ToArray() : [];
 	}
 
 	private static void AddFileLocalTypes(
-		INamespaceSymbol ns, IAssemblySymbol assembly, Dictionary<TypeKey, Dictionary<string, HashSet<IAssemblySymbol>>> declared)
+		INamespaceSymbol ns, IAssemblySymbol build, Dictionary<TypeKey, List<Declaration>> declared)
 	{
 		foreach (var type in ns.GetTypeMembers())
 		{
@@ -121,17 +133,24 @@ internal sealed class FileLocalTypeMap
 
 			// The part before the hash, "<Name>", and the name with its arity.
 			var key = new TypeKey(
-				assembly.Identity.Name, NamespaceName(type),
+				build.Identity.Name, NamespaceName(type),
 				$"{metadataName[..(metadataName.IndexOf('>', StringComparison.Ordinal) + 1)]}{type.Name}`{type.Arity}");
-			if (!declared.TryGetValue(key, out var byMetadataName))
-				declared[key] = byMetadataName = new(StringComparer.Ordinal);
-			if (!byMetadataName.TryGetValue(metadataName, out var assemblies))
-				byMetadataName[metadataName] = assemblies = new(SymbolEqualityComparer.Default);
-			assemblies.Add(assembly);
+			if (!declared.TryGetValue(key, out var declarations))
+				declared[key] = declarations = [];
+			var sourceFile = type.DeclaringSyntaxReferences is [var syntax, ..] ? Path.GetFileName(syntax.SyntaxTree.FilePath) : null;
+			declarations.Add(new Declaration(metadataName, sourceFile, build));
 		}
 
 		foreach (var nested in ns.GetNamespaceMembers())
-			AddFileLocalTypes(nested, assembly, declared);
+			AddFileLocalTypes(nested, build, declared);
+	}
+
+	/// <summary>Whether a type, in source or compiled, is file-local or nested in a type that is.</summary>
+	public static bool IsInFileLocalType(INamedTypeSymbol type)
+	{
+		while (type.ContainingType is { } outer)
+			type = outer;
+		return IsFileLocal(type, type.MetadataName);
 	}
 
 	// Names that the compiler makes up, such as <Module>, start with '<' too, but Name has the same start there.
@@ -140,6 +159,8 @@ internal sealed class FileLocalTypeMap
 
 	private static string NamespaceName(INamedTypeSymbol type)
 		=> type.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() : string.Empty;
+
+	private readonly record struct Declaration(string MetadataName, string? SourceFile, IAssemblySymbol Build);
 
 	private readonly record struct TypeKey(string Assembly, string Namespace, string MetadataName);
 }

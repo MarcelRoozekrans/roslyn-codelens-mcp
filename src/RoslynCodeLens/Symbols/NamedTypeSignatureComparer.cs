@@ -55,7 +55,7 @@ internal sealed class NamedTypeSignatureComparer : IEqualityComparer<INamedTypeS
 	public int GetHashCode(INamedTypeSymbol obj)
 	{
 		// A source generator can declare a file-local type of one name in each of its files, so the file is hashed too. Not
-		// for a generic type: finding out whether it is file-local takes a new string, and the index hashes every type.
+		// for a generic type: finding out whether it is file-local takes a new string, and more types are hashed than compared.
 		return HashCode.Combine(
 			obj.Name,
 			obj is { ContainingType: null, Arity: 0 } ? _fileLocalTypes.FileKey(obj) : null,

@@ -285,8 +285,14 @@ public static class GetInstantiationOptionsLogic
         // Compared as a fully-qualified STRING, never with SymbolEqualityComparer: the target was
         // resolved out of one compilation and the candidates come out of every other one, where
         // the same type is a different symbol instance. Symbol identity across compilations gives
-        // false negatives, which here means silently reporting no factory at all.
+        // false negatives, which here means silently reporting no factory at all. The string does not
+        // show the file of a file-local type, so for those the resolver's comparer decides as well.
         var targetKey = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        bool IsTarget(ITypeSymbol produced)
+            => string.Equals(produced.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), targetKey, StringComparison.Ordinal)
+                && (produced is not INamedTypeSymbol named
+                    || !(FileLocalTypeMap.IsInFileLocalType(named) || FileLocalTypeMap.IsInFileLocalType(type))
+                    || resolver.TypeComparer.Equals(named, type));
 
         var options = new List<(ISymbol Member, FactoryOption Option)>();
         var seen = new HashSet<(string DeclaringType, string Signature)>();
@@ -308,7 +314,7 @@ public static class GetInstantiationOptionsLogic
                     continue;
 
                 foreach (var member in container.GetMembers())
-                    if (TryBuildFactory(member, targetKey, caller) is { } factory
+                    if (TryBuildFactory(member, IsTarget, caller) is { } factory
                         && seen.Add((factory.DeclaringType, factory.Signature)))
                         options.Add((member, factory));
             }
@@ -328,7 +334,7 @@ public static class GetInstantiationOptionsLogic
     }
 
     private static FactoryOption? TryBuildFactory(
-        ISymbol member, string targetKey, CallerContext? caller)
+        ISymbol member, Func<ITypeSymbol, bool> isTarget, CallerContext? caller)
     {
         // `static FactoryOnly Instance { get; }` emits a static field <Instance>k__BackingField
         // whose type is the target — a perfect structural match for a factory, and something no
@@ -350,11 +356,7 @@ public static class GetInstantiationOptionsLogic
         if (kind is null || produced is null) return null;
 
         var unwrapped = UnwrapAsync(produced, out var isAsync);
-        if (!string.Equals(
-                unwrapped.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                targetKey,
-                StringComparison.Ordinal))
-            return null;
+        if (!isTarget(unwrapped)) return null;
 
         var (file, line) = SourceLocation(member);
         return new FactoryOption(

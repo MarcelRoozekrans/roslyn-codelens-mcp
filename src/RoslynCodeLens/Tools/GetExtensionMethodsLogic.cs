@@ -243,7 +243,8 @@ public static class GetExtensionMethodsLogic
     private static IReadOnlyList<(ITypeSymbol Receiver, Compilation Compilation)> ResolveReceivers(
         LoadedSolution loaded, SymbolResolver resolver, MetadataSymbolResolver metadata, string type)
     {
-        var compilations = loaded.Compilations.Values
+        // A project with several target frameworks answers for the first one, which must be the same one on every load.
+        var compilations = SymbolResolver.CompilationsInStableOrder(loaded)
             .OrderBy(c => c.AssemblyName, StringComparer.Ordinal)
             .ToList();
 
