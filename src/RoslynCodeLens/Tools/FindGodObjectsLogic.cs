@@ -37,7 +37,7 @@ public static class FindGodObjectsLogic
 
         // Pass 1 — collect size-suspects (cheap).
         var suspects = new List<SizeSuspect>();
-        foreach (var type in resolver.TypesIn(filter))
+        foreach (var type in resolver.InstancesIn(filter).SelectMany(instances => instances))
         {
             if (!IsCandidate(type, testProjectIds, projectIdsByName, resolver))
                 continue;
@@ -64,7 +64,7 @@ public static class FindGodObjectsLogic
         var incomingByType = ComputeIncomingNamespaces(loaded, resolver, suspects);
 
         // Pass 3 — compute outgoing-namespace coupling per suspect.
-        var results = new List<GodObjectInfo>();
+        var results = new List<(INamedTypeSymbol Type, GodObjectInfo Info)>();
         foreach (var s in suspects)
         {
             var ownNamespace = s.Type.ContainingNamespace?.ToDisplayString() ?? string.Empty;
@@ -81,7 +81,7 @@ public static class FindGodObjectsLogic
             if (couplingAxes == 0) continue;
 
             var (file, line) = resolver.GetFileAndLine(s.Type);
-            results.Add(new GodObjectInfo(
+            results.Add((s.Type, new GodObjectInfo(
                 TypeName: s.Type.ToDisplayString(),
                 LineCount: s.LineCount,
                 MemberCount: s.MemberCount,
@@ -94,19 +94,18 @@ public static class FindGodObjectsLogic
                 Line: line,
                 Project: resolver.GetProjectName(s.Type),
                 SizeAxesExceeded: s.SizeAxes,
-                CouplingAxesExceeded: couplingAxes));
+                CouplingAxesExceeded: couplingAxes)));
         }
 
-        results.Sort((a, b) =>
-        {
-            var totalA = a.SizeAxesExceeded + a.CouplingAxesExceeded;
-            var totalB = b.SizeAxesExceeded + b.CouplingAxesExceeded;
-            var byTotal = totalB.CompareTo(totalA);
-            if (byTotal != 0) return byTotal;
-            return b.LineCount.CompareTo(a.LineCount);
-        });
-
-        return new GodObjectsResult(results);
+        // One row per type. The target frameworks of a project can compile it differently, and each version was
+        // measured, so the worst one gives the row: the one that sorts first.
+        return new GodObjectsResult(results
+            .OrderByDescending(r => r.Info.SizeAxesExceeded + r.Info.CouplingAxesExceeded)
+            .ThenByDescending(r => r.Info.LineCount)
+            .ThenByDescending(r => r.Info.MemberCount)
+            .DistinctBy(r => r.Type, resolver.TypeComparer)
+            .Select(r => r.Info)
+            .ToList());
     }
 
     private record SizeSuspect(INamedTypeSymbol Type, int LineCount, int MemberCount, int FieldCount, int SizeAxes);

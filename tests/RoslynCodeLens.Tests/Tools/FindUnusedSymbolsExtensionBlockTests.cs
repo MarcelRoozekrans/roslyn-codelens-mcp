@@ -276,7 +276,8 @@ public class FindUnusedSymbolsExtensionBlockTests
         Assert.Equal(["SizeA", "SizeB", "SizeC", "SizeD"], BlockProperties("Lib(net11.0)"));
 
         IEnumerable<string> BlockProperties(string project) =>
-            resolver.TypesIn(ProjectSelector.Create(loaded.Solution, project))
+            resolver.InstancesIn(ProjectSelector.Create(loaded.Solution, project))
+                .SelectMany(instances => instances)
                 .Where(t => t.IsExtension)
                 .SelectMany(t => t.GetMembers().OfType<IPropertySymbol>())
                 .Select(p => p.Name)

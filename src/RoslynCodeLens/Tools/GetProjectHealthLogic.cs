@@ -34,7 +34,7 @@ public static class GetProjectHealthLogic
         // which project a file linked into several of them is attributed to.
         var toolFilter = !filter.IsEmpty && rows is [{ ProjectNames: [var only] }] ? only : null;
 
-        var complexity = GetComplexityMetricsLogic.Execute(loaded, resolver, toolFilter, threshold: 10);
+        var complexity = GetComplexityMetricsLogic.Execute(loaded, resolver, toolFilter, threshold: 10, excludedProjects: testProjectIds);
         var largeClasses = FindLargeClassesLogic.Execute(loaded, resolver, toolFilter, maxMembers: 20, maxLines: 500);
         var naming = FindNamingViolationsLogic.Execute(loaded, resolver, toolFilter);
         var (unused, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, toolFilter, includeInternal: false);

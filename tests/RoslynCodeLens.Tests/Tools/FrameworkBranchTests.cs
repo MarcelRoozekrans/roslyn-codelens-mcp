@@ -1,0 +1,590 @@
+using Microsoft.CodeAnalysis;
+using RoslynCodeLens.Analysis;
+using RoslynCodeLens.Models;
+using RoslynCodeLens.Symbols;
+using RoslynCodeLens.Tests.Fixtures;
+using RoslynCodeLens.Tools;
+
+namespace RoslynCodeLens.Tests.Tools;
+
+/// <summary>
+/// A multi-targeted project compiles a file with <c>#if</c> differently per target framework, so a tool that reads only
+/// the first framework's copy misses the code in the branch of another one (#824). Each tool reads every copy and
+/// reports a finding once.
+/// </summary>
+public class FrameworkBranchTests
+{
+    private const string Net10 = "Demo(net10.0)";
+    private const string Net48 = "Demo(net48)";
+
+    /// <summary>Demo targets net10.0 and net48. The scan order, and the index's, takes net10.0 first.</summary>
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) Demo(params (string FilePath, string Source)[] files)
+        => Valid(RenameTestWorkspace.CreateMultiTargeted("Demo", [("net10.0", ["NET10"]), ("net48", ["NET48"])], files));
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) Demo(string source) => Demo(("Demo/Code.cs", source));
+
+    private static (LoadedSolution Loaded, SymbolResolver Resolver) Valid((LoadedSolution Loaded, SymbolResolver Resolver) workspace)
+    {
+        Assert.All(workspace.Loaded.Compilations.Values, c =>
+            Assert.DoesNotContain(c.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error));
+        return workspace;
+    }
+
+    // ---- scanner-based tools ---------------------------------------------------------------------------------------
+
+    [Fact]
+    public void FindCatchBlocks_ReportsEachBranch_AndSharedCodeOnce()
+    {
+        var (loaded, resolver) = Demo("""
+            using System;
+            public static class Io
+            {
+                public static void Both() { try { } catch (Exception) { } }
+            #if NET48
+                public static void Old() { try { } catch (Exception) { } }
+            #else
+                public static void New() { try { } catch (Exception) { } }
+            #endif
+            }
+            """);
+
+        var found = FindCatchBlocksLogic.Execute(
+            loaded, resolver, new MetadataSymbolResolver(loaded, resolver), "System.Exception", includeBaseClauses: false);
+
+        Assert.Equal([(4, Net10), (6, Net48), (8, Net10)], found.Select(f => (f.Line, f.Project)).Order());
+    }
+
+    [Fact]
+    public void FindThrowSites_ReportsEachBranch_AndSharedCodeOnce()
+    {
+        var (loaded, resolver) = Demo("""
+            using System;
+            public static class Io
+            {
+                public static void Both() { throw new Exception(); }
+            #if NET48
+                public static void Old() { throw new Exception(); }
+            #else
+                public static void New() { throw new Exception(); }
+            #endif
+            }
+            """);
+
+        var found = FindThrowSitesLogic.Execute(
+            loaded, resolver, new MetadataSymbolResolver(loaded, resolver), "System.Exception", includeDerived: false);
+
+        Assert.Equal([(4, Net10), (6, Net48), (8, Net10)], found.Select(f => (f.Line, f.Project)).Order());
+    }
+
+    [Fact]
+    public void FindAsyncViolations_ReportsEachBranch_AndSharedCodeOnce()
+    {
+        var (loaded, resolver) = Demo("""
+            using System.Threading.Tasks;
+            public static class Io
+            {
+                public static void Both(Task t) { t.Wait(); }
+            #if NET48
+                public static void Old(Task t) { t.Wait(); }
+            #else
+                public static void New(Task t) { t.Wait(); }
+            #endif
+            }
+            """);
+
+        var result = FindAsyncViolationsLogic.Execute(loaded, resolver);
+
+        Assert.Equal([(4, Net10), (6, Net48), (8, Net10)], result.Violations.Select(f => (f.Line, f.Project)).Order());
+        Assert.Equal(3, result.Summary.TotalViolations);
+    }
+
+    // One invocation can break two rules, and both stay reported.
+    [Fact]
+    public void FindAsyncViolations_TwoPatternsAtOnePlace_AreEachReportedOnce()
+    {
+        var (loaded, resolver) = Demo("""
+            using System.Threading.Tasks;
+            public static class Io
+            {
+                public static void Both(Task<Task> t) { t.GetAwaiter().GetResult(); }
+            #if NET48
+            #endif
+            }
+            """);
+
+        var found = FindAsyncViolationsLogic.Execute(loaded, resolver).Violations;
+
+        Assert.Equal(
+            [AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult, AsyncViolationPattern.FireAndForget],
+            found.Select(f => f.Pattern).Order());
+        Assert.All(found, f => Assert.Equal(Net10, f.Project));
+    }
+
+    // One framework blocks here and the other only forgets the task, whichever comes first.
+    [Theory]
+    [InlineData("NET48", Net48)]
+    [InlineData("NET10", Net10)]
+    public void FindAsyncViolations_VerdictDiffersPerFramework_MostSevereIsReported(string blocksOn, string expected)
+    {
+        var (loaded, resolver) = Demo($$"""
+            using System.Threading.Tasks;
+            #if {{blocksOn}}
+            using Work = System.Threading.Tasks.Task<System.Threading.Tasks.Task>;
+            #else
+            using Work = Awaitable;
+            #endif
+            public class Awaitable
+            {
+                public Awaitable GetAwaiter() => this;
+                public Task GetResult() => Task.CompletedTask;
+            }
+            public static class Io
+            {
+                public static void Both(Work w) { w.GetAwaiter().GetResult(); }
+            }
+            """);
+
+        var found = FindAsyncViolationsLogic.Execute(loaded, resolver).Violations;
+
+        Assert.Equal(
+            [AsyncViolationPattern.SyncOverAsyncGetAwaiterGetResult, AsyncViolationPattern.FireAndForget],
+            found.Select(f => f.Pattern).Order());
+        Assert.All(found, f => Assert.Equal(expected, f.Project));
+    }
+
+    [Fact]
+    public void FindDisposableMisuse_ReportsEachBranch_AndSharedCodeOnce()
+    {
+        var (loaded, resolver) = Demo("""
+            using System.IO;
+            public static class Io
+            {
+                public static void Both() { var s = new MemoryStream(); s.ReadByte(); }
+            #if NET48
+                public static void Old() { var s = new MemoryStream(); s.ReadByte(); }
+            #else
+                public static void New() { var s = new MemoryStream(); s.ReadByte(); }
+            #endif
+            }
+            """);
+
+        var result = FindDisposableMisuseLogic.Execute(loaded, resolver);
+
+        Assert.Equal([(4, Net10), (6, Net48), (8, Net10)], result.Violations.Select(f => (f.Line, f.Project)).Order());
+        Assert.Equal(3, result.Summary.TotalViolations);
+    }
+
+    // The value is handed to a wrapper on one framework (Info) and leaks on the other (Warning), whichever comes first.
+    [Theory]
+    [InlineData("NET48", Net48)]
+    [InlineData("NET10", Net10)]
+    public void FindDisposableMisuse_VerdictDiffersPerFramework_MostSevereIsReported(string leaksOn, string expected)
+    {
+        var (loaded, resolver) = Demo($$"""
+            using System.IO;
+            public static class Io
+            {
+                public static object? Open()
+                {
+                    var s = new MemoryStream();
+            #if {{leaksOn}}
+                    s.ReadByte();
+                    return null;
+            #else
+                    return new StreamReader(s);
+            #endif
+                }
+            }
+            """);
+
+        var found = Assert.Single(FindDisposableMisuseLogic.Execute(loaded, resolver).Violations);
+
+        Assert.Equal((DisposableMisuseSeverity.Warning, 6, expected), (found.Severity, found.Line, found.Project));
+    }
+
+    private const string Branches = "if (x == 1) return 1; if (x == 2) return 2; if (x == 3) return 3;";
+
+    [Fact]
+    public void GetComplexityMetrics_ReportsEachBranch_AndSharedCodeOnce()
+    {
+        var (loaded, resolver) = Demo($$"""
+            public static class Io
+            {
+                public static int Both(int x) { {{Branches}} return 0; }
+            #if NET48
+                public static int Old(int x) { {{Branches}} return 0; }
+            #else
+                public static int New(int x) { {{Branches}} return 0; }
+            #endif
+            }
+            """);
+
+        var found = GetComplexityMetricsLogic.Execute(loaded, resolver, null, threshold: 2);
+
+        Assert.Equal(
+            [("Both", 4, Net10), ("New", 4, Net10), ("Old", 4, Net48)],
+            found.Select(f => (f.MethodName, f.Complexity, f.Project)).Order());
+    }
+
+    // An attribute or modifier under #if moves the start of the declaration, not its name.
+    [Theory]
+    [InlineData("NET48", Net48)]
+    [InlineData("NET10", Net10)]
+    public void GetComplexityMetrics_MemberDiffersPerFramework_IsOneRowWithTheHighestScore(string complexOn, string expected)
+    {
+        var (loaded, resolver) = Demo($$"""
+            public class Io
+            {
+            #if NET48
+                [System.Obsolete]
+            #endif
+                public int Parse(int x)
+                {
+                    if (x == 0) return 0;
+            #if {{complexOn}}
+                    {{Branches}}
+            #endif
+                    return 9;
+                }
+            }
+            """);
+
+        foreach (var threshold in new[] { 1, 4 })
+        {
+            var found = Assert.Single(GetComplexityMetricsLogic.Execute(loaded, resolver, null, threshold));
+            Assert.Equal(("Parse", 5, expected), (found.MethodName, found.Complexity, found.Project));
+        }
+    }
+
+    // The score that picks the framework is the selected metric's.
+    [Theory]
+    [InlineData(ComplexityMetricKind.Cyclomatic, Net10)]
+    [InlineData(ComplexityMetricKind.Cognitive, Net48)]
+    public void GetComplexityMetrics_HighestScore_IsThatOfTheSelectedMetric(ComplexityMetricKind metric, string expected)
+    {
+        var (loaded, resolver) = Demo($$"""
+            public class Io
+            {
+                public int Parse(int x)
+                {
+            #if NET10
+                    switch (x) { case 1: return 1; case 2: return 2; case 3: return 3; case 4: return 4; case 5: return 5; }
+            #else
+                    if (x > 1) { if (x > 2) { if (x > 3) { return 3; } } }
+            #endif
+                    return 0;
+                }
+            }
+            """);
+
+        Assert.Equal(expected, Assert.Single(GetComplexityMetricsLogic.Execute(loaded, resolver, null, 1, metric)).Project);
+    }
+
+    [Fact]
+    public void GetComplexityMetrics_EveryKindOfMember_IsOneRow()
+    {
+        var (loaded, resolver) = Demo("""
+            public class Io
+            {
+            #if NET48
+            #endif
+                public Io() { }
+                ~Io() { }
+                public int P { get { return 1; } }
+                public int this[int i] { get { return i; } }
+                public static Io operator +(Io a, Io b) { return a; }
+                public static implicit operator int(Io a) { return 1; }
+                public static explicit operator long(Io a) { return 1; }
+                public void M() { }
+            }
+            """);
+
+        var found = GetComplexityMetricsLogic.Execute(loaded, resolver, null, threshold: 1);
+
+        Assert.Equal([5, 6, 7, 8, 9, 10, 11, 12], found.Select(f => f.Line).Order());
+    }
+
+    [Fact]
+    public void GetInstantiationOptions_ListsTheFactoriesOfEachBranchOnce()
+    {
+        var (loaded, resolver) = Demo("""
+            public class Svc { private Svc() { } public static Svc Both() => new Svc(); }
+            #if NET48
+            public static class Old { public static Svc? Make() => null; }
+            #else
+            public static class New { public static Svc? Make() => null; }
+            #endif
+            """);
+
+        var result = GetInstantiationOptionsLogic.Execute(loaded, resolver, "Svc", fromProject: null);
+
+        Assert.Equal(["New", "Old", "Svc"], result.Factories.Select(f => f.DeclaringType).Order(StringComparer.Ordinal));
+    }
+
+    // Two projects in different folders can share a name, and each registers what the file they share registers.
+    [Fact]
+    public void GetDiRegistrations_SameNamedProjectsSharingAFile_AreEachRead()
+    {
+        (string, string)[] files = [("Shared.cs", """
+            namespace Demo;
+            public interface IServiceCollection { }
+            public static class Extensions { public static IServiceCollection AddScoped<T>(this IServiceCollection s) => s; }
+            public class Foo { }
+            public static class Startup { public static void Configure(IServiceCollection s) => s.AddScoped<Foo>(); }
+            """)];
+        var (loaded, resolver) = Valid(RenameTestWorkspace.CreateCompilations(
+            ("Common", "One.Common", [], files), ("Common", "Two.Common", [], files)));
+
+        Assert.Equal(2, GetDiRegistrationsLogic.Execute(loaded, resolver, "Foo").Count);
+    }
+
+    // ---- type-index tools ------------------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Demo")]
+    public void FindUnusedSymbols_ReportsEachBranch_AndSharedCodeOnce(string? project)
+    {
+        var (loaded, resolver) = Demo("""
+            public class Io
+            {
+                public void Both() { }
+            #if NET48
+                public void Old() { }
+                public void OldUsed() { }
+            #else
+                public void New() { }
+            #endif
+            }
+            public class Entry
+            {
+                public static void Main(Io io)
+                {
+            #if NET48
+                    io.OldUsed();
+            #endif
+                }
+            }
+            """);
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, project, includeInternal: false);
+
+        Assert.Equal(
+            [("Io.Both", Net10), ("Io.New", Net10), ("Io.Old", Net48)],
+            items.Select(i => (i.SymbolName, i.Project)).Order());
+    }
+
+    // A whole type is one row, and its members none, also when each framework declares it in a file of its own.
+    [Fact]
+    public void FindUnusedSymbols_UnusedType_IsOneRow()
+    {
+        var (loaded, resolver) = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [("Demo/A.cs", "public partial class Lost { public void New() { } }"), ("Demo/Lost.cs", "public partial class Lost { }"), ("Demo/N.cs", "public class Split { }")]),
+            (Net48, "Demo", [], [("Demo/Lost.cs", "public partial class Lost { }"), ("Demo/O.cs", "public class Split { public void Old() { } }")])));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Equal([("Lost", Net10), ("Split", Net10)], items.Select(i => (i.SymbolName, i.Project)).Order());
+    }
+
+    // One symbol, though each framework declares it in a file of its own.
+    [Fact]
+    public void FindUnusedSymbols_MemberDeclaredPerFramework_IsOneRow()
+    {
+        const string Shared = "public partial class Io { } public class Entry { public static void Main(Io io) { } }";
+        const string Part = "public partial class Io { public void Lost(int x) { } }";
+        var (loaded, resolver) = Valid(RenameTestWorkspace.CreateCompilations(
+            (Net10, "Demo", [], [("Demo/Io.cs", Shared), ("Demo/Io.net10.cs", Part)]),
+            (Net48, "Demo", [], [("Demo/Io.cs", Shared), ("Demo/Io.net48.cs", Part)])));
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Equal([("Io.Lost", Net10)], items.Select(i => (i.SymbolName, i.Project)));
+    }
+
+    // One declaration with another signature per framework is still one place to delete.
+    [Fact]
+    public void FindUnusedSymbols_SignatureDiffersPerFramework_IsOneRow()
+    {
+        var (loaded, resolver) = Demo("""
+            public class Io
+            {
+                public void Lost(
+            #if NET48
+                    int x
+            #else
+                    long x
+            #endif
+                    ) { }
+            }
+            public class Entry { public static void Main(Io io) { } }
+            """);
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Equal([("Io.Lost", Net10)], items.Select(i => (i.SymbolName, i.Project)));
+    }
+
+    // What one framework makes of a type counts for all: an entry point, or a class of extension methods, is not dead
+    // code because another framework leaves the method out.
+    [Fact]
+    public void FindUnusedSymbols_TypeSkippedForOneFramework_IsNotReportedForAnother()
+    {
+        var (loaded, resolver) = Demo("""
+            public static class Setup
+            {
+            #if NET10
+                public static void Add(this string s) { }
+            #endif
+                public static void Helper() { }
+            }
+            public class Program
+            {
+            #if NET10
+                public static void Main() { }
+            #endif
+                public void Helper() { }
+            }
+            """);
+
+        var (items, _) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Empty(items);
+    }
+
+    [Fact]
+    public void FindUnusedSymbols_FilteredSymbol_IsCountedOnce()
+    {
+        var (loaded, resolver) = Demo("""
+            using System.CodeDom.Compiler;
+            namespace System.CodeDom.Compiler { public class GeneratedCodeAttribute(string tool, string version) : System.Attribute; }
+            namespace Demo
+            {
+                [GeneratedCode("t", "1")] public class Gen { }
+                public class Io
+                {
+                    [GeneratedCode("t", "1")] public void Both() { }
+            #if NET48
+                    [GeneratedCode("t", "1")] public void Old() { }
+            #endif
+                }
+                public class Entry { public static void Main(Io io) { } }
+            }
+            """.Replace("using System.CodeDom.Compiler;\n", "", StringComparison.Ordinal)
+            .Replace("[GeneratedCode(", "[System.CodeDom.Compiler.GeneratedCode(", StringComparison.Ordinal));
+
+        var (_, counts) = FindUnusedSymbolsLogic.Execute(loaded, resolver, null, includeInternal: false);
+
+        Assert.Equal(3, counts["generated"]);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Demo")]
+    public void FindNamingViolations_ReportsEachBranch_AndSharedCodeOnce(string? project)
+    {
+        var (loaded, resolver) = Demo("""
+            public class both
+            {
+                public void Run(int X) { }
+            #if NET48
+                public void old() { }
+                private int counter;
+            #else
+                public void fresh() { }
+            #endif
+            }
+            #if NET48
+            public interface Old { }
+            #endif
+            """);
+
+        var found = FindNamingViolationsLogic.Execute(loaded, resolver, project);
+
+        Assert.Equal(
+            [("Old", Net48), ("X", Net10), ("both", Net10), ("counter", Net48), ("fresh", Net10), ("old", Net48)],
+            found.Select(f => (f.SymbolName, f.Project)).OrderBy(f => f.SymbolName, StringComparer.Ordinal));
+    }
+
+    private const string Members = "public int A; public int B; public int C; public int D;";
+
+    // The row has the numbers of one framework, the one where the type is largest.
+    [Theory]
+    [InlineData("NET48", Net48)]
+    [InlineData("NET10", Net10)]
+    public void FindLargeClasses_TypeDiffersPerFramework_IsOneRowWithTheLargestVersion(string largeOn, string expected)
+    {
+        var (loaded, resolver) = Demo($$"""
+            public class Big
+            {
+                public int Z;
+            #if {{largeOn}}
+                {{Members}}
+            #endif
+            }
+            """);
+
+        foreach (var maxMembers in new[] { 0, 3 })
+        {
+            var found = Assert.Single(FindLargeClassesLogic.Execute(loaded, resolver, null, maxMembers, maxLines: 500));
+            Assert.Equal(("Big", 5, expected), (found.TypeName, found.MemberCount, found.Project));
+        }
+    }
+
+    [Theory]
+    [InlineData("NET48", Net48)]
+    [InlineData("NET10", Net10)]
+    public void FindGodObjects_TypeDiffersPerFramework_IsOneRowWithTheLargestVersion(string largeOn, string expected)
+    {
+        var (loaded, resolver) = Demo($$"""
+            namespace Far { public class Thing { } }
+            namespace Near
+            {
+                public class God
+                {
+                    public Far.Thing? T;
+            #if {{largeOn}}
+                    {{Members}}
+            #endif
+                }
+            }
+            """);
+
+        foreach (var minimum in new[] { 1, 4 })
+        {
+            var found = Assert.Single(FindGodObjectsLogic.Execute(loaded, resolver, null, 1, minimum, minimum, 1, 1).Types);
+            Assert.Equal(("Near.God", 5, expected), (found.TypeName, found.MemberCount, found.Project));
+        }
+    }
+
+    // ---- get_project_health ----------------------------------------------------------------------------------------
+
+    // The test project compiles the more complex version of the file it links, and its rows are left out.
+    [Fact]
+    public void GetProjectHealth_FileLinkedIntoATestProject_StillCountsForTheProductionProject()
+    {
+        string Method(string extra) => "if (x == 1) return 1; if (x == 2) return 2; if (x == 3) return 3; if (x == 4) return 4; if (x == 5) return 5; "
+            + "if (x == 6) return 6; if (x == 7) return 7; if (x == 8) return 8; if (x == 9) return 9; if (x == 10) return 10;\n" + extra;
+        (string, string)[] files = [("Shared.cs", $$"""
+            public class Io
+            {
+                public int Parse(int x)
+                {
+                    {{Method("#if TESTS\n if (x == 11) return 11;\n#endif\n")}}
+                    return 0;
+                }
+            }
+            """)];
+        var (loaded, _) = Valid(RenameTestWorkspace.CreateCompilations(
+            ("App", "App", [], files), ("App.Tests", "App.Tests", ["TESTS"], files)));
+        var solution = loaded.Solution;
+        var tests = solution.Projects.Single(p => p.Name == "App.Tests");
+        solution = solution.AddMetadataReference(
+            tests.Id, MetadataReference.CreateFromImage([], filePath: "/packages/xunit.core.dll"));
+        loaded = new LoadedSolution { Solution = solution, Compilations = loaded.Compilations };
+
+        var row = Assert.Single(GetProjectHealthLogic.Execute(loaded, new SymbolResolver(loaded), null, 5).Projects);
+
+        Assert.Equal(("App", 1), (row.Project, row.Counts.ComplexityHotspots));
+    }
+}

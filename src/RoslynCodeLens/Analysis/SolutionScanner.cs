@@ -1,4 +1,6 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace RoslynCodeLens.Analysis;
 
@@ -16,23 +18,39 @@ namespace RoslynCodeLens.Analysis;
 /// much as the filtering saves.
 /// </para>
 /// </param>
+/// <param name="Identity">
+/// The file the tree is a copy of, see <see cref="SolutionScanner.TreeIdentity"/>. A file with <c>#if</c> is scanned
+/// once per compilation, so a caller reports a finding once by its identity and position, not by its tree.
+/// </param>
 public sealed record ScanTree(
     ProjectId ProjectId,
     string ProjectName,
     Compilation Compilation,
     SyntaxTree Tree,
     SyntaxNode Root,
+    string Identity,
     Func<SemanticModel> SemanticModel);
 
 /// <summary>
 /// The enumeration half — and only the enumeration half — of a solution-wide syntax scan:
-/// which trees a tool should look at, exactly once each. What to ask of each node stays with the
+/// which trees a tool should look at, each distinct one once. What to ask of each node stays with the
 /// caller, because the tools that use this ask genuinely different questions.
 /// </summary>
 public static class SolutionScanner
 {
     /// <summary>
-    /// Every non-generated tree in the solution, deduped.
+    /// Every non-generated tree in the solution, deduped: a file that several compilations share is walked once.
+    /// <para>
+    /// A file with <c>#if</c> is the exception. Each compilation parses it with its own preprocessor symbols, so its
+    /// copies differ, and walking only the first would miss the code in the branch of another target framework. Such a
+    /// file is walked once per compilation, so the caller meets the code outside the branches several times and MUST
+    /// report a finding there once, by <see cref="ScanTree.Identity"/> and position.
+    /// </para>
+    /// <para>
+    /// A shared file without <c>#if</c> is walked once even where the compilations bind a name in it differently, say
+    /// through their own global using aliases: that is rare enough that walking every shared file per compilation is
+    /// not worth its cost.
+    /// </para>
     /// </summary>
     /// <param name="projectFilter">
     /// Receives a project's id AND name; returning false skips the whole compilation before any of
@@ -60,7 +78,7 @@ public static class SolutionScanner
     /// different things per caller: a linked file has one namespace across compilations but a
     /// DIFFERENT project per compilation, so a caller working in project terms must see it once per
     /// project or it silently loses every project after the first. Null — the common case — dedupes
-    /// on tree identity alone.
+    /// on tree identity, and walks a file with <c>#if</c> per compilation.
     /// <para>
     /// The id is there for the same reason as in <paramref name="projectFilter"/>: two projects in
     /// different folders can share a name, and a key built from the name alone walks a file they
@@ -98,7 +116,7 @@ public static class SolutionScanner
         bool includeGenerated = false,
         CancellationToken cancellationToken = default)
     {
-        var walked = new HashSet<(string Scope, string Identity)>();
+        var walked = new Dictionary<(string Scope, string Identity), Walked>();
         modelFactory ??= static (compilation, tree) => compilation.GetSemanticModel(tree);
         rootFactory ??= static (tree, ct) => tree.GetRoot(ct);
 
@@ -138,7 +156,10 @@ public static class SolutionScanner
                 // compilations, and deciding the duplicate after building a ScanTree would parse it
                 // four times to throw three away.
                 var scope = scopeDiscriminator?.Invoke(projectId, projectName, tree) ?? string.Empty;
-                if (!walked.Add((scope, TreeIdentity(tree, cancellationToken))))
+                var identity = TreeIdentity(tree, cancellationToken);
+                if (!walked.TryGetValue((scope, identity), out var earlier))
+                    walked[(scope, identity)] = new Walked(tree, projectId);
+                else if (!earlier.IsWalkedAgainIn(projectId, cancellationToken))
                     continue;
 
                 var compilationForModel = compilation;
@@ -152,10 +173,34 @@ public static class SolutionScanner
                     compilation,
                     tree,
                     rootFactory(tree, cancellationToken),
+                    identity,
                     () => model.Value);
             }
         }
     }
+
+    /// <summary>The compilations that have walked one file, and whether another one has to walk it too.</summary>
+    private sealed class Walked(SyntaxTree first, ProjectId firstProject)
+    {
+        private readonly HashSet<ProjectId> _projects = [firstProject];
+        private bool? _isConditional;
+
+        /// <summary>
+        /// Asked of the FIRST copy, which is parsed already, and only once a second one turns up: an <c>#if</c> is in
+        /// every copy of its file, so a copy that is not going to be walked need not be parsed to find that out.
+        /// </summary>
+        public bool IsWalkedAgainIn(ProjectId projectId, CancellationToken cancellationToken)
+            => (_isConditional ??= HasConditionalDirectives(first, cancellationToken)) && _projects.Add(projectId);
+    }
+
+    /// <summary>
+    /// Whether the tree holds an <c>#if</c> (every <c>#elif</c> follows one), so compilations with
+    /// different preprocessor symbols see different code in it. A <c>#region</c>, <c>#pragma</c> or
+    /// <c>#nullable</c> leaves the code the same.
+    /// </summary>
+    private static bool HasConditionalDirectives(SyntaxTree tree, CancellationToken cancellationToken)
+        => tree.GetRoot(cancellationToken) is CSharpSyntaxNode { ContainsDirectives: true } root
+            && root.GetFirstDirective(d => d is IfDirectiveTriviaSyntax) is not null;
 
     /// <summary>
     /// A stable per-tree key for the walk dedupe. File path when there is one; otherwise a hash of

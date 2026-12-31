@@ -27,88 +27,157 @@ public static class FindUnusedSymbolsLogic
         var counts = NewCounts();
         var interfaceImplementations = CollectInterfaceImplementations(resolver);
 
-        foreach (var type in resolver.TypesIn(filter))
+        foreach (var instances in resolver.InstancesIn(filter))
         {
-            if (!type.Locations.Any(l => l.IsInSource)) continue;
-
             // The members of an extension block are checked with those of the class around it.
-            if (type.IsExtension) continue;
+            var representative = instances[0];
+            if (representative.IsExtension || !representative.Locations.Any(l => l.IsInSource)) continue;
 
-            var projectName = resolver.GetProjectName(type);
-            if (ShouldSkipType(type, includeInternal)) continue;
+            // What one target framework makes of a type holds for the type: an entry point or a class with extension
+            // methods is no dead code because another framework leaves the method out.
+            var everyInstance = resolver.GetAllInstances(representative);
+            if (everyInstance.Any(HasEntryPoint)) continue;
 
-            var (typeFile, typeLine) = resolver.GetFileAndLine(type);
-            var markupSource = resolver.GetMarkupSource(typeFile);
+            var isExtensionMethodClass = everyInstance.Any(HasExtensionMethods);
+            var isTypeUsed = new Lazy<bool>(
+                () => instances.Any(i => IsUsed(i, referencedSymbols, interfaceImplementations, shared)));
 
-            // Razor infrastructure (_Imports.razor, _ViewImports/_ViewStart.cshtml) compiles to a
-            // type nothing ever names, so it looks unused by construction — but deleting the file
-            // strips every component's using directives and breaks the build. Reporting it is
-            // worse than silent: it is confidently actionable and wrong.
-            if (IsMarkupInfrastructure(markupSource))
-                continue;
+            // Each target framework's version of the type is checked, because #if and files of its own can give it
+            // other members. The type, a member they share and a reason to leave the type out count once.
+            var isTypeReported = false;
+            var countedReasons = new HashSet<DeadCodeFilters.Reason>();
+            var handled = new HandledMembers(resolver);
 
-            // An extension block has no name to report, and the class also has a static method for each member of its
-            // blocks. Those stand for the members the user wrote, so the members of the blocks are checked instead.
-            var blockMembers = type.GetTypeMembers().Where(t => t.IsExtension).SelectMany(t => t.GetMembers()).ToList();
-            var blockImplementations = blockMembers.SelectMany(ExtensionImplementations).ToHashSet<ISymbol>(SymbolEqualityComparer.Default);
-            var ownMembers = type.GetMembers().Where(m => !blockImplementations.Contains(m)).ToList();
-
-            // A static class with extension methods is likely DI setup, so neither it nor its own members are reported.
-            var isExtensionMethodClass = type.IsStatic && ownMembers.Any(m => m is IMethodSymbol { IsExtensionMethod: true });
-            if (isExtensionMethodClass && blockMembers.Count == 0) continue;
-
-            var typeReason = ClassifyWithLocation(type, resolver);
-            if (typeReason != DeadCodeFilters.Reason.None)
+            foreach (var type in instances)
             {
-                counts[KeyFor(typeReason)]++;
-                continue;
-            }
+                if (ShouldSkipType(type, includeInternal)) continue;
 
-            var members = isExtensionMethodClass ? blockMembers : ownMembers.Concat(blockMembers);
-            if (!isExtensionMethodClass && !IsUsed(type, referencedSymbols, interfaceImplementations, shared))
-            {
-                // BenchmarkDotNet discovers a benchmark class by reflection. Count it as filtered,
-                // then still walk its members so a dead helper inside it is reported.
-                if (DeadCodeFilters.IsBenchmarkType(type))
+                var projectName = resolver.GetProjectName(type);
+                var (typeFile, typeLine) = resolver.GetFileAndLine(type);
+                var markupSource = resolver.GetMarkupSource(typeFile);
+
+                // Razor infrastructure (_Imports.razor, _ViewImports/_ViewStart.cshtml) compiles to a
+                // type nothing ever names, so it looks unused by construction — but deleting the file
+                // strips every component's using directives and breaks the build. Reporting it is
+                // worse than silent: it is confidently actionable and wrong.
+                if (IsMarkupInfrastructure(markupSource))
+                    continue;
+
+                // A static class with extension methods is likely DI setup, so neither it nor its own members are reported.
+                var (ownMembers, blockMembers) = MembersToCheck(type);
+                if (isExtensionMethodClass && blockMembers.Count == 0) continue;
+
+                var typeReason = ClassifyWithLocation(type, resolver);
+                if (typeReason != DeadCodeFilters.Reason.None)
                 {
-                    counts[KeyFor(DeadCodeFilters.Reason.Benchmark)]++;
-                    CollectUnusedMembers(type, members, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results, counts);
+                    CountOnce(typeReason);
                     continue;
                 }
 
-                results.Add(new UnusedSymbolInfo(
-                    type.ToDisplayString(), type.TypeKind.ToString(),
-                    typeFile, typeLine, projectName, resolver.IsGenerated(typeFile),
-                    markupSource));
-                continue;
+                if (!isExtensionMethodClass && !isTypeUsed.Value)
+                {
+                    // BenchmarkDotNet discovers a benchmark class by reflection. Count it as filtered,
+                    // then still walk its members so a dead helper inside it is reported.
+                    if (!DeadCodeFilters.IsBenchmarkType(type))
+                    {
+                        if (!isTypeReported)
+                        {
+                            results.Add(new UnusedSymbolInfo(
+                                type.ToDisplayString(), type.TypeKind.ToString(),
+                                typeFile, typeLine, projectName, resolver.IsGenerated(typeFile),
+                                markupSource));
+                        }
+                        isTypeReported = true;
+                        continue;
+                    }
+
+                    CountOnce(DeadCodeFilters.Reason.Benchmark);
+                }
+
+                CollectUnusedMembers(
+                    type, isExtensionMethodClass ? blockMembers : ownMembers.Concat(blockMembers), referencedSymbols,
+                    interfaceImplementations, shared, includeInternal, projectName, resolver, handled, results, counts);
             }
 
-            CollectUnusedMembers(
-                type, members, referencedSymbols, interfaceImplementations, shared, includeInternal, projectName, resolver, results,
-                counts);
+            void CountOnce(DeadCodeFilters.Reason reason)
+            {
+                if (countedReasons.Add(reason))
+                    counts[KeyFor(reason)]++;
+            }
         }
 
         return (results, counts);
     }
 
+    private static bool HasEntryPoint(INamedTypeSymbol type) => type.GetMembers("Main").Length > 0;
+
+    private static bool HasExtensionMethods(INamedTypeSymbol type) =>
+        type.IsStatic && MembersToCheck(type).Own.Any(m => m is IMethodSymbol { IsExtensionMethod: true });
+
+    /// <summary>
+    /// The members of <paramref name="type"/> itself, and those of its extension blocks. A block has no name to report,
+    /// and the class also has a static method for each member of its blocks. Those stand for the members the user wrote,
+    /// so the members of the blocks are checked instead.
+    /// </summary>
+    private static (List<ISymbol> Own, List<ISymbol> Blocks) MembersToCheck(INamedTypeSymbol type)
+    {
+        var blockMembers = type.GetTypeMembers().Where(t => t.IsExtension).SelectMany(t => t.GetMembers()).ToList();
+        var blockImplementations = blockMembers.SelectMany(ExtensionImplementations).ToHashSet<ISymbol>(SymbolEqualityComparer.Default);
+        return (type.GetMembers().Where(m => !blockImplementations.Contains(m)).ToList(), blockMembers);
+    }
+
+    /// <summary>
+    /// The members of one type that are reported or counted already, for an earlier target framework. A member of the
+    /// next one is the same when it has the same signature, though each framework may declare it in a file of its own, or
+    /// when it is the same declaration, though <c>#if</c> may give it another signature.
+    /// </summary>
+    private sealed class HandledMembers(SymbolResolver resolver)
+    {
+        private readonly HashSet<ISymbol> _symbols = new(new StaticAwareComparer(resolver.SymbolComparer));
+        private readonly HashSet<(string File, int Start)> _declarations = [];
+        private readonly List<ISymbol> _ofThisInstance = [];
+
+        public bool Contains(ISymbol member) => _symbols.Contains(member) || Declarations(member).Any(_declarations.Contains);
+
+        public void Add(ISymbol member) => _ofThisInstance.Add(member);
+
+        /// <summary>
+        /// Two members of one instance are never the same one, though the comparer takes the members of two extension
+        /// blocks for it, so the members of an instance count only for the instances after it.
+        /// </summary>
+        public void EndInstance()
+        {
+            _symbols.UnionWith(_ofThisInstance);
+            _declarations.UnionWith(_ofThisInstance.SelectMany(Declarations));
+            _ofThisInstance.Clear();
+        }
+
+        private static IEnumerable<(string File, int Start)> Declarations(ISymbol member)
+            => member.Locations
+                .Where(l => !string.IsNullOrEmpty(l.SourceTree?.FilePath))
+                .Select(l => (l.SourceTree!.FilePath, l.SourceSpan.Start));
+    }
+
     private static void CollectUnusedMembers(
         INamedTypeSymbol type, IEnumerable<ISymbol> members, HashSet<ISymbol> referencedSymbols,
         HashSet<ISymbol> interfaceImplementations, SharedDeclarations shared, bool includeInternal, string projectName,
-        SymbolResolver resolver, List<UnusedSymbolInfo> results, Dictionary<string, int> counts)
+        SymbolResolver resolver, HandledMembers handled, List<UnusedSymbolInfo> results, Dictionary<string, int> counts)
     {
         foreach (var member in members)
         {
-            if (ShouldSkipMember(member, includeInternal, interfaceImplementations)) continue;
+            if (ShouldSkipMember(member, includeInternal, interfaceImplementations) || handled.Contains(member)) continue;
 
             var memberReason = ClassifyWithLocation(member, resolver);
             if (memberReason != DeadCodeFilters.Reason.None)
             {
+                handled.Add(member);
                 counts[KeyFor(memberReason)]++;
                 continue;
             }
 
             if (!IsUsed(member, referencedSymbols, interfaceImplementations, shared))
             {
+                handled.Add(member);
                 var (file, line) = resolver.GetFileAndLine(member);
                 var kind = member switch
                 {
@@ -124,6 +193,8 @@ public static class FindUnusedSymbolsLogic
                     resolver.GetMarkupSource(file)));
             }
         }
+
+        handled.EndInstance();
     }
 
     /// <summary>
@@ -472,11 +543,6 @@ public static class FindUnusedSymbolsLogic
 
         // Skip interfaces
         if (type.TypeKind == TypeKind.Interface)
-            return true;
-
-        // Skip types containing a "Main" method (entry points)
-        var mainMembers = type.GetMembers("Main");
-        if (mainMembers.Length > 0)
             return true;
 
         return false;

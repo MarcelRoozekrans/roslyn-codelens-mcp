@@ -509,28 +509,22 @@ public partial class SymbolResolver
     public IReadOnlyList<INamedTypeSymbol> AllTypes => _allTypes;
 
     /// <summary>
-    /// <see cref="AllTypes"/> of the projects that pass <paramref name="filter"/>, each as the instance that such a project
-    /// declares. <see cref="AllTypes"/> holds a multi-targeted project's type for one target framework only, so a filter
-    /// that names another one gets the counterpart that framework compiles.
+    /// <see cref="AllTypes"/> of the projects that pass <paramref name="filter"/>, each with every instance that such a
+    /// project declares, in a stable order. <see cref="AllTypes"/> holds a multi-targeted project's type for one target
+    /// framework only, and the others can compile it differently, under <c>#if</c> or in files of their own. The instances
+    /// are one type, so a tool that checks each of them reports what they share once.
     /// </summary>
-    internal IEnumerable<INamedTypeSymbol> TypesIn(Analysis.ProjectSelector filter)
+    internal IEnumerable<IReadOnlyList<INamedTypeSymbol>> InstancesIn(Analysis.ProjectSelector filter)
     {
         foreach (var type in _allTypes)
         {
-            if (filter.Matches(GetProjectName(type)))
-            {
-                yield return type;
-            }
-            else if (_targetFrameworkCounterparts.TryGetValue(type, out var counterparts)
-                && counterparts.FirstOrDefault(c => filter.Matches(GetProjectName(c))) is { } counterpart)
-            {
-                // One, except for an extension block that this framework declares in parts.
-                foreach (var part in counterparts)
-                {
-                    if (SymbolEqualityComparer.Default.Equals(part.ContainingAssembly, counterpart.ContainingAssembly))
-                        yield return part;
-                }
-            }
+            // An extension block that a target framework declares in parts has an instance per part.
+            IEnumerable<INamedTypeSymbol> instances = _targetFrameworkCounterparts.TryGetValue(type, out var counterparts)
+                ? [type, .. counterparts]
+                : [type];
+            var matching = instances.Where(i => filter.Matches(GetProjectName(i))).ToList();
+            if (matching.Count > 0)
+                yield return matching;
         }
     }
 
