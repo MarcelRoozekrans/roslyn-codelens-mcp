@@ -20,6 +20,7 @@ public sealed class FileChangeTracker : IDisposable
     private readonly string _solutionDir;
     private readonly Action<FileSystemWatcher> _startWatcher;
     private readonly TimeSpan _debounce;
+    private readonly bool _macOS;
     private readonly Lock _lock = new();
     private Timer? _debounceTimer;
     private readonly HashSet<string> _pendingChanges = new(SolutionLoader.PathComparer);
@@ -47,16 +48,21 @@ public sealed class FileChangeTracker : IDisposable
     /// a host that has no file-watch handle left without using one.</param>
     /// <param name="debounce">How long to collect changes before classifying them, 200 ms by default. Injected by
     /// tests, so that a change stays pending until a query asks for it.</param>
+    /// <param name="macOS">Whether watcher errors mean what they mean on macOS, by default only there. Injected by
+    /// tests, so that they cover it on every platform.</param>
     internal FileChangeTracker(
-        LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null)
-        : this(solutionPath, startWatcher, debounce)
+        LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null,
+        bool? macOS = null)
+        : this(solutionPath, startWatcher, debounce, macOS)
     {
         UpdateMappings(loaded);
     }
 
     /// <inheritdoc cref="FileChangeTracker(string)"/>
-    internal FileChangeTracker(string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null)
+    internal FileChangeTracker(
+        string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null, bool? macOS = null)
     {
+        _macOS = macOS ?? OperatingSystem.IsMacOS();
         _debounce = debounce ?? TimeSpan.FromMilliseconds(200);
         _fileToProjects = new Dictionary<string, List<ProjectId>>(SolutionLoader.PathComparer);
         _reverseDeps = new Dictionary<ProjectId, List<ProjectId>>();
@@ -135,6 +141,9 @@ public sealed class FileChangeTracker : IDisposable
         /// <summary>The first error that left something unwatched, or null. Guarded by the tracker's lock.</summary>
         public string? Failure { get; set; }
 
+        /// <summary>The thread that starts the watchers, or null once it is done. Guarded by the tracker's lock.</summary>
+        public int? StartingThreadId { get; set; }
+
         public void Dispose()
         {
             foreach (var watcher in Watchers)
@@ -150,7 +159,7 @@ public sealed class FileChangeTracker : IDisposable
     /// </summary>
     private WatcherGroup StartWatchers()
     {
-        var group = new WatcherGroup();
+        var group = new WatcherGroup { StartingThreadId = Environment.CurrentManagedThreadId };
         string? failure = null;
         try
         {
@@ -172,6 +181,7 @@ public sealed class FileChangeTracker : IDisposable
 
         lock (_lock)
         {
+            group.StartingThreadId = null;
             group.Failure ??= failure;
             if (group.Failure is null)
                 return group;
@@ -204,7 +214,10 @@ public sealed class FileChangeTracker : IDisposable
             if (_disposed)
                 return;
 
-            if (ReportsLostChanges(error, OperatingSystem.IsMacOS()))
+            // macOS reports a failed start before the start returns, and lost changes from a thread of the runtime. That
+            // can happen while another watcher starts, so it takes the thread to tell them apart.
+            var duringStart = group.StartingThreadId == Environment.CurrentManagedThreadId;
+            if (ReportsLostChanges(error, _macOS, duringStart))
                 RequireFullReloadLocked();
             else
                 group.Failure ??= error.Message;
@@ -214,10 +227,10 @@ public sealed class FileChangeTracker : IDisposable
     /// <summary>
     /// Whether the error says that changes were lost while the watcher goes on. macOS reports that as a plain
     /// <see cref="IOException"/>, the type that Linux uses for the watch limit. A watcher that could not start raises the
-    /// same type on macOS, and is not told apart.
+    /// same type on macOS, but on the thread that starts it: <paramref name="duringStart"/>.
     /// </summary>
-    internal static bool ReportsLostChanges(Exception error, bool macOS) =>
-        error is InternalBufferOverflowException || (macOS && error.GetType() == typeof(IOException));
+    internal static bool ReportsLostChanges(Exception error, bool macOS, bool duringStart) =>
+        error is InternalBufferOverflowException || (macOS && !duringStart && error.GetType() == typeof(IOException));
 
     private FileSystemWatcher CreateWatcher(string solutionDir, string ext)
     {

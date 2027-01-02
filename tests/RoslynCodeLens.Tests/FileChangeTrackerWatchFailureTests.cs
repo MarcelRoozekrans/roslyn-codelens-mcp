@@ -440,14 +440,76 @@ public class FileChangeTrackerWatchFailureTests
     }
 
     [Theory]
-    [InlineData(typeof(InternalBufferOverflowException), false, true)]
-    [InlineData(typeof(InternalBufferOverflowException), true, true)]
-    [InlineData(typeof(IOException), false, false)] // the watch limit, on Linux
-    [InlineData(typeof(IOException), true, true)]
-    [InlineData(typeof(DirectoryNotFoundException), true, false)] // the watched folder is gone
-    [InlineData(typeof(Win32Exception), false, false)]
-    public void LostChanges_AreAnIOExceptionOnMacOS(Type error, bool macOS, bool lost) =>
-        Assert.Equal(lost, FileChangeTracker.ReportsLostChanges((Exception)Activator.CreateInstance(error)!, macOS));
+    [InlineData(typeof(InternalBufferOverflowException), false, false, true)]
+    [InlineData(typeof(InternalBufferOverflowException), false, true, true)]
+    [InlineData(typeof(InternalBufferOverflowException), true, false, true)]
+    [InlineData(typeof(IOException), false, false, false)] // the watch limit, on Linux
+    [InlineData(typeof(IOException), true, false, true)]
+    [InlineData(typeof(IOException), true, true, false)] // the watcher could not start
+    [InlineData(typeof(DirectoryNotFoundException), true, false, false)] // the watched folder is gone
+    [InlineData(typeof(Win32Exception), false, false, false)]
+    public void LostChanges_AreAnIOExceptionOnMacOS(Type error, bool macOS, bool duringStart, bool lost) =>
+        Assert.Equal(lost, FileChangeTracker.ReportsLostChanges(
+            (Exception)Activator.CreateInstance(error)!, macOS, duringStart));
+
+    // macOS reports a watcher that could not start before the start returns, with the same type as lost changes.
+    [Fact]
+    public void WatcherCannotStartOnMacOS_TrackerSaysItIsNotWatchingUntilARetry()
+    {
+        var canStart = false;
+        var watchers = new List<FileSystemWatcher>();
+        var disposed = new List<FileSystemWatcher>();
+        var record = Recording(watchers, disposed);
+        using var tracker = new FileChangeTracker(LoadedSolution.Empty, SolutionPath, watcher =>
+        {
+            record(watcher);
+            if (!canStart)
+                WatcherErrors.Raise(watcher, new IOException("Failed to start the EventStream"));
+        }, macOS: true);
+
+        Assert.Contains("EventStream", tracker.WatchFailure, StringComparison.Ordinal);
+        Assert.False(tracker.HasStaleProjects);
+        Assert.Single(watchers);
+        Assert.Equal(watchers, disposed);
+
+        canStart = true;
+
+        Assert.True(tracker.RetryWatching());
+        Assert.Null(tracker.WatchFailure);
+    }
+
+    // Lost changes come from the runtime's own thread, and can do so while another watcher still starts.
+    [Fact]
+    public void ChangesLostOnMacOSWhileAnotherWatcherStarts_ForceAFullReload()
+    {
+        var watchers = new List<FileSystemWatcher>();
+        using var tracker = new FileChangeTracker(LoadedSolution.Empty, SolutionPath, watcher =>
+        {
+            watchers.Add(watcher);
+            if (watchers.Count != 3)
+                return;
+            var runLoop = new Thread(() => WatcherErrors.Raise(watchers[0], new IOException("Too many changes at once.")));
+            runLoop.Start();
+            runLoop.Join();
+        }, macOS: true);
+
+        Assert.True(tracker.IsWatching);
+        Assert.Equal(5, watchers.Count);
+        Assert.True(tracker.DrainStale().RequiresFullReload);
+    }
+
+    // Raised on the thread that started the watchers, because the runtime can reuse the id of a thread that ended.
+    [Fact]
+    public void ChangesLostOnMacOSAfterTheStart_ForceAFullReload()
+    {
+        var watchers = new List<FileSystemWatcher>();
+        using var tracker = new FileChangeTracker(LoadedSolution.Empty, SolutionPath, watchers.Add, macOS: true);
+
+        WatcherErrors.Raise(watchers[0], new IOException("Too many changes at once."));
+
+        Assert.True(tracker.IsWatching);
+        Assert.True(tracker.DrainStale().RequiresFullReload);
+    }
 
     [Fact]
     public void RetryWatching_AfterTheWatchLimitIsRaised_StartsWatching()
