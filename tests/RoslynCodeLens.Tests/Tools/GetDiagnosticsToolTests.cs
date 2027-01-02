@@ -53,6 +53,61 @@ public class GetDiagnosticsToolTests
         Assert.All(filtered, d => Assert.Contains("TestLib", d.Project, StringComparison.Ordinal));
     }
 
+    // CS8019, the unused using, is hidden. The compiler has no info diagnostic here.
+    [Theory]
+    [InlineData(null, "CS0219")]
+    [InlineData("", "CS0219")]
+    [InlineData("error", "")]
+    [InlineData("warning", "CS0219")]
+    [InlineData("info", "CS0219")]
+    [InlineData("hidden", "CS0219,CS8019")]
+    [InlineData("Hidden", "CS0219,CS8019")]
+    public void GetDiagnostics_MinimumSeverity_DecidesWhatIsListed(string? severity, string expected)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(
+            ("Order.cs", "using System.Text;\nnamespace Demo;\npublic class Order { public void Add() { int unused = 5; } }"));
+
+        var ids = GetDiagnosticsLogic.Execute(loaded, resolver, null, severity).Select(d => d.Id).Order(StringComparer.Ordinal);
+
+        Assert.Equal(expected, string.Join(',', ids));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetDiagnostics_UnknownSeverity_IsRefused(bool includeAnalyzers)
+    {
+        using var tempFile = new TempTrustFile();
+        var trustStore = new RoslynCodeLens.Security.TrustStore(tempFile.Path);
+        var allowlist = new RoslynCodeLens.Security.AnalyzerAllowlist("nuget-and-solution-bin", RoslynCodeLens.Security.AnalyzerAllowlist.DefaultNugetGlobal(), dotnetSdkRoot: null);
+
+        // Before the trust check, which would send the caller to the user for a call that fails anyway.
+        var ex = await Assert.ThrowsAsync<McpToolException>(() => GetDiagnosticsLogic.ExecuteAsync(
+            _loaded, _resolver, null, "nonsense", includeAnalyzers, trustStore, allowlist, CancellationToken.None));
+
+        Assert.Equal(ToolErrorCode.InvalidArgument, ex.Code);
+        Assert.Contains("'error', 'warning', 'info' or 'hidden'", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("warning", "Warning")]
+    [InlineData("info", "Info,Warning")]
+    [InlineData("hidden", "Hidden,Info,Warning")]
+    public async Task GetDiagnostics_MinimumSeverity_AppliesToAnalyzers(string severity, string expected)
+    {
+        using var tempFile = new TempTrustFile();
+        var trustStore = new RoslynCodeLens.Security.TrustStore(tempFile.Path);
+        trustStore.AddSessionTrust(_loaded.Solution.FilePath!);
+        var allowlist = new RoslynCodeLens.Security.AnalyzerAllowlist("nuget-and-solution-bin", RoslynCodeLens.Security.AnalyzerAllowlist.DefaultNugetGlobal(), dotnetSdkRoot: null);
+
+        var results = await GetDiagnosticsLogic.ExecuteAsync(
+            _loaded, _resolver, null, severity, includeAnalyzers: true, trustStore, allowlist, CancellationToken.None);
+
+        var severities = results.Where(d => d.Source.StartsWith("analyzer:", StringComparison.Ordinal))
+            .Select(d => d.Severity).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal);
+        Assert.Equal(expected, string.Join(',', severities));
+    }
+
     [Fact]
     public async Task GetDiagnostics_WithAnalyzers_IncludesAnalyzerDiagnostics()
     {
