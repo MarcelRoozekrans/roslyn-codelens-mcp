@@ -68,8 +68,10 @@ public static class FindReferencesLogic
                     // getInnermostNodeForTie: a base-type entry such as `class Bar : Foo` has the
                     // same span as its type name, and the default outermost pick would hand the
                     // classifier a node with no SimpleName to read.
+                    // findInsideTrivia: a doc comment is trivia, and without it a cref yields the
+                    // declaration around the comment.
                     var node = sourceTree.GetRoot()
-                        .FindNode(location.Location.SourceSpan, getInnermostNodeForTie: true);
+                        .FindNode(location.Location.SourceSpan, findInsideTrivia: true, getInnermostNodeForTie: true);
 
                     // Resolved lazily: only the rare argument that omits an explicit `out`/`ref`
                     // (COM interop) needs a model, and the interface filter only for a member of a
