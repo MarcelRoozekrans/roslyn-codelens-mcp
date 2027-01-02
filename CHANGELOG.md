@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.30.8](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.7...v2.30.8) (2027-01-02)
+
+
+### Bug Fixes
+
+* **change_signature:** list every rewritten member in cascadedTo ([#923](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/923)) ([a4f4b69](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/a4f4b6918cd331c360992b66fc1700db41d99850)), refs [#907](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/907)
+* **get_diagnostics:** refuse an unknown severity ([#922](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/922)) ([3c37baf](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/3c37baf59f85545a9f2b9b3c2979e913690e3b79)), refs [#908](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/908)
+
 ## [2.30.7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.6...v2.30.7) (2027-01-02)
 
 
