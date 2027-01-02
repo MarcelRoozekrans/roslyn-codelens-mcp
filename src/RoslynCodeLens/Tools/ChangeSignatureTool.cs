@@ -18,8 +18,8 @@ public static class ChangeSignatureTool
                  "same-typed parameters still compiles but binds the other value), and string literals " +
                  "or serialized names; read it before applying. Cascades to overrides and interface " +
                  "implementations, rewrites named and optional arguments, and preserves an " +
-                 "extension method's `this` parameter; the overrides and implementations it also " +
-                 "rewrote are listed in `CascadedTo`. Operations apply in order: " +
+                 "extension method's `this` parameter; the base, interface, override and " +
+                 "implementing members it also rewrote are listed in `CascadedTo`. Operations apply in order: " +
                  "`remove` drops `parameter`; `reorder` takes `order`, a full permutation of the " +
                  "parameters surviving at that point; `add` appends `name` plus `type` and " +
                  "REQUIRES `callSiteValue` — the expression every existing call site will pass, " +
