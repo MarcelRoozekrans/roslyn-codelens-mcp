@@ -787,7 +787,7 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
-    /// Why this solution's files are not being watched, or <c>null</c> while they are or when it
+    /// Why this solution's files are not all being watched, or <c>null</c> while they are or when it
     /// has no tracker. See <see cref="FileChangeTracker.WatchFailure"/>.
     /// </summary>
     public string? FileWatchFailure
@@ -796,8 +796,8 @@ public sealed class SolutionManager : IDisposable
     }
 
     /// <summary>
-    /// Starts the file watchers again when they could not start before, and has the next query reload the solution,
-    /// because an edit made meanwhile reached no watcher. Does nothing while they run.
+    /// Starts the file watchers again when they could not start or left a folder unwatched, and has the next query reload
+    /// the solution, because an edit made meanwhile may have reached no watcher. Does nothing while they watch everything.
     /// </summary>
     internal void RetryWatching()
     {

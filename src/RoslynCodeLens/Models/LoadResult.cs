@@ -6,5 +6,5 @@ namespace RoslynCodeLens.Models;
 /// </summary>
 /// <param name="Path">The normalised path of the solution.</param>
 /// <param name="Loaded">The solution as it was when the call had it.</param>
-/// <param name="FileWatchWarning">The warning to show when its files are not being watched, or <c>null</c>.</param>
+/// <param name="FileWatchWarning">The warning to show when its files are not all being watched, or <c>null</c>.</param>
 public sealed record LoadResult(string Path, LoadedSolution Loaded, string? FileWatchWarning);

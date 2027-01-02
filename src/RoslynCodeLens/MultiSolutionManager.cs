@@ -177,7 +177,7 @@ public sealed class MultiSolutionManager : IDisposable
             .ToList();
     }
 
-    /// <summary>The warning to show when a solution's files are not being watched, or <c>null</c> while they are.</summary>
+    /// <summary>The warning to show when a solution's files are not all being watched, or <c>null</c> while they are.</summary>
     internal static string? DescribeWatchFailure(SolutionManager manager) =>
         manager.FileWatchFailure is { } failure ? FileChangeTracker.DescribeWatchFailure(failure) : null;
 

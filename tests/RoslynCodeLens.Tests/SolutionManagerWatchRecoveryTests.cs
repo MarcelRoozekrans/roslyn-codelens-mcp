@@ -53,6 +53,65 @@ public class SolutionManagerWatchRecoveryTests
         Assert.Null(solution.FileWatchFailure);
     }
 
+    [Fact]
+    public async Task RebuildSolution_AfterTheWatchLimitWasReached_StartsTheWatchersAgain()
+    {
+        var slnx = Path.Combine(FixtureDir, "TestSolutionAlt.slnx");
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(slnx);
+        var solution = manager.Resolve(slnx);
+        var watchers = new List<FileSystemWatcher>();
+        solution.AttachTrackerForTest(new FileChangeTracker(solution.GetLoadedSolution(), slnx, watchers.Add));
+        WatcherErrors.Raise(watchers[0], WatcherErrors.WatchLimit());
+        Assert.NotNull(solution.FileWatchFailure);
+
+        await solution.ForceReloadAsync();
+
+        Assert.Null(solution.FileWatchFailure);
+        Assert.Equal(10, watchers.Count);
+    }
+
+    [Fact]
+    public async Task WatchLimitReachedDuringARebuild_IsReportedAfterIt()
+    {
+        var slnx = Path.Combine(FixtureDir, "TestSolutionAlt.slnx");
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(slnx);
+        var solution = manager.Resolve(slnx);
+        var watchers = new List<FileSystemWatcher>();
+        solution.AttachTrackerForTest(new FileChangeTracker(solution.GetLoadedSolution(), slnx, watchers.Add));
+        solution.WorkspaceReopenedForTest = _ => WatcherErrors.Raise(watchers[0], WatcherErrors.WatchLimit());
+
+        await solution.ForceReloadAsync();
+
+        Assert.Contains("inotify watches", solution.FileWatchFailure, StringComparison.Ordinal);
+    }
+
+    // The rebuild may have read a file before the change that was lost, so it does not cover it.
+    [Fact]
+    public async Task ChangesLostDuringARebuild_TheNextQueryReloadsOnce()
+    {
+        var slnx = Path.Combine(FixtureDir, "TestSolutionAlt.slnx");
+        using var manager = MultiSolutionManager.CreateEmpty();
+        await manager.LoadSolutionAsync(slnx);
+        var solution = manager.Resolve(slnx);
+        var watchers = new List<FileSystemWatcher>();
+        solution.AttachTrackerForTest(new FileChangeTracker(solution.GetLoadedSolution(), slnx, watchers.Add));
+        var reloads = 0;
+        solution.WorkspaceReopenedForTest = _ =>
+        {
+            if (++reloads == 1)
+                WatcherErrors.Raise(watchers[0], WatcherErrors.Overflow());
+        };
+
+        await solution.ForceReloadAsync();
+        solution.GetLoadedSolution();
+        solution.GetLoadedSolution();
+
+        Assert.Equal(2, reloads);
+        Assert.Null(solution.FileWatchFailure);
+    }
+
     // The reload reads the file, so the change must not cause a second reload on the next query (#788).
     [Fact]
     public async Task RebuildSolution_CoversAChangeTheTrackerHasNotClassifiedYet()
