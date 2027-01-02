@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.30.7](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.6...v2.30.7) (2027-01-02)
+
+
+### Bug Fixes
+
+* **find_references:** return a cref as xml_doc, with its tag as the snippet ([#914](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/914)) ([96b3d14](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/96b3d14c5a3d72f83d424133e6a3ba67ad1072ed)), refs [#906](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/906)
+* **tools:** name the same project on every load ([#920](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/920)) ([beed8a2](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/commit/beed8a2157840764ada143bf01a4d99935a83555)), refs [#893](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/issues/893)
+
 ## [2.30.6](https://github.com/MarcelRoozekrans/roslyn-codelens-mcp/compare/v2.30.5...v2.30.6) (2026-12-31)
 
 
