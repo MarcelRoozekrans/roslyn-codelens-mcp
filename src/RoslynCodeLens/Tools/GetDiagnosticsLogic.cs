@@ -84,9 +84,15 @@ public static class GetDiagnosticsLogic
     {
         return severity?.ToLowerInvariant() switch
         {
+            null or "" => DiagnosticSeverity.Warning,
             "error" => DiagnosticSeverity.Error,
             "warning" => DiagnosticSeverity.Warning,
-            _ => DiagnosticSeverity.Warning
+            "info" => DiagnosticSeverity.Info,
+            "hidden" => DiagnosticSeverity.Hidden,
+            _ => throw new McpToolException(
+                ToolErrorCode.InvalidArgument,
+                $"Unknown severity '{severity}'. Use 'error', 'warning', 'info' or 'hidden'.",
+                new { severity, validSeverities = new[] { "error", "warning", "info", "hidden" } }),
         };
     }
 
