@@ -402,7 +402,9 @@ The server watches `.cs`, `.csproj`, `.props`, and `.targets` files for changes.
 
 Other files that analyzers read are not watched: `.editorconfig` and an analyzer's AdditionalFiles, such as `BannedSymbols.txt` and `PublicAPI.*.txt`. After editing one, call `rebuild_solution` before `get_diagnostics` or `get_code_fixes`.
 
-If the host has no file-watch handle left, for example when the Linux inotify instance limit (`fs.inotify.max_user_instances`) is reached, the solution still loads without watching. `load_solution` and `list_solutions` then report a `fileWatchWarning`, and edits on disk are picked up only after `rebuild_solution`. To get automatic reloading back, raise the limit and call `rebuild_solution`, which starts the watchers again.
+If the host has no file-watch handle left, for example when the Linux inotify limit on instances (`fs.inotify.max_user_instances`) or on watches (`fs.inotify.max_user_watches`) is reached, the solution stays loaded, but not all of its files are watched. `load_solution` and `list_solutions` then report a `fileWatchWarning`, and an edit on disk may be picked up only after `rebuild_solution`. To get automatic reloading back, raise the limit and call `rebuild_solution`, which starts the watchers again.
+
+When so many files change at once that the operating system drops some of the events, the next query reloads the whole solution.
 
 Location-returning tools include an `IsGenerated` flag to distinguish source-generator output from hand-written code.
 

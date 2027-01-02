@@ -15,12 +15,12 @@ public sealed class FileChangeTracker : IDisposable
 
     // False while the solution still loads: nothing tells yet which project a changed file belongs to.
     private bool _mapped;
-    private FileSystemWatcher[] _watchers;
-    private string? _watchFailure;
+    private WatcherGroup _watchers;
     private bool _disposed;
     private readonly string _solutionDir;
     private readonly Action<FileSystemWatcher> _startWatcher;
     private readonly TimeSpan _debounce;
+    private readonly bool _macOS;
     private readonly Lock _lock = new();
     private Timer? _debounceTimer;
     private readonly HashSet<string> _pendingChanges = new(SolutionLoader.PathComparer);
@@ -48,67 +48,78 @@ public sealed class FileChangeTracker : IDisposable
     /// a host that has no file-watch handle left without using one.</param>
     /// <param name="debounce">How long to collect changes before classifying them, 200 ms by default. Injected by
     /// tests, so that a change stays pending until a query asks for it.</param>
+    /// <param name="macOS">Whether watcher errors mean what they mean on macOS, by default only there. Injected by
+    /// tests, so that they cover it on every platform.</param>
     internal FileChangeTracker(
-        LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null)
-        : this(solutionPath, startWatcher, debounce)
+        LoadedSolution loaded, string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null,
+        bool? macOS = null)
+        : this(solutionPath, startWatcher, debounce, macOS)
     {
         UpdateMappings(loaded);
     }
 
     /// <inheritdoc cref="FileChangeTracker(string)"/>
-    internal FileChangeTracker(string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null)
+    internal FileChangeTracker(
+        string solutionPath, Action<FileSystemWatcher> startWatcher, TimeSpan? debounce = null, bool? macOS = null)
     {
+        _macOS = macOS ?? OperatingSystem.IsMacOS();
         _debounce = debounce ?? TimeSpan.FromMilliseconds(200);
         _fileToProjects = new Dictionary<string, List<ProjectId>>(SolutionLoader.PathComparer);
         _reverseDeps = new Dictionary<ProjectId, List<ProjectId>>();
 
         _solutionDir = Path.GetDirectoryName(Path.GetFullPath(solutionPath))!;
         _startWatcher = startWatcher;
-        _watchers = StartWatchers(out _watchFailure);
+        _watchers = StartWatchers();
     }
 
     /// <summary>
-    /// Why the tracker is not watching the solution folder, or <c>null</c> while it is. Without
-    /// watching, edits on disk are not picked up until the solution is rebuilt explicitly.
+    /// Why the tracker is not watching all of the solution folder, or <c>null</c> while it is. An edit
+    /// on disk may then not be picked up until the solution is rebuilt explicitly.
     /// </summary>
     public string? WatchFailure
     {
-        get { lock (_lock) return _watchFailure; }
+        get { lock (_lock) return _watchers.Failure; }
     }
 
     public bool IsWatching => WatchFailure is null;
 
     /// <summary>
-    /// Tries again to start the watchers when an earlier start failed, for example after the
-    /// inotify limit was raised. Does nothing while the tracker is watching. Returns whether it is
+    /// Starts the watchers again when they could not start or left a folder unwatched, for example
+    /// after the inotify limit was raised. Does nothing while the tracker is watching. Returns whether it is
     /// watching afterwards; false once the tracker is disposed.
     /// </summary>
     public bool RetryWatching()
     {
+        WatcherGroup failed;
         lock (_lock)
         {
             if (_disposed)
                 return false;
-            if (_watchFailure is null)
+            if (_watchers.Failure is null)
                 return true;
+
+            // Taken over, so a Dispose meanwhile does not release the same watchers at the same time.
+            failed = _watchers;
+            _watchers = new WatcherGroup { Failure = failed.Failure };
         }
 
+        // Some of them can still run, and hold watches that the new ones need.
+        failed.Dispose();
+
         // Started outside the lock: a watcher's events take it.
-        var watchers = StartWatchers(out var failure);
+        var watchers = StartWatchers();
         lock (_lock)
         {
             if (!_disposed)
             {
                 _watchers = watchers;
-                _watchFailure = failure;
-                return failure is null;
+                return watchers.Failure is null;
             }
         }
 
         // Disposed while the watchers started: Dispose released only the watchers it saw, so release
         // these here, or they would hold their inotify instances for the life of the process.
-        foreach (var watcher in watchers)
-            watcher.Dispose();
+        watchers.Dispose();
         return false;
     }
 
@@ -116,40 +127,110 @@ public sealed class FileChangeTracker : IDisposable
     /// The message a tool shows when <see cref="WatchFailure"/> is set.
     /// </summary>
     public static string DescribeWatchFailure(string failure) =>
-        $"File watching is unavailable ({failure}), so edits on disk are not picked up automatically. " +
+        $"File watching is unavailable or incomplete ({failure}), so edits on disk may not be picked up automatically. " +
         "Call rebuild_solution after changing files; it also retries the watchers.";
 
     /// <summary>
-    /// Starts one watcher per watched extension. Starting one throws <see cref="IOException"/> when the
-    /// host has no file-watch handle left, on Linux once the inotify instance limit is reached (#671).
-    /// The loaded solution is still usable then, so the tracker releases the watchers it already
-    /// started and carries on without watching instead of failing the load.
+    /// The watchers of one start, and why they do not watch everything. Each start has its own, so a late error of
+    /// watchers that were replaced says nothing about the ones that run now.
     /// </summary>
-    private FileSystemWatcher[] StartWatchers(out string? failure)
+    private sealed class WatcherGroup : IDisposable
     {
-        var watchers = new List<FileSystemWatcher>(WatchedExtensions.Length);
+        public List<FileSystemWatcher> Watchers { get; } = new(WatchedExtensions.Length);
+
+        /// <summary>The first error that left something unwatched, or null. Guarded by the tracker's lock.</summary>
+        public string? Failure { get; set; }
+
+        /// <summary>The thread that starts the watchers, or null once it is done. Guarded by the tracker's lock.</summary>
+        public int? StartingThreadId { get; set; }
+
+        public void Dispose()
+        {
+            foreach (var watcher in Watchers)
+                watcher.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Starts one watcher per watched extension. On Linux that fails in two ways when the host has no file-watch handle
+    /// left: starting one throws <see cref="IOException"/> at the inotify instance limit (#671), and raises the Error
+    /// event at the watch limit (#904). The loaded solution is still usable then, so the tracker releases the watchers
+    /// it already started and carries on without watching instead of failing the load.
+    /// </summary>
+    private WatcherGroup StartWatchers()
+    {
+        var group = new WatcherGroup { StartingThreadId = Environment.CurrentManagedThreadId };
+        string? failure = null;
         try
         {
             foreach (var ext in WatchedExtensions)
             {
                 var watcher = CreateWatcher(_solutionDir, ext);
-                watchers.Add(watcher);
+                watcher.Error += (_, e) => OnWatcherError(group, e.GetException());
+                group.Watchers.Add(watcher);
                 _startWatcher(watcher);
+                if (HasFailed(group))
+                    break;
             }
-
-            failure = null;
-            return watchers.ToArray();
         }
         catch (Exception ex) when (ex is IOException or ArgumentException)
         {
             // ArgumentException: the solution folder no longer exists, so there is nothing to watch.
-            foreach (var watcher in watchers)
-                watcher.Dispose();
-
             failure = ex.Message;
-            return [];
+        }
+
+        lock (_lock)
+        {
+            group.StartingThreadId = null;
+            group.Failure ??= failure;
+            if (group.Failure is null)
+                return group;
+        }
+
+        // Here and not in the Error handler: .NET 10 raises the event before the start returns, and a watcher disposed
+        // during its start runs on.
+        group.Dispose();
+        return group;
+    }
+
+    private bool HasFailed(WatcherGroup group)
+    {
+        lock (_lock) return group.Failure is not null;
+    }
+
+    /// <summary>
+    /// What the Error event of a watcher does. After lost changes the runtime goes on watching, so what was missed has to
+    /// be read again. Any other error means that a folder is not watched, or that the watcher stopped. Watchers that were
+    /// running go on until <see cref="RetryWatching"/>, because they still see the edits in the other folders.
+    /// </summary>
+    private void OnWatcherError(WatcherGroup group, Exception error)
+    {
+        // One folder that the server may not read. MSBuild's globs skip it too, and the other folders are watched.
+        if (error is UnauthorizedAccessException)
+            return;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            // macOS reports a failed start before the start returns, and lost changes from a thread of the runtime. That
+            // can happen while another watcher starts, so it takes the thread to tell them apart.
+            var duringStart = group.StartingThreadId == Environment.CurrentManagedThreadId;
+            if (ReportsLostChanges(error, _macOS, duringStart))
+                RequireFullReloadLocked();
+            else
+                group.Failure ??= error.Message;
         }
     }
+
+    /// <summary>
+    /// Whether the error says that changes were lost while the watcher goes on. macOS reports that as a plain
+    /// <see cref="IOException"/>, the type that Linux uses for the watch limit. A watcher that could not start raises the
+    /// same type on macOS, but on the thread that starts it: <paramref name="duringStart"/>.
+    /// </summary>
+    internal static bool ReportsLostChanges(Exception error, bool macOS, bool duringStart) =>
+        error is InternalBufferOverflowException || (macOS && !duringStart && error.GetType() == typeof(IOException));
 
     private FileSystemWatcher CreateWatcher(string solutionDir, string ext)
     {
@@ -297,10 +378,7 @@ public sealed class FileChangeTracker : IDisposable
                 ClassifyChange(path);
 
             if (requiresFullReload)
-            {
-                _requiresFullReload = true;
-                MarkAllStale();
-            }
+                RequireFullReloadLocked();
         }
     }
 
@@ -311,10 +389,7 @@ public sealed class FileChangeTracker : IDisposable
     public void RequireFullReload()
     {
         lock (_lock)
-        {
-            _requiresFullReload = true;
-            MarkAllStale();
-        }
+            RequireFullReloadLocked();
     }
 
     public void UpdateMappings(LoadedSolution loaded)
@@ -391,9 +466,14 @@ public sealed class FileChangeTracker : IDisposable
         {
             // Unknown file (new source file, props/targets, unmapped import) — mark all
             // projects stale and force a full reload.
-            _requiresFullReload = true;
-            MarkAllStale();
+            RequireFullReloadLocked();
         }
+    }
+
+    private void RequireFullReloadLocked()
+    {
+        _requiresFullReload = true;
+        MarkAllStale();
     }
 
     private void MarkAllStale()
@@ -471,17 +551,15 @@ public sealed class FileChangeTracker : IDisposable
 
     public void Dispose()
     {
-        FileSystemWatcher[] watchers;
+        WatcherGroup watchers;
         lock (_lock)
         {
             if (_disposed)
                 return;
             _disposed = true;
             watchers = _watchers;
-            _watchers = [];
             _debounceTimer?.Dispose();
         }
-        foreach (var watcher in watchers)
-            watcher.Dispose();
+        watchers.Dispose();
     }
 }
