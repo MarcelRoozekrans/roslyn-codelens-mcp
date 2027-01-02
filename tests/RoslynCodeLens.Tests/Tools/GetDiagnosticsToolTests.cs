@@ -90,9 +90,10 @@ public class GetDiagnosticsToolTests
     }
 
     [Theory]
-    [InlineData("warning", false)]
-    [InlineData("hidden", true)]
-    public async Task GetDiagnostics_MinimumSeverity_AppliesToAnalyzers(string severity, bool expectsLower)
+    [InlineData("warning", "Warning")]
+    [InlineData("info", "Info,Warning")]
+    [InlineData("hidden", "Hidden,Info,Warning")]
+    public async Task GetDiagnostics_MinimumSeverity_AppliesToAnalyzers(string severity, string expected)
     {
         using var tempFile = new TempTrustFile();
         var trustStore = new RoslynCodeLens.Security.TrustStore(tempFile.Path);
@@ -102,8 +103,9 @@ public class GetDiagnosticsToolTests
         var results = await GetDiagnosticsLogic.ExecuteAsync(
             _loaded, _resolver, null, severity, includeAnalyzers: true, trustStore, allowlist, CancellationToken.None);
 
-        Assert.Equal(expectsLower, results.Any(d =>
-            d.Source.StartsWith("analyzer:", StringComparison.Ordinal) && d.Severity is "Info" or "Hidden"));
+        var severities = results.Where(d => d.Source.StartsWith("analyzer:", StringComparison.Ordinal))
+            .Select(d => d.Severity).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal);
+        Assert.Equal(expected, string.Join(',', severities));
     }
 
     [Fact]
