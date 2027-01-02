@@ -18,7 +18,7 @@ public static class ApplyCodeActionTool
         [Description("Full path to the C# source file")] string filePath,
         [Description("Line number (1-based)")] int line,
         [Description("Column number (1-based)")] int column,
-        [Description("Exact title of the code action to apply (from get_code_actions)")] string actionTitle,
+        [Description("Title of the code action to apply (from get_code_actions). For an action in nestedActions pass its own title, or 'group title > title' when several groups have it.")] string actionTitle,
         [Description("End line for text selection (1-based, optional)")] int? endLine = null,
         [Description("End column for text selection (1-based, optional)")] int? endColumn = null,
         [Description("Preview only — return diff without writing to disk (default: true)")] bool preview = true,

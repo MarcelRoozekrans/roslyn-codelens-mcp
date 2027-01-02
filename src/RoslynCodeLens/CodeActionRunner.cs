@@ -28,7 +28,7 @@ public static class CodeActionRunner
         var (actions, codeFixActionTitles) = await CollectRawActionsAsync(
             project, document, compilation, line, column, endLine, endColumn, ct).ConfigureAwait(false);
 
-        return actions.Select(a => ToCodeActionInfo(a, codeFixActionTitles)).ToList();
+        return actions.Select(a => ToCodeActionInfo(a, codeFixActionTitles)).OfType<CodeActionInfo>().ToList();
     }
 
     public static async Task<CodeActionResult> ApplyActionAsync(
@@ -42,12 +42,9 @@ public static class CodeActionRunner
             var (actions, _) = await CollectRawActionsAsync(
                 project, document, compilation, line, column, endLine, endColumn, ct).ConfigureAwait(false);
 
-            var matchedAction = FindAction(actions, actionTitle);
+            var (matchedAction, error) = CodeActionFinder.Find(actions, actionTitle);
             if (matchedAction == null)
-            {
-                return new CodeActionResult(false, actionTitle, [],
-                    $"No action found matching title '{actionTitle}'");
-            }
+                return new CodeActionResult(false, actionTitle, [], error);
 
             var operations = await matchedAction.GetOperationsAsync(ct).ConfigureAwait(false);
             var applyOp = operations.OfType<ApplyChangesOperation>().FirstOrDefault();
@@ -186,40 +183,21 @@ public static class CodeActionRunner
         return new TextSpan(startPosition, 0);
     }
 
-    private static CodeAction? FindAction(List<CodeAction> actions, string title)
+    /// <summary>Null for an action that cannot be applied here.</summary>
+    private static CodeActionInfo? ToCodeActionInfo(CodeAction action, HashSet<string> codeFixTitles)
     {
-        // Exact match first
-        var match = actions.FirstOrDefault(a =>
-            string.Equals(a.Title, title, StringComparison.Ordinal));
-        if (match != null) return match;
+        if (CodeActionFinder.NeedsDialog(action))
+            return null;
 
-        // Exact match case-insensitive
-        match = actions.FirstOrDefault(a =>
-            string.Equals(a.Title, title, StringComparison.OrdinalIgnoreCase));
-        if (match != null) return match;
-
-        // Contains match case-insensitive
-        match = actions.FirstOrDefault(a =>
-            a.Title.Contains(title, StringComparison.OrdinalIgnoreCase));
-        if (match != null) return match;
-
-        // Title contains in action title
-        match = actions.FirstOrDefault(a =>
-            title.Contains(a.Title, StringComparison.OrdinalIgnoreCase));
-
-        return match;
+        return ToCodeActionInfo(action, codeFixTitles.Contains(action.Title) ? "CodeFix" : "Refactoring");
     }
 
-    private static CodeActionInfo ToCodeActionInfo(CodeAction action, HashSet<string> codeFixTitles)
-    {
-        var kind = codeFixTitles.Contains(action.Title) ? "CodeFix" : "Refactoring";
-
-        var nestedActions = action.NestedActions.IsDefaultOrEmpty
-            ? null
-            : (IReadOnlyList<CodeActionInfo>)action.NestedActions.Select(a => ToCodeActionInfo(a, codeFixTitles)).ToList();
-
-        return new CodeActionInfo(action.Title, kind, nestedActions);
-    }
+    // The actions in a group are of its kind.
+    private static CodeActionInfo ToCodeActionInfo(CodeAction action, string kind)
+        => CodeActionFinder.IsGroup(action)
+            ? new CodeActionInfo(action.Title, kind, action.NestedActions
+                .Where(a => !CodeActionFinder.NeedsDialog(a)).Select(a => ToCodeActionInfo(a, kind)).ToList())
+            : new CodeActionInfo(action.Title, kind);
 
     private static ImmutableArray<CodeRefactoringProvider> LoadBuiltInRefactoringProviders()
     {
