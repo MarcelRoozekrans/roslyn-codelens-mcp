@@ -20,6 +20,12 @@ public static class ReferenceClassifier
 
     public static string Classify(SyntaxNode node, ISymbol symbol, Func<SemanticModel?> semanticModel)
     {
+        // A doc comment names a symbol without using it, in a `cref` or, for a positional record property, in the
+        // `name` of its <param>. Checked before the name below: a cref to an indexer or an operator, and a keyword
+        // type such as `int` in a cref's signature, have no SimpleName.
+        if (node.FirstAncestorOrSelf<XmlAttributeSyntax>() != null)
+            return "xml_doc";
+
         var name = node as SimpleNameSyntax ?? node.FirstAncestorOrSelf<SimpleNameSyntax>();
         if (name == null)
         {
@@ -37,14 +43,10 @@ public static class ReferenceClassifier
                 : "usage";
         }
 
-        // nameof(...) and cref both reference a symbol without using it, so they win over
-        // the syntactic context they happen to sit in.
+        // nameof(...) references a symbol without using it, so it wins over the syntactic
+        // context it happens to sit in.
         if (IsInsideNameof(name))
             return "nameof";
-
-        if (name.FirstAncestorOrSelf<XmlCrefAttributeSyntax>() != null
-            || name.FirstAncestorOrSelf<CrefSyntax>() != null)
-            return "xml_doc";
 
         // Types, type parameters, namespaces and constructors all speak the type vocabulary:
         // the ancestor walk below reads the syntactic position the type name occupies.

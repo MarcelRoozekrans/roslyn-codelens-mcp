@@ -117,13 +117,15 @@ internal static class ExceptionQueries
     }
 
     /// <summary>
-    /// The statement containing a node, trimmed to a readable length. Shared with
+    /// The statement containing a node, trimmed to a readable length. For a node in a doc comment it is the tag that
+    /// names the symbol, such as <c>&lt;see cref="Order"/&gt;</c>, and not the code the comment belongs to. Shared with
     /// <c>FindReferencesLogic</c>, which grew a byte-identical private copy — one helper so the
     /// snippet a user sees is formatted the same way whichever tool produced it.
     /// </summary>
     public static string StatementSnippet(SyntaxNode node)
     {
-        var statement = node.FirstAncestorOrSelf<StatementSyntax>();
+        var docTag = node.FirstAncestorOrSelf<XmlAttributeSyntax>()?.Parent;
+        var statement = docTag ?? node.FirstAncestorOrSelf<StatementSyntax>();
         return Truncate((statement ?? node.Parent ?? node).ToString());
     }
 
