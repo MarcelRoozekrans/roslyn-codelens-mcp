@@ -452,6 +452,42 @@ public class ChangeSignatureLogicTests
     }
 
     [Fact]
+    public async Task Cascade_LeavesOutCompiledMembers_WhichCannotBeRewritten()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("ById.cs", """
+            namespace SigDemo;
+            public class ById : System.Collections.Generic.IEqualityComparer<string>
+            {
+                public virtual bool Equals(string x, string y) => x == y;
+                public int GetHashCode(string obj) => 0;
+            }
+            public class ByName : ById { public override bool Equals(string x, string y) => x != y; }
+            """));
+
+        var result = await RunAsync(loaded, resolver, "ById.Equals", [new SignatureOperation("reorder", Order: ["y", "x"])]);
+
+        Assert.Equal(["SigDemo.ByName.Equals(string, string)"], result.CascadedTo);
+    }
+
+    // The copy of the target in another project is the same declaration, also under another name.
+    [Theory]
+    [InlineData("namespace Demo;")]
+    [InlineData("#if BETA\nnamespace B;\n#else\nnamespace Demo;\n#endif")]
+    public async Task Cascade_OfAMethodInALinkedFile_LeavesOutItsOtherCopies(string header)
+    {
+        var shared = header + "\npublic class Widget { public virtual int Run(int left, int right) => left; }";
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.CreateCompilations(
+                ("Alpha", "Alpha", [], [("Shared.cs", shared)]),
+                ("Beta", "Beta", [], [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var result = await RunAsync(loaded, resolver, "Demo.Widget.Run", [new SignatureOperation("reorder", Order: ["right", "left"])]);
+
+        Assert.True(result.Success, result.Message);
+        Assert.Empty(result.CascadedTo);
+    }
+
+    [Fact]
     public async Task Cascade_OfAConstructor_IsEmpty()
     {
         var (loaded, resolver) = RenameTestWorkspace.Create(("Box.cs", """

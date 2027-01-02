@@ -577,7 +577,7 @@ public static class ChangeSignatureLogic
 
     /// <summary>
     /// The other methods of the target's hierarchy, which Roslyn's engine rewrites alongside it: every interface member,
-    /// base, override and implementation that is connected to it, so that the blast radius is visible before applying.
+    /// base, override and implementation in source that is connected to it, so that the blast radius is visible before applying.
     /// The engine gets them from the same search, so the two agree whichever method of the hierarchy is the target.
     /// </summary>
     private static async Task<IReadOnlyList<string>> FindCascadeSetAsync(
@@ -585,11 +585,13 @@ public static class ChangeSignatureLogic
     {
         var references = await SymbolFinder.FindReferencesAsync(target, loaded.Solution, ct).ConfigureAwait(false);
 
-        // The search also gives the target as another target framework compiles it, and the type of a constructor.
+        // The search also gives the copies of the target that other target frameworks and projects compile, the type of a
+        // constructor, and compiled members, which the engine cannot rewrite.
+        var instances = LogicalMemberGroups.LinkedInstances(target, resolver).ToHashSet(resolver.SymbolComparer);
         return references
             .Select(r => r.Definition)
             .OfType<IMethodSymbol>()
-            .Where(m => !resolver.SymbolComparer.Equals(m, target))
+            .Where(m => !instances.Contains(m) && !m.Locations.Any(l => l.IsInMetadata))
             .Select(m => m.ToDisplayString())
             .Distinct(StringComparer.Ordinal)
             .OrderBy(s => s, StringComparer.Ordinal)
