@@ -10,15 +10,15 @@ public static class GetDiagnosticsTool
     private const int DefaultLimit = 1000;
 
     [McpServerTool(Name = "get_diagnostics", ReadOnly = true),
-     Description("List compiler errors and warnings across the solution, optionally including analyzer diagnostics. " +
+     Description("List compiler diagnostics across the solution, errors and warnings by default, optionally including analyzer diagnostics. " +
                  "Analyzer diagnostics require the solution to be trusted (see 'trust_solution'). " +
-                 "Returns an envelope with items, totalCount, truncated, limit, and a severity summary.")]
+                 "Returns an envelope with items, totalCount, truncated, limit, and a severity summary, which counts only the severities that were asked for.")]
     public static async Task<ToolListResult<DiagnosticInfo>> Execute(
         MultiSolutionManager manager,
         Security.TrustStore trustStore,
         Security.AnalyzerAllowlist allowlist,
         [Description(ProjectArgument.Description)] string? project = null,
-        [Description("Minimum severity: 'error' or 'warning' (default: warning)")] string? severity = null,
+        [Description("Minimum severity: 'error', 'warning', 'info' or 'hidden' (default: warning)")] string? severity = null,
         [Description("Include analyzer diagnostics (default: false — requires trust_solution to be called first)")]
             bool includeAnalyzers = false,
         [Description("Maximum number of items to return (default: 1000). Items are sorted severity-desc, then file, then line.")]

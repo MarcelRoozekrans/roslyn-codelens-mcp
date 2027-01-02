@@ -13,7 +13,10 @@ public static class FindCircularDependenciesLogic
         {
             "project" => FindProjectCycles(loaded),
             "namespace" => FindNamespaceCycles(loaded),
-            _ => []
+            _ => throw new McpToolException(
+                ToolErrorCode.InvalidArgument,
+                $"Unknown level '{level}'. Use 'project' or 'namespace'.",
+                new { level, validLevels = new[] { "project", "namespace" } }),
         };
     }
 

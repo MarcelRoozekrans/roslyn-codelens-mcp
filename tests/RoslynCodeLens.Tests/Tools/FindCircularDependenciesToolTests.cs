@@ -25,10 +25,12 @@ public class FindCircularDependenciesToolTests
     }
 
     [Fact]
-    public void FindCircularDependencies_InvalidLevel_ReturnsEmpty()
+    public void FindCircularDependencies_UnknownLevel_IsRefused()
     {
-        var results = FindCircularDependenciesLogic.Execute(_loaded, _resolver, "invalid");
-        Assert.Empty(results);
+        var ex = Assert.Throws<McpToolException>(() => FindCircularDependenciesLogic.Execute(_loaded, _resolver, "invalid"));
+
+        Assert.Equal(ToolErrorCode.InvalidArgument, ex.Code);
+        Assert.Contains("'project' or 'namespace'", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
