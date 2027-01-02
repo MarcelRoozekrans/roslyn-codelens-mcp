@@ -18,7 +18,7 @@ public class CodeActionRunnerTests : IAsyncLifetime
     public Task DisposeAsync() => Task.CompletedTask;
 
     [Fact]
-    public async Task GetActionsAsync_AtMethodPosition_ReturnsActions()
+    public async Task GetActionsAsync_InMethodBody_ReturnsActions()
     {
         // Greeter.cs line 8: public virtual string Greet(string name) => ...
         var project = _loaded.Solution.Projects.First(p => string.Equals(p.Name, "TestLib", StringComparison.Ordinal));
@@ -26,7 +26,7 @@ public class CodeActionRunnerTests : IAsyncLifetime
         var compilation = _loaded.Compilations[project.Id];
 
         var actions = await CodeActionRunner.GetActionsAsync(
-            project, doc, compilation, line: 8, column: 5,
+            project, doc, compilation, line: 8, column: 50,
             endLine: null, endColumn: null, CancellationToken.None);
 
         Assert.NotEmpty(actions);

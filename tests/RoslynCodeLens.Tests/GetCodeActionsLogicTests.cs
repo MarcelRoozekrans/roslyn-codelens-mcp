@@ -17,13 +17,13 @@ public class GetCodeActionsLogicTests
     }
 
     [Fact]
-    public async Task ExecuteAsync_AtMethodPosition_ReturnsCodeActions()
+    public async Task ExecuteAsync_InMethodBody_ReturnsCodeActions()
     {
         var project = _loaded.Solution.Projects.First(p => string.Equals(p.Name, "TestLib", StringComparison.Ordinal));
         var greeterPath = project.Documents.First(d => string.Equals(d.Name, "Greeter.cs", StringComparison.Ordinal)).FilePath!;
 
         var result = await GetCodeActionsLogic.ExecuteAsync(
-            _loaded, greeterPath, line: 8, column: 5,
+            _loaded, greeterPath, line: 8, column: 50,
             endLine: null, endColumn: null, CancellationToken.None);
 
         Assert.NotEmpty(result);

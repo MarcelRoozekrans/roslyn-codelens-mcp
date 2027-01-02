@@ -13,6 +13,7 @@ public static class GetCodeActionsTool
      Description("List available code actions (refactorings and fixes) at a position in a C# file. " +
                  "Optionally specify endLine/endColumn to select a range for extract-method style refactorings. " +
                  "Returns action titles that can be passed to apply_code_action. " +
+                 "An item with nestedActions is a group, which cannot be applied itself: pass the title of one of its actions. " +
                  "Returns an envelope with items sorted by kind then title, totalCount, truncated, and limit (default 100).")]
     public static async Task<ToolListResult<CodeActionInfo>> Execute(
         MultiSolutionManager manager,
