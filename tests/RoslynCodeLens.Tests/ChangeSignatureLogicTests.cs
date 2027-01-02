@@ -399,6 +399,109 @@ public class ChangeSignatureLogicTests
         Assert.DoesNotContain(result.CascadedTo, s => s.Contains("First.Greet", StringComparison.Ordinal));
     }
 
+    private const string ShelfHierarchy = """
+        namespace SigDemo;
+        public interface IShelf { bool Drop(int id, bool now); }
+        public interface IBin { bool Drop(int id, bool now); }
+        public class Shelf : IShelf { public virtual bool Drop(int id, bool now) => now; }
+        public class TopShelf : Shelf { public override bool Drop(int id, bool now) => base.Drop(id, now); }
+        public class HighShelf : TopShelf { public override bool Drop(int id, bool now) => now; }
+        public class Crate : IShelf, IBin { public virtual bool Drop(int id, bool now) => now; }
+        public class BigCrate : Crate { public override bool Drop(int id, bool now) => now; }
+        public class Bin : IBin { bool IBin.Drop(int id, bool now) => now; }
+        public class Other { public bool Drop(int id, bool now) => now; }
+        """;
+
+    // Crate connects the two interfaces, so each of these methods is rewritten for any of the others (#907).
+    private static readonly string[] ShelfMethods =
+    [
+        "SigDemo.BigCrate.Drop(int, bool)", "SigDemo.Bin.SigDemo.IBin.Drop(int, bool)", "SigDemo.Crate.Drop(int, bool)",
+        "SigDemo.HighShelf.Drop(int, bool)", "SigDemo.IBin.Drop(int, bool)", "SigDemo.IShelf.Drop(int, bool)",
+        "SigDemo.Shelf.Drop(int, bool)", "SigDemo.TopShelf.Drop(int, bool)",
+    ];
+
+    [Theory]
+    [InlineData("IShelf")]
+    [InlineData("IBin")]
+    [InlineData("Shelf")]
+    [InlineData("TopShelf")]
+    [InlineData("HighShelf")]
+    [InlineData("Crate")]
+    [InlineData("BigCrate")]
+    public async Task Cascade_ListsEveryRewrittenMethod_WhicheverIsTheTarget(string type)
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Shelf.cs", ShelfHierarchy));
+
+        var result = await RunAsync(loaded, resolver, $"{type}.Drop", [new SignatureOperation("reorder", Order: ["now", "id"])]);
+
+        Assert.True(result.Success, result.Message);
+        Assert.Equal(ShelfMethods.Where(m => !m.StartsWith($"SigDemo.{type}.", StringComparison.Ordinal)), result.CascadedTo);
+        // Lines 2 to 9 declare these methods, and nothing else changes.
+        Assert.Equal(Enumerable.Range(2, 8), result.Edits.Select(e => e.StartLine).Distinct().Order());
+    }
+
+    [Fact]
+    public async Task Cascade_InSeveralTargetFrameworks_LeavesOutTheTarget()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.CreateMultiTargeted(
+            "Demo", [("net9.0", []), ("net10.0", [])], ("Demo/Shelf.cs", ShelfHierarchy));
+
+        var result = await RunAsync(loaded, resolver, "IShelf.Drop", [new SignatureOperation("reorder", Order: ["now", "id"])]);
+
+        Assert.Equal(ShelfMethods.Where(m => !m.StartsWith("SigDemo.IShelf.", StringComparison.Ordinal)), result.CascadedTo);
+    }
+
+    [Fact]
+    public async Task Cascade_LeavesOutCompiledMembers_WhichCannotBeRewritten()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("ById.cs", """
+            namespace SigDemo;
+            public class ById : System.Collections.Generic.IEqualityComparer<string>
+            {
+                public virtual bool Equals(string x, string y) => x == y;
+                public int GetHashCode(string obj) => 0;
+            }
+            public class ByName : ById { public override bool Equals(string x, string y) => x != y; }
+            """));
+
+        var result = await RunAsync(loaded, resolver, "ById.Equals", [new SignatureOperation("reorder", Order: ["y", "x"])]);
+
+        Assert.Equal(["SigDemo.ByName.Equals(string, string)"], result.CascadedTo);
+    }
+
+    // The copy of the target in another project is the same declaration, also under another name.
+    [Theory]
+    [InlineData("namespace Demo;")]
+    [InlineData("#if BETA\nnamespace B;\n#else\nnamespace Demo;\n#endif")]
+    public async Task Cascade_OfAMethodInALinkedFile_LeavesOutItsOtherCopies(string header)
+    {
+        var shared = header + "\npublic class Widget { public virtual int Run(int left, int right) => left; }";
+        var (loaded, resolver) = RenameTestWorkspace.WithPreprocessorSymbols(
+            RenameTestWorkspace.CreateCompilations(
+                ("Alpha", "Alpha", [], [("Shared.cs", shared)]),
+                ("Beta", "Beta", [], [("Shared.cs", shared)])), "Beta", "BETA");
+
+        var result = await RunAsync(loaded, resolver, "Demo.Widget.Run", [new SignatureOperation("reorder", Order: ["right", "left"])]);
+
+        Assert.True(result.Success, result.Message);
+        Assert.Empty(result.CascadedTo);
+    }
+
+    [Fact]
+    public async Task Cascade_OfAConstructor_IsEmpty()
+    {
+        var (loaded, resolver) = RenameTestWorkspace.Create(("Box.cs", """
+            namespace SigDemo;
+            public class Box { public Box(int id, bool now) { } }
+            public class BigBox : Box { public BigBox() : base(1, true) { } }
+            """));
+
+        var result = await RunAsync(loaded, resolver, "Box.Box", [new SignatureOperation("reorder", Order: ["now", "id"])]);
+
+        Assert.True(result.Success, result.Message);
+        Assert.Empty(result.CascadedTo);
+    }
+
     [Fact]
     public async Task NoHierarchy_CascadesToNothing()
     {

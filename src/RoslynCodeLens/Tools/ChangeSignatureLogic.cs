@@ -57,7 +57,7 @@ public static class ChangeSignatureLogic
         }
 
         var updated = bridge.UpdatedSolution;
-        var cascadedTo = await FindCascadeSetAsync(loaded, target, ct).ConfigureAwait(false);
+        var cascadedTo = await FindCascadeSetAsync(loaded, resolver, target, ct).ConfigureAwait(false);
 
         // The preview/conflict-gate/write/freshness/commit sequence is shared verbatim with
         // rename_symbol — it decides whether bytes hit disk, so it lives in one place.
@@ -67,7 +67,7 @@ public static class ChangeSignatureLogic
             {
                 var applied = $"Changed {resolvedName} to {newSignature} in {filesChanged} file(s).";
                 return cascadedTo.Count > 0
-                    ? applied + $" Cascaded to {cascadedTo.Count} override(s)/implementation(s)."
+                    ? applied + $" Cascaded to {cascadedTo.Count} other declaration(s) of the member."
                     : applied;
             },
             commitToMemory, ct).ConfigureAwait(false);
@@ -576,80 +576,26 @@ public static class ChangeSignatureLogic
     // ------------------------------------------------------------------ cascade
 
     /// <summary>
-    /// Overrides and interface implementations Roslyn's engine rewrites alongside the target, so
-    /// the blast radius is visible before applying.
-    /// <para>
-    /// The walk goes UP before it goes down. Roslyn cascades over the entire hierarchy, so
-    /// enumerating only what the target itself is overridden/implemented by under-reports
-    /// whenever the target is not the root: changing a derived override also rewrites the base
-    /// and every sibling override, and changing one interface implementation also rewrites the
-    /// interface member and every other implementer. The roots are found first
-    /// (<see cref="FindHierarchyRoots"/>), then the downward enumeration runs from each.
-    /// </para>
+    /// The other methods of the target's hierarchy, which Roslyn's engine rewrites alongside it: every interface member,
+    /// base, override and implementation in source that is connected to it, so that the blast radius is visible before applying.
+    /// The engine gets them from the same search, so the two agree whichever method of the hierarchy is the target.
     /// </summary>
     private static async Task<IReadOnlyList<string>> FindCascadeSetAsync(
-        LoadedSolution loaded, IMethodSymbol target, CancellationToken ct)
+        LoadedSolution loaded, SymbolResolver resolver, IMethodSymbol target, CancellationToken ct)
     {
-        var cascade = new List<ISymbol>();
-        foreach (var root in FindHierarchyRoots(target))
-        {
-            // The root itself is rewritten too, unless it IS the target.
-            if (!SymbolEqualityComparer.Default.Equals(root, target))
-                cascade.Add(root);
+        var references = await SymbolFinder.FindReferencesAsync(target, loaded.Solution, ct).ConfigureAwait(false);
 
-            cascade.AddRange(await SymbolFinder.FindOverridesAsync(
-                root, loaded.Solution, cancellationToken: ct).ConfigureAwait(false));
-            cascade.AddRange(await SymbolFinder.FindImplementationsAsync(
-                root, loaded.Solution, cancellationToken: ct).ConfigureAwait(false));
-        }
-
-        return cascade
-            .Where(s => !SymbolEqualityComparer.Default.Equals(s, target))
-            .Select(s => s.ToDisplayString())
+        // The search also gives the copies of the target that other target frameworks and projects compile, the type of a
+        // constructor, and compiled members, which the engine cannot rewrite.
+        var instances = LogicalMemberGroups.LinkedInstances(target, resolver).ToHashSet(resolver.SymbolComparer);
+        return references
+            .Select(r => r.Definition)
+            .OfType<IMethodSymbol>()
+            .Where(m => !instances.Contains(m) && !m.Locations.Any(l => l.IsInMetadata))
+            .Select(m => m.ToDisplayString())
             .Distinct(StringComparer.Ordinal)
             .OrderBy(s => s, StringComparer.Ordinal)
             .ToList();
-    }
-
-    /// <summary>
-    /// The base-most declaration(s) the target participates in: the top of its override chain,
-    /// plus every interface member it implements (explicitly or implicitly). The target itself
-    /// is the only root when it heads its own hierarchy.
-    /// </summary>
-    private static List<IMethodSymbol> FindHierarchyRoots(IMethodSymbol target)
-    {
-        var roots = new List<IMethodSymbol>();
-
-        var topOfChain = target;
-        while (topOfChain.OverriddenMethod is { } overridden)
-            topOfChain = overridden;
-        roots.Add(topOfChain);
-
-        // Explicit implementations name their interface members directly.
-        roots.AddRange(target.ExplicitInterfaceImplementations);
-
-        // Implicit ones must be matched through the containing type: an interface member whose
-        // implementation resolves to the target (or to the base it overrides) shares the cascade.
-        var containingType = target.ContainingType;
-        if (containingType != null)
-        {
-            foreach (var @interface in containingType.AllInterfaces)
-            {
-                foreach (var member in @interface.GetMembers(target.Name).OfType<IMethodSymbol>())
-                {
-                    var implementation = containingType.FindImplementationForInterfaceMember(member);
-                    if (implementation != null
-                        && (SymbolEqualityComparer.Default.Equals(implementation, target)
-                            || SymbolEqualityComparer.Default.Equals(implementation, topOfChain)))
-                    {
-                        roots.Add(member);
-                    }
-                }
-            }
-        }
-
-        var seen = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
-        return roots.Where(r => seen.Add(r)).ToList();
     }
 
     // ------------------------------------------------------------------ display
