@@ -13,7 +13,7 @@ public sealed class MetadataSymbolResolver
     public MetadataSymbolResolver(LoadedSolution loaded, SymbolResolver source)
     {
         _source = source;
-        _compilations = SymbolResolver.CompilationsInStableOrder(loaded);
+        _compilations = loaded.Compilations.Values.ToList();
     }
 
     /// <summary>

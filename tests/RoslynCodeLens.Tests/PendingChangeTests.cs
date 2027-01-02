@@ -202,7 +202,7 @@ public sealed class PendingChangeTests : IDisposable
     {
         var (compiled, _) = RenameTestWorkspace.CreateFromDisk(_file);
 
-        var context = QueryAfterSave(new LoadedSolution { Solution = compiled.Solution, Compilations = new() }, Original);
+        var context = QueryAfterSave(new LoadedSolution { Solution = compiled.Solution, Compilations = new Dictionary<ProjectId, Compilation>() }, Original);
 
         Assert.NotNull(CompilationOf(context).GetTypeByMetadataName("Widget"));
     }

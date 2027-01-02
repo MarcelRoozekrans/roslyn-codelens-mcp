@@ -40,7 +40,8 @@ public partial class SymbolResolver
 
     public SymbolResolver(LoadedSolution loaded)
     {
-        var compilations = CompilationsInStableOrder(loaded);
+        // The order decides which instance represents a type, and the order of same-named types.
+        var compilations = loaded.Compilations.Values.ToList();
         _fileLocalTypes = FileLocalTypeMap.Build(compilations);
         _typeComparer = new NamedTypeSignatureComparer(TypeForwardingMap.Build(compilations), _fileLocalTypes);
         _symbolComparer = new SymbolSignatureComparer(_typeComparer);
@@ -62,25 +63,6 @@ public partial class SymbolResolver
 
         _generatedFilePaths = BuildGeneratedFileIndex(loaded);
         _generatedToMarkup = Analysis.MarkupDocumentMap.BuildGeneratedToMarkup(loaded);
-    }
-
-    // The compilation order decides which instance represents a type and the order of same-named types, so it must
-    // not depend on the load. Compilations is keyed by ProjectIds, which are new GUIDs on every load; Solution.Projects
-    // follows the load order, which for a solution opened project by project (legacy projects, fallbacks) is the
-    // enumeration order of a dictionary keyed by project path, whose string hashes are randomized per process. The
-    // project file path (and the name, which tells the target frameworks of one project apart) does not depend on
-    // the load.
-    internal static List<Compilation> CompilationsInStableOrder(LoadedSolution loaded)
-    {
-        var projects = loaded.Solution.Projects
-            .Where(p => loaded.Compilations.ContainsKey(p.Id))
-            .OrderBy(p => p.FilePath ?? string.Empty, StringComparer.Ordinal)
-            .ThenBy(p => p.Name, StringComparer.Ordinal);
-
-        var compilations = new List<Compilation>(loaded.Compilations.Count);
-        foreach (var project in projects)
-            compilations.Add(loaded.Compilations[project.Id]);
-        return compilations;
     }
 
     // Every logical type once, represented by the instance found first. Same-named types of different assemblies

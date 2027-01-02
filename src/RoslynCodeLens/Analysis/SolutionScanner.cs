@@ -120,21 +120,9 @@ public static class SolutionScanner
         modelFactory ??= static (compilation, tree) => compilation.GetSemanticModel(tree);
         rootFactory ??= static (tree, ct) => tree.GetRoot(ct);
 
-        // Compilations live in a ConcurrentDictionary, whose enumeration order is an implementation
-        // detail. Since dedupe is first-one-wins, that order DECIDES which project a linked or
-        // multi-targeted file is attributed to — so the same query could report different projects
-        // on different runs. Ordering here makes attribution a property of the solution instead.
-        //
-        // The tiebreak must be stable ACROSS LOADS, which rules out ProjectId.Id: that Guid is
-        // minted afresh every time a workspace is opened, so ordering two same-named projects by it
-        // is exactly as arbitrary as the dictionary order it replaced. The .csproj path is unique
-        // within a solution and survives reloads; assembly name, then the Guid, cover the
-        // in-memory workspaces that have no path.
-        foreach (var (projectId, compilation) in loaded.Compilations
-                     .OrderBy(p => resolver.GetProjectName(p.Key), StringComparer.Ordinal)
-                     .ThenBy(p => loaded.Solution.GetProject(p.Key)?.FilePath ?? string.Empty, StringComparer.Ordinal)
-                     .ThenBy(p => loaded.Solution.GetProject(p.Key)?.AssemblyName ?? string.Empty, StringComparer.Ordinal)
-                     .ThenBy(p => p.Key.Id))
+        // Dedupe is first-one-wins, so the order of the compilations decides which project a linked or multi-targeted
+        // file is attributed to.
+        foreach (var (projectId, compilation) in loaded.Compilations)
         {
             cancellationToken.ThrowIfCancellationRequested();
 

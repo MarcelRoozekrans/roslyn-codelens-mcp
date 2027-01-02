@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 
@@ -87,7 +88,7 @@ public static class GetCallGraphLogic
 
         var truncated = false;
         var dispatch = expandDispatch
-            ? new DispatchExpander(loaded.Solution, resolver, maxNodes, map, otherMap, queue)
+            ? new DispatchExpander(loaded, resolver, maxNodes, map, otherMap, queue)
             : null;
 
         // The root counts as a call to it, at depth 0.
@@ -146,13 +147,14 @@ public static class GetCallGraphLogic
     /// is reached later by a shorter path.
     /// </summary>
     private sealed class DispatchExpander(
-        Solution solution,
+        LoadedSolution loaded,
         SymbolResolver resolver,
         int maxNodes,
         Dictionary<string, CallGraphNode> map,
         Dictionary<string, CallGraphNode> otherMap,
         Queue<(IMethodSymbol Sym, int Depth)> queue)
     {
+        private readonly SourceOrder _order = new(loaded);
         private readonly HashSet<string> _expanded = new(StringComparer.Ordinal);
 
         /// <summary>
@@ -176,7 +178,7 @@ public static class GetCallGraphLogic
             var edges = new List<CallGraphEdge>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
 
-            foreach (var target in await FindDispatchTargetsAsync(solution, member, cancellationToken).ConfigureAwait(false))
+            foreach (var target in await FindDispatchTargetsAsync(loaded.Solution, _order, member, cancellationToken).ConfigureAwait(false))
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -213,7 +215,7 @@ public static class GetCallGraphLogic
     /// <see cref="FindInterfaceTargetsAsync"/>.
     /// </summary>
     private static async Task<IEnumerable<IMethodSymbol>> FindDispatchTargetsAsync(
-        Solution solution, IMethodSymbol member, CancellationToken cancellationToken)
+        Solution solution, SourceOrder order, IMethodSymbol member, CancellationToken cancellationToken)
     {
         IEnumerable<IMethodSymbol> targets;
         if (member.ContainingType.TypeKind == TypeKind.Interface)
@@ -227,8 +229,8 @@ public static class GetCallGraphLogic
             targets = overrides.OfType<IMethodSymbol>().Where(target => RunsForClassCall(member, target));
         }
 
-        return targets
-            .Where(m => !m.IsAbstract && m.Locations.Any(l => l.IsInSource))
+        // By place first: a target that several target frameworks compile has one name, and the first one is kept.
+        return order.Sort(targets.Where(m => !m.IsAbstract && m.Locations.Any(l => l.IsInSource)), FirstSourceLocation, m => m)
             .OrderBy(Fqn, StringComparer.Ordinal);
     }
 
@@ -411,6 +413,7 @@ public static class GetCallGraphLogic
         if (otherMap.Count > 0 && otherMap.Count >= maxNodes)
             return true;
 
+        var order = new SourceOrder(loaded);
         var queue = new Queue<(IMethodSymbol Sym, int Depth)>();
         queue.Enqueue((root, 0));
         map[rootFqn] = BuildNode(resolver, root, edges: []);
@@ -430,10 +433,9 @@ public static class GetCallGraphLogic
             var callerInfos = await SymbolFinder.FindCallersAsync(current, loaded.Solution, cancellationToken)
                 .ConfigureAwait(false);
 
-            foreach (var info in callerInfos)
+            foreach (var caller in order.Sort(
+                         callerInfos.Select(info => info.CallingSymbol).OfType<IMethodSymbol>(), FirstSourceLocation, m => m))
             {
-                if (info.CallingSymbol is not IMethodSymbol caller) continue;
-
                 var callerFqn = Fqn(caller);
                 if (!map.ContainsKey(callerFqn))
                 {
@@ -457,6 +459,9 @@ public static class GetCallGraphLogic
 
         return truncated;
     }
+
+    private static Location? FirstSourceLocation(IMethodSymbol method)
+        => method.Locations.FirstOrDefault(l => l.IsInSource);
 
     /// <summary>
     /// The calls in <paramref name="method"/>, one per target and edge kind. <c>Dispatches</c> is

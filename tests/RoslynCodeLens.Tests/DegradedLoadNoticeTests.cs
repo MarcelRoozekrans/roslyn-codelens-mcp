@@ -333,7 +333,7 @@ public sealed class DegradedLoadNoticeTests : IDisposable
         var loaded = new LoadedSolution
         {
             Solution = project.Solution,
-            Compilations = new() { [project.Id] = (await project.GetCompilationAsync())! },
+            Compilations = new Dictionary<ProjectId, Compilation> { [project.Id] = (await project.GetCompilationAsync())! },
             LoadDiagnostics = degraded ? LoadDiagnostics : [],
         };
         using var multi = MultiSolutionManager.CreateForTesting(
@@ -368,7 +368,7 @@ public sealed class DegradedLoadNoticeTests : IDisposable
         var loaded = new LoadedSolution
         {
             Solution = new AdhocWorkspace().CurrentSolution,
-            Compilations = new(),
+            Compilations = new Dictionary<ProjectId, Compilation>(),
             LoadDiagnostics = LoadDiagnostics,
         };
         using var multi = MultiSolutionManager.CreateForTesting(
@@ -383,7 +383,7 @@ public sealed class DegradedLoadNoticeTests : IDisposable
     [Fact]
     public void ListSolutions_CleanLoad_HasNoLoadDiagnostics()
     {
-        var loaded = new LoadedSolution { Solution = new AdhocWorkspace().CurrentSolution, Compilations = new() };
+        var loaded = new LoadedSolution { Solution = new AdhocWorkspace().CurrentSolution, Compilations = new Dictionary<ProjectId, Compilation>() };
         using var multi = MultiSolutionManager.CreateForTesting(
             new Dictionary<string, SolutionManager>(StringComparer.Ordinal) { ["/x/Demo.slnx"] = SolutionManager.CreateFromLoaded(loaded) },
             "/x/Demo.slnx");
