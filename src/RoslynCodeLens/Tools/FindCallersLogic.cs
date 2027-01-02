@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Text;
+using RoslynCodeLens.Analysis;
 using RoslynCodeLens.Models;
 using RoslynCodeLens.Symbols;
 
@@ -20,6 +21,7 @@ public static class FindCallersLogic
         var results = new List<CallerInfo>();
         var seen = new HashSet<(string, int)>();
         var models = new Dictionary<DocumentId, SemanticModel?>();
+        var order = new SourceOrder(loaded);
 
         // SymbolFinder handles cross-compilation identity, virtual dispatch and interface implementations, but matches a
         // forwarded framework method only where its assembly is visible: one query per instance (SymbolResolver.GetInstances).
@@ -30,38 +32,36 @@ public static class FindCallersLogic
                 .GetAwaiter().GetResult();
             var filter = InterfaceConstructionFilter.Create(target, source.TypeComparer);
 
-            foreach (var callerInfo in callerInfos)
+            var calls = callerInfos.SelectMany(info => info.Locations.Select(location => (Caller: info.CallingSymbol, Location: location)));
+            foreach (var (caller, location) in order.Sort(calls, c => c.Location, c => c.Caller))
             {
-                foreach (var location in callerInfo.Locations)
-                {
-                    var sourceTree = location.SourceTree;
-                    if (sourceTree == null)
-                        continue;
+                var sourceTree = location.SourceTree;
+                if (sourceTree == null)
+                    continue;
 
-                    var lineSpan = location.GetLineSpan();
-                    var file = lineSpan.Path;
-                    var line = lineSpan.StartLinePosition.Line + 1;
+                var lineSpan = location.GetLineSpan();
+                var file = lineSpan.Path;
+                var line = lineSpan.StartLinePosition.Line + 1;
 
-                    var node = sourceTree.GetRoot().FindNode(location.SourceSpan);
-                    var document = loaded.Solution.GetDocument(sourceTree);
-                    if (filter != null && document != null
-                        && GetModel(models, document) is { } model && filter.IsUnreachable(node, model))
-                        continue;
+                var node = sourceTree.GetRoot().FindNode(location.SourceSpan);
+                var document = loaded.Solution.GetDocument(sourceTree);
+                if (filter != null && document != null
+                    && GetModel(models, document) is { } model && filter.IsUnreachable(node, model))
+                    continue;
 
-                    if (!seen.Add((file, line)))
-                        continue;
+                if (!seen.Add((file, line)))
+                    continue;
 
-                    var call = FindCallExpression(node, isConstructor);
-                    var snippet = call is CommonForEachStatementSyntax loop ? LoopHeader(loop) : (call ?? node).ToString();
-                    var callerName = GetCallerName(callerInfo.CallingSymbol, call ?? node);
+                var call = FindCallExpression(node, isConstructor);
+                var snippet = call is CommonForEachStatementSyntax loop ? LoopHeader(loop) : (call ?? node).ToString();
+                var callerName = GetCallerName(caller, call ?? node);
 
-                    var projectName = document != null
-                        ? source.GetProjectName(document.Project.Id)
-                        : string.Empty;
+                var projectName = document != null
+                    ? source.GetProjectName(document.Project.Id)
+                    : string.Empty;
 
-                    results.Add(new CallerInfo(
-                        callerName, file, line, snippet, projectName, source.IsGenerated(file)));
-                }
+                results.Add(new CallerInfo(
+                    callerName, file, line, snippet, projectName, source.IsGenerated(file)));
             }
         }
 

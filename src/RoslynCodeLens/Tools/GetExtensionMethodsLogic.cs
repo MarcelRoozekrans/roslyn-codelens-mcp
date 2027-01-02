@@ -244,7 +244,7 @@ public static class GetExtensionMethodsLogic
         LoadedSolution loaded, SymbolResolver resolver, MetadataSymbolResolver metadata, string type)
     {
         // A project with several target frameworks answers for the first one, which must be the same one on every load.
-        var compilations = SymbolResolver.CompilationsInStableOrder(loaded)
+        var compilations = loaded.Compilations.Values
             .OrderBy(c => c.AssemblyName, StringComparer.Ordinal)
             .ToList();
 

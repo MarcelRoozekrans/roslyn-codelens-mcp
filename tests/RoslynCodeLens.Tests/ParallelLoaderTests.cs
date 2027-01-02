@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using RoslynCodeLens;
 using RoslynCodeLens.Tests.Fixtures;
@@ -79,6 +80,21 @@ public class ParallelLoaderTests : IClassFixture<FilterableSolutionFixture>
         Assert.Equal(
             new[] { "App.Api", "App.Api.Tests", "App.Domain", "App.Infrastructure", "Shared.Common" },
             singleNames);
+    }
+
+    // The workers finish in any order, and tools that walk Solution.Projects keep the first match (#893).
+    [Fact]
+    public async Task OpenAsync_KeepsTheProjectOrderOfTheSolutionFile()
+    {
+        var inFile = XDocument.Load(_slnx).Descendants("Project")
+            .Select(p => Path.GetFileNameWithoutExtension((string)p.Attribute("Path")!))
+            .Where(name => name.StartsWith("App.", StringComparison.Ordinal) || name == "Shared.Common");
+        var filter = new ProjectFilter(Include: ["App.*"], RootProjects: []);
+
+        var (solution, workspace, _) = await new SolutionLoader().OpenAsync(_slnx, filter);
+        using var _ws = workspace;
+
+        Assert.Equal(inFile, solution.Projects.Select(p => p.Name));
     }
 
     private async Task<string[]> LoadNamesAsync(SolutionLoader loader, ProjectFilter filter, string? parallelism)

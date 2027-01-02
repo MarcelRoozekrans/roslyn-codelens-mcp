@@ -37,6 +37,7 @@ public static class FindReferencesLogic
 
         // Targets of one hierarchy share a search: 35 overrides of one member would otherwise repeat it 35 times (#789).
         var searches = new ReferenceSearches(loaded.Solution);
+        var order = new SourceOrder(loaded);
 
         // A forwarded framework symbol is queried once per assembly instance: SymbolFinder matches a start symbol
         // only in compilations that can see its assembly (see SymbolResolver.GetInstances). Locations are merged below.
@@ -50,49 +51,48 @@ public static class FindReferencesLogic
             var references = searches.Find(target);
             var filter = InterfaceConstructionFilter.Create(target, resolver.TypeComparer);
 
-            foreach (var referencedSymbol in references)
+            var sites = references.SelectMany(r => r.Locations.Select(location => (r.Definition, Location: location)));
+            foreach (var (definition, location) in order.Sort(
+                         sites, s => s.Location.Location, s => s.Definition, s => s.Location.Document.Project.Id))
             {
-                foreach (var location in referencedSymbol.Locations)
-                {
-                    var sourceTree = location.Location.SourceTree;
-                    if (sourceTree == null)
-                        continue;
+                var sourceTree = location.Location.SourceTree;
+                if (sourceTree == null)
+                    continue;
 
-                    var lineSpan = location.Location.GetLineSpan();
-                    var file = lineSpan.Path;
-                    var line = lineSpan.StartLinePosition.Line + 1;
-                    var column = lineSpan.StartLinePosition.Character + 1;
-                    if (seen.Contains((file, line, column)))
-                        continue;
+                var lineSpan = location.Location.GetLineSpan();
+                var file = lineSpan.Path;
+                var line = lineSpan.StartLinePosition.Line + 1;
+                var column = lineSpan.StartLinePosition.Character + 1;
+                if (seen.Contains((file, line, column)))
+                    continue;
 
-                    // getInnermostNodeForTie: a base-type entry such as `class Bar : Foo` has the
-                    // same span as its type name, and the default outermost pick would hand the
-                    // classifier a node with no SimpleName to read.
-                    // findInsideTrivia: a doc comment is trivia, and without it a cref yields the
-                    // declaration around the comment.
-                    var node = sourceTree.GetRoot()
-                        .FindNode(location.Location.SourceSpan, findInsideTrivia: true, getInnermostNodeForTie: true);
+                // getInnermostNodeForTie: a base-type entry such as `class Bar : Foo` has the
+                // same span as its type name, and the default outermost pick would hand the
+                // classifier a node with no SimpleName to read.
+                // findInsideTrivia: a doc comment is trivia, and without it a cref yields the
+                // declaration around the comment.
+                var node = sourceTree.GetRoot()
+                    .FindNode(location.Location.SourceSpan, findInsideTrivia: true, getInnermostNodeForTie: true);
 
-                    // Resolved lazily: only the rare argument that omits an explicit `out`/`ref`
-                    // (COM interop) needs a model, and the interface filter only for a member of a
-                    // type that implements a generic interface, so a solution-wide scan no longer
-                    // builds and pins one for every document it touches.
-                    var document = location.Document;
-                    if (filter != null && GetModel(models, document) is { } model && filter.IsUnreachable(node, model))
-                        continue;
+                // Resolved lazily: only the rare argument that omits an explicit `out`/`ref`
+                // (COM interop) needs a model, and the interface filter only for a member of a
+                // type that implements a generic interface, so a solution-wide scan no longer
+                // builds and pins one for every document it touches.
+                var document = location.Document;
+                if (filter != null && GetModel(models, document) is { } model && filter.IsUnreachable(node, model))
+                    continue;
 
-                    // Only now: a site that the filter drops for this target can still be reached through another one.
-                    seen.Add((file, line, column));
+                // Only now: a site that the filter drops for this target can still be reached through another one.
+                seen.Add((file, line, column));
 
-                    var kind = ReferenceClassifier.Classify(
-                        node, referencedSymbol.Definition, () => GetModel(models, document));
-                    var snippet = ExceptionQueries.StatementSnippet(node);
-                    var projectName = resolver.GetProjectName(location.Document.Project.Id);
+                var kind = ReferenceClassifier.Classify(
+                    node, definition, () => GetModel(models, document));
+                var snippet = ExceptionQueries.StatementSnippet(node);
+                var projectName = resolver.GetProjectName(location.Document.Project.Id);
 
-                    results.Add(new SymbolReference(
-                        kind, file, line, column, snippet, projectName, resolver.IsGenerated(file),
-                        resolver.GetMarkupSource(file)));
-                }
+                results.Add(new SymbolReference(
+                    kind, file, line, column, snippet, projectName, resolver.IsGenerated(file),
+                    resolver.GetMarkupSource(file)));
             }
         }
 

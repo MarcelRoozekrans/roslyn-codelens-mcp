@@ -296,9 +296,9 @@ public class FileLocalTypesTests
         var (loaded, _) = RenameTestWorkspace.CreateCompilations(
             ("Demo", "Demo", [], [("Demo/a.cs", "file class F { }")]), ("User", "User", [], [("User/u.cs", "class U { }")]));
         var user = loaded.Solution.Projects.Single(p => string.Equals(p.Name, "User", StringComparison.Ordinal)).Id;
-        loaded.Compilations[user] = loaded.Compilations[user].AddReferences(Compiled("Demo", builtFrom));
+        var withCopy = WithReferences(loaded, (user, Compiled("Demo", builtFrom)));
 
-        var type = Assert.Single(new SymbolResolver(loaded).AllTypes, t => Named(t, "F"));
+        var type = Assert.Single(new SymbolResolver(withCopy).AllTypes, t => Named(t, "F"));
         Assert.Equal("Demo/a.cs", type.Locations[0].SourceTree?.FilePath);
     }
 
@@ -309,13 +309,20 @@ public class FileLocalTypesTests
     public void AllTypes_TwoBuildsOfAReferencedAssembly_FollowTheSameRule(string net10File, string net48File, int expected)
     {
         var (loaded, _) = Frameworks(("net10.0", [("Demo/a.cs", "class A { }")]), ("net48", [("Demo/a.cs", "class A { }")]));
-        foreach (var (framework, file) in new[] { ("net10.0", net10File), ("net48", net48File) })
-        {
-            var id = loaded.Solution.Projects.Single(p => string.Equals(p.Name, $"Demo({framework})", StringComparison.Ordinal)).Id;
-            loaded.Compilations[id] = loaded.Compilations[id].AddReferences(Compiled("Package", file));
-        }
+        var withPackage = WithReferences(
+            loaded, new[] { ("net10.0", net10File), ("net48", net48File) }.Select(build => (
+                loaded.Solution.Projects.Single(p => string.Equals(p.Name, $"Demo({build.Item1})", StringComparison.Ordinal)).Id,
+                Compiled("Package", build.Item2))).ToArray());
 
-        Assert.Equal(expected, new SymbolResolver(loaded).AllTypes.Count(t => Named(t, "F")));
+        Assert.Equal(expected, new SymbolResolver(withPackage).AllTypes.Count(t => Named(t, "F")));
+    }
+
+    private static LoadedSolution WithReferences(LoadedSolution loaded, params (ProjectId Project, MetadataReference Reference)[] references)
+    {
+        var compilations = new Dictionary<ProjectId, Compilation>(loaded.Compilations);
+        foreach (var (project, reference) in references)
+            compilations[project] = compilations[project].AddReferences(reference);
+        return new LoadedSolution { Solution = loaded.Solution, Compilations = compilations };
     }
 
     private static MetadataReference Compiled(string assembly, string filePath)
