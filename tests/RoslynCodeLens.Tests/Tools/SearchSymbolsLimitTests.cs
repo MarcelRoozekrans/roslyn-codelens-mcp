@@ -174,9 +174,10 @@ public class SearchSymbolsLimitTests
         var libProject = Assert.Single(lib.Solution.Projects);
         var solution = AddProject(lib.Solution, "App", MetadataReference.CreateFromImage(image.ToArray()), project: null);
         solution = AddProject(solution, "Zed", dll: null, new ProjectReference(libProject.Id));
-        var loaded = new LoadedSolution { Solution = solution, Compilations = new() };
+        var compilations = new Dictionary<ProjectId, Compilation>();
         foreach (var project in solution.Projects)
-            loaded.Compilations[project.Id] = (await project.GetCompilationAsync())!;
+            compilations[project.Id] = (await project.GetCompilationAsync())!;
+        var loaded = new LoadedSolution { Solution = solution, Compilations = compilations };
         var resolver = new RoslynCodeLens.SymbolResolver(loaded);
 
         return SearchSymbolsLogic.Execute(

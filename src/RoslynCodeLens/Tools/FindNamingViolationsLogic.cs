@@ -78,9 +78,9 @@ public static class FindNamingViolationsLogic
         LoadedSolution loaded, SymbolResolver resolver, ProjectSelector filter)
     {
         var configured = new Dictionary<Project, HashSet<string>>();
-        foreach (var (project, compilation) in CompilationsInStableOrder(loaded))
+        foreach (var (projectId, compilation) in loaded.Compilations)
         {
-            if (!filter.Matches(resolver.GetProjectName(project.Id)))
+            if (loaded.Solution.GetProject(projectId) is not { } project || !filter.Matches(resolver.GetProjectName(projectId)))
                 continue;
 
             var provider = project.AnalyzerOptions.AnalyzerConfigOptionsProvider;
@@ -94,17 +94,6 @@ public static class FindNamingViolationsLogic
 
         return configured;
     }
-
-    /// <summary>
-    /// The compilations ordered by project path, then name, as SymbolResolver orders them: a file compiled in several
-    /// projects is attributed to the same one on every load, not to whichever the dictionary lists first.
-    /// </summary>
-    private static IEnumerable<(Project Project, Compilation Compilation)> CompilationsInStableOrder(LoadedSolution loaded)
-        => loaded.Solution.Projects
-            .Where(p => loaded.Compilations.ContainsKey(p.Id))
-            .OrderBy(p => p.FilePath ?? string.Empty, StringComparer.Ordinal)
-            .ThenBy(p => p.Name, StringComparer.Ordinal)
-            .Select(p => (p, loaded.Compilations[p.Id]));
 
     private static bool IsConfigured(ISymbol symbol, HashSet<string> configuredFiles)
         => SymbolResolver.GetLocation(symbol)?.SourceTree?.FilePath is { } path && configuredFiles.Contains(path);
@@ -125,13 +114,14 @@ public static class FindNamingViolationsLogic
         // per naming style. A style is its definition, not its name: two projects can define `camel` differently.
         var seen = new HashSet<(string File, int Start, string Style)>();
 
-        foreach (var (roslynProject, compilation) in CompilationsInStableOrder(loaded))
+        foreach (var (projectId, compilation) in loaded.Compilations)
         {
             // Only projects that pass the filter and configure at least one file are in the map.
-            if (!configuredByProject.TryGetValue(roslynProject, out var configuredFiles))
+            if (loaded.Solution.GetProject(projectId) is not { } roslynProject ||
+                !configuredByProject.TryGetValue(roslynProject, out var configuredFiles))
                 continue;
 
-            var projectName = resolver.GetProjectName(roslynProject.Id);
+            var projectName = resolver.GetProjectName(projectId);
 
             // Sync over async, as in FindReferencesLogic: the tools run on the thread pool with no synchronization context.
             var diagnostics = compilation

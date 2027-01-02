@@ -713,9 +713,13 @@ public class SolutionLoader
         foreach (var (path, info) in captured)
             idByPath[path] = info.Id;
 
+        // In the order of the solution file: the workers finish in any order.
         var finalInfos = new List<ProjectInfo>(captured.Count);
-        foreach (var (path, info) in captured)
+        foreach (var path in targets.Select(t => t.Path).Distinct(PathComparer))
         {
+            if (!captured.TryGetValue(path, out var info))
+                continue;
+
             var projectRefs = new List<ProjectReference>();
             foreach (var refPath in graph[path])
                 if (idByPath.TryGetValue(refPath, out var refId))

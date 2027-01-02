@@ -661,7 +661,7 @@ public static class FindAllocationsLogic
 
         public CompilationIndex(LoadedSolution loaded)
         {
-            foreach (var (projectId, compilation) in loaded.Compilations.OrderBy(p => p.Key.Id))
+            foreach (var (projectId, compilation) in loaded.Compilations)
             {
                 _projects[compilation] = projectId;
                 _byAssembly.TryAdd(compilation.Assembly, compilation);
